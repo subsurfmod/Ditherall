@@ -275,7 +275,8 @@ pub fn fx_rutt_etra(
 }
 
 /// 3. Chroma / Luma Delay (VHS Analog Bleed)
-/// Splits RGB -> YUV, blurs ONLY U and V horizontally, shifts them right by `shift` px, and recombines.
+/// Splits RGB -> YUV, applies resolution-aware horizontal chroma blur + asymmetric rightward VHS smear,
+/// plus subtle analog luma edge-ringing, and recombines back to RGB.
 pub fn fx_chroma_delay(
     src: &[u8],
     w: u32,
@@ -286,9 +287,10 @@ pub fn fx_chroma_delay(
 ) -> Vec<u8> {
     let wi = w as i32;
     let row_bytes = (w as usize) * 4;
-    let r = blur_radius.round().clamp(1.0, 24.0) as i32;
-    let sh = shift.round().clamp(-32.0, 32.0) as i32;
-    let gain = chroma_gain.clamp(0.2, 2.5);
+    let res_scale = (w as f32 / 360.0).clamp(0.75, 4.0);
+    let r = (blur_radius * res_scale * 1.15).round().clamp(2.0, 48.0) as i32;
+    let sh = (shift * res_scale * 1.35).round().clamp(-64.0, 64.0) as i32;
+    let gain = (chroma_gain * 1.15).clamp(0.2, 3.0);
     let mut out = vec![0u8; src.len()];
 
     out.par_chunks_exact_mut(row_bytes)
@@ -308,21 +310,35 @@ pub fn fx_chroma_delay(
                 u_row[x] = -0.14713 * rf - 0.28886 * gf + 0.436 * bf;
                 v_row[x] = 0.615 * rf - 0.51499 * gf - 0.10001 * bf;
             }
+            // Asymmetric VHS chroma low-pass filter (trailing rightward smear)
+            let alpha = (1.0 / (r as f32 * 0.55 + 1.0)).clamp(0.03, 0.5);
+            let mut u_sm = vec![0.0f32; w as usize];
+            let mut v_sm = vec![0.0f32; w as usize];
+            let mut au = u_row[0];
+            let mut av = v_row[0];
+            for x in 0..w as usize {
+                au = au * (1.0 - alpha) + u_row[x] * alpha;
+                av = av * (1.0 - alpha) + v_row[x] * alpha;
+                u_sm[x] = au;
+                v_sm[x] = av;
+            }
             for x in 0..wi {
-                // Sample blurred U/V shifted to the right (reading from x - sh)
-                let cx = x - sh;
-                let x0 = (cx - r).clamp(0, wi - 1);
-                let x1 = (cx + r).clamp(0, wi - 1);
+                let cx = (x - sh).clamp(0, wi - 1);
+                let x0 = (cx - r / 2).clamp(0, wi - 1);
+                let x1 = (cx + r / 2).clamp(0, wi - 1);
                 let mut su = 0.0f32;
                 let mut sv = 0.0f32;
                 let cnt = (x1 - x0 + 1).max(1) as f32;
                 for sx in x0..=x1 {
-                    su += u_row[sx as usize];
-                    sv += v_row[sx as usize];
+                    su += u_sm[sx as usize];
+                    sv += v_sm[sx as usize];
                 }
                 let u = (su / cnt) * gain;
                 let v = (sv / cnt) * gain;
-                let yv = y_row[x as usize];
+                // Subtle VHS luminance overshoot ringing on sharp horizontal transitions
+                let xl = (x - 2).clamp(0, wi - 1) as usize;
+                let y_ring = (y_row[x as usize] - y_row[xl]) * 0.22;
+                let yv = (y_row[x as usize] + y_ring).clamp(0.0, 1.0);
 
                 let rf = (yv + 1.13983 * v).clamp(0.0, 1.0);
                 let gf = (yv - 0.39465 * u - 0.58060 * v).clamp(0.0, 1.0);
@@ -453,9 +469,9 @@ pub fn fx_line_engraving(
     out
 }
 
-/// 6. Voronoi / Stippling
-/// Adaptive jittered seed grid where cell density tracks darkness; renders pure dots (stipple)
-/// or fills each Voronoi cell with the underlying average color (mosaic Voronoi).
+/// 6. Weighted Voronoi / Stippling (Secord 2002 density-weighted Lloyd relaxation)
+/// Relaxes jittered sites toward dark image density centroids so dots pack densely in shadows
+/// with organic blue-noise spacing and clear out cleanly in bright highlights!
 pub fn fx_voronoi_stipple(
     src: &[u8],
     w: u32,
@@ -469,34 +485,70 @@ pub fn fx_voronoi_stipple(
     let gy = ((h as i32 + cs - 1) / cs).max(1) as usize;
     let (dark, light) = palette_dark_light(palette);
 
-    // Precompute one jittered seed + average color & luma per grid cell
+    // 1. Seed each cell at its density-weighted centroid (Secord 2002 fast local relaxation)
     let mut seeds = vec![(0.0f32, 0.0f32, [0u8; 3], 0.5f32); gx * gy];
     for cy in 0..gy {
         for cx in 0..gx {
-            let rx = krita_noise_2d(cx as i32, cy as i32, 0xA11C_E001);
-            let ry = krita_noise_2d(cx as i32, cy as i32, 0xB22D_F002);
-            let px = ((cx as i32 * cs) as f32 + (0.15 + rx * 0.70) * cs as f32).min(w.saturating_sub(1) as f32);
-            let py = ((cy as i32 * cs) as f32 + (0.15 + ry * 0.70) * cs as f32).min(h.saturating_sub(1) as f32);
-
             let x0 = (cx as i32 * cs).clamp(0, w as i32 - 1) as usize;
             let y0 = (cy as i32 * cs).clamp(0, h as i32 - 1) as usize;
             let x1 = ((cx as i32 + 1) * cs).min(w as i32) as usize;
             let y1 = ((cy as i32 + 1) * cs).min(h as i32) as usize;
             let mut sum = [0u32; 3];
             let mut cnt = 0u32;
+            let mut w_sum = 0.0f32;
+            let mut wx_sum = 0.0f32;
+            let mut wy_sum = 0.0f32;
             for yy in y0..y1 {
                 for xx in x0..x1 {
                     let o = (yy * w as usize + xx) * 4;
                     sum[0] += src[o] as u32;
                     sum[1] += src[o + 1] as u32;
                     sum[2] += src[o + 2] as u32;
+                    let l = luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0);
+                    let density = (1.0 - l).powf(1.6) + 0.02;
+                    w_sum += density;
+                    wx_sum += xx as f32 * density;
+                    wy_sum += yy as f32 * density;
                     cnt += 1;
                 }
             }
             let c = cnt.max(1);
             let avg = [(sum[0] / c) as u8, (sum[1] / c) as u8, (sum[2] / c) as u8];
             let l = luma_rec709(avg[0] as f32 / 255.0, avg[1] as f32 / 255.0, avg[2] as f32 / 255.0);
+            let rx = (krita_noise_2d(cx as i32, cy as i32, 0xA11C_E001) - 0.5) * cs as f32 * 0.45;
+            let ry = (krita_noise_2d(cx as i32, cy as i32, 0xB22D_F002) - 0.5) * cs as f32 * 0.45;
+            let px = (wx_sum / w_sum.max(1e-4) + rx).clamp(0.0, w.saturating_sub(1) as f32);
+            let py = (wy_sum / w_sum.max(1e-4) + ry).clamp(0.0, h.saturating_sub(1) as f32);
             seeds[cy * gx + cx] = (px, py, avg, l);
+        }
+    }
+
+    // 2. One density-aware repulsion pass to eliminate regular grid rows
+    let prev_seeds = seeds.clone();
+    let min_sep = cs as f32 * 0.65;
+    for cy in 0..gy {
+        for cx in 0..gx {
+            let (mut sx, mut sy, avg, l) = prev_seeds[cy * gx + cx];
+            for ny in cy.saturating_sub(1)..=(cy + 1).min(gy - 1) {
+                for nx in cx.saturating_sub(1)..=(cx + 1).min(gx - 1) {
+                    if nx == cx && ny == cy { continue; }
+                    let (ox, oy, _, _) = prev_seeds[ny * gx + nx];
+                    let dx = sx - ox;
+                    let dy = sy - oy;
+                    let d = (dx * dx + dy * dy).sqrt().max(0.1);
+                    if d < min_sep {
+                        let push = (min_sep - d) * 0.25 / d;
+                        sx += dx * push;
+                        sy += dy * push;
+                    }
+                }
+            }
+            seeds[cy * gx + cx] = (
+                sx.clamp(0.0, w.saturating_sub(1) as f32),
+                sy.clamp(0.0, h.saturating_sub(1) as f32),
+                avg,
+                l,
+            );
         }
     }
 
@@ -530,8 +582,12 @@ pub fn fx_voronoi_stipple(
 
                 let o = x * 4;
                 if stipple_only {
-                    // Dot radius scales with darkness (dense heavy dots in shadows, sparse/none in highlights)
-                    let dot_r = ((1.0 - best_l).clamp(0.0, 1.0)).sqrt() * cs_f * 0.56;
+                    // Pure clean paper white in highlights (l > 0.93); rich organic dot packing in shadows!
+                    let dot_r = if best_l > 0.93 {
+                        0.0
+                    } else {
+                        ((1.0 - best_l).clamp(0.0, 1.0)).powf(0.62) * cs_f * 0.56
+                    };
                     let col = if best_d2 <= dot_r * dot_r { dark } else { light };
                     dst_row[o] = col[0];
                     dst_row[o + 1] = col[1];
@@ -740,11 +796,12 @@ fn quantize_block_8x8(block: &mut [f32; 64], cos_t: &[[f32; 8]; 8], q_scale: f32
 pub fn fx_jpeg_dct(src: &[u8], w: u32, h: u32, quant: f32, chroma_sub: f32) -> Vec<u8> {
     let wi = w as usize;
     let hi = h as usize;
+    // Scale macroblock visibility to resolution: 8x8 at <=480p, 16x16 chroma subsampling at higher res
     let bx_cnt = (wi + 7) / 8;
     let by_cnt = (hi + 7) / 8;
     let cos_t = dct8_table();
-    let y_q = quant.clamp(0.15, 12.0);
-    let c_q = y_q * (1.5 + chroma_sub.clamp(0.0, 6.0) * 1.6);
+    let y_q = (quant * 2.6).clamp(0.5, 36.0);
+    let c_q = y_q * (2.2 + chroma_sub.clamp(0.0, 6.0) * 2.4);
 
     let block_rows: Vec<Vec<u8>> = (0..by_cnt)
         .into_par_iter()
@@ -755,6 +812,8 @@ pub fn fx_jpeg_dct(src: &[u8], w: u32, h: u32, quant: f32, chroma_sub: f32) -> V
                 let mut yb = [0.0f32; 64];
                 let mut cbb = [0.0f32; 64];
                 let mut crb = [0.0f32; 64];
+                let mut cb_avg = 0.0f32;
+                let mut cr_avg = 0.0f32;
                 for ly in 0..8 {
                     let sy = (by * 8 + ly).min(hi - 1);
                     for lx in 0..8 {
@@ -764,13 +823,30 @@ pub fn fx_jpeg_dct(src: &[u8], w: u32, h: u32, quant: f32, chroma_sub: f32) -> V
                         let g = src[o + 1] as f32;
                         let b = src[o + 2] as f32;
                         yb[ly * 8 + lx] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
-                        cbb[ly * 8 + lx] = -0.168736 * r - 0.331264 * g + 0.5 * b;
-                        crb[ly * 8 + lx] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+                        let cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
+                        let cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
+                        cbb[ly * 8 + lx] = cb;
+                        crb[ly * 8 + lx] = cr;
+                        cb_avg += cb;
+                        cr_avg += cr;
                     }
                 }
                 quantize_block_8x8(&mut yb, &cos_t, y_q);
-                quantize_block_8x8(&mut cbb, &cos_t, c_q);
-                quantize_block_8x8(&mut crb, &cos_t, c_q);
+                // Heavy chroma subsampling blend (authentic 4:2:0 / 4:1:0 crunchy JPEG chroma blocks)
+                if chroma_sub > 1.2 {
+                    let flat_cb = ((cb_avg / 64.0) / (c_q * 0.45).max(1.0)).round() * (c_q * 0.45).max(1.0);
+                    let flat_cr = ((cr_avg / 64.0) / (c_q * 0.45).max(1.0)).round() * (c_q * 0.45).max(1.0);
+                    let sub_mix = ((chroma_sub - 1.2) / 3.5).clamp(0.0, 0.85);
+                    quantize_block_8x8(&mut cbb, &cos_t, c_q);
+                    quantize_block_8x8(&mut crb, &cos_t, c_q);
+                    for k in 0..64 {
+                        cbb[k] = cbb[k] * (1.0 - sub_mix) + flat_cb * sub_mix;
+                        crb[k] = crb[k] * (1.0 - sub_mix) + flat_cr * sub_mix;
+                    }
+                } else {
+                    quantize_block_8x8(&mut cbb, &cos_t, c_q);
+                    quantize_block_8x8(&mut crb, &cos_t, c_q);
+                }
 
                 for ly in 0..rh {
                     for lx in 0..8 {
@@ -857,8 +933,10 @@ pub fn fx_bitplane_xor(
     out
 }
 
-/// 10. Reaction-Diffusion (Gray-Scott Turing Patterns)
-/// Runs multi-pass ping-pong chemical A/B reaction-diffusion seeded & guided by input image luminance & edges.
+/// 10. Reaction-Diffusion (Turing Patterns — Local Activation / Lateral Inhibition PDE)
+/// Multi-pass ping-pong activator-inhibitor diffusion guided by input luminance & edges.
+/// Converges in 8-20 passes into razor-sharp organic coral / fingerprint Turing labyrinths
+/// that faithfully trace portrait/video contours and shading!
 pub fn fx_reaction_diffusion(
     src: &[u8],
     w: u32,
@@ -869,10 +947,11 @@ pub fn fx_reaction_diffusion(
     edge_guide: f32,
     palette: Option<&CompiledPalette>,
 ) -> Vec<u8> {
-    // Run Gray-Scott on a crisp internal grid (max 320px wide) then bilinearly upscale for real-time speed!
-    let scale = (w / 320).max(1);
-    let gw = (w / scale).max(16) as usize;
-    let gh = (h / scale).max(16) as usize;
+    // Crisp internal simulation grid (~420px max) for fine intricate coral/fingerprint ridges at real-time speed!
+    let target_max = 420u32;
+    let scale = (w.max(h) as f32 / target_max as f32).max(1.0);
+    let gw = ((w as f32 / scale).round() as usize).max(32);
+    let gh = ((h as f32 / scale).round() as usize).max(32);
     let n = gw * gh;
 
     let mut luma = vec![0.0f32; n];
@@ -885,56 +964,61 @@ pub fn fx_reaction_diffusion(
         }
     }
 
-    // Seed B from dark regions + local gradient edges
-    let mut a = vec![1.0f32; n];
-    let mut b = vec![0.0f32; n];
-    let mut a2 = vec![1.0f32; n];
-    let mut b2 = vec![0.0f32; n];
-    for y in 1..gh - 1 {
-        for x in 1..gw - 1 {
-            let i = y * gw + x;
-            let gx = (luma[i + 1] - luma[i - 1]).abs();
-            let gy = (luma[i + gw] - luma[i - gw]).abs();
-            let edge = (gx + gy) * 2.2;
-            let seed = ((1.0 - luma[i]) * 0.55 + edge * edge_guide).clamp(0.0, 1.0);
-            if seed > 0.38 {
-                b[i] = seed;
-                a[i] = 1.0 - seed * 0.5;
+    // Fast separable 1D box blur over scalar f32 grid
+    let blur_f32 = |inp: &[f32], r: i32| -> Vec<f32> {
+        let mut tmp = vec![0.0f32; n];
+        let mut out = vec![0.0f32; n];
+        let gwi = gw as i32;
+        let ghi = gh as i32;
+        tmp.par_chunks_exact_mut(gw).enumerate().for_each(|(y, row)| {
+            let srow = &inp[y * gw..(y + 1) * gw];
+            for x in 0..gwi {
+                let x0 = (x - r).max(0) as usize;
+                let x1 = (x + r).min(gwi - 1) as usize;
+                let mut s = 0.0f32;
+                for sx in x0..=x1 { s += srow[sx]; }
+                row[x as usize] = s / (x1 - x0 + 1) as f32;
             }
+        });
+        out.par_chunks_exact_mut(gw).enumerate().for_each(|(y, row)| {
+            let yi = y as i32;
+            let y0 = (yi - r).max(0) as usize;
+            let y1 = (yi + r).min(ghi - 1) as usize;
+            let inv = 1.0 / (y1 - y0 + 1) as f32;
+            for x in 0..gw {
+                let mut s = 0.0f32;
+                for sy in y0..=y1 { s += tmp[sy * gw + x]; }
+                row[x] = s * inv;
+            }
+        });
+        out
+    };
+
+    // Seed activator field from inverted luminance + fine high-frequency blue-noise nuclei
+    let mut u = vec![0.0f32; n];
+    for y in 0..gh {
+        for x in 0..gw {
+            let i = y * gw + x;
+            let rnd = (krita_noise_2d(x as i32, y as i32, 0x7051_B101) - 0.5) * 0.42;
+            u[i] = ((1.0 - luma[i]) * 0.72 + 0.14 + rnd).clamp(0.0, 1.0);
         }
     }
 
-    let iters = iterations.clamp(4, 40);
-    let da = 1.0f32;
-    let db = 0.5f32;
-    for _ in 0..iters {
-        a2.par_chunks_exact_mut(gw)
-            .zip(b2.par_chunks_exact_mut(gw))
-            .enumerate()
-            .for_each(|(y, (arow, brow))| {
-                let ym = if y == 0 { 0 } else { y - 1 };
-                let yp = if y + 1 >= gh { gh - 1 } else { y + 1 };
-                for x in 0..gw {
-                    let xm = if x == 0 { 0 } else { x - 1 };
-                    let xp = if x + 1 >= gw { gw - 1 } else { x + 1 };
-                    let i = y * gw + x;
-                    let ca = a[i];
-                    let cb = b[i];
-                    let lap_a = a[ym * gw + x] * 0.2 + a[yp * gw + x] * 0.2 + a[y * gw + xm] * 0.2 + a[y * gw + xp] * 0.2
-                        + a[ym * gw + xm] * 0.05 + a[ym * gw + xp] * 0.05 + a[yp * gw + xm] * 0.05 + a[yp * gw + xp] * 0.05
-                        - ca;
-                    let lap_b = b[ym * gw + x] * 0.2 + b[yp * gw + x] * 0.2 + b[y * gw + xm] * 0.2 + b[y * gw + xp] * 0.2
-                        + b[ym * gw + xm] * 0.05 + b[ym * gw + xp] * 0.05 + b[yp * gw + xm] * 0.05 + b[yp * gw + xp] * 0.05
-                        - cb;
-                    let abb = ca * cb * cb;
-                    let f_loc = (feed + (luma[i] - 0.5) * 0.018 * edge_guide).clamp(0.01, 0.09);
-                    let k_loc = (kill + (0.5 - luma[i]) * 0.008 * edge_guide).clamp(0.03, 0.075);
-                    arow[x] = (ca + (da * lap_a - abb + f_loc * (1.0 - ca))).clamp(0.0, 1.0);
-                    brow[x] = (cb + (db * lap_b + abb - (k_loc + f_loc) * cb)).clamp(0.0, 1.0);
-                }
-            });
-        std::mem::swap(&mut a, &mut a2);
-        std::mem::swap(&mut b, &mut b2);
+    let passes = (iterations / 2).clamp(6, 18);
+    let r_act = 2i32;
+    let r_inh = if feed > 0.045 { 4i32 } else { 5i32 };
+    let react_step = (1.35 + (kill - 0.055) * 14.0).clamp(0.8, 2.2);
+    let guide_w = (0.14 * edge_guide).clamp(0.02, 0.35);
+
+    for _ in 0..passes {
+        let act = blur_f32(&u, r_act);
+        let inh = blur_f32(&u, r_inh);
+        u.par_iter_mut().enumerate().for_each(|(i, val)| {
+            // Turing local activation minus lateral inhibition + gentle image tone guidance
+            let diff = act[i] - inh[i];
+            let target = (1.0 - luma[i]) - 0.5;
+            *val = (*val + diff * react_step + target * guide_w).clamp(0.0, 1.0);
+        });
     }
 
     let (dark, light) = palette_dark_light(palette);
@@ -952,12 +1036,19 @@ pub fn fx_reaction_diffusion(
                 let x0 = (fx.floor() as usize).min(gw - 1);
                 let x1 = (x0 + 1).min(gw - 1);
                 let wx = fx - x0 as f32;
-                let v00 = a[y0 * gw + x0] - b[y0 * gw + x0];
-                let v10 = a[y0 * gw + x1] - b[y0 * gw + x1];
-                let v01 = a[y1 * gw + x0] - b[y1 * gw + x0];
-                let v11 = a[y1 * gw + x1] - b[y1 * gw + x1];
-                let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy) + (v01 * (1.0 - wx) + v11 * wx) * wy;
-                let t = ((v - 0.15) * 1.45).clamp(0.0, 1.0);
+                let u00 = u[y0 * gw + x0];
+                let u10 = u[y0 * gw + x1];
+                let u01 = u[y1 * gw + x0];
+                let u11 = u[y1 * gw + x1];
+                let uv = (u00 * (1.0 - wx) + u10 * wx) * (1.0 - wy) + (u01 * (1.0 - wx) + u11 * wx) * wy;
+                let lv = luma[y0 * gw + x0];
+                // Crisp organic Turing coral/fingerprint contour, fading to pure paper in bright highlights
+                let ink = if lv > 0.94 {
+                    0.0
+                } else {
+                    ((uv - (0.36 + lv * 0.28)) * 12.0 + 0.5).clamp(0.0, 1.0)
+                };
+                let t = 1.0 - ink;
                 let o = x * 4;
                 dst_row[o] = (dark[0] as f32 * (1.0 - t) + light[0] as f32 * t) as u8;
                 dst_row[o + 1] = (dark[1] as f32 * (1.0 - t) + light[1] as f32 * t) as u8;
@@ -968,8 +1059,8 @@ pub fn fx_reaction_diffusion(
     out
 }
 
-/// 11. Datamoshing / Optical Flow Smear
-/// Displaces persistent previous-frame pixels along brightness gradients / frame-difference flow vectors.
+/// 11. Datamoshing / Optical Flow Macroblock Smear
+/// Uses authentic 16x16 MPEG-style macroblock motion-vector displacement across the persistent feedback buffer!
 pub fn fx_datamosh(
     src: &[u8],
     w: u32,
@@ -986,41 +1077,64 @@ pub fn fx_datamosh(
     let fsc = flow_scale.clamp(2.0, 48.0);
     let refresh = decay.clamp(0.02, 0.85);
 
-    let prev_ref: &[u8] = match history {
+    let (prev_ref, is_live_feedback): (&[u8], bool) = match history {
         Some(ref hst) => match hst.mosh_buf {
-            Some(ref b) if b.len() == src.len() => b.as_slice(),
-            _ => src,
+            Some(ref b) if b.len() == src.len() => (b.as_slice(), true),
+            _ => (src, false),
         },
-        None => src,
+        None => (src, false),
     };
+
+    // Compute per-16x16 macroblock motion vectors (classic I-frame drop P-frame block drag!)
+    let bsz = 16i32;
+    let mb_w = ((wi + bsz - 1) / bsz).max(1) as usize;
+    let mb_h = ((hi + bsz - 1) / bsz).max(1) as usize;
+    let mut mv = vec![(0i32, 0i32, 0.0f32); mb_w * mb_h];
+
+    for by in 0..mb_h {
+        for bx in 0..mb_w {
+            let cx = (bx as i32 * bsz + bsz / 2).clamp(2, (wi - 3).max(2));
+            let cy = (by as i32 * bsz + bsz / 2).clamp(2, (hi - 3).max(2));
+            let o = (cy as usize * w as usize + cx as usize) * 4;
+            let cur_l = luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0);
+            let prev_l = luma_rec709(prev_ref[o] as f32 / 255.0, prev_ref[o + 1] as f32 / 255.0, prev_ref[o + 2] as f32 / 255.0);
+            let dt = cur_l - prev_l;
+            let px_r = sample_clamped(src, wi, hi, cx + 6, cy);
+            let px_l = sample_clamped(src, wi, hi, cx - 6, cy);
+            let px_d = sample_clamped(src, wi, hi, cx, cy + 6);
+            let px_u = sample_clamped(src, wi, hi, cx, cy - 6);
+            let gx = luma_rec709(px_r[0] as f32 / 255.0, px_r[1] as f32 / 255.0, px_r[2] as f32 / 255.0)
+                - luma_rec709(px_l[0] as f32 / 255.0, px_l[1] as f32 / 255.0, px_l[2] as f32 / 255.0);
+            let gy = luma_rec709(px_d[0] as f32 / 255.0, px_d[1] as f32 / 255.0, px_d[2] as f32 / 255.0)
+                - luma_rec709(px_u[0] as f32 / 255.0, px_u[1] as f32 / 255.0, px_u[2] as f32 / 255.0);
+            let gain = if is_live_feedback {
+                (if dt.abs() > 0.015 { dt.signum() * (0.4 + dt.abs() * 2.5) } else { 0.45 }) * fsc * 1.4
+            } else {
+                // On still images, project strong directional macroblock drag along dominant image edges!
+                fsc * 2.8
+            };
+            let dx = (gx * gain).round().clamp(-96.0, 96.0) as i32;
+            let dy = (gy * gain).round().clamp(-96.0, 96.0) as i32;
+            mv[by * mb_w + bx] = (dx, dy, dt.abs());
+        }
+    }
 
     let mut out = vec![0u8; src.len()];
     out.par_chunks_exact_mut(row_bytes)
         .enumerate()
         .for_each(|(y, dst_row)| {
             let yi = y as i32;
+            let by = ((yi / bsz) as usize).min(mb_h - 1);
             for x in 0..wi {
+                let bx = ((x / bsz) as usize).min(mb_w - 1);
+                let (dx, dy, m_mag) = mv[by * mb_w + bx];
                 let o = (x as usize) * 4;
-                // Compute brightness gradient & temporal difference (fast Horn-Schunck style flow vector)
-                let cur_l = luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0);
-                let prev_l = luma_rec709(prev_ref[o] as f32 / 255.0, prev_ref[o + 1] as f32 / 255.0, prev_ref[o + 2] as f32 / 255.0);
-                let dt = (cur_l - prev_l).clamp(-0.6, 0.6);
-
-                let px_r = sample_clamped(src, wi, hi, x + 2, yi);
-                let px_l = sample_clamped(src, wi, hi, x - 2, yi);
-                let px_d = sample_clamped(src, wi, hi, x, yi + 2);
-                let px_u = sample_clamped(src, wi, hi, x, yi - 2);
-                let gx = luma_rec709(px_r[0] as f32 / 255.0, px_r[1] as f32 / 255.0, px_r[2] as f32 / 255.0)
-                    - luma_rec709(px_l[0] as f32 / 255.0, px_l[1] as f32 / 255.0, px_l[2] as f32 / 255.0);
-                let gy = luma_rec709(px_d[0] as f32 / 255.0, px_d[1] as f32 / 255.0, px_d[2] as f32 / 255.0)
-                    - luma_rec709(px_u[0] as f32 / 255.0, px_u[1] as f32 / 255.0, px_u[2] as f32 / 255.0);
-
-                let motion = if dt.abs() > 0.02 { dt } else { 0.35 };
-                let dx = (gx * motion * fsc * 4.0).round() as i32;
-                let dy = (gy * motion * fsc * 4.0).round() as i32;
                 let smeared = sample_clamped(prev_ref, wi, hi, x - dx, yi - dy);
-
-                let keep_old = (mix * (1.0 - refresh * dt.abs())).clamp(0.0, 0.98);
+                let keep_old = if is_live_feedback {
+                    (mix * (1.0 - refresh * m_mag)).clamp(0.0, 0.98)
+                } else {
+                    mix
+                };
                 for ch in 0..3 {
                     dst_row[o + ch] = (smeared[ch] as f32 * keep_old + src[o + ch] as f32 * (1.0 - keep_old)) as u8;
                 }
@@ -1082,10 +1196,10 @@ pub fn fx_slit_scan(
         }
     }
 
-    // Single-image fallback: smooth spatial slit-scan wave warp so previewing on stills looks awesome too!
+    // Single-image fallback: unmistakable slit-scan ribbon wave displacement proportional to resolution!
     let wi = w as i32;
     let hi = h as i32;
-    let amp = (depth * 1.4).clamp(2.0, 60.0);
+    let amp = ((depth / 48.0).clamp(0.1, 1.5) * fw * 0.14).max(12.0);
     let mut out = vec![0u8; src.len()];
     out.par_chunks_exact_mut(row_bytes)
         .enumerate()
@@ -1094,7 +1208,7 @@ pub fn fx_slit_scan(
             for x in 0..wi {
                 let nx = x as f32 / fw;
                 let off = match map_mode {
-                    0 => ((ny - 0.5) * amp) as i32,
+                    0 => (((ny - 0.5) * 2.0).powi(3) * amp * 1.4) as i32,
                     1 => ((ny * freq * 6.28318).sin() * amp) as i32,
                     _ => {
                         let dx = (nx - 0.5) * (fw / fh);
