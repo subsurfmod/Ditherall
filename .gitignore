@@ -1,0 +1,18 @@
+# Build artifacts
+rust-core/target/
+*.so
+*.dylib
+*.dll
+
+# Local reference downloads (credited in README)
+reference/
+
+# Rendered media & local project files
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.gif
+*.undither
+.DS_Store

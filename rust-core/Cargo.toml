@@ -1,0 +1,25 @@
+[package]
+name = "dither_core"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Rust dithering, image editing, and video effects engine (with Krita KisDitherMaths port) for Love2D Studio & CLI"
+
+[lib]
+name = "dither_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "dither-cli"
+path = "src/bin/dither_cli.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff"] }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false
