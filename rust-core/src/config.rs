@@ -1,8 +1,10 @@
+use crate::modulation::SpectralSettings;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Algorithm {
-    // --- Krita Core & Ordered / Matrix ---
+    // --- Core, Ordered & Matrix ---
+    Bypass,
     None,
     KritaBlueNoise64,
     BlueNoiseTemporal,
@@ -48,6 +50,7 @@ pub enum Algorithm {
     AsciiMosaic,
 
     // --- Signal, Analog, Generative & Temporal Modes ---
+    SpectralPhosphor,
     ModulationWave,
     RuttEtraScanline,
     ChromaLumaDelay,
@@ -72,10 +75,19 @@ pub struct AlgorithmInfo {
     pub supports_error_strength: bool,
     pub supports_halftone: bool,
     pub supports_krita_mode: bool,
+    pub supports_spectral: bool,
+    pub supports_riemersma: bool,
+    pub supports_pattern: bool,
+    pub supports_temporal: bool,
+    pub supports_cmyk: bool,
+    pub supports_ascii: bool,
+    pub supports_exact_quant: bool,
+    pub supports_alpha_mode: bool,
 }
 
 impl Algorithm {
     pub const ALL: &'static [Algorithm] = &[
+        Algorithm::SpectralPhosphor,
         Algorithm::KritaBlueNoise64,
         Algorithm::BlueNoiseTemporal,
         Algorithm::Bayer2,
@@ -91,6 +103,7 @@ impl Algorithm {
         Algorithm::InterleavedGradientNoise,
         Algorithm::CustomPattern,
         Algorithm::None,
+        Algorithm::Bypass,
         Algorithm::FloydSteinberg,
         Algorithm::FalseFloydSteinberg,
         Algorithm::JarvisJudiceNinke,
@@ -131,517 +144,87 @@ impl Algorithm {
 
     pub fn info(&self) -> AlgorithmInfo {
         use Algorithm::*;
-        match self {
-            None => AlgorithmInfo {
-                id: "None",
-                name: "None (Nearest Quantize)",
-                category: "Ordered",
-                description: "Direct nearest-color quantization without dithering",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            KritaBlueNoise64 => AlgorithmInfo {
-                id: "KritaBlueNoise64",
-                name: "Blue Noise 64x64",
-                category: "Ordered",
-                description: "64x64 void-and-cluster blue noise threshold mask",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            BlueNoiseTemporal => AlgorithmInfo {
-                id: "BlueNoiseTemporal",
-                name: "Blue Noise Temporal (R2)",
-                category: "Ordered",
-                description: "64x64 blue noise with Golden-Ratio per-frame offset for video",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            Bayer2 => AlgorithmInfo {
-                id: "Bayer2",
-                name: "Bayer 2x2",
-                category: "Ordered",
-                description: "Classic 2x2 ordered threshold matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            Bayer4 => AlgorithmInfo {
-                id: "Bayer4",
-                name: "Bayer 4x4",
-                category: "Ordered",
-                description: "Classic 4x4 ordered threshold matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            Bayer8 => AlgorithmInfo {
-                id: "Bayer8",
-                name: "Bayer 8x8",
-                category: "Ordered",
-                description: "Smooth 8x8 ordered threshold matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            Bayer16 => AlgorithmInfo {
-                id: "Bayer16",
-                name: "Bayer 16x16",
-                category: "Ordered",
-                description: "High-precision 16x16 recursive ordered threshold matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            ClusteredDot4 => AlgorithmInfo {
-                id: "ClusteredDot4",
-                name: "Clustered Dot 4x4",
-                category: "Ordered",
-                description: "Print-style 4x4 clustered dot halftone ordered matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            ClusteredDot8 => AlgorithmInfo {
-                id: "ClusteredDot8",
-                name: "Clustered Dot 8x8",
-                category: "Ordered",
-                description: "Newsprint 8x8 clustered dot halftone ordered matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            DiagonalOrdered4 => AlgorithmInfo {
-                id: "DiagonalOrdered4",
-                name: "Diagonal Ordered 4x4",
-                category: "Ordered",
-                description: "45-degree diagonal hatching threshold matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            HorizontalLines4 => AlgorithmInfo {
-                id: "HorizontalLines4",
-                name: "Horizontal Lines 4x4",
-                category: "Ordered",
-                description: "Horizontal scanline threshold matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            VerticalLines4 => AlgorithmInfo {
-                id: "VerticalLines4",
-                name: "Vertical Lines 4x4",
-                category: "Ordered",
-                description: "Vertical engraving-line threshold matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            Crosshatch8 => AlgorithmInfo {
-                id: "Crosshatch8",
-                name: "Crosshatch 8x8",
-                category: "Ordered",
-                description: "Pen-and-ink 8x8 crosshatching threshold matrix",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            InterleavedGradientNoise => AlgorithmInfo {
-                id: "InterleavedGradientNoise",
-                name: "Interleaved Gradient Noise",
-                category: "Ordered",
-                description: "Jorge Jimenez shader IGN - fast blue-noise-like pattern",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            CustomPattern => AlgorithmInfo {
-                id: "CustomPattern",
-                name: "Custom Pattern Tile",
-                category: "Ordered",
-                description: "Custom image tile threshold map",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            FloydSteinberg => AlgorithmInfo {
-                id: "FloydSteinberg",
-                name: "Floyd-Steinberg",
-                category: "Diffusion",
-                description: "Classic 4-neighbor error diffusion (7,3,5,1 / 16)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            FalseFloydSteinberg => AlgorithmInfo {
-                id: "FalseFloydSteinberg",
-                name: "False Floyd-Steinberg",
-                category: "Diffusion",
-                description: "Fast 3-neighbor error diffusion (3,3,2 / 8)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            JarvisJudiceNinke => AlgorithmInfo {
-                id: "JarvisJudiceNinke",
-                name: "Jarvis-Judice-Ninke",
-                category: "Diffusion",
-                description: "Wide 12-neighbor 3-row kernel (/48) with fine detail",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            Stucki => AlgorithmInfo {
-                id: "Stucki",
-                name: "Stucki",
-                category: "Diffusion",
-                description: "Sharp 12-neighbor 3-row kernel (/42) with clean edges",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            Atkinson => AlgorithmInfo {
-                id: "Atkinson",
-                name: "Atkinson (Macintosh)",
-                category: "Diffusion",
-                description: "Bill Atkinson 6/8 diffusion - iconic high-contrast crispness",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            Burkes => AlgorithmInfo {
-                id: "Burkes",
-                name: "Burkes",
-                category: "Diffusion",
-                description: "Fast 2-row Stucki simplification (/32)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            Sierra => AlgorithmInfo {
-                id: "Sierra",
-                name: "Sierra (Full 3-Row)",
-                category: "Diffusion",
-                description: "Frankie Sierra 10-neighbor 3-row kernel (/32)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            SierraTwoRow => AlgorithmInfo {
-                id: "SierraTwoRow",
-                name: "Sierra Two-Row",
-                category: "Diffusion",
-                description: "Balanced 7-neighbor 2-row Sierra kernel (/16)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            SierraLite => AlgorithmInfo {
-                id: "SierraLite",
-                name: "Sierra Lite",
-                category: "Diffusion",
-                description: "Ultra-fast 3-neighbor Sierra kernel (2,1,1 / 4)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            StevensonArce => AlgorithmInfo {
-                id: "StevensonArce",
-                name: "Stevenson-Arce",
-                category: "Diffusion",
-                description: "Hexagonal-inspired wide 4-row kernel (/200)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            Fan => AlgorithmInfo {
-                id: "Fan",
-                name: "Fan",
-                category: "Diffusion",
-                description: "Asymmetric 4-neighbor kernel reducing diagonal worms (/16)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            ShiauFan4 => AlgorithmInfo {
-                id: "ShiauFan4",
-                name: "Shiau-Fan (4-Tap)",
-                category: "Diffusion",
-                description: "Patented printer error diffusion breaking midtone artifacts (/8)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            ShiauFan5 => AlgorithmInfo {
-                id: "ShiauFan5",
-                name: "Shiau-Fan (5-Tap)",
-                category: "Diffusion",
-                description: "5-tap wide Shiau-Fan printer diffusion (/16)",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            Ostromoukhov => AlgorithmInfo {
-                id: "Ostromoukhov",
-                name: "Ostromoukhov (Variable)",
-                category: "Diffusion",
-                description: "State-of-the-art intensity-adaptive 256-entry variable coefficients",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            ZhouFang => AlgorithmInfo {
-                id: "ZhouFang",
-                name: "Zhou-Fang (Modulated)",
-                category: "Diffusion",
-                description: "Variable coefficients + threshold modulation for worm-free tones",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            StochasticErrorDiffusion => AlgorithmInfo {
-                id: "StochasticErrorDiffusion",
-                name: "Stochastic Diffusion",
-                category: "Diffusion",
-                description: "Randomized per-pixel kernel weights for organic film grain",
-                supports_serpentine: true,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            RiemersmaHilbert => AlgorithmInfo {
-                id: "RiemersmaHilbert",
-                name: "Riemersma (Hilbert Curve)",
-                category: "Artistic",
-                description: "Space-filling Hilbert curve 1D error diffusion with decay queue",
-                supports_serpentine: false,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            WhiteNoise => AlgorithmInfo {
-                id: "WhiteNoise",
-                name: "White Noise 2D",
-                category: "Artistic",
-                description: "Seeded 2D white noise threshold dithering",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: true,
-            },
-            HalftoneDot => AlgorithmInfo {
-                id: "HalftoneDot",
-                name: "Halftone Screen",
-                category: "Artistic",
-                description: "Rotated procedural screen (Circle/Diamond/Line/Cross/Ellipse)",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: true,
-            },
-            CmykHalftone => AlgorithmInfo {
-                id: "CmykHalftone",
-                name: "CMYK 4-Plate Halftone",
-                category: "Artistic",
-                description: "Authentic offset-print C(15)/M(75)/Y(0)/K(45) rotated plates",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            KnuthDotDiffusion => AlgorithmInfo {
-                id: "KnuthDotDiffusion",
-                name: "Knuth Dot Diffusion",
-                category: "Artistic",
-                description: "Donald Knuth 8x8 class-matrix parallel dot diffusion",
-                supports_serpentine: false,
-                supports_error_strength: true,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            Patterning2x2 => AlgorithmInfo {
-                id: "Patterning2x2",
-                name: "Patterning 2x2 Stipple",
-                category: "Artistic",
-                description: "Classic 5-tone 2x2 pixel-art density block patterning",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            Patterning3x3 => AlgorithmInfo {
-                id: "Patterning3x3",
-                name: "Patterning 3x3 Stipple",
-                category: "Artistic",
-                description: "10-tone 3x3 print/woodcut subpixel density patterning",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            AsciiMosaic => AlgorithmInfo {
-                id: "AsciiMosaic",
-                name: "ASCII 8x8 Glyph Mosaic",
-                category: "Artistic",
-                description: "Luminance-mapped 8x8 bitmap ASCII typography renderer",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: false,
-                supports_krita_mode: false,
-            },
-            ModulationWave => AlgorithmInfo {
-                id: "ModulationWave",
-                name: "Modulation Wave (Signal)",
-                category: "Signal",
-                description: "Luminance-modulated sine wave scanlines or UV wave warp",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            RuttEtraScanline => AlgorithmInfo {
-                id: "RuttEtraScanline",
-                name: "Rutt/Etra 3D Scanlines",
-                category: "Signal",
-                description: "3D elevation-displaced horizontal scanlines with horizon occlusion",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            ChromaLumaDelay => AlgorithmInfo {
-                id: "ChromaLumaDelay",
-                name: "Chroma / Luma Delay (VHS)",
-                category: "Signal",
-                description: "YUV horizontal chroma blur and right-shift analog tape bleed",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            FmAmWaveform => AlgorithmInfo {
-                id: "FmAmWaveform",
-                name: "FM / AM Radio Waveform",
-                category: "Signal",
-                description: "Brightness-driven pulse-width and phase carrier wave modulation",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            LineEngraving => AlgorithmInfo {
-                id: "LineEngraving",
-                name: "Variable-Width Engraving",
-                category: "Artistic",
-                description: "Woodcut/banknote parallel, angled, or concentric line engraving",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            VoronoiStipple => AlgorithmInfo {
-                id: "VoronoiStipple",
-                name: "Voronoi / Stippling",
-                category: "Artistic",
-                description: "Density-weighted stipple dots or average-color Voronoi cells",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            PixelSort => AlgorithmInfo {
-                id: "PixelSort",
-                name: "Pixel Sorting",
-                category: "Signal",
-                description: "Brightness-thresholded row/column pixel sorting streaks",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            JpegDctBlocks => AlgorithmInfo {
-                id: "JpegDctBlocks",
-                name: "JPEG / DCT 8x8 Blocks",
-                category: "Signal",
-                description: "Real 8x8 2D Discrete Cosine Transform quantization artifacts",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            BitPlaneXor => AlgorithmInfo {
-                id: "BitPlaneXor",
-                name: "Bit-Plane & Bitwise XOR",
-                category: "Signal",
-                description: "RGB bit-plane slicing and coordinate XOR/AND fractal math",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            ReactionDiffusion => AlgorithmInfo {
-                id: "ReactionDiffusion",
-                name: "Reaction-Diffusion (Turing)",
-                category: "Signal",
-                description: "Multi-pass Gray-Scott chemical coral/fingerprint Turing patterns",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            DatamoshSmear => AlgorithmInfo {
-                id: "DatamoshSmear",
-                name: "Datamosh Optical Smear",
-                category: "Signal",
-                description: "Persistent feedback smear displaced by brightness/motion gradients",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
-            SlitScanTime => AlgorithmInfo {
-                id: "SlitScanTime",
-                name: "Slit-Scan Time Displace",
-                category: "Signal",
-                description: "Ring-buffer temporal slit-scan across past video frames",
-                supports_serpentine: false,
-                supports_error_strength: false,
-                supports_halftone: true,
-                supports_krita_mode: false,
-            },
+        let (id, name, category, description, serp, err_s, half, krita) = match self {
+            Bypass => ("Bypass", "Raw Bypass (No Quantize)", "Ordered", "Passes preprocessed source pixels unchanged without quantization", false, false, false, false),
+            None => ("None", "Nearest Quantize", "Ordered", "Direct nearest-color palette quantization without dithering", false, false, false, false),
+            SpectralPhosphor => ("SpectralPhosphor", "Spectral Phosphor", "Signal", "Linear-light dual-carrier / adaptive-FM phosphor modulation with multi-scale glow", false, false, false, false),
+            KritaBlueNoise64 => ("KritaBlueNoise64", "Blue Noise 64x64", "Ordered", "64x64 void-and-cluster blue noise threshold mask", false, false, false, true),
+            BlueNoiseTemporal => ("BlueNoiseTemporal", "Blue Noise Temporal (R2)", "Ordered", "64x64 blue noise with Golden-Ratio per-frame offset for video", false, false, false, true),
+            Bayer2 => ("Bayer2", "Bayer 2x2", "Ordered", "Classic 2x2 ordered threshold matrix", false, false, false, true),
+            Bayer4 => ("Bayer4", "Bayer 4x4", "Ordered", "Classic 4x4 ordered threshold matrix", false, false, false, true),
+            Bayer8 => ("Bayer8", "Bayer 8x8", "Ordered", "Smooth 8x8 ordered threshold matrix", false, false, false, true),
+            Bayer16 => ("Bayer16", "Bayer 16x16", "Ordered", "High-precision 16x16 recursive ordered threshold matrix", false, false, false, true),
+            ClusteredDot4 => ("ClusteredDot4", "Clustered Dot 4x4", "Ordered", "Print-style 4x4 clustered dot halftone ordered matrix", false, false, false, true),
+            ClusteredDot8 => ("ClusteredDot8", "Clustered Dot 8x8", "Ordered", "Newsprint 8x8 clustered dot halftone ordered matrix", false, false, false, true),
+            DiagonalOrdered4 => ("DiagonalOrdered4", "Diagonal Ordered 4x4", "Ordered", "45-degree diagonal hatching threshold matrix", false, false, false, true),
+            HorizontalLines4 => ("HorizontalLines4", "Horizontal Lines 4x4", "Ordered", "Horizontal scanline threshold matrix", false, false, false, true),
+            VerticalLines4 => ("VerticalLines4", "Vertical Lines 4x4", "Ordered", "Vertical engraving-line threshold matrix", false, false, false, true),
+            Crosshatch8 => ("Crosshatch8", "Crosshatch 8x8", "Ordered", "Pen-and-ink 8x8 crosshatching threshold matrix", false, false, false, true),
+            InterleavedGradientNoise => ("InterleavedGradientNoise", "Interleaved Gradient Noise", "Ordered", "Jorge Jimenez shader IGN - fast blue-noise-like pattern", false, false, false, true),
+            CustomPattern => ("CustomPattern", "Custom Pattern Tile", "Ordered", "Custom image tile threshold map (loads PNG/JPG pattern tile)", false, false, false, true),
+            FloydSteinberg => ("FloydSteinberg", "Floyd-Steinberg", "Diffusion", "Classic 4-neighbor error diffusion (7,3,5,1 / 16)", true, true, false, false),
+            FalseFloydSteinberg => ("FalseFloydSteinberg", "False Floyd-Steinberg", "Diffusion", "Fast 3-neighbor error diffusion (3,3,2 / 8)", true, true, false, false),
+            JarvisJudiceNinke => ("JarvisJudiceNinke", "Jarvis-Judice-Ninke", "Diffusion", "Wide 12-neighbor 3-row kernel (/48) with fine detail", true, true, false, false),
+            Stucki => ("Stucki", "Stucki", "Diffusion", "Sharp 12-neighbor 3-row kernel (/42) with clean edges", true, true, false, false),
+            Atkinson => ("Atkinson", "Atkinson (Macintosh)", "Diffusion", "Bill Atkinson 6/8 diffusion - iconic high-contrast crispness", true, true, false, false),
+            Burkes => ("Burkes", "Burkes", "Diffusion", "Fast 2-row Stucki simplification (/32)", true, true, false, false),
+            Sierra => ("Sierra", "Sierra (Full 3-Row)", "Diffusion", "Frankie Sierra 10-neighbor 3-row kernel (/32)", true, true, false, false),
+            SierraTwoRow => ("SierraTwoRow", "Sierra Two-Row", "Diffusion", "Balanced 7-neighbor 2-row Sierra kernel (/16)", true, true, false, false),
+            SierraLite => ("SierraLite", "Sierra Lite", "Diffusion", "Ultra-fast 3-neighbor Sierra kernel (2,1,1 / 4)", true, true, false, false),
+            StevensonArce => ("StevensonArce", "Stevenson-Arce", "Diffusion", "Hexagonal-inspired wide 4-row kernel (/200)", true, true, false, false),
+            Fan => ("Fan", "Fan", "Diffusion", "Asymmetric 4-neighbor kernel reducing diagonal worms (/16)", true, true, false, false),
+            ShiauFan4 => ("ShiauFan4", "Shiau-Fan (4-Tap)", "Diffusion", "Patented printer error diffusion breaking midtone artifacts (/8)", true, true, false, false),
+            ShiauFan5 => ("ShiauFan5", "Shiau-Fan (5-Tap)", "Diffusion", "5-tap wide Shiau-Fan printer diffusion (/16)", true, true, false, false),
+            Ostromoukhov => ("Ostromoukhov", "Ostromoukhov (Variable)", "Diffusion", "State-of-the-art intensity-adaptive 256-entry variable coefficients", true, true, false, false),
+            ZhouFang => ("ZhouFang", "Zhou-Fang (Modulated)", "Diffusion", "Variable coefficients + threshold modulation for worm-free tones", true, true, false, false),
+            StochasticErrorDiffusion => ("StochasticErrorDiffusion", "Stochastic Diffusion", "Diffusion", "Randomized per-pixel kernel weights for organic film grain", true, true, false, false),
+            RiemersmaHilbert => ("RiemersmaHilbert", "Riemersma (Hilbert Curve)", "Artistic", "Space-filling Hilbert curve 1D error diffusion with decay queue", false, true, false, false),
+            WhiteNoise => ("WhiteNoise", "White Noise 2D", "Artistic", "Seeded 2D white noise threshold dithering", false, false, false, true),
+            HalftoneDot => ("HalftoneDot", "Halftone Screen", "Artistic", "Area-calibrated rotated screen (Circle/Diamond/Line/Cross/Ellipse)", false, false, true, true),
+            CmykHalftone => ("CmykHalftone", "CMYK 4-Plate Halftone", "Artistic", "Authentic offset-print C(15)/M(75)/Y(0)/K(45) rotated plates with GCR", false, false, true, false),
+            KnuthDotDiffusion => ("KnuthDotDiffusion", "Knuth Dot Diffusion", "Artistic", "Donald Knuth 8x8 class-matrix parallel dot diffusion", false, true, false, false),
+            Patterning2x2 => ("Patterning2x2", "Patterning 2x2 Stipple", "Artistic", "Classic 5-tone 2x2 pixel-art density block patterning", false, false, false, false),
+            Patterning3x3 => ("Patterning3x3", "Patterning 3x3 Stipple", "Artistic", "10-tone 3x3 print/woodcut subpixel density patterning", false, false, false, false),
+            AsciiMosaic => ("AsciiMosaic", "ASCII Glyph Mosaic", "Artistic", "Luminance-mapped bitmap ASCII & Unicode typography renderer", false, false, false, false),
+            ModulationWave => ("ModulationWave", "Modulation Wave (Legacy)", "Signal", "Legacy sine scanlines, UV wave warp, or vertical phosphor contours", false, false, false, false),
+            RuttEtraScanline => ("RuttEtraScanline", "Rutt/Etra 3D Scanlines", "Signal", "3D elevation-displaced horizontal scanlines with horizon occlusion", false, false, false, false),
+            ChromaLumaDelay => ("ChromaLumaDelay", "Chroma / Luma Delay (VHS)", "Signal", "YUV horizontal chroma blur and right-shift analog tape bleed", false, false, false, false),
+            FmAmWaveform => ("FmAmWaveform", "FM / AM Radio Waveform", "Signal", "Brightness-driven pulse-width and phase carrier wave modulation", false, false, false, false),
+            LineEngraving => ("LineEngraving", "Variable-Width Engraving", "Artistic", "Woodcut/banknote parallel, angled, or concentric line engraving", false, false, false, false),
+            VoronoiStipple => ("VoronoiStipple", "Voronoi / Stippling", "Artistic", "Density-weighted stipple dots or average-color Voronoi cells", false, false, false, false),
+            PixelSort => ("PixelSort", "Pixel Sorting", "Signal", "Brightness-thresholded row/column pixel sorting streaks", false, false, false, false),
+            JpegDctBlocks => ("JpegDctBlocks", "JPEG / DCT 8x8 Blocks", "Signal", "Real 8x8 2D Discrete Cosine Transform quantization artifacts", false, false, false, false),
+            BitPlaneXor => ("BitPlaneXor", "Bit-Plane & Bitwise XOR", "Signal", "RGB bit-plane slicing and coordinate XOR/AND fractal math", false, false, false, false),
+            ReactionDiffusion => ("ReactionDiffusion", "Reaction-Diffusion (Turing)", "Signal", "Multi-pass Gray-Scott chemical coral/fingerprint Turing patterns", false, false, false, false),
+            DatamoshSmear => ("DatamoshSmear", "Datamosh Optical Smear", "Signal", "Persistent feedback smear displaced by brightness/motion gradients", false, false, false, false),
+            SlitScanTime => ("SlitScanTime", "Slit-Scan Time Displace", "Signal", "Ring-buffer temporal slit-scan across past video frames", false, false, false, false),
+        };
+        AlgorithmInfo {
+            id,
+            name,
+            category,
+            description,
+            supports_serpentine: serp,
+            supports_error_strength: err_s,
+            supports_halftone: half,
+            supports_krita_mode: krita,
+            supports_spectral: matches!(self, SpectralPhosphor),
+            supports_riemersma: matches!(self, RiemersmaHilbert),
+            supports_pattern: krita && !matches!(self, HalftoneDot | WhiteNoise),
+            supports_temporal: matches!(
+                self,
+                KritaBlueNoise64
+                    | BlueNoiseTemporal
+                    | InterleavedGradientNoise
+                    | WhiteNoise
+                    | StochasticErrorDiffusion
+                    | RiemersmaHilbert
+                    | ZhouFang
+            ),
+            supports_cmyk: matches!(self, CmykHalftone),
+            supports_ascii: matches!(self, AsciiMosaic),
+            supports_exact_quant: matches!(self, None) || err_s,
+            supports_alpha_mode: !matches!(self, Bypass | SpectralPhosphor | CmykHalftone),
         }
     }
 }
@@ -722,33 +305,128 @@ pub enum PatternValueMode {
     Alpha,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScanOrder {
+    Serpentine,
+    LeftToRight,
+    RightToLeft,
+    Column,
+}
+
+impl Default for ScanOrder {
+    fn default() -> Self {
+        ScanOrder::Serpentine
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffusionBorderPolicy {
+    Discard,
+    Renormalize,
+}
+
+impl Default for DiffusionBorderPolicy {
+    fn default() -> Self {
+        DiffusionBorderPolicy::Discard
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CmykPlatePreview {
+    Composite,
+    Cyan,
+    Magenta,
+    Yellow,
+    Black,
+    TotalInk,
+}
+
+impl Default for CmykPlatePreview {
+    fn default() -> Self {
+        CmykPlatePreview::Composite
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AsciiCharset {
+    Classic10,
+    Dense16,
+    Blocks,
+    Minimal,
+}
+
+impl Default for AsciiCharset {
+    fn default() -> Self {
+        AsciiCharset::Classic10
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AsciiColorMode {
+    Palette,
+    SourceRgb,
+    Monochrome,
+}
+
+impl Default for AsciiColorMode {
+    fn default() -> Self {
+        AsciiColorMode::Palette
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DitherSettings {
     pub algorithm: Algorithm,
     pub color_space: ColorSpace,
     pub krita_color_mode: KritaColorMode,
-    /// Krita spread / ordered offset scale (0.0..2.0, default 0.35 for per-channel, 1.0 for nearest-2)
+    /// Spread / ordered offset scale (0.0..2.0, default 0.35 for per-channel, 1.0 for nearest-2)
     pub spread: f32,
     /// Error diffusion strength / multiplier (0.0..1.5, default 1.0)
     pub error_strength: f32,
     /// Serpentine alternating scan direction for error diffusion
     pub serpentine: bool,
+    /// Explicit error-diffusion traversal order (Audit §5.1)
+    pub scan_order: ScanOrder,
+    /// Boundary treatment when diffusion taps fall outside frame
+    pub border_policy: DiffusionBorderPolicy,
+    /// Finite error accumulator limiter for artistic high-strength diffusion
+    pub error_limit: f32,
+    /// Bypass RGB555 LUT for exact per-pixel palette distance search (Audit §4)
+    pub exact_quant: bool,
     /// Optional noise jitter injected before quantization (0.0..0.5)
     pub noise_jitter: f32,
     /// Seed for stochastic / noise dithering
     pub seed: u64,
-    /// Halftone screen frequency (cell size in pixels, 2.0..32.0)
+    /// Halftone screen frequency (cell size in pixels, 2.0..64.0)
     pub halftone_cell: f32,
-    /// Halftone screen angle in degrees (0..180)
+    /// Halftone screen angle in degrees (0..360)
     pub halftone_angle: f32,
     /// Halftone dot shape
     pub halftone_shape: HalftoneShape,
-    /// Pattern tile scale (1..8)
+    /// Halftone print controls (Audit §6.3)
+    pub halftone_softness: f32,
+    pub halftone_dot_gain: f32,
+    pub halftone_aspect: f32,
+    /// CMYK Four-Plate controls (Audit §6.4)
+    pub cmyk_gcr: f32,
+    pub cmyk_plate_preview: CmykPlatePreview,
+    pub cmyk_ink_limit: f32,
+    pub cmyk_offset_x: f32,
+    pub cmyk_offset_y: f32,
+    /// ASCII Mosaic controls (Audit §6.7)
+    pub ascii_charset: AsciiCharset,
+    pub ascii_cell_size: u32,
+    pub ascii_color_mode: AsciiColorMode,
+    /// Pattern tile scale (1..8) and Pattern Lab transforms (Audit §4.1)
     pub pattern_scale: u32,
-    /// Krita KisDitherUtil pattern value channel
+    pub pattern_offset_x: i32,
+    pub pattern_offset_y: i32,
+    pub pattern_invert: bool,
+    pub channel_decorrelate: bool,
+    /// Pattern value channel
     pub pattern_value_mode: PatternValueMode,
-    /// Alpha handling mode (from Krita palettize.cpp)
+    /// Alpha handling mode
     pub alpha_mode: AlphaMode,
     pub alpha_clip: f32,
     /// Temporal video dithering mode
@@ -757,10 +435,12 @@ pub struct DitherSettings {
     pub temporal_stability: f32,
     /// Threshold bias (-0.5..0.5)
     pub threshold_bias: f32,
-    /// Riemersma queue size (4..32)
+    /// Riemersma queue size (2..128)
     pub riemersma_queue: u32,
-    /// Riemersma decay ratio (0.05..0.5)
+    /// Riemersma decay ratio (0.01..0.99)
     pub riemersma_ratio: f32,
+    /// Typed Spectral Phosphor Modulation settings (Modulation Spec §7.1)
+    pub spectral: Option<SpectralSettings>,
 }
 
 impl Default for DitherSettings {
@@ -772,12 +452,31 @@ impl Default for DitherSettings {
             spread: 0.45,
             error_strength: 1.0,
             serpentine: true,
+            scan_order: ScanOrder::Serpentine,
+            border_policy: DiffusionBorderPolicy::Discard,
+            error_limit: 1.5,
+            exact_quant: false,
             noise_jitter: 0.0,
             seed: 1337,
             halftone_cell: 6.0,
             halftone_angle: 45.0,
             halftone_shape: HalftoneShape::Circle,
+            halftone_softness: 0.0,
+            halftone_dot_gain: 0.0,
+            halftone_aspect: 1.0,
+            cmyk_gcr: 0.75,
+            cmyk_plate_preview: CmykPlatePreview::Composite,
+            cmyk_ink_limit: 3.0,
+            cmyk_offset_x: 0.0,
+            cmyk_offset_y: 0.0,
+            ascii_charset: AsciiCharset::Classic10,
+            ascii_cell_size: 8,
+            ascii_color_mode: AsciiColorMode::Palette,
             pattern_scale: 1,
+            pattern_offset_x: 0,
+            pattern_offset_y: 0,
+            pattern_invert: false,
+            channel_decorrelate: false,
             pattern_value_mode: PatternValueMode::Auto,
             alpha_mode: AlphaMode::Preserve,
             alpha_clip: 0.5,
@@ -786,6 +485,7 @@ impl Default for DitherSettings {
             threshold_bias: 0.0,
             riemersma_queue: 16,
             riemersma_ratio: 0.125,
+            spectral: None,
         }
     }
 }
@@ -906,6 +606,19 @@ pub struct EffectsSettings {
     pub film_grain: f32,
     /// Blend between original (0.0) and processed (1.0)
     pub effect_mix: f32,
+}
+
+impl EffectsSettings {
+    pub fn is_identity(&self) -> bool {
+        self.scanlines <= 0.001
+            && self.crt_curvature <= 0.001
+            && self.bloom <= 0.001
+            && self.chromatic_aberration <= 0.2
+            && self.pixel_grid <= 0.001
+            && self.vignette <= 0.001
+            && self.film_grain <= 0.001
+            && (self.effect_mix - 1.0).abs() <= 0.001
+    }
 }
 
 impl Default for EffectsSettings {
@@ -1450,7 +1163,7 @@ pub fn builtin_style_presets() -> Vec<StylePreset> {
         });
     }
 
-    // 10. Krita Unbiased 2-Bit Depth
+    // 10. Unbiased 2-Bit Depth
     {
         let mut c = RenderConfig::default();
         c.dither.algorithm = Algorithm::KritaBlueNoise64;
@@ -1466,6 +1179,62 @@ pub fn builtin_style_presets() -> Vec<StylePreset> {
             config: c,
             effect_chain: Vec::new(),
         });
+    }
+
+    // --- Spectral Phosphor Modulation Presets (Modulation Spec §8.1–§8.2) ---
+    {
+        let spectral_recipes: &[(&str, &str, &str, SpectralSettings)] = &[
+            (
+                "spectral_phosphor_floral_v1",
+                "Spectral Floral Phosphor",
+                "Dual-carrier 64px/4.5px amber-to-violet glowing phosphor modulation with stipple & linear bloom",
+                SpectralSettings::preset_floral_spectral(),
+            ),
+            (
+                "spectral_amber_oscilloscope_v1",
+                "Amber Oscilloscope",
+                "Minimal 16px vector phase-contour oscilloscope traces with crisp amber near-glow",
+                SpectralSettings::preset_amber_oscilloscope(),
+            ),
+            (
+                "spectral_electric_engraving_v1",
+                "Electric FM Engraving",
+                "True integrated adaptive FM (24px -> 3px) fine monochrome print-like line contours",
+                SpectralSettings::preset_electric_engraving(),
+            ),
+            (
+                "spectral_rgb_interference_v1",
+                "RGB Signal Interference",
+                "Independent R/G/B phase-offset spectral carriers with chromatic interference",
+                SpectralSettings::preset_rgb_interference(),
+            ),
+            (
+                "spectral_violet_phosphor_v1",
+                "Violet Phosphor",
+                "Soft dual-carrier 40px/6px violet phosphor portrait & video bloom",
+                SpectralSettings::preset_violet_phosphor(),
+            ),
+            (
+                "spectral_analog_broadcast_v1",
+                "Coarse Analog Broadcast",
+                "Animated 28px smoothed phase-contour waveform with advected analog wander",
+                SpectralSettings::preset_analog_broadcast(),
+            ),
+        ];
+
+        for (id, name, desc, spec) in spectral_recipes {
+            let mut c = RenderConfig::default();
+            c.dither.algorithm = Algorithm::SpectralPhosphor;
+            c.dither.spectral = Some(spec.clone());
+            c.adjust.pixel_scale = 1;
+            presets.push(StylePreset {
+                id: (*id).into(),
+                name: (*name).into(),
+                description: (*desc).into(),
+                config: c,
+                effect_chain: Vec::new(),
+            });
+        }
     }
 
     presets

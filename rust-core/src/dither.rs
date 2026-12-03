@@ -1,16 +1,21 @@
 use crate::color::luma_rec709;
 use crate::config::{
-    Algorithm, AlphaMode, DitherSettings, HalftoneShape, KritaColorMode, TemporalMode,
+    Algorithm, AlphaMode, AsciiCharset, AsciiColorMode, CmykPlatePreview, DiffusionBorderPolicy,
+    DitherSettings, HalftoneShape, KritaColorMode, ScanOrder, TemporalMode,
 };
 use crate::krita::{
     apply_dither, apply_krita_spread, dither_factor_bayer_16, dither_factor_bayer_2,
     dither_factor_bayer_4, dither_factor_bayer_8, dither_factor_blue_noise_64,
     dither_factor_blue_noise_temporal, krita_noise_2d, CustomThresholdPattern,
 };
+use crate::modulation::render_spectral;
 use crate::palette::CompiledPalette;
+use crate::render_core::{linear_to_srgb, smoothstep, srgb_to_linear, RenderContext};
+use crate::signal_fx::LayerTemporalState;
 use rayon::prelude::*;
+use std::collections::HashMap;
 
-/// Apply the selected dithering algorithm to an RGBA8 buffer (`w * h * 4`).
+/// Legacy wrapper preserving exact call signature for callers without explicit RenderContext.
 pub fn apply_dithering(
     src_rgba: &[u8],
     w: u32,
@@ -20,8 +25,31 @@ pub fn apply_dithering(
     frame_idx: u32,
     custom_pattern: Option<&CustomThresholdPattern>,
 ) -> Vec<u8> {
+    let ctx = RenderContext::for_frame(frame_idx, 30.0, w, h);
+    apply_dithering_with_ctx(src_rgba, w, h, cfg, palette, &ctx, custom_pattern, Option::None)
+}
+
+/// Context-aware dithering dispatcher shared by Image, Video, NLE layers, and CLI (Modulation Spec §7.1).
+pub fn apply_dithering_with_ctx(
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    cfg: &DitherSettings,
+    palette: &CompiledPalette,
+    ctx: &RenderContext,
+    custom_pattern: Option<&CustomThresholdPattern>,
+    temporal_state: Option<&mut LayerTemporalState>,
+) -> Vec<u8> {
     use Algorithm::*;
-    match cfg.algorithm {
+    let frame_idx = ctx.frame_idx;
+    let out = match cfg.algorithm {
+        Bypass => src_rgba.to_vec(),
+
+        SpectralPhosphor => {
+            let spec = cfg.spectral.clone().unwrap_or_default();
+            render_spectral(src_rgba, w, h, &spec, ctx)
+        }
+
         None
         | KritaBlueNoise64
         | BlueNoiseTemporal
@@ -156,25 +184,81 @@ pub fn apply_dithering(
             (0.8 + cfg.spread).clamp(0.1, 2.0),
             Some(palette),
         ),
-        DatamoshSmear => crate::signal_fx::fx_datamosh(
-            src_rgba,
-            w,
-            h,
-            (0.78 + cfg.spread * 0.25).clamp(0.2, 0.96),
-            (cfg.halftone_cell * 3.2).clamp(6.0, 46.0),
-            0.22,
-            Option::None,
-        ),
-        SlitScanTime => crate::signal_fx::fx_slit_scan(
-            src_rgba,
-            w,
-            h,
-            (cfg.halftone_cell * 4.5).clamp(10.0, 48.0),
-            if cfg.halftone_angle < 40.0 { 0 } else if cfg.halftone_angle < 110.0 { 1 } else { 2 },
-            (1.8 + cfg.spread * 3.0).clamp(0.5, 8.0),
-            Option::None,
-        ),
+        DatamoshSmear => {
+            if let Some(st) = temporal_state {
+                let mut nums = HashMap::new();
+                nums.insert("smear".into(), (0.78 + cfg.spread * 0.18).clamp(0.2, 0.96));
+                nums.insert("flow_scale".into(), (cfg.halftone_cell * 2.8).clamp(4.0, 46.0));
+                nums.insert("decay".into(), 0.22);
+                nums.insert("motion_only".into(), 1.0);
+                crate::signal_fx_v2::fx_datamosh_v2(src_rgba, w, h, &nums, &HashMap::new(), ctx, Some(st))
+            } else {
+                crate::signal_fx::fx_datamosh(
+                    src_rgba,
+                    w,
+                    h,
+                    (0.78 + cfg.spread * 0.25).clamp(0.2, 0.96),
+                    (cfg.halftone_cell * 3.2).clamp(6.0, 46.0),
+                    0.22,
+                    Option::None,
+                )
+            }
+        }
+        SlitScanTime => {
+            if let Some(st) = temporal_state {
+                let mut nums = HashMap::new();
+                nums.insert("depth".into(), (cfg.halftone_cell * 4.0).clamp(6.0, 48.0));
+                nums.insert("map_mode".into(), if cfg.halftone_angle < 40.0 { 0.0 } else if cfg.halftone_angle < 110.0 { 1.0 } else { 2.0 });
+                nums.insert("freq".into(), (1.8 + cfg.spread * 3.0).clamp(0.5, 8.0));
+                crate::signal_fx_v2::fx_slit_scan_v2(src_rgba, w, h, &nums, &HashMap::new(), ctx, Some(st))
+            } else {
+                crate::signal_fx::fx_slit_scan(
+                    src_rgba,
+                    w,
+                    h,
+                    (cfg.halftone_cell * 4.5).clamp(10.0, 48.0),
+                    if cfg.halftone_angle < 40.0 { 0 } else if cfg.halftone_angle < 110.0 { 1 } else { 2 },
+                    (1.8 + cfg.spread * 3.0).clamp(0.5, 8.0),
+                    Option::None,
+                )
+            }
+        }
+    };
+    if matches!(
+        cfg.algorithm,
+        ModulationWave
+            | RuttEtraScanline
+            | ChromaLumaDelay
+            | FmAmWaveform
+            | LineEngraving
+            | VoronoiStipple
+            | PixelSort
+            | JpegDctBlocks
+            | BitPlaneXor
+            | ReactionDiffusion
+            | DatamoshSmear
+            | SlitScanTime
+    ) {
+        apply_alpha_policy_if_needed(out, src_rgba, w, cfg)
+    } else {
+        out
     }
+}
+
+/// Apply `cfg.alpha_mode` post-pass when a signal algorithm was dispatched with non-Preserve alpha mode.
+#[inline]
+fn apply_alpha_policy_if_needed(mut out: Vec<u8>, src_rgba: &[u8], w: u32, cfg: &DitherSettings) -> Vec<u8> {
+    if cfg.alpha_mode == AlphaMode::Preserve || out.len() != src_rgba.len() {
+        return out;
+    }
+    let wi = w.max(1) as usize;
+    for (idx, px) in out.chunks_exact_mut(4).enumerate() {
+        let x = (idx % wi) as i32;
+        let y = (idx / wi) as i32;
+        let t = dither_factor_blue_noise_64(x, y);
+        px[3] = resolve_alpha(px[3], t, cfg);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -240,7 +324,15 @@ fn interleaved_gradient_noise(x: i32, y: i32, frame: u32) -> f32 {
 }
 
 #[inline]
-fn halftone_spot(x: f32, y: f32, cell: f32, angle_deg: f32, shape: HalftoneShape) -> f32 {
+fn halftone_spot_ex(
+    x: f32,
+    y: f32,
+    cell: f32,
+    angle_deg: f32,
+    shape: HalftoneShape,
+    aspect: f32,
+    dot_gain: f32,
+) -> f32 {
     let rad = angle_deg.to_radians();
     let (s, c) = rad.sin_cos();
     let inv_cell = 1.0 / cell.max(2.0);
@@ -249,14 +341,23 @@ fn halftone_spot(x: f32, y: f32, cell: f32, angle_deg: f32, shape: HalftoneShape
     // Cell local coords in [-1, 1]
     let u = rx.rem_euclid(1.0) * 2.0 - 1.0;
     let v = ry.rem_euclid(1.0) * 2.0 - 1.0;
+    let asp = aspect.clamp(0.25, 4.0);
+    // Calibrated Euclidean area-monotonic spot functions (Audit §6.3: avoids area plateau)
     let spot = match shape {
-        HalftoneShape::Circle => (u * u + v * v).sqrt() * 0.70710678,
+        HalftoneShape::Circle => {
+            // Exact cosine dual-spot (PostScript Euclidean dot: round dot <50%, round hole >50%)
+            0.5 * (1.0 - (u * std::f32::consts::PI).cos() * (v * std::f32::consts::PI).cos())
+        }
         HalftoneShape::Diamond => (u.abs() + v.abs()) * 0.5,
         HalftoneShape::Line => v.abs(),
         HalftoneShape::Cross => u.abs().min(v.abs()),
-        HalftoneShape::Ellipse => ((u * u) * 0.65 + (v * v) * 1.35).sqrt() * 0.70710678,
+        HalftoneShape::Ellipse => {
+            let ue = u * asp.sqrt();
+            let ve = v / asp.sqrt();
+            ((ue * ue + ve * ve) * 0.5).clamp(0.0, 1.0)
+        }
     };
-    spot.clamp(0.0, 1.0)
+    (spot - dot_gain.clamp(-0.5, 0.5)).clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -268,8 +369,8 @@ fn sample_threshold(
     custom_pattern: Option<&CustomThresholdPattern>,
 ) -> f32 {
     let scale = cfg.pattern_scale.max(1) as i32;
-    let mut sx = x / scale;
-    let mut sy = y / scale;
+    let mut sx = (x + cfg.pattern_offset_x).div_euclid(scale);
+    let mut sy = (y + cfg.pattern_offset_y).div_euclid(scale);
 
     let frame_seed = match cfg.temporal_mode {
         TemporalMode::Locked => cfg.seed,
@@ -281,36 +382,43 @@ fn sample_threshold(
         TemporalMode::AnimatedNoise => cfg.seed.wrapping_add((frame_idx as u64).wrapping_mul(0x9E37_79B9)),
     };
 
-    let raw = match cfg.algorithm {
-        Algorithm::None => 0.5,
+    let mut raw = match cfg.algorithm {
+        Algorithm::None | Algorithm::Bypass => 0.5,
         Algorithm::KritaBlueNoise64 => dither_factor_blue_noise_64(sx, sy),
-        Algorithm::BlueNoiseTemporal => dither_factor_blue_noise_temporal(x / scale, y / scale, frame_idx),
+        Algorithm::BlueNoiseTemporal => {
+            // Audit §4: genuinely honor TemporalMode::Locked so locked mode stays stable across frames!
+            if cfg.temporal_mode == TemporalMode::Locked {
+                dither_factor_blue_noise_64(sx, sy)
+            } else {
+                dither_factor_blue_noise_temporal(sx, sy, frame_idx)
+            }
+        }
         Algorithm::Bayer2 => dither_factor_bayer_2(sx, sy),
         Algorithm::Bayer4 => dither_factor_bayer_4(sx, sy),
         Algorithm::Bayer8 => dither_factor_bayer_8(sx, sy),
         Algorithm::Bayer16 => dither_factor_bayer_16(sx, sy),
         Algorithm::ClusteredDot4 => {
-            let v = CLUSTERED_DOT_4[((sy & 3) * 4 + (sx & 3)) as usize] as f32;
+            let v = CLUSTERED_DOT_4[((sy.rem_euclid(4)) * 4 + (sx.rem_euclid(4))) as usize] as f32;
             (v + 0.5) / 16.0
         }
         Algorithm::ClusteredDot8 => {
-            let v = CLUSTERED_DOT_8[((sy & 7) * 8 + (sx & 7)) as usize] as f32;
+            let v = CLUSTERED_DOT_8[((sy.rem_euclid(8)) * 8 + (sx.rem_euclid(8))) as usize] as f32;
             (v + 0.5) / 64.0
         }
         Algorithm::DiagonalOrdered4 => {
-            let v = DIAGONAL_4[((sy & 3) * 4 + (sx & 3)) as usize] as f32;
+            let v = DIAGONAL_4[((sy.rem_euclid(4)) * 4 + (sx.rem_euclid(4))) as usize] as f32;
             (v + 0.5) / 16.0
         }
         Algorithm::HorizontalLines4 => {
-            let v = HORIZ_4[((sy & 3) * 4 + (sx & 3)) as usize] as f32;
+            let v = HORIZ_4[((sy.rem_euclid(4)) * 4 + (sx.rem_euclid(4))) as usize] as f32;
             (v + 0.5) / 16.0
         }
         Algorithm::VerticalLines4 => {
-            let v = VERT_4[((sy & 3) * 4 + (sx & 3)) as usize] as f32;
+            let v = VERT_4[((sy.rem_euclid(4)) * 4 + (sx.rem_euclid(4))) as usize] as f32;
             (v + 0.5) / 16.0
         }
         Algorithm::Crosshatch8 => {
-            let v = CROSSHATCH_8[((sy & 7) * 8 + (sx & 7)) as usize] as f32;
+            let v = CROSSHATCH_8[((sy.rem_euclid(8)) * 8 + (sx.rem_euclid(8))) as usize] as f32;
             (v + 0.5) / 64.0
         }
         Algorithm::InterleavedGradientNoise => {
@@ -325,11 +433,21 @@ fn sample_threshold(
             }
         }
         Algorithm::WhiteNoise => krita_noise_2d(sx, sy, frame_seed),
-        Algorithm::HalftoneDot => {
-            halftone_spot(x as f32, y as f32, cfg.halftone_cell, cfg.halftone_angle, cfg.halftone_shape)
-        }
+        Algorithm::HalftoneDot => halftone_spot_ex(
+            x as f32,
+            y as f32,
+            cfg.halftone_cell,
+            cfg.halftone_angle,
+            cfg.halftone_shape,
+            cfg.halftone_aspect,
+            cfg.halftone_dot_gain,
+        ),
         _ => 0.5,
     };
+
+    if cfg.pattern_invert {
+        raw = 1.0 - raw;
+    }
 
     if cfg.noise_jitter > 0.001 {
         let j = (krita_noise_2d(x, y, frame_seed ^ 0xA5A5_5A5A) - 0.5) * cfg.noise_jitter;
@@ -381,7 +499,27 @@ fn dither_ordered_parallel(
 
                 let t_raw = sample_threshold(x as i32, y as i32, cfg, frame_idx, custom_pattern);
                 let out_rgb: [u8; 3] = if is_none {
-                    palette.nearest_color(rgb).0
+                    if cfg.exact_quant {
+                        palette.nearest_color_exact(rgb).0
+                    } else {
+                        palette.nearest_color(rgb).0
+                    }
+                } else if cfg.algorithm == Algorithm::HalftoneDot && cfg.halftone_softness > 0.01 {
+                    // Antialiased continuous print halftone ink coverage mode (Audit §6.3)
+                    let l = luma_rec709(rgb[0], rgb[1], rgb[2]);
+                    let soft = (cfg.halftone_softness / cfg.halftone_cell.max(2.0)).clamp(0.005, 0.45);
+                    let cov = smoothstep((t_raw - soft).max(0.0), (t_raw + soft).min(1.0), l);
+                    let (i0, _, i1, _) = palette.nearest_two_krita(rgb);
+                    let ca = palette.srgb_u8[i0];
+                    let cb = palette.srgb_u8[i1];
+                    let la = luma_rec709(ca[0] as f32 / 255.0, ca[1] as f32 / 255.0, ca[2] as f32 / 255.0);
+                    let lb = luma_rec709(cb[0] as f32 / 255.0, cb[1] as f32 / 255.0, cb[2] as f32 / 255.0);
+                    let (dark_c, light_c) = if la <= lb { (ca, cb) } else { (cb, ca) };
+                    [
+                        (dark_c[0] as f32 * (1.0 - cov) + light_c[0] as f32 * cov).round() as u8,
+                        (dark_c[1] as f32 * (1.0 - cov) + light_c[1] as f32 * cov).round() as u8,
+                        (dark_c[2] as f32 * (1.0 - cov) + light_c[2] as f32 * cov).round() as u8,
+                    ]
                 } else {
                     match cfg.krita_color_mode {
                         KritaColorMode::NearestTwo if !palette.work.is_empty() => {
@@ -392,7 +530,6 @@ fn dither_ordered_parallel(
                             palette.srgb_u8[sel]
                         }
                         KritaColorMode::UnbiasedDepth => {
-                            // Exact Krita KisDitherMaths::apply_dither(f, d, s)
                             let [lr, lg, lb] = palette.uniform_levels.unwrap_or_else(|| {
                                 let approx = (palette.srgb_u8.len() as f32).cbrt().round().clamp(2.0, 16.0) as u8;
                                 [approx, approx, approx]
@@ -406,12 +543,20 @@ fn dither_ordered_parallel(
                             palette.nearest_color([dr, dg, db]).0
                         }
                         _ => {
-                            // Krita Palettize PerChannelOffset: channel += (threshold - 0.5) * offsetScale
-                            let offset = (t_raw - 0.5) * cfg.spread;
-                            let dr = (rgb[0] + offset).clamp(0.0, 1.0);
-                            let dg = (rgb[1] + offset).clamp(0.0, 1.0);
-                            let db = (rgb[2] + offset).clamp(0.0, 1.0);
-                            palette.nearest_color([dr, dg, db]).0
+                            if cfg.channel_decorrelate {
+                                let tg = sample_threshold(x as i32 + 19, y as i32 + 7, cfg, frame_idx, custom_pattern);
+                                let tb = sample_threshold(x as i32 + 41, y as i32 + 29, cfg, frame_idx, custom_pattern);
+                                let dr = (rgb[0] + (t_raw - 0.5) * cfg.spread).clamp(0.0, 1.0);
+                                let dg = (rgb[1] + (tg - 0.5) * cfg.spread).clamp(0.0, 1.0);
+                                let db = (rgb[2] + (tb - 0.5) * cfg.spread).clamp(0.0, 1.0);
+                                palette.nearest_color([dr, dg, db]).0
+                            } else {
+                                let offset = (t_raw - 0.5) * cfg.spread;
+                                let dr = (rgb[0] + offset).clamp(0.0, 1.0);
+                                let dg = (rgb[1] + offset).clamp(0.0, 1.0);
+                                let db = (rgb[2] + offset).clamp(0.0, 1.0);
+                                palette.nearest_color([dr, dg, db]).0
+                            }
                         }
                     }
                 };
@@ -611,23 +756,74 @@ fn dither_error_diffusion(
         ]);
     }
     let mut out = vec![0u8; n * 4];
-    let strength = cfg.error_strength.clamp(0.0, 1.5);
+    let strength = cfg.error_strength.clamp(0.0, 2.0);
+    let err_lim = cfg.error_limit.clamp(0.25, 4.0);
     let taps = static_kernel(cfg.algorithm);
+    let renorm_border = cfg.border_policy == DiffusionBorderPolicy::Renormalize;
     let frame_seed = match cfg.temporal_mode {
         TemporalMode::Locked => cfg.seed,
         _ => cfg.seed.wrapping_add((frame_idx as u64).wrapping_mul(0x9E37_79B9)),
     };
+    let effective_order = if !cfg.serpentine && cfg.scan_order == ScanOrder::Serpentine {
+        ScanOrder::LeftToRight
+    } else {
+        cfg.scan_order
+    };
 
-    for y in 0..hi {
-        let rev = cfg.serpentine && (y & 1) == 1;
+    let distribute = |buf: &mut [[f32; 3]], pts: &[(i32, i32, f32)], err: [f32; 3]| {
+        if renorm_border {
+            let mut total_w = 0.0f32;
+            let mut valid_w = 0.0f32;
+            for &(nx, ny, wt) in pts {
+                total_w += wt;
+                if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
+                    valid_w += wt;
+                }
+            }
+            if valid_w > 1e-5 {
+                let scale = total_w / valid_w;
+                for &(nx, ny, wt) in pts {
+                    if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
+                        let ni = (ny as usize) * (w as usize) + (nx as usize);
+                        let f = wt * scale;
+                        buf[ni][0] = (buf[ni][0] + err[0] * f).clamp(-err_lim, 1.0 + err_lim);
+                        buf[ni][1] = (buf[ni][1] + err[1] * f).clamp(-err_lim, 1.0 + err_lim);
+                        buf[ni][2] = (buf[ni][2] + err[2] * f).clamp(-err_lim, 1.0 + err_lim);
+                    }
+                }
+            }
+        } else {
+            for &(nx, ny, wt) in pts {
+                if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
+                    let ni = (ny as usize) * (w as usize) + (nx as usize);
+                    buf[ni][0] = (buf[ni][0] + err[0] * wt).clamp(-err_lim, 1.0 + err_lim);
+                    buf[ni][1] = (buf[ni][1] + err[1] * wt).clamp(-err_lim, 1.0 + err_lim);
+                    buf[ni][2] = (buf[ni][2] + err[2] * wt).clamp(-err_lim, 1.0 + err_lim);
+                }
+            }
+        }
+    };
+
+    let outer_len = if effective_order == ScanOrder::Column { wi } else { hi };
+    let inner_len = if effective_order == ScanOrder::Column { hi } else { wi };
+
+    for outer in 0..outer_len {
+        let rev = match effective_order {
+            ScanOrder::Serpentine => (outer & 1) == 1,
+            ScanOrder::RightToLeft => true,
+            ScanOrder::LeftToRight | ScanOrder::Column => false,
+        };
         let dir: i32 = if rev { -1 } else { 1 };
 
-        for step in 0..wi {
-            let x = if rev { wi - 1 - step } else { step };
+        for step in 0..inner_len {
+            let (x, y) = if effective_order == ScanOrder::Column {
+                (outer, step)
+            } else {
+                (if rev { wi - 1 - step } else { step }, outer)
+            };
             let idx = (y as usize) * (w as usize) + (x as usize);
             let old = buf[idx];
 
-            // Optional jitter / Zhou-Fang threshold modulation
             let mut target = [
                 old[0] + cfg.threshold_bias,
                 old[1] + cfg.threshold_bias,
@@ -636,7 +832,6 @@ fn dither_error_diffusion(
 
             if cfg.algorithm == Algorithm::ZhouFang {
                 let luma = luma_rec709(old[0].clamp(0.0, 1.0), old[1].clamp(0.0, 1.0), old[2].clamp(0.0, 1.0));
-                // Strongest modulation in midtones to dissolve midtone worms
                 let mod_strength = (1.0 - (2.0 * luma - 1.0).abs()).powf(0.8) * 0.16;
                 let rn = (krita_noise_2d(x, y, frame_seed) - 0.5) * 2.0 * mod_strength;
                 target[0] += rn;
@@ -654,7 +849,11 @@ fn dither_error_diffusion(
                 target[1].clamp(0.0, 1.0),
                 target[2].clamp(0.0, 1.0),
             ];
-            let (q_u8, q_f32) = palette.nearest_color(clamped);
+            let (q_u8, q_f32) = if cfg.exact_quant {
+                palette.nearest_color_exact(clamped)
+            } else {
+                palette.nearest_color(clamped)
+            };
 
             let o = idx * 4;
             out[o] = q_u8[0];
@@ -669,25 +868,24 @@ fn dither_error_diffusion(
                 (old[2] - q_f32[2]) * strength,
             ];
 
+            let map_tap = |dx: i32, dy: i32| -> (i32, i32) {
+                if effective_order == ScanOrder::Column {
+                    (x + dy, y + dx)
+                } else {
+                    (x + dx * dir, y + dy)
+                }
+            };
+
             match cfg.algorithm {
                 Algorithm::Ostromoukhov | Algorithm::ZhouFang => {
                     let luma = (luma_rec709(clamped[0], clamped[1], clamped[2]) * 255.0)
                         .round()
                         .clamp(0.0, 255.0) as u8;
                     let (w1, w2, w3) = ostromoukhov_weights(luma);
-                    let pts = [
-                        (x + dir, y, w1),
-                        (x - dir, y + 1, w2),
-                        (x, y + 1, w3),
-                    ];
-                    for (nx, ny, wt) in pts {
-                        if nx >= 0 && nx < wi && ny < hi {
-                            let ni = (ny as usize) * (w as usize) + (nx as usize);
-                            buf[ni][0] += err[0] * wt;
-                            buf[ni][1] += err[1] * wt;
-                            buf[ni][2] += err[2] * wt;
-                        }
-                    }
+                    let p0 = map_tap(1, 0);
+                    let p1 = map_tap(-1, 1);
+                    let p2 = map_tap(0, 1);
+                    distribute(&mut buf, &[(p0.0, p0.1, w1), (p1.0, p1.1, w2), (p2.0, p2.1, w3)], err);
                 }
                 Algorithm::StochasticErrorDiffusion => {
                     let r1 = 0.25 + krita_noise_2d(x, y, frame_seed) * 0.5;
@@ -695,32 +893,29 @@ fn dither_error_diffusion(
                     let r3 = 0.15 + krita_noise_2d(x + 53, y + 11, frame_seed) * 0.5;
                     let r4 = 0.05 + krita_noise_2d(x + 97, y + 73, frame_seed) * 0.35;
                     let inv = 1.0 / (r1 + r2 + r3 + r4);
-                    let pts = [
-                        (x + dir, y, r1 * inv),
-                        (x - dir, y + 1, r2 * inv),
-                        (x, y + 1, r3 * inv),
-                        (x + dir, y + 1, r4 * inv),
-                    ];
-                    for (nx, ny, wt) in pts {
-                        if nx >= 0 && nx < wi && ny < hi {
-                            let ni = (ny as usize) * (w as usize) + (nx as usize);
-                            buf[ni][0] += err[0] * wt;
-                            buf[ni][1] += err[1] * wt;
-                            buf[ni][2] += err[2] * wt;
-                        }
-                    }
+                    let p0 = map_tap(1, 0);
+                    let p1 = map_tap(-1, 1);
+                    let p2 = map_tap(0, 1);
+                    let p3 = map_tap(1, 1);
+                    distribute(
+                        &mut buf,
+                        &[
+                            (p0.0, p0.1, r1 * inv),
+                            (p1.0, p1.1, r2 * inv),
+                            (p2.0, p2.1, r3 * inv),
+                            (p3.0, p3.1, r4 * inv),
+                        ],
+                        err,
+                    );
                 }
                 _ => {
-                    for tap in taps {
-                        let nx = x + tap.dx * dir;
-                        let ny = y + tap.dy;
-                        if nx >= 0 && nx < wi && ny < hi {
-                            let ni = (ny as usize) * (w as usize) + (nx as usize);
-                            buf[ni][0] += err[0] * tap.w;
-                            buf[ni][1] += err[1] * tap.w;
-                            buf[ni][2] += err[2] * tap.w;
-                        }
+                    let mut pts = [(0i32, 0i32, 0.0f32); 16];
+                    let cnt = taps.len().min(16);
+                    for i in 0..cnt {
+                        let p = map_tap(taps[i].dx, taps[i].dy);
+                        pts[i] = (p.0, p.1, taps[i].w);
                     }
+                    distribute(&mut buf, &pts[..cnt], err);
                 }
             }
         }
@@ -734,13 +929,13 @@ fn dither_error_diffusion(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn hilbert_d2xy(n: u32, mut d: u32) -> (u32, u32) {
+fn hilbert_d2xy(n: u32, mut d: u64) -> (u32, u32) {
     let mut x = 0u32;
     let mut y = 0u32;
     let mut s = 1u32;
     while s < n {
-        let rx = 1 & (d >> 1);
-        let ry = 1 & (d ^ rx);
+        let rx = (1 & (d >> 1)) as u32;
+        let ry = (1 & (d ^ rx as u64)) as u32;
         if ry == 0 {
             if rx == 1 {
                 x = s - 1 - x;
@@ -765,11 +960,10 @@ fn dither_riemersma(
     frame_idx: u32,
 ) -> Vec<u8> {
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-    let q_len = cfg.riemersma_queue.clamp(4, 32) as usize;
-    let ratio = cfg.riemersma_ratio.clamp(0.02, 0.5);
-    let strength = cfg.error_strength.clamp(0.0, 1.5);
+    let q_len = cfg.riemersma_queue.clamp(2, 128) as usize;
+    let ratio = cfg.riemersma_ratio.clamp(0.01, 0.99);
+    let strength = cfg.error_strength.clamp(0.0, 2.0);
 
-    // Precompute exponential decay weights
     let m = (ratio.ln() / (q_len.saturating_sub(1).max(1) as f32)).exp();
     let mut weights = vec![0.0f32; q_len];
     let mut sum_w = 0.0f32;
@@ -788,10 +982,14 @@ fn dither_riemersma(
 
     let dim = w.max(h).next_power_of_two().max(2);
     let total_steps = (dim as u64) * (dim as u64);
-    let frame_seed = cfg.seed.wrapping_add(frame_idx as u64);
+    // Audit §6.1 fix: genuinely honor TemporalMode::Locked instead of always adding frame_idx!
+    let frame_seed = match cfg.temporal_mode {
+        TemporalMode::Locked => cfg.seed,
+        _ => cfg.seed.wrapping_add((frame_idx as u64).wrapping_mul(0x9E37_79B9)),
+    };
 
     for d in 0..total_steps {
-        let (x, y) = hilbert_d2xy(dim, d as u32);
+        let (x, y) = hilbert_d2xy(dim, d);
         if x >= w || y >= h {
             continue;
         }
@@ -851,44 +1049,106 @@ fn dither_cmyk_halftone(
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
     let cell = cfg.halftone_cell.max(2.0);
     let base_angle = cfg.halftone_angle - 45.0; // 45° default maps to classic C15/M75/Y0/K45
+    let gcr = cfg.cmyk_gcr.clamp(0.0, 1.0);
+    let ink_limit = cfg.cmyk_ink_limit.clamp(0.5, 4.0);
+    let off_x = cfg.cmyk_offset_x.clamp(-32.0, 32.0);
+    let off_y = cfg.cmyk_offset_y.clamp(-32.0, 32.0);
+    let soft = (cfg.halftone_softness / cell).clamp(0.0, 0.35);
+    let wi = w as i32;
+    let hi = h as i32;
+
+    let sample_rgb = |sx: f32, sy: f32| -> [f32; 3] {
+        let cx = (sx.round() as i32).clamp(0, wi - 1) as usize;
+        let cy = (sy.round() as i32).clamp(0, hi - 1) as usize;
+        let o = (cy * w as usize + cx) * 4;
+        [
+            (src_rgba[o] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0),
+            (src_rgba[o + 1] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0),
+            (src_rgba[o + 2] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0),
+        ]
+    };
+
+    let sep_cmyk = |rgb: [f32; 3]| -> (f32, f32, f32, f32) {
+        let c0 = 1.0 - rgb[0];
+        let m0 = 1.0 - rgb[1];
+        let y0 = 1.0 - rgb[2];
+        let k_raw = c0.min(m0).min(y0);
+        let k = (k_raw * gcr).clamp(0.0, 1.0);
+        let inv = (1.0 - k).max(1e-5);
+        let mut c = ((c0 - k) / inv).clamp(0.0, 1.0);
+        let mut m = ((m0 - k) / inv).clamp(0.0, 1.0);
+        let mut yv = ((y0 - k) / inv).clamp(0.0, 1.0);
+        let sum = c + m + yv + k;
+        if sum > ink_limit && (c + m + yv) > 1e-5 {
+            let scale = ((ink_limit - k).max(0.0) / (c + m + yv)).clamp(0.0, 1.0);
+            c *= scale;
+            m *= scale;
+            yv *= scale;
+        }
+        (c, m, yv, k)
+    };
 
     out.par_chunks_exact_mut(row_bytes)
         .enumerate()
         .for_each(|(y, dst_row)| {
-            let src_row = &src_rgba[y * row_bytes..(y + 1) * row_bytes];
+            let yf = y as f32;
             for x in 0..w as usize {
+                let xf = x as f32;
                 let o = x * 4;
-                let r = (src_row[o] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0);
-                let g = (src_row[o + 1] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0);
-                let b = (src_row[o + 2] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0);
 
-                // RGB -> CMYK with gentle UCR
-                let k = (1.0 - r.max(g).max(b)).clamp(0.0, 1.0);
-                let inv_k = (1.0 - k).max(1e-5);
-                let c = ((1.0 - r - k) / inv_k).clamp(0.0, 1.0);
-                let m = ((1.0 - g - k) / inv_k).clamp(0.0, 1.0);
-                let yv = ((1.0 - b - k) / inv_k).clamp(0.0, 1.0);
+                // Spatial plate registration offsets per ink plate (Audit §6.4!)
+                let (c, _, _, _) = sep_cmyk(sample_rgb(xf - off_x, yf - off_y * 0.5));
+                let (_, m, _, _) = sep_cmyk(sample_rgb(xf + off_x * 0.7, yf + off_y));
+                let (_, _, yv, _) = sep_cmyk(sample_rgb(xf - off_x * 0.4, yf + off_y * 0.7));
+                let (_, _, _, k) = sep_cmyk(sample_rgb(xf, yf));
 
-                let sc = halftone_spot(x as f32, y as f32, cell, 15.0 + base_angle, cfg.halftone_shape);
-                let sm = halftone_spot(x as f32, y as f32, cell, 75.0 + base_angle, cfg.halftone_shape);
-                let sy = halftone_spot(x as f32, y as f32, cell, 0.0 + base_angle, cfg.halftone_shape);
-                let sk = halftone_spot(x as f32, y as f32, cell, 45.0 + base_angle, cfg.halftone_shape);
+                let sc = halftone_spot_ex(xf - off_x, yf - off_y * 0.5, cell, 15.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
+                let sm = halftone_spot_ex(xf + off_x * 0.7, yf + off_y, cell, 75.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
+                let sy = halftone_spot_ex(xf - off_x * 0.4, yf + off_y * 0.7, cell, 0.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
+                let sk = halftone_spot_ex(xf, yf, cell, 45.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
 
-                let ink_c = if c > sc { 1.0 } else { 0.0 };
-                let ink_m = if m > sm { 1.0 } else { 0.0 };
-                let ink_y = if yv > sy { 1.0 } else { 0.0 };
-                let ink_k = if k > sk { 1.0 } else { 0.0 };
+                let dot = |val: f32, spot: f32| -> f32 {
+                    if soft <= 0.005 {
+                        if val > spot { 1.0 } else { 0.0 }
+                    } else {
+                        smoothstep((spot - soft).max(0.0), (spot + soft).min(1.0), val)
+                    }
+                };
+                let ink_c = dot(c, sc);
+                let ink_m = dot(m, sm);
+                let ink_y = dot(yv, sy);
+                let ink_k = dot(k, sk);
 
-                // Subtractive newsprint ink recombination (warm paper stock)
-                let paper = [0.97f32, 0.96, 0.93];
-                let or = paper[0] * (1.0 - 0.88 * ink_c) * (1.0 - 0.90 * ink_k);
-                let og = paper[1] * (1.0 - 0.88 * ink_m) * (1.0 - 0.90 * ink_k);
-                let ob = paper[2] * (1.0 - 0.88 * ink_y) * (1.0 - 0.90 * ink_k);
+                let (or, og, ob) = match cfg.cmyk_plate_preview {
+                    CmykPlatePreview::Cyan => (1.0 - ink_c, 1.0, 1.0),
+                    CmykPlatePreview::Magenta => (1.0, 1.0 - ink_m, 1.0),
+                    CmykPlatePreview::Yellow => (1.0, 1.0, 1.0 - ink_y),
+                    CmykPlatePreview::Black => {
+                        let v = 1.0 - ink_k;
+                        (v, v, v)
+                    }
+                    CmykPlatePreview::TotalInk => {
+                        let t = ((c + m + yv + k) / 4.0).clamp(0.0, 1.0);
+                        (t, (1.0 - (t - 0.5).abs() * 2.0).max(0.0), 1.0 - t)
+                    }
+                    CmykPlatePreview::Composite => {
+                        // Linear optical-density subtractive model: paper * exp(-sum density * cov) (Audit §6.4!)
+                        let paper = [srgb_to_linear(0.97), srgb_to_linear(0.96), srgb_to_linear(0.93)];
+                        let dr = 2.15 * ink_c + 0.12 * ink_m + 0.04 * ink_y + 2.60 * ink_k;
+                        let dg = 0.22 * ink_c + 2.15 * ink_m + 0.10 * ink_y + 2.60 * ink_k;
+                        let db = 0.10 * ink_c + 0.25 * ink_m + 2.25 * ink_y + 2.60 * ink_k;
+                        (
+                            linear_to_srgb(paper[0] * (-dr).exp()),
+                            linear_to_srgb(paper[1] * (-dg).exp()),
+                            linear_to_srgb(paper[2] * (-db).exp()),
+                        )
+                    }
+                };
 
                 dst_row[o] = (or.clamp(0.0, 1.0) * 255.0).round() as u8;
                 dst_row[o + 1] = (og.clamp(0.0, 1.0) * 255.0).round() as u8;
                 dst_row[o + 2] = (ob.clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst_row[o + 3] = resolve_alpha(src_row[o + 3], sk, cfg);
+                dst_row[o + 3] = resolve_alpha(src_rgba[(y * w as usize + x) * 4 + 3], sk, cfg);
             }
         });
 
@@ -1052,7 +1312,6 @@ fn dither_patterning(
             let mut sr = 0.0f32;
             let mut sg = 0.0f32;
             let mut sb = 0.0f32;
-            let mut sa = 0.0f32;
             let mut cnt = 0.0f32;
             for dy in 0..block {
                 let y = by + dy;
@@ -1064,7 +1323,6 @@ fn dither_patterning(
                     sr += src_rgba[o] as f32 / 255.0;
                     sg += src_rgba[o + 1] as f32 / 255.0;
                     sb += src_rgba[o + 2] as f32 / 255.0;
-                    sa += src_rgba[o + 3] as f32;
                     cnt += 1.0;
                 }
             }
@@ -1073,7 +1331,6 @@ fn dither_patterning(
                 (sg / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
                 (sb / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
             ];
-            let avg_a = (sa / cnt).round() as u8;
 
             // Choose dark/light pair either from nearest-2 palette colors or global dark/light
             let (c0, c1, frac) = if palette.work.len() > 2 {
@@ -1112,7 +1369,8 @@ fn dither_patterning(
                     out[o] = col[0];
                     out[o + 1] = col[1];
                     out[o + 2] = col[2];
-                    out[o + 3] = resolve_alpha(avg_a, 0.5, cfg);
+                    // QA-007: preserve exact per-pixel source alpha rather than block-averaged alpha!
+                    out[o + 3] = resolve_alpha(src_rgba[o + 3], 0.5, cfg);
                 }
             }
             bx += block;
@@ -1141,6 +1399,33 @@ const ASCII_8X8: [[u8; 8]; 10] = [
     [0x3C, 0x66, 0x6E, 0x6A, 0x6E, 0x60, 0x3E, 0x00], // '@'
 ];
 
+const BLOCKS_8X8: [[u8; 8]; 5] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // ' '
+    [0x88, 0x22, 0x88, 0x22, 0x88, 0x22, 0x88, 0x22], // '░'
+    [0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55], // '▒'
+    [0xEE, 0xBB, 0xEE, 0xBB, 0xEE, 0xBB, 0xEE, 0xBB], // '▓'
+    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], // '█'
+];
+
+const DENSE_16_8X8: [[u8; 8]; 16] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // ' '
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00], // '.'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30], // ','
+    [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00], // ':'
+    [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x30], // ';'
+    [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00], // '-'
+    [0x00, 0x00, 0x7E, 0x00, 0x7E, 0x00, 0x00, 0x00], // '='
+    [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00], // '+'
+    [0x00, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x00, 0x00], // '/'
+    [0x00, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x00, 0x00], // 'x'
+    [0x00, 0x5A, 0x3C, 0x7E, 0x3C, 0x5A, 0x00, 0x00], // '*'
+    [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00], // 'O'
+    [0x24, 0x24, 0x7E, 0x24, 0x7E, 0x24, 0x24, 0x00], // '#'
+    [0x62, 0x64, 0x08, 0x10, 0x26, 0x46, 0x00, 0x00], // '%'
+    [0x3C, 0x66, 0x6E, 0x6A, 0x6E, 0x60, 0x3E, 0x00], // '@'
+    [0x7E, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7E], // solid
+];
+
 fn dither_ascii_mosaic(
     src_rgba: &[u8],
     w: u32,
@@ -1151,7 +1436,15 @@ fn dither_ascii_mosaic(
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
     let sorted = palette.luma_sorted_indices();
     let bg_col = sorted.first().map(|&i| palette.srgb_u8[i]).unwrap_or([8, 8, 12]);
-    let cell = 8usize;
+    let hi_col = sorted.last().map(|&i| palette.srgb_u8[i]).unwrap_or([255, 255, 255]);
+    let cell = cfg.ascii_cell_size.clamp(4, 24) as usize;
+    let glyphs: &[[u8; 8]] = match cfg.ascii_charset {
+        AsciiCharset::Classic10 => &ASCII_8X8,
+        AsciiCharset::Dense16 => &DENSE_16_8X8,
+        AsciiCharset::Blocks => &BLOCKS_8X8,
+        AsciiCharset::Minimal => &ASCII_8X8[0..6],
+    };
+    let g_max = glyphs.len().saturating_sub(1);
 
     let mut by = 0usize;
     while by < h as usize {
@@ -1180,28 +1473,41 @@ fn dither_ascii_mosaic(
                 (sb / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
             ];
             let luma = luma_rec709(avg[0], avg[1], avg[2]);
-            let glyph_idx = (luma * 9.0).round().clamp(0.0, 9.0) as usize;
-            let fg_col = if palette.srgb_u8.len() <= 2 {
-                sorted.last().map(|&i| palette.srgb_u8[i]).unwrap_or([255, 255, 255])
-            } else {
-                palette.nearest_color(avg).0
+            let glyph_idx = (luma * g_max as f32).round().clamp(0.0, g_max as f32) as usize;
+            let fg_col = match cfg.ascii_color_mode {
+                AsciiColorMode::SourceRgb => [
+                    (avg[0] * 255.0).round() as u8,
+                    (avg[1] * 255.0).round() as u8,
+                    (avg[2] * 255.0).round() as u8,
+                ],
+                AsciiColorMode::Monochrome => hi_col,
+                AsciiColorMode::Palette => {
+                    if palette.srgb_u8.len() <= 2 {
+                        hi_col
+                    } else {
+                        palette.nearest_color(avg).0
+                    }
+                }
             };
 
-            let glyph = &ASCII_8X8[glyph_idx];
+            let glyph = &glyphs[glyph_idx];
             for dy in 0..cell {
                 let y = by + dy;
                 if y >= h as usize { continue; }
-                let row_bits = glyph[dy];
+                let gy = (dy * 8 / cell).min(7);
+                let row_bits = glyph[gy];
                 for dx in 0..cell {
                     let x = bx + dx;
                     if x >= w as usize { continue; }
-                    let bit = (row_bits >> (7 - dx)) & 1;
+                    let gx = (dx * 8 / cell).min(7);
+                    let bit = (row_bits >> (7 - gx)) & 1;
                     let col = if bit != 0 { fg_col } else { bg_col };
                     let o = (y * w as usize + x) * 4;
                     out[o] = col[0];
                     out[o + 1] = col[1];
                     out[o + 2] = col[2];
-                    out[o + 3] = 255;
+                    // QA-007: preserve exact per-pixel source alpha rather than block-averaged alpha!
+                    out[o + 3] = resolve_alpha(src_rgba[o + 3], 0.5, cfg);
                 }
             }
             bx += cell;

@@ -1,19 +1,45 @@
 //! C ABI FFI layer for Love2D (LuaJIT `ffi.load("dither_core")`).
 //! Unifies Image Mode & Shotcut-inspired Multi-Track Video NLE Mode + Layered Effects Stack.
 
+use crate::audio::{
+    analyze_audio_timeline, decode_audio_pcm_48k, mix_audio_block, probe_audio_info,
+    AudioAnalysisFrame, AudioBuffer, PROJECT_SAMPLE_RATE,
+};
+use crate::compositor::{render_image_document, ImageStackMode};
 use crate::config::{builtin_style_presets, Algorithm, QuantizeMethod, RenderConfig};
 use crate::effects::{compute_histogram_64, generate_test_image};
+use crate::export_queue::{builtin_export_profiles, ExportProfileId, ExportProfileSpec, ExportQueue};
 use crate::krita::CustomThresholdPattern;
-use crate::nle::{apply_effect_layers, composite_nle_frame, NleProject};
+use crate::modulation::SpectralSettings;
+use crate::nle::{
+    apply_effect_layers_v2, apply_effect_layers_v2_driven, collect_stack_warnings,
+    composite_nle_frame_full, NleProject,
+};
+use crate::nle_edit::{
+    freeze_clip_at, insert_clip, lift_or_extract_range, overwrite_clip, rate_stretch_clip,
+    ripple_delete_clip, roll_edit, sanitize_project_unique_ids, slide_clip, slip_clip,
+    split_video_clip, EditOutcome, UndoHistory,
+};
 use crate::palette::{builtin_palettes, extract_palette, format_gpl, parse_palette_file};
+use crate::preset_store::{
+    default_user_preset_dir, delete_user_preset_from_dir, load_all_presets, parse_preset_json,
+    save_user_preset_to_dir, PresetRecord,
+};
+use crate::registry::{build_effect_schemas, EffectSchema, CATALOG_SCHEMA_VERSION};
+use crate::render_core::RenderContext;
+use crate::scopes::{render_scope_rgba, ScopeKind};
+use crate::signal_fx::LayerHistoryStore;
+use crate::timecode::{format_smpte_timecode, parse_smpte_timecode, Rate, RationalTime};
+use crate::transitions::TransitionKind;
 use crate::video::{
     decode_video_frame, probe_video, spawn_nle_video_render, spawn_video_render, PreviewStream,
     VideoExportOptions, VideoInfo, VideoRenderHandle,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -39,12 +65,19 @@ pub struct DitherEngine {
     pub nle_streams: HashMap<u64, PreviewStream>,
     pub nle_tracks_rev: u64,
     pub cached_nle_raw: Option<(u32, u64, Vec<u8>, u32, u32)>,
-    pub temporal_history: crate::signal_fx::TemporalHistory,
+    pub temporal_history: LayerHistoryStore,
     pub current_frame: u32,
     pub preview_max_width: u32,
     pub custom_pattern: Option<CustomThresholdPattern>,
     pub custom_pattern_path: String,
     pub render_job: Option<VideoRenderHandle>,
+    // Studio v2 services
+    pub undo_history: UndoHistory,
+    pub export_queue: ExportQueue,
+    pub audio_cache: HashMap<String, AudioBuffer>,
+    pub audio_tracks_rev: u64,
+    pub cached_audio_analysis: Option<(u64, Vec<AudioAnalysisFrame>)>,
+    pub user_preset_dir: PathBuf,
 }
 
 impl DitherEngine {
@@ -74,12 +107,18 @@ impl DitherEngine {
             nle_streams: HashMap::new(),
             nle_tracks_rev: 1,
             cached_nle_raw: None,
-            temporal_history: crate::signal_fx::TemporalHistory::default(),
+            temporal_history: LayerHistoryStore::default(),
             current_frame: 0,
             preview_max_width: 960,
             custom_pattern: None,
             custom_pattern_path: String::new(),
             render_job: None,
+            undo_history: UndoHistory::default(),
+            export_queue: ExportQueue::default(),
+            audio_cache: HashMap::new(),
+            audio_tracks_rev: 1,
+            cached_audio_analysis: None,
+            user_preset_dir: default_user_preset_dir(),
         };
         engine.render_now();
         engine
@@ -88,47 +127,171 @@ impl DitherEngine {
     fn render_now(&mut self) {
         let t0 = Instant::now();
         if self.workspace_mode == 1 {
-            // Video Mode: always composite NLE canvas at project resolution (even with 0 clips),
-            // then run Video-owned effect layers (Dither layers only apply when explicitly added!)
+            // Video Mode: composite multi-track NLE (Clip FX -> Transforms -> Transitions -> Track FX -> Adjustment Clips)
+            // then run Master FX layers with Procedural/Audio Drivers!
+            let proj_rate = self.nle.project_rate();
+            let proj_fps = proj_rate.to_f64();
+            let marker_times: Vec<f64> = self
+                .nle
+                .markers
+                .iter()
+                .map(|m| RationalTime::from_frames(m.frame as i64, proj_rate).to_seconds())
+                .collect();
+
+            // Lazily compute & cache timeline audio analysis when procedural drivers exist so preview matches export (QA-023!)
+            let audio_frame_opt: Option<AudioAnalysisFrame> = if !self.nle.procedural_drivers.is_empty() {
+                let need_compute = self
+                    .cached_audio_analysis
+                    .as_ref()
+                    .map(|(rev, _)| *rev != self.audio_tracks_rev)
+                    .unwrap_or(true);
+                if need_compute {
+                    let eff_audio = self.nle.effective_audio_tracks();
+                    let has_audio_clips = eff_audio.iter().any(|t| !t.clips.is_empty());
+                    let analysis = if has_audio_clips {
+                        for tr in &eff_audio {
+                            for cl in &tr.clips {
+                                if !cl.path.is_empty() && !self.audio_cache.contains_key(&cl.path) {
+                                    if let Ok(buf) = decode_audio_pcm_48k(&cl.path) {
+                                        self.audio_cache.insert(cl.path.clone(), buf);
+                                    }
+                                }
+                            }
+                        }
+                        let tf = self.nle.total_frames().max(1);
+                        let total_samples = RationalTime::from_frames(tf as i64, proj_rate)
+                            .to_audio_sample(PROJECT_SAMPLE_RATE, crate::timecode::RoundPolicy::Ceil)
+                            .max(1) as usize;
+                        let (mixed, _) = mix_audio_block(
+                            &eff_audio,
+                            proj_rate,
+                            0,
+                            total_samples,
+                            PROJECT_SAMPLE_RATE,
+                            &self.audio_cache,
+                        );
+                        analyze_audio_timeline(&mixed, PROJECT_SAMPLE_RATE, proj_rate, tf)
+                    } else {
+                        Vec::new()
+                    };
+                    self.cached_audio_analysis = Some((self.audio_tracks_rev, analysis));
+                }
+                self.cached_audio_analysis
+                    .as_ref()
+                    .and_then(|(_, v)| v.get(self.current_frame as usize).copied())
+            } else {
+                None
+            };
+
+            let has_clip_or_track_fx = self.nle.tracks.iter().any(|t| {
+                !t.effects.is_empty()
+                    || t.clips.iter().any(|c| !c.effects.is_empty() || c.transition_in.is_some())
+            });
+
             let (raw, cw, ch) = match self.cached_nle_raw {
-                Some((cf, rev, ref buf, w, h)) if cf == self.current_frame && rev == self.nle_tracks_rev => {
+                Some((cf, rev, ref buf, w, h))
+                    if !has_clip_or_track_fx && cf == self.current_frame && rev == self.nle_tracks_rev =>
+                {
                     (buf.clone(), w, h)
                 }
                 _ => {
-                    let (buf, w, h) = composite_nle_frame(
+                    let (buf, w, h) = composite_nle_frame_full(
                         &self.nle,
                         self.current_frame,
                         self.preview_max_width,
+                        &self.config,
+                        self.custom_pattern.as_ref(),
                         &mut self.nle_video_cache,
                         &mut self.nle_image_cache,
                         &mut self.nle_streams,
+                        Some(&mut self.temporal_history),
+                        audio_frame_opt,
                     );
-                    self.cached_nle_raw = Some((self.current_frame, self.nle_tracks_rev, buf.clone(), w, h));
+                    if !has_clip_or_track_fx {
+                        self.cached_nle_raw = Some((self.current_frame, self.nle_tracks_rev, buf.clone(), w, h));
+                    }
                     (buf, w, h)
                 }
             };
-            let final_rgba = apply_effect_layers(
+            let ctx = RenderContext::for_frame(self.current_frame, proj_fps, cw, ch);
+            let final_rgba = apply_effect_layers_v2_driven(
                 &raw,
                 cw,
                 ch,
-                self.current_frame,
+                &ctx,
                 true,
                 &self.config,
                 &self.nle.effect_layers,
                 self.custom_pattern.as_ref(),
                 Some(&mut self.temporal_history),
+                &self.nle.procedural_drivers,
+                self.nle.project_seed,
+                audio_frame_opt,
+                &marker_times,
             );
             self.orig_matched_rgba = raw;
             self.out_rgba = final_rgba;
             self.out_w = cw;
             self.out_h = ch;
-        } else if !self.nle.image_effect_layers.is_empty() {
-            // Image Mode running a multi-pass preset chain (e.g., 1-Bit Retro Print, Broken Broadcast, Liquid Data)
-            let final_rgba = apply_effect_layers(
+        } else if self.nle.image_doc_enabled && self.nle.image_doc.is_some() {
+            // Non-destructive Multi-Layer Image Composition (Doc 3 §§5.1–5.3, P14, QA-015/016!)
+            let img_doc = self.nle.image_doc.as_ref().unwrap();
+            let (final_rgba, cw, ch) = render_image_document(
+                img_doc,
                 &self.src_rgba,
                 self.src_w,
                 self.src_h,
-                0,
+                &self.config,
+                self.custom_pattern.as_ref(),
+                &mut self.nle_image_cache,
+                None,
+            );
+            // QA-016: Before/After compare MUST compare against true unprocessed primary media fitted to canvas!
+            self.orig_matched_rgba = if cw == self.src_w && ch == self.src_h {
+                self.src_rgba.clone()
+            } else {
+                crate::compositor::transform_rgba_to_canvas(
+                    &self.src_rgba,
+                    self.src_w,
+                    self.src_h,
+                    cw,
+                    ch,
+                    &crate::compositor::Transform2D::default(),
+                )
+            };
+            self.out_rgba = final_rgba;
+            self.out_w = cw;
+            self.out_h = ch;
+        } else if self.nle.image_stack_mode == ImageStackMode::ExplicitStack {
+            // Explicit Image Stack: empty stack == exact identity (NO hidden automatic dithering! Doc 3 §3.2, P11!)
+            let ctx = RenderContext::for_frame(0, 30.0, self.src_w, self.src_h);
+            let final_rgba = if self.nle.image_effect_layers.is_empty() {
+                self.src_rgba.clone()
+            } else {
+                apply_effect_layers_v2(
+                    &self.src_rgba,
+                    self.src_w,
+                    self.src_h,
+                    &ctx,
+                    false,
+                    &self.config,
+                    &self.nle.image_effect_layers,
+                    self.custom_pattern.as_ref(),
+                    None,
+                )
+            };
+            self.orig_matched_rgba = self.src_rgba.clone();
+            self.out_rgba = final_rgba;
+            self.out_w = self.src_w;
+            self.out_h = self.src_h;
+        } else if !self.nle.image_effect_layers.is_empty() {
+            // Legacy Image Mode running a multi-pass preset chain
+            let ctx = RenderContext::for_frame(0, 30.0, self.src_w, self.src_h);
+            let final_rgba = apply_effect_layers_v2(
+                &self.src_rgba,
+                self.src_w,
+                self.src_h,
+                &ctx,
                 false,
                 &self.config,
                 &self.nle.image_effect_layers,
@@ -140,14 +303,16 @@ impl DitherEngine {
             self.out_w = self.src_w;
             self.out_h = self.src_h;
         } else {
-            // Image Mode: completely independent from Video timeline & Video effect layers!
-            let pf = crate::pipeline::process_frame(
+            // LegacySinglePipeline fallback (preserves 100% v1 compatibility — P10!)
+            let ctx = RenderContext::for_frame(0, 30.0, self.src_w, self.src_h);
+            let pf = crate::pipeline::process_frame_with_ctx(
                 &self.src_rgba,
                 self.src_w,
                 self.src_h,
                 &self.config,
-                0,
+                &ctx,
                 self.custom_pattern.as_ref(),
+                None,
             );
             self.orig_matched_rgba = pf.original_rgba;
             self.out_rgba = pf.rgba;
@@ -428,17 +593,32 @@ pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_
     let Some(j) = cstr_to_str(json_str) else { return 0; };
     match serde_json::from_str::<NleProject>(j) {
         Ok(proj) => {
-            // Invalidate raw video composite cache if resolution, fps, or tracks/clips changed (not FX layers!)
+            // Invalidate raw composite, temporal history, and audio analysis on relevant edits (QA-022 / QA-023)
             let canvas_changed = e.nle.width != proj.width
                 || e.nle.height != proj.height
-                || (e.nle.fps - proj.fps).abs() > 1e-4;
+                || (e.nle.fps - proj.fps).abs() > 1e-4
+                || e.nle.fps_rational != proj.fps_rational;
             let tracks_changed = canvas_changed
                 || serde_json::to_string(&e.nle.tracks).ok()
                     != serde_json::to_string(&proj.tracks).ok();
+            let fx_changed = serde_json::to_string(&e.nle.effect_layers).ok()
+                != serde_json::to_string(&proj.effect_layers).ok()
+                || serde_json::to_string(&e.nle.image_effect_layers).ok()
+                    != serde_json::to_string(&proj.image_effect_layers).ok();
+            let audio_changed = canvas_changed
+                || serde_json::to_string(&e.nle.audio_tracks).ok()
+                    != serde_json::to_string(&proj.audio_tracks).ok();
             e.nle = proj;
             if tracks_changed {
                 e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
                 e.cached_nle_raw = None;
+            }
+            if tracks_changed || fx_changed {
+                e.temporal_history.clear();
+            }
+            if audio_changed {
+                e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
+                e.cached_audio_analysis = None;
             }
             e.last_error.clear();
             1
@@ -852,11 +1032,27 @@ struct EngineStatus {
     nle_fps: f64,
     video_info: Option<VideoInfo>,
     custom_pattern_path: String,
+    warnings: Vec<String>,
+    history_bytes: usize,
+    revision: u64,
+    can_undo: bool,
+    can_redo: bool,
+    undo_label: String,
+    redo_label: String,
+    smpte_tc: String,
 }
 
 #[no_mangle]
 pub extern "C" fn ds_get_status_json(engine: *mut DitherEngine) -> *mut c_char {
     let Some(e) = (unsafe { engine.as_ref() }) else { return string_to_c("{}".into()); };
+    let active_layers = if e.workspace_mode == 1 {
+        &e.nle.effect_layers
+    } else {
+        &e.nle.image_effect_layers
+    };
+    let warnings = collect_stack_warnings(active_layers, &e.config, e.custom_pattern.is_some());
+    let rate = e.nle.project_rate();
+    let smpte_tc = format_smpte_timecode(e.current_frame as u64, rate, e.nle.drop_frame_tc);
     let st = EngineStatus {
         workspace_mode: e.workspace_mode,
         source_path: e.source_path.clone(),
@@ -872,6 +1068,14 @@ pub extern "C" fn ds_get_status_json(engine: *mut DitherEngine) -> *mut c_char {
         nle_fps: e.nle.fps,
         video_info: e.video_info.clone(),
         custom_pattern_path: e.custom_pattern_path.clone(),
+        warnings,
+        history_bytes: e.temporal_history.total_bytes(),
+        revision: e.undo_history.revision,
+        can_undo: e.undo_history.can_undo(),
+        can_redo: e.undo_history.can_redo(),
+        undo_label: e.undo_history.undo_label().unwrap_or("").to_string(),
+        redo_label: e.undo_history.redo_label().unwrap_or("").to_string(),
+        smpte_tc,
     };
     string_to_c(serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()))
 }
@@ -934,6 +1138,14 @@ pub extern "C" fn ds_render_algo_preview(
     cfg.dither.algorithm = algo;
     // Pick clear, recognizable default framing for signal/modulation modes in the gallery
     match algo {
+        Algorithm::SpectralPhosphor => {
+            let mut spec = SpectralSettings::preset_floral_spectral();
+            spec.background_spacing_px = 52.0;
+            spec.highlight_spacing_px = 6.5;
+            spec.line_width_px = 1.6;
+            spec.fine_width_px = 1.1;
+            cfg.dither.spectral = Some(spec);
+        }
         Algorithm::ModulationWave => {
             cfg.dither.halftone_cell = 9.0;
             cfg.dither.halftone_angle = 135.0;
@@ -965,15 +1177,438 @@ pub extern "C" fn ds_render_algo_preview(
 #[no_mangle]
 pub extern "C" fn ds_get_catalog_json() -> *mut c_char {
     #[derive(Serialize)]
+    struct TransitionInfo {
+        id: TransitionKind,
+        label: &'static str,
+    }
+    #[derive(Serialize)]
     struct Catalog {
+        schema_version: u32,
         algorithms: Vec<crate::config::AlgorithmInfo>,
         palettes: Vec<crate::palette::PalettePresetInfo>,
         presets: Vec<crate::config::StylePreset>,
+        effect_schemas: Vec<EffectSchema>,
+        transitions: Vec<TransitionInfo>,
+        export_profiles: Vec<ExportProfileSpec>,
     }
     let cat = Catalog {
+        schema_version: CATALOG_SCHEMA_VERSION,
         algorithms: Algorithm::ALL.iter().map(|a| a.info()).collect(),
         palettes: builtin_palettes(),
         presets: builtin_style_presets(),
+        effect_schemas: build_effect_schemas(),
+        transitions: TransitionKind::ALL
+            .iter()
+            .map(|&id| TransitionInfo { id, label: id.label() })
+            .collect(),
+        export_profiles: builtin_export_profiles(),
     };
     string_to_c(serde_json::to_string(&cat).unwrap_or_else(|_| "{}".into()))
+}
+
+// ===========================================================================
+// Studio v2 FFI Services: Undo/Redo, NLE Edit Commands, Preset Lab, Scopes,
+// Timecode, Audio Peaks & Snapshot Export Queue (Doc 3 §§3–11)
+// ===========================================================================
+
+#[no_mangle]
+pub extern "C" fn ds_push_undo(engine: *mut DitherEngine, label_ptr: *const c_char) -> u64 {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
+    let label = cstr_to_str(label_ptr).unwrap_or("Edit");
+    e.undo_history.push_before_edit(label, &e.config, &e.nle)
+}
+
+#[no_mangle]
+pub extern "C" fn ds_undo(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return string_to_c("".into()); };
+    if let Some(lbl) = e.undo_history.undo(&mut e.config, &mut e.nle) {
+        e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        e.cached_nle_raw = None;
+        e.temporal_history.clear();
+        e.render_now();
+        return string_to_c(lbl);
+    }
+    string_to_c("".into())
+}
+
+#[no_mangle]
+pub extern "C" fn ds_redo(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return string_to_c("".into()); };
+    if let Some(lbl) = e.undo_history.redo(&mut e.config, &mut e.nle) {
+        e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        e.cached_nle_raw = None;
+        e.temporal_history.clear();
+        e.render_now();
+        return string_to_c(lbl);
+    }
+    string_to_c("".into())
+}
+
+#[no_mangle]
+pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *const c_char) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"message\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(cmd_json) else {
+        return string_to_c("{\"ok\":false,\"message\":\"null json\"}".into());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return string_to_c("{\"ok\":false,\"message\":\"invalid command json\"}".into());
+    };
+    let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let u64_f = |k: &str| val.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    let u32_f = |k: &str| val.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let i32_f = |k: &str| val.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+
+    // QA-021: Execute command transactionally on a candidate clone so failed commands NEVER
+    // mutate `e.nle`, advance `revision`, wipe `redo_stack`, or dirty `undo_stack`!
+    let mut candidate = e.nle.clone();
+    let mut outcome = match op {
+        "split" => split_video_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("frame")),
+        "ripple_delete" => ripple_delete_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id")),
+        "roll" => roll_edit(&mut candidate, u64_f("track_id"), u64_f("left_clip_id"), u64_f("right_clip_id"), i32_f("delta")),
+        "slip" => slip_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), i32_f("delta")),
+        "slide" => slide_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), i32_f("delta")),
+        "lift" => lift_or_extract_range(&mut candidate, u64_f("track_id"), u32_f("start"), u32_f("end"), false),
+        "extract" => lift_or_extract_range(&mut candidate, u64_f("track_id"), u32_f("start"), u32_f("end"), true),
+        "rate_stretch" => rate_stretch_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("target_duration")),
+        "freeze" => freeze_clip_at(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("frame")),
+        "insert" => {
+            match serde_json::from_value::<crate::nle::VideoClip>(val.get("clip").cloned().unwrap_or_default()) {
+                Ok(clip) => insert_clip(&mut candidate, u64_f("track_id"), clip, u32_f("frame")),
+                Err(err) => EditOutcome::err(format!("invalid clip: {err}")),
+            }
+        }
+        "overwrite" => {
+            match serde_json::from_value::<crate::nle::VideoClip>(val.get("clip").cloned().unwrap_or_default()) {
+                Ok(clip) => overwrite_clip(&mut candidate, u64_f("track_id"), clip, u32_f("frame")),
+                Err(err) => EditOutcome::err(format!("invalid clip: {err}")),
+            }
+        }
+        "sanitize_ids" => {
+            let warns = sanitize_project_unique_ids(&mut candidate);
+            let mut o = EditOutcome::success("Sanitized project IDs", Vec::new());
+            o.warnings = warns;
+            o
+        }
+        _ => EditOutcome::err(format!("Unknown NLE command '{op}'")),
+    };
+
+    if outcome.ok {
+        e.undo_history.push_before_edit(op, &e.config, &e.nle);
+        e.nle = candidate;
+        e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
+        e.cached_nle_raw = None;
+        e.cached_audio_analysis = None;
+        e.temporal_history.clear();
+        e.render_now();
+    }
+    outcome.revision = e.undo_history.revision;
+    string_to_c(serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_presets_v2_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else { return string_to_c("[]".into()); };
+    let (presets, warnings) = load_all_presets(&e.user_preset_dir);
+    #[derive(Serialize)]
+    struct PresetListReply {
+        presets: Vec<PresetRecord>,
+        warnings: Vec<String>,
+        user_dir: String,
+    }
+    let reply = PresetListReply {
+        presets,
+        warnings,
+        user_dir: e.user_preset_dir.display().to_string(),
+    };
+    string_to_c(serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_save_preset_v2_json(engine: *mut DitherEngine, json_ptr: *const c_char) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(json_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    match serde_json::from_str::<PresetRecord>(raw) {
+        Ok(rec) => match save_user_preset_to_dir(&e.user_preset_dir, &rec) {
+            Ok(p) => string_to_c(
+                serde_json::json!({"ok": true, "path": p.display().to_string(), "preset_id": rec.preset_id}).to_string(),
+            ),
+            Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+        },
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": format!("parse preset: {err}")}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_delete_preset_v2(engine: *mut DitherEngine, id_ptr: *const c_char) -> c_int {
+    let Some(e) = (unsafe { engine.as_ref() }) else { return 0; };
+    let Some(pid) = cstr_to_str(id_ptr) else { return 0; };
+    match delete_user_preset_from_dir(&e.user_preset_dir, pid) {
+        Ok(true) => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_parse_preset_json(json_ptr: *const c_char) -> *mut c_char {
+    let Some(raw) = cstr_to_str(json_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    match parse_preset_json(raw) {
+        Ok((preset, warnings)) => {
+            string_to_c(serde_json::json!({"ok": true, "preset": preset, "warnings": warnings}).to_string())
+        }
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+    }
+}
+
+/// Evaluate a v2 `PresetRecord` with all macro bindings and assign fresh monotonic IDs
+/// above `e.nle.next_id` so preview, apply, and CLI produce 100% identical effect stages (QA-011).
+#[no_mangle]
+pub extern "C" fn ds_instantiate_preset_v2_json(
+    engine: *mut DitherEngine,
+    preset_json: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(preset_json) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let preset: PresetRecord = match serde_json::from_str(raw) {
+        Ok(p) => p,
+        Err(err) => {
+            return string_to_c(
+                serde_json::json!({"ok": false, "error": format!("parse preset: {err}")}).to_string(),
+            );
+        }
+    };
+    let mut layers = preset.evaluate_stages_with_macros();
+    for l in &mut layers {
+        l.id = e.nle.alloc_id();
+    }
+    string_to_c(
+        serde_json::json!({
+            "ok": true,
+            "layers": layers,
+            "next_id": e.nle.next_id,
+        })
+        .to_string(),
+    )
+}
+
+/// Probe real audio stream metadata (duration, sample rate, channels) via `ffprobe` (QA-019).
+#[no_mangle]
+pub extern "C" fn ds_probe_audio_json(path_ptr: *const c_char) -> *mut c_char {
+    let Some(path) = cstr_to_str(path_ptr) else {
+        return string_to_c("{\"ok\":false,\"has_audio\":false,\"duration_sec\":0,\"error\":\"null path\"}".into());
+    };
+    let info = probe_audio_info(path);
+    string_to_c(serde_json::to_string(&info).unwrap_or_else(|_| "{\"ok\":false}".into()))
+}
+
+/// Isolated Preset Lab renderer: renders any draft `PresetRecord` on either the studio test chart
+/// or the currently loaded image WITHOUT modifying `self.config` or `self.nle` (Doc 3 §4.2, P15!).
+#[no_mangle]
+pub extern "C" fn ds_render_preset_draft(
+    engine: *mut DitherEngine,
+    preset_json: *const c_char,
+    use_current_image: c_int,
+    w: u32,
+    h: u32,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+) -> c_int {
+    let Some(e) = (unsafe { engine.as_ref() }) else { return 0; };
+    let Some(raw) = cstr_to_str(preset_json) else { return 0; };
+    if dst_ptr.is_null() { return 0; }
+    let Ok(preset) = serde_json::from_str::<PresetRecord>(raw) else { return 0; };
+
+    let pw = w.clamp(64, 960);
+    let ph = h.clamp(64, 960);
+    let need = (pw as usize) * (ph as usize) * 4;
+    if dst_len < need { return 0; }
+
+    let src = if use_current_image != 0 && !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+        crate::compositor::transform_rgba_to_canvas(
+            &e.src_rgba,
+            e.src_w,
+            e.src_h,
+            pw,
+            ph,
+            &crate::compositor::Transform2D::default(),
+        )
+    } else {
+        generate_test_image(pw, ph)
+    };
+
+    let layers = preset.evaluate_stages_with_macros();
+    let ctx = RenderContext::for_frame(0, 30.0, pw, ph);
+    let rendered = if layers.is_empty() {
+        src
+    } else {
+        apply_effect_layers_v2(
+            &src,
+            pw,
+            ph,
+            &ctx,
+            false,
+            &RenderConfig::default(),
+            &layers,
+            e.custom_pattern.as_ref(),
+            None,
+        )
+    };
+    if rendered.len() != need { return 0; }
+    unsafe {
+        std::ptr::copy_nonoverlapping(rendered.as_ptr(), dst_ptr, need);
+    }
+    1
+}
+
+/// Render live Scope RGBA buffer (0=Histogram, 1=LumaWaveform, 2=RgbParade, 3=Vectorscope).
+#[no_mangle]
+pub extern "C" fn ds_render_scope_rgba(
+    engine: *mut DitherEngine,
+    kind_idx: c_int,
+    w: u32,
+    h: u32,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+) -> c_int {
+    let Some(e) = (unsafe { engine.as_ref() }) else { return 0; };
+    if dst_ptr.is_null() { return 0; }
+    let sw = w.clamp(64, 512);
+    let sh = h.clamp(48, 384);
+    let need = (sw as usize) * (sh as usize) * 4;
+    if dst_len < need { return 0; }
+    let kind = match kind_idx {
+        1 => ScopeKind::LumaWaveform,
+        2 => ScopeKind::RgbParade,
+        3 => ScopeKind::Vectorscope,
+        _ => ScopeKind::Histogram,
+    };
+    let buf = render_scope_rgba(&e.out_rgba, e.out_w, e.out_h, sw, sh, kind);
+    if buf.len() != need { return 0; }
+    unsafe {
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), dst_ptr, need);
+    }
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn ds_format_timecode(frame: u32, fps_rat: *const c_char, drop_frame: c_int) -> *mut c_char {
+    let rat = cstr_to_str(fps_rat).and_then(Rate::parse_rational).unwrap_or_default();
+    string_to_c(format_smpte_timecode(frame as u64, rat, drop_frame != 0))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_parse_timecode(tc_ptr: *const c_char, fps_rat: *const c_char) -> i64 {
+    let Some(tc) = cstr_to_str(tc_ptr) else { return -1; };
+    let rat = cstr_to_str(fps_rat).and_then(Rate::parse_rational).unwrap_or_default();
+    parse_smpte_timecode(tc, rat).map(|f| f as i64).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_audio_peaks_json(engine: *mut DitherEngine, path_ptr: *const c_char) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return string_to_c("[]".into()); };
+    let Some(path) = cstr_to_str(path_ptr) else { return string_to_c("[]".into()); };
+    if !e.audio_cache.contains_key(path) {
+        if let Ok(buf) = decode_audio_pcm_48k(path) {
+            e.audio_cache.insert(path.to_string(), buf);
+        }
+    }
+    let peaks = e
+        .audio_cache
+        .get(path)
+        .map(|b| b.peaks.clone())
+        .unwrap_or_default();
+    string_to_c(serde_json::to_string(&peaks).unwrap_or_else(|_| "[]".into()))
+}
+
+#[derive(Deserialize)]
+struct EnqueueExportReq {
+    label: Option<String>,
+    output_path: String,
+    #[serde(default)]
+    profile: ExportProfileId,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+    #[serde(default)]
+    fps: f64,
+    #[serde(default)]
+    start_frame: u32,
+    #[serde(default)]
+    end_frame: u32,
+    #[serde(default = "default_true_ffi")]
+    keep_audio: bool,
+    #[serde(default = "default_crf_ffi")]
+    crf: u32,
+}
+fn default_true_ffi() -> bool { true }
+fn default_crf_ffi() -> u32 { 18 }
+
+#[no_mangle]
+pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *const c_char) -> u64 {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
+    let Some(raw) = cstr_to_str(req_ptr) else { return 0; };
+    let Ok(req) = serde_json::from_str::<EnqueueExportReq>(raw) else { return 0; };
+    let w = if req.width >= 16 { req.width } else { e.nle.width };
+    let h = if req.height >= 16 { req.height } else { e.nle.height };
+    let fps = if req.fps >= 1.0 { req.fps } else { e.nle.fps };
+    let end_f = if req.end_frame > req.start_frame {
+        req.end_frame
+    } else {
+        e.nle.total_frames()
+    };
+    let lbl = req.label.unwrap_or_else(|| {
+        std::path::Path::new(&req.output_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Export Job")
+            .to_string()
+    });
+    e.export_queue.enqueue(
+        lbl,
+        req.output_path,
+        req.profile,
+        &e.nle,
+        &e.config,
+        e.custom_pattern.as_ref(),
+        w,
+        h,
+        fps,
+        req.start_frame,
+        end_f,
+        req.keep_audio,
+        req.crf,
+        e.undo_history.revision,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_export_queue_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return string_to_c("[]".into()); };
+    e.export_queue.poll_and_advance();
+    string_to_c(serde_json::to_string(&e.export_queue.summaries()).unwrap_or_else(|_| "[]".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_cancel_export_job(engine: *mut DitherEngine, job_id: u64) -> c_int {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
+    if e.export_queue.cancel_job(job_id) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_clear_finished_exports(engine: *mut DitherEngine) {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return; };
+    e.export_queue.clear_finished();
 }

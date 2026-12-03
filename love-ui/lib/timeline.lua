@@ -45,16 +45,29 @@ local function format_tc(frame, fps)
     return string.format("%02d:%02d:%02d", m, s, f)
 end
 
-local function clip_duration(clip)
+local function clip_duration(clip, proj_fps)
     local src = math.max(1, (clip.out_frame or 1) - (clip.in_frame or 0))
-    return math.max(1, math.floor(src / math.max(0.25, clip.speed or 1.0) + 0.5))
+    local spd = math.max(0.1, clip.speed or 1.0)
+    if clip.is_image or (clip.clip_kind and clip.clip_kind ~= "media") then
+        return math.max(1, math.floor(src / spd + 0.5))
+    end
+    local sfps = math.max(1, clip.source_fps or proj_fps or 30)
+    local pfps = math.max(1, proj_fps or sfps)
+    return math.max(1, math.floor(((src / sfps) * pfps) / spd + 0.5))
 end
 
 local function nle_total_frames(nle)
     local max_f = 150
+    local pfps = nle.fps or 30
     for _, tr in ipairs(nle.tracks or {}) do
         for _, c in ipairs(tr.clips or {}) do
-            local e = (c.timeline_start or 0) + clip_duration(c)
+            local e = (c.timeline_start or 0) + clip_duration(c, pfps)
+            if e > max_f then max_f = e end
+        end
+    end
+    for _, atr in ipairs(nle.audio_tracks or {}) do
+        for _, ac in ipairs(atr.clips or {}) do
+            local e = (ac.timeline_start or 0) + clip_duration(ac, pfps)
             if e > max_f then max_f = e end
         end
     end
@@ -213,21 +226,38 @@ function Timeline.draw(rx, ry, rw, rh, nle, cur_frame, is_playing, auto_kf, cb)
         st.px_per_frame = math.min(18.0, st.px_per_frame * 1.35)
     end
     bx = bx + 25
-    if UI.button("tl_fit", "fit", bx, ty, 34, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
+    if UI.button("tl_fit", "fit", bx, ty, 32, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
         st.px_per_frame = math.max(0.08, math.min(18.0, (lane_w - 28) / math.max(1, total_f)))
         st.scroll_x = 0
     end
+    bx = bx + 36
+    if cb.add_audio_clip and UI.button("tl_addau", "+aud", bx, ty, 42, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        cb.add_audio_clip()
+    end
+    bx = bx + 45
+    if cb.add_text_clip and UI.button("tl_addtx", "+txt", bx, ty, 40, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        cb.add_text_clip()
+    end
+    bx = bx + 43
+    if cb.add_adj_clip and UI.button("tl_addaj", "+adj", bx, ty, 40, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        cb.add_adj_clip()
+    end
+    bx = bx + 43
+    if cb.add_marker and UI.button("tl_mark", "+M", bx, ty, 30, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        cb.add_marker(cur_frame)
+    end
 
-    -- Right-aligned timecode + export button
-    local exp_w = 92
+    -- Right-aligned SMPTE timecode + export button
+    local exp_w = 88
     if UI.button("tl_exp", "Export...", rx + rw - exp_w - 10, ty, exp_w, 26, { primary = true, align = "center", font = UI.fonts.xs }) then
         cb.open_export()
     end
     love.graphics.setFont(UI.fonts.sm)
-    local tc = string.format("%s / %s [%d/%d]", format_tc(cur_frame, fps), format_tc(total_f, fps), cur_frame, total_f)
+    local tc_cur = cb.smpte_tc or format_tc(cur_frame, fps)
+    local tc = string.format("%s [%d/%d]", tc_cur, cur_frame, total_f)
     local tcw = UI.fonts.sm:getWidth(tc)
     UI.set_color(UI.theme.text_dim)
-    love.graphics.print(tc, rx + rw - exp_w - 18 - tcw, ty + 5)
+    love.graphics.print(tc, rx + rw - exp_w - 16 - tcw, ty + 5)
 
     UI.dotted_hline(rx, ry + TOOLBAR_H, rw)
 
@@ -292,14 +322,31 @@ function Timeline.draw(rx, ry, rw, rh, nle, cur_frame, is_playing, auto_kf, cb)
         UI.set_color(UI.theme.text_muted)
         love.graphics.print(string.format("%02d:%02d", math.floor(s / 60), s % 60), tx + 3, ruler_y + 4)
     end
+    -- Work Area [work_in, work_out) highlight on ruler
+    if nle.work_in ~= nil or nle.work_out ~= nil then
+        local wi = nle.work_in or 0
+        local wo = nle.work_out or total_f
+        local wx0 = math.floor(Timeline.frame_to_x(wi, lane_x))
+        local wx1 = math.floor(Timeline.frame_to_x(wo, lane_x))
+        love.graphics.setColor(0.32, 0.65, 0.95, 0.25)
+        love.graphics.rectangle("fill", wx0, ruler_y + 1, math.max(2, wx1 - wx0), RULER_H - 2)
+    end
+    -- Timeline Markers on ruler
+    for _, mk in ipairs(nle.markers or {}) do
+        local mx = math.floor(Timeline.frame_to_x(mk.frame or 0, lane_x))
+        local mc = mk.color or { 235, 190, 50 }
+        love.graphics.setColor(mc[1] / 255, mc[2] / 255, mc[3] / 255, 0.95)
+        love.graphics.polygon("fill", mx - 4, ruler_y + 2, mx + 4, ruler_y + 2, mx, ruler_y + 9)
+    end
     UI.set_clip(nil)
 
     -- =======================================================================
-    -- 3. TRACKS BODY (Video Tracks Vn..V1 on top + Effect Layers FX1..FXn below)
+    -- 3. TRACKS BODY (Video Tracks Vn..V1 + Audio Tracks A1..An + Master FX Layers)
     -- =======================================================================
+    local audio_tracks = nle.audio_tracks or {}
     local body_y = ruler_y + RULER_H + 1
     local body_h = math.max(40, sb_y - body_y - 1)
-    local total_rows_h = (#tracks * VTRACK_H) + 20 + (#fx_layers * FXTRACK_H) + 16
+    local total_rows_h = (#tracks * VTRACK_H) + (#audio_tracks * FXTRACK_H) + 20 + (#fx_layers * FXTRACK_H) + 24
     local max_sy = math.max(0, total_rows_h - body_h)
     st.scroll_y = math.max(0, math.min(max_sy, st.scroll_y))
 
@@ -474,7 +521,7 @@ function Timeline.draw(rx, ry, rw, rh, nle, cur_frame, is_playing, auto_kf, cb)
         local prev_c = UI.clip_rect
         UI.set_clip(lane_x + 1, math.max(body_y, row_y), lane_w - 1, VTRACK_H)
         for _, clip in ipairs(tr.clips or {}) do
-            local dur = clip_duration(clip)
+            local dur = clip_duration(clip, fps)
             local cx = math.floor(Timeline.frame_to_x(clip.timeline_start or 0, lane_x))
             local cw = math.max(12, math.floor(dur * st.px_per_frame))
             local cy = row_y + 3
@@ -538,7 +585,13 @@ function Timeline.draw(rx, ry, rw, rh, nle, cur_frame, is_playing, auto_kf, cb)
                 if cw > 30 then
                     love.graphics.setFont(UI.fonts.xs)
                     UI.set_color(is_sel and UI.theme.text or UI.theme.text_dim)
-                    local lbl = clip.name
+                    local badge = ""
+                    if clip.clip_kind == "adjustment" then badge = "[ADJ] "
+                    elseif clip.clip_kind == "text" then badge = "[TXT] "
+                    elseif clip.offline then badge = "[OFF] " end
+                    if clip.effects and #clip.effects > 0 then badge = badge .. "[FX" .. #clip.effects .. "] " end
+                    if clip.transition_in then badge = badge .. "[TR] " end
+                    local lbl = badge .. (clip.name or "clip")
                     local max_chars = math.max(3, math.floor((cw - 10) / 6.5))
                     if #lbl > max_chars then lbl = lbl:sub(1, max_chars - 2) .. ".." end
                     love.graphics.print(lbl, cx + 6, cy + 6)
@@ -548,6 +601,56 @@ function Timeline.draw(rx, ry, rw, rh, nle, cur_frame, is_playing, auto_kf, cb)
         UI.set_clip(prev_c.x, prev_c.y, prev_c.w, prev_c.h)
 
         row_y = row_y + VTRACK_H
+    end
+
+    -- Audio Tracks A1..An with Mute/Solo/Lock & Waveform Peaks (Doc 3 §9.1!)
+    for ai, atr in ipairs(audio_tracks) do
+        UI.set_color(UI.theme.bg)
+        love.graphics.rectangle("fill", rx, row_y, HEAD_W, FXTRACK_H - 1)
+        UI.dotted_hline(rx, row_y + FXTRACK_H - 1, rw)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(atr.muted and UI.theme.text_muted or { 0.42, 0.86, 0.72, 1.0 })
+        love.graphics.print(atr.name or ("A" .. ai), rx + 10, row_y + 7)
+        if UI.button("am_" .. ai, "M", rx + 52, row_y + 4, 22, 19, { active = atr.muted, ghost = not atr.muted, font = UI.fonts.xs, align = "center" }) then
+            atr.muted = not atr.muted; cb.on_nle_changed()
+        end
+        if UI.button("as_" .. ai, "S", rx + 78, row_y + 4, 22, 19, { active = atr.solo, ghost = not atr.solo, font = UI.fonts.xs, align = "center" }) then
+            atr.solo = not atr.solo; cb.on_nle_changed()
+        end
+        if UI.button("al_" .. ai, atr.locked and "L" or "U", rx + 104, row_y + 4, 22, 19, { active = atr.locked, ghost = not atr.locked, font = UI.fonts.xs, align = "center" }) then
+            atr.locked = not atr.locked; cb.on_nle_changed()
+        end
+        local prev_c = UI.clip_rect
+        UI.set_clip(lane_x + 1, math.max(body_y, row_y), lane_w - 1, FXTRACK_H)
+        for _, ac in ipairs(atr.clips or {}) do
+            local dur = clip_duration(ac, fps)
+            local ax = math.floor(Timeline.frame_to_x(ac.timeline_start or 0, lane_x))
+            local aw = math.max(10, math.floor(dur * st.px_per_frame))
+            local ay = row_y + 3
+            local ah = FXTRACK_H - 7
+            love.graphics.setColor(0.11, 0.24, 0.21, 0.92)
+            love.graphics.rectangle("fill", ax, ay, aw, ah)
+            UI.dotted_rect(ax, ay, aw, ah, { 0.36, 0.78, 0.64, 0.8 })
+            local peaks = cb.get_audio_peaks and cb.get_audio_peaks(ac.path) or nil
+            if peaks and #peaks > 0 then
+                love.graphics.setColor(0.45, 0.92, 0.76, 0.75)
+                local mid_y = ay + ah * 0.5
+                local bins = math.min(#peaks, math.max(4, math.floor(aw / 2)))
+                for b = 1, bins do
+                    local pi = math.max(1, math.min(#peaks, math.floor((b / bins) * #peaks)))
+                    local amp = (peaks[pi] or 0) * (ah * 0.45)
+                    local px = ax + ((b - 1) / bins) * aw
+                    love.graphics.rectangle("fill", px, mid_y - amp, math.max(1, aw / bins - 0.5), math.max(1, amp * 2))
+                end
+            end
+            if aw > 32 then
+                love.graphics.setFont(UI.fonts.xs)
+                love.graphics.setColor(0.86, 0.98, 0.92, 0.95)
+                love.graphics.print((ac.name or "audio"):sub(1, math.floor((aw - 8) / 6.5)), ax + 4, ay + 4)
+            end
+        end
+        UI.set_clip(prev_c.x, prev_c.y, prev_c.w, prev_c.h)
+        row_y = row_y + FXTRACK_H
     end
 
     -- Section divider: FX Layers & Keyframes

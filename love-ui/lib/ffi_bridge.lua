@@ -49,17 +49,45 @@ ffi.cdef[[
     char* ds_get_histogram_json(DitherEngine* engine);
     int ds_render_algo_preview(const char* algo_id, uint32_t w, uint32_t h, uint8_t* dst_ptr, size_t dst_len);
     char* ds_get_catalog_json(void);
+
+    // Studio v2 services
+    uint64_t ds_push_undo(DitherEngine* engine, const char* label);
+    char* ds_undo(DitherEngine* engine);
+    char* ds_redo(DitherEngine* engine);
+    char* ds_nle_command_json(DitherEngine* engine, const char* cmd_json);
+    char* ds_get_presets_v2_json(DitherEngine* engine);
+    char* ds_save_preset_v2_json(DitherEngine* engine, const char* preset_json);
+    int ds_delete_preset_v2(DitherEngine* engine, const char* preset_id);
+    char* ds_parse_preset_json(const char* preset_json);
+    char* ds_instantiate_preset_v2_json(DitherEngine* engine, const char* preset_json);
+    char* ds_probe_audio_json(const char* path);
+    int ds_render_preset_draft(DitherEngine* engine, const char* preset_json, int use_current_image, uint32_t w, uint32_t h, uint8_t* dst_ptr, size_t dst_len);
+    int ds_render_scope_rgba(DitherEngine* engine, int kind_idx, uint32_t w, uint32_t h, uint8_t* dst_ptr, size_t dst_len);
+    char* ds_format_timecode(uint32_t frame, const char* fps_rat, int drop_frame);
+    int64_t ds_parse_timecode(const char* tc, const char* fps_rat);
+    char* ds_get_audio_peaks_json(DitherEngine* engine, const char* path);
+    uint64_t ds_enqueue_export_json(DitherEngine* engine, const char* req_json);
+    char* ds_get_export_queue_json(DitherEngine* engine);
+    int ds_cancel_export_job(DitherEngine* engine, uint64_t job_id);
+    void ds_clear_finished_exports(DitherEngine* engine);
 ]]
 
 local function load_lib()
     local source_dir = love.filesystem.getSource()
-    local candidates = {
+    local candidates = {}
+    local env_lib = os.getenv("UNDITHERED_LIB_PATH")
+    if env_lib and env_lib ~= "" then candidates[#candidates + 1] = env_lib end
+    local appdir = os.getenv("APPDIR")
+    if appdir and appdir ~= "" then candidates[#candidates + 1] = appdir .. "/usr/lib/libdither_core.so" end
+    for _, p in ipairs({
         source_dir .. "/../rust-core/target/release/libdither_core.so",
         source_dir .. "/../rust-core/target/debug/libdither_core.so",
         source_dir .. "/libdither_core.so",
         "./rust-core/target/release/libdither_core.so",
         "libdither_core.so",
-    }
+    }) do
+        candidates[#candidates + 1] = p
+    end
     local errs = {}
     for _, path in ipairs(candidates) do
         local ok, lib = pcall(ffi.load, path)
@@ -117,13 +145,102 @@ function Bridge:reset_project(w, h, fps, is_video)
     return ok
 end
 
+-- Belt-and-suspenders guard: guarantee every EffectLayer's typed map fields
+-- (`params`, `string_params`) carry object metatable so empty maps ALWAYS serialize as `{}` (QA-002).
+local function normalize_effect_list(list)
+    if type(list) ~= "table" then return end
+    for _, l in ipairs(list) do
+        if type(l) == "table" then
+            if type(l.params) == "table" then json.object(l.params) end
+            if type(l.string_params) == "table" then json.object(l.string_params) end
+            if type(l.keyframes) == "table" then json.array(l.keyframes) end
+            if type(l.gradient) == "table" then json.array(l.gradient) end
+        end
+    end
+end
+
+local function normalize_nle_shapes(nle)
+    if type(nle) ~= "table" then return end
+    normalize_effect_list(nle.effect_layers)
+    normalize_effect_list(nle.image_effect_layers)
+    if type(nle.tracks) == "table" then
+        for _, tr in ipairs(nle.tracks) do
+            if type(tr) == "table" then
+                normalize_effect_list(tr.effects)
+                if type(tr.clips) == "table" then
+                    for _, c in ipairs(tr.clips) do
+                        if type(c) == "table" then normalize_effect_list(c.effects) end
+                    end
+                end
+            end
+        end
+    end
+    if type(nle.image_doc) == "table" then
+        normalize_effect_list(nle.image_doc.master_fx)
+        if type(nle.image_doc.layers) == "table" then
+            for _, il in ipairs(nle.image_doc.layers) do
+                if type(il) == "table" then normalize_effect_list(il.effects) end
+            end
+        end
+    end
+end
+
+local function normalize_preset_shapes(preset)
+    if type(preset) ~= "table" then return end
+    if type(preset.stages) == "table" then
+        for _, st in ipairs(preset.stages) do
+            if type(st) == "table" and type(st.layer) == "table" then
+                if type(st.layer.params) == "table" then json.object(st.layer.params) end
+                if type(st.layer.string_params) == "table" then json.object(st.layer.string_params) end
+            end
+        end
+    end
+end
+
+local function safe_encode(tbl)
+    local ok, encoded = pcall(json.encode, tbl)
+    if not ok then return nil, tostring(encoded) end
+    return encoded, nil
+end
+
 function Bridge:get_catalog() return take_json(C.ds_get_catalog_json()) end
 function Bridge:get_config() return take_json(C.ds_get_config_json(self.ptr)) end
 function Bridge:get_evaluated_config() return take_json(C.ds_get_evaluated_config_json(self.ptr)) end
-function Bridge:set_config(cfg) return C.ds_set_config_json(self.ptr, json.encode(cfg)) == 1 end
+
+function Bridge:set_config(cfg)
+    local payload, enc_err = safe_encode(cfg)
+    if not payload then
+        self.last_error = "Config encode error: " .. tostring(enc_err)
+        return false, self.last_error
+    end
+    local ok = C.ds_set_config_json(self.ptr, payload) == 1
+    if not ok then
+        local st = self:get_status()
+        self.last_error = (st and st.last_error and st.last_error ~= "") and st.last_error or "Config rejected by backend"
+        return false, self.last_error
+    end
+    self.last_error = nil
+    return true, nil
+end
 
 function Bridge:get_nle() return take_json(C.ds_get_nle_json(self.ptr)) end
-function Bridge:set_nle(nle) return C.ds_set_nle_json(self.ptr, json.encode(nle)) == 1 end
+
+function Bridge:set_nle(nle)
+    normalize_nle_shapes(nle)
+    local payload, enc_err = safe_encode(nle)
+    if not payload then
+        self.last_error = "NLE encode error: " .. tostring(enc_err)
+        return false, self.last_error
+    end
+    local ok = C.ds_set_nle_json(self.ptr, payload) == 1
+    if not ok then
+        local st = self:get_status()
+        self.last_error = (st and st.last_error and st.last_error ~= "") and st.last_error or "NLE JSON rejected by backend"
+        return false, self.last_error
+    end
+    self.last_error = nil
+    return true, nil
+end
 
 function Bridge:nle_add_track() return tonumber(C.ds_nle_add_track(self.ptr)) end
 
@@ -244,6 +361,128 @@ function Bridge:render_algo_preview(algo_id, w, h)
     local img = love.graphics.newImage(data)
     img:setFilter("nearest", "nearest")
     return img
+end
+
+-- Studio v2 Bridge methods
+local function take_str(ptr)
+    if ptr == nil then return "" end
+    local s = ffi.string(ptr)
+    C.ds_free_string(ptr)
+    return s
+end
+
+function Bridge:push_undo(label)
+    return tonumber(C.ds_push_undo(self.ptr, label or "Edit"))
+end
+
+function Bridge:undo()
+    local lbl = take_str(C.ds_undo(self.ptr))
+    if lbl ~= "" then self:sync_textures() end
+    return lbl
+end
+
+function Bridge:redo()
+    local lbl = take_str(C.ds_redo(self.ptr))
+    if lbl ~= "" then self:sync_textures() end
+    return lbl
+end
+
+function Bridge:nle_command(cmd_tbl)
+    local res = take_json(C.ds_nle_command_json(self.ptr, json.encode(cmd_tbl)))
+    if res and res.ok then self:sync_textures() end
+    return res
+end
+
+function Bridge:get_presets_v2()
+    return take_json(C.ds_get_presets_v2_json(self.ptr))
+end
+
+function Bridge:save_preset_v2(preset_tbl)
+    normalize_preset_shapes(preset_tbl)
+    local payload, enc_err = safe_encode(preset_tbl)
+    if not payload then return { ok = false, error = enc_err } end
+    return take_json(C.ds_save_preset_v2_json(self.ptr, payload))
+end
+
+function Bridge:delete_preset_v2(preset_id)
+    return C.ds_delete_preset_v2(self.ptr, preset_id) == 1
+end
+
+function Bridge:parse_preset_json(raw_str)
+    return take_json(C.ds_parse_preset_json(raw_str))
+end
+
+function Bridge:instantiate_preset_v2(preset_tbl)
+    normalize_preset_shapes(preset_tbl)
+    local payload, enc_err = safe_encode(preset_tbl)
+    if not payload then return { ok = false, error = enc_err } end
+    return take_json(C.ds_instantiate_preset_v2_json(self.ptr, payload))
+end
+
+function Bridge:probe_audio(path)
+    return take_json(C.ds_probe_audio_json(path or ""))
+end
+
+function Bridge:render_preset_draft(preset_tbl, use_current_image, w, h)
+    w, h = w or 480, h or 320
+    normalize_preset_shapes(preset_tbl)
+    local payload = safe_encode(preset_tbl)
+    if not payload then return nil end
+    local data = love.image.newImageData(w, h)
+    local ok = C.ds_render_preset_draft(
+        self.ptr, payload, use_current_image and 1 or 0,
+        w, h, ffi.cast("uint8_t*", data:getFFIPointer()), w * h * 4
+    ) == 1
+    if not ok then return nil end
+    local img = love.graphics.newImage(data)
+    img:setFilter("nearest", "nearest")
+    return img
+end
+
+function Bridge:render_scope(kind_idx, w, h)
+    w, h = w or 220, h or 110
+    if not self.scope_data or self.scope_w ~= w or self.scope_h ~= h then
+        self.scope_w, self.scope_h = w, h
+        self.scope_data = love.image.newImageData(w, h)
+        self.scope_img = nil
+    end
+    local ok = C.ds_render_scope_rgba(self.ptr, kind_idx or 0, w, h, ffi.cast("uint8_t*", self.scope_data:getFFIPointer()), w * h * 4) == 1
+    if not ok then return nil end
+    if not self.scope_img then
+        self.scope_img = love.graphics.newImage(self.scope_data)
+        self.scope_img:setFilter("nearest", "nearest")
+    else
+        self.scope_img:replacePixels(self.scope_data)
+    end
+    return self.scope_img
+end
+
+function Bridge:format_timecode(frame, fps_rat, drop_frame)
+    return take_str(C.ds_format_timecode(frame or 0, fps_rat or "30/1", drop_frame and 1 or 0))
+end
+
+function Bridge:parse_timecode(tc_str, fps_rat)
+    return tonumber(C.ds_parse_timecode(tc_str or "0", fps_rat or "30/1"))
+end
+
+function Bridge:get_audio_peaks(path)
+    return take_json(C.ds_get_audio_peaks_json(self.ptr, path or "")) or {}
+end
+
+function Bridge:enqueue_export(req_tbl)
+    return tonumber(C.ds_enqueue_export_json(self.ptr, json.encode(req_tbl)))
+end
+
+function Bridge:get_export_queue()
+    return take_json(C.ds_get_export_queue_json(self.ptr)) or {}
+end
+
+function Bridge:cancel_export_job(job_id)
+    return C.ds_cancel_export_job(self.ptr, job_id) == 1
+end
+
+function Bridge:clear_finished_exports()
+    C.ds_clear_finished_exports(self.ptr)
 end
 
 return Bridge

@@ -2,28 +2,45 @@ use crate::color::{distance_sq, oklab_to_srgb, srgb_to_oklab, to_work_space};
 use crate::config::{ColorSpace, PaletteSettings, PaletteSource, QuantizeMethod};
 use rayon::prelude::*;
 use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+const MAX_LUT_CACHE_ENTRIES: usize = 16;
 
 struct CachedLut {
     key: (ColorSpace, Vec<[u8; 3]>),
     lut: Arc<[u8; 32768]>,
 }
 
-static PALETTE_LUT_CACHE: OnceLock<Mutex<Option<CachedLut>>> = OnceLock::new();
+static PALETTE_LUT_CACHE: OnceLock<Mutex<VecDeque<CachedLut>>> = OnceLock::new();
+static PALETTE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static PALETTE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns (cache_hits, cache_misses) for multi-palette LRU LUT diagnostics/benchmarks.
+pub fn palette_cache_stats() -> (u64, u64) {
+    (
+        PALETTE_CACHE_HITS.load(Ordering::Relaxed),
+        PALETTE_CACHE_MISSES.load(Ordering::Relaxed),
+    )
+}
 
 fn get_or_build_lut(colors: &[[u8; 3]], work: &[[f32; 3]], space: ColorSpace) -> Option<Arc<[u8; 32768]>> {
     if colors.len() < 2 || colors.len() > 256 {
         return None;
     }
-    let cache = PALETTE_LUT_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = cache.lock() {
-        if let Some(ref c) = *g {
-            if c.key.0 == space && c.key.1 == colors {
-                return Some(c.lut.clone());
-            }
+    let cache = PALETTE_LUT_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LUT_CACHE_ENTRIES)));
+    if let Ok(mut g) = cache.lock() {
+        if let Some(pos) = g.iter().position(|c| c.key.0 == space && c.key.1 == colors) {
+            let entry = g.remove(pos).unwrap();
+            let lut = entry.lut.clone();
+            g.push_front(entry);
+            PALETTE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(lut);
         }
     }
-    // 32x32x32 RGB555 LUT: built in <0.4ms via rayon once per palette change, O(1) lookup per pixel
+    PALETTE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    // 32x32x32 RGB555 LUT: built in <0.4ms via rayon once per palette, O(1) lookup per pixel
     let mut table = vec![0u8; 32768];
     table.par_chunks_exact_mut(1024).enumerate().for_each(|(r5, slice)| {
         let rf = (r5 as f32 * 255.0 / 31.0) / 255.0;
@@ -49,7 +66,13 @@ fn get_or_build_lut(colors: &[[u8; 3]], work: &[[f32; 3]], space: ColorSpace) ->
     let boxed: Box<[u8; 32768]> = table.into_boxed_slice().try_into().ok()?;
     let arc: Arc<[u8; 32768]> = Arc::from(boxed);
     if let Ok(mut g) = cache.lock() {
-        *g = Some(CachedLut {
+        if let Some(pos) = g.iter().position(|c| c.key.0 == space && c.key.1 == colors) {
+            g.remove(pos);
+        }
+        while g.len() >= MAX_LUT_CACHE_ENTRIES {
+            g.pop_back();
+        }
+        g.push_front(CachedLut {
             key: (space, colors.to_vec()),
             lut: arc.clone(),
         });
@@ -254,13 +277,16 @@ impl CompiledPalette {
     }
 
     #[inline]
-    pub fn nearest_index(&self, rgb: [f32; 3]) -> usize {
-        if let Some(ref lut) = self.lut {
-            let r5 = (rgb[0].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
-            let g5 = (rgb[1].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
-            let b5 = (rgb[2].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
-            return lut[(r5 << 10) | (g5 << 5) | b5] as usize;
+    pub fn nearest_color_exact(&self, rgb: [f32; 3]) -> ([u8; 3], [f32; 3]) {
+        if self.srgb_u8.is_empty() {
+            return self.quantize_uniform_direct(rgb);
         }
+        let idx = self.nearest_index_exact(rgb);
+        (self.srgb_u8[idx], self.srgb_f32[idx])
+    }
+
+    #[inline]
+    pub fn nearest_index_exact(&self, rgb: [f32; 3]) -> usize {
         let w = to_work_space(rgb, self.space);
         let mut best_idx = 0usize;
         let mut best_d = f32::MAX;
@@ -272,6 +298,17 @@ impl CompiledPalette {
             }
         }
         best_idx
+    }
+
+    #[inline]
+    pub fn nearest_index(&self, rgb: [f32; 3]) -> usize {
+        if let Some(ref lut) = self.lut {
+            let r5 = (rgb[0].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
+            let g5 = (rgb[1].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
+            let b5 = (rgb[2].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
+            return lut[(r5 << 10) | (g5 << 5) | b5] as usize;
+        }
+        self.nearest_index_exact(rgb)
     }
 
     /// Krita `palettize.cpp` Nearest-2 color search:

@@ -1,0 +1,609 @@
+//! First-Class Editable Versioned Preset System & Macro Controls (Doc 3 §4.1–§4.6, P01–P10, P15).
+//! - Immutable built-in recipes converted cleanly from built-in presets (every pass inspectable!).
+//! - Atomic user preset persistence in OS application data dir (`$XDG_DATA_HOME/undithered/presets`).
+//! - Macro bindings with deterministic evaluation order, linear/log/inverted mapping & cycle check.
+//! - Unknown effect placeholder preservation and safe legacy v1 `_effect_layers` migration.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{builtin_style_presets, RenderConfig};
+use crate::nle::{EffectKind, EffectLayer, NleProject};
+
+pub const PRESET_FORMAT_TAG: &str = "undithered.preset";
+pub const PRESET_SCHEMA_VERSION: u32 = 2;
+pub const MAX_PRESET_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetKind {
+    Effect,
+    #[default]
+    EffectStack,
+    PaletteGradient,
+    Animation,
+    ExportProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyPresetMode {
+    #[default]
+    Append,
+    InsertAfter,
+    ReplaceSelected,
+    ReplaceStack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetOrigin {
+    pub base_preset_id: String,
+    pub base_revision: u32,
+}
+
+impl Default for PresetOrigin {
+    fn default() -> Self {
+        Self {
+            base_preset_id: String::new(),
+            base_revision: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroCurve {
+    #[default]
+    Linear,
+    Log,
+    Inverted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacroBinding {
+    pub effect_local_id: String,
+    pub parameter: String,
+    pub curve: MacroCurve,
+    pub out_min: f32,
+    pub out_max: f32,
+}
+
+impl Default for MacroBinding {
+    fn default() -> Self {
+        Self {
+            effect_local_id: String::new(),
+            parameter: String::new(),
+            curve: MacroCurve::Linear,
+            out_min: 0.0,
+            out_max: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetMacro {
+    pub id: String,
+    pub label: String,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub value: f32,
+    pub bindings: Vec<MacroBinding>,
+}
+
+impl Default for PresetMacro {
+    fn default() -> Self {
+        Self {
+            id: "macro_1".to_string(),
+            label: "Macro 1".to_string(),
+            min: 0.0,
+            max: 1.0,
+            default: 0.5,
+            value: 0.5,
+            bindings: Vec::new(),
+        }
+    }
+}
+
+/// One stage inside a reusable preset recipe, carrying a stable `local_id` and
+/// optional `unknown_raw` payload for forward-compatible unknown effects (Doc 3 §4.3, P09).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecipeStage {
+    pub local_id: String,
+    pub layer: EffectLayer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_kind_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_raw_json: Option<serde_json::Value>,
+}
+
+impl Default for RecipeStage {
+    fn default() -> Self {
+        Self {
+            local_id: "stage_1".to_string(),
+            layer: EffectLayer::new(1, EffectKind::Dither),
+            unknown_kind_raw: None,
+            unknown_raw_json: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetRecord {
+    pub format: String,
+    pub schema_version: u32,
+    pub preset_id: String,
+    pub revision: u32,
+    pub name: String,
+    pub description: String,
+    pub author: String,
+    pub kind: PresetKind,
+    pub builtin: bool,
+    pub favorite: bool,
+    pub tags: Vec<String>,
+    pub requires_temporal: bool,
+    pub origin: Option<PresetOrigin>,
+    pub stages: Vec<RecipeStage>,
+    pub macros: Vec<PresetMacro>,
+}
+
+impl Default for PresetRecord {
+    fn default() -> Self {
+        Self {
+            format: PRESET_FORMAT_TAG.to_string(),
+            schema_version: PRESET_SCHEMA_VERSION,
+            preset_id: "usr:untitled".to_string(),
+            revision: 1,
+            name: "Untitled Preset".to_string(),
+            description: String::new(),
+            author: "User".to_string(),
+            kind: PresetKind::EffectStack,
+            builtin: false,
+            favorite: false,
+            tags: Vec::new(),
+            requires_temporal: false,
+            origin: None,
+            stages: Vec::new(),
+            macros: Vec::new(),
+        }
+    }
+}
+
+impl PresetRecord {
+    /// Strict validation (Doc 3 §4.3, P09): finite numbers, unique local IDs, valid macro references,
+    /// supported schema version, and no dependency errors.
+    pub fn validate(&self) -> Result<Vec<String>, String> {
+        let mut warnings = Vec::new();
+        if self.preset_id.trim().is_empty() {
+            return Err("preset_id must not be empty".into());
+        }
+        if self.name.trim().is_empty() {
+            return Err("preset name must not be empty".into());
+        }
+        if self.schema_version > PRESET_SCHEMA_VERSION {
+            warnings.push(format!(
+                "Preset schema v{} is newer than supported v{}; unknown effects preserved as placeholders",
+                self.schema_version, PRESET_SCHEMA_VERSION
+            ));
+        }
+        let mut local_ids: HashSet<&str> = HashSet::new();
+        for st in &self.stages {
+            if st.local_id.trim().is_empty() {
+                return Err("Every recipe stage must have a non-empty local_id".into());
+            }
+            if !local_ids.insert(st.local_id.as_str()) {
+                return Err(format!("Duplicate stage local_id '{}'", st.local_id));
+            }
+            if !st.layer.opacity.is_finite() {
+                return Err(format!("Non-finite opacity in stage '{}'", st.local_id));
+            }
+            for (k, &v) in &st.layer.params {
+                if !v.is_finite() {
+                    return Err(format!("Non-finite parameter '{}' in stage '{}'", k, st.local_id));
+                }
+            }
+            if let Some(ref uk) = st.unknown_kind_raw {
+                warnings.push(format!("Unknown effect kind '{}' preserved disabled as placeholder", uk));
+            }
+        }
+        let mut macro_ids: HashSet<&str> = HashSet::new();
+        for m in &self.macros {
+            if !macro_ids.insert(m.id.as_str()) {
+                return Err(format!("Duplicate macro id '{}'", m.id));
+            }
+            if !m.min.is_finite() || !m.max.is_finite() || m.max <= m.min {
+                return Err(format!("Invalid macro range on '{}'", m.id));
+            }
+            for b in &m.bindings {
+                if !local_ids.contains(b.effect_local_id.as_str()) {
+                    warnings.push(format!(
+                        "Macro '{}' targets missing stage '{}'",
+                        m.id, b.effect_local_id
+                    ));
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
+    /// Evaluate macro bindings onto cloned stage layers in deterministic order (Doc 3 §4.6).
+    pub fn evaluate_stages_with_macros(&self) -> Vec<EffectLayer> {
+        let mut by_local: HashMap<&str, usize> = HashMap::new();
+        let mut out: Vec<EffectLayer> = Vec::with_capacity(self.stages.len());
+        for (i, st) in self.stages.iter().enumerate() {
+            by_local.insert(st.local_id.as_str(), i);
+            let mut l = st.layer.clone();
+            if st.unknown_kind_raw.is_some() {
+                l.enabled = false;
+            }
+            out.push(l);
+        }
+
+        for m in &self.macros {
+            let norm = ((m.value - m.min) / (m.max - m.min).max(1e-6)).clamp(0.0, 1.0);
+            for b in &m.bindings {
+                let Some(&idx) = by_local.get(b.effect_local_id.as_str()) else {
+                    continue;
+                };
+                let t = match b.curve {
+                    MacroCurve::Linear => norm,
+                    MacroCurve::Inverted => 1.0 - norm,
+                    MacroCurve::Log => {
+                        if b.out_min > 0.0 && b.out_max > b.out_min {
+                            let ratio = (b.out_max / b.out_min).ln();
+                            let v = b.out_min * (ratio * norm).exp();
+                            out[idx].params.insert(b.parameter.clone(), v);
+                            continue;
+                        }
+                        norm * norm
+                    }
+                };
+                let v = b.out_min + (b.out_max - b.out_min) * t;
+                if b.parameter == "opacity" {
+                    out[idx].opacity = v.clamp(0.0, 1.0);
+                } else {
+                    out[idx].params.insert(b.parameter.clone(), v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Instantiate this recipe into fresh document-unique EffectLayers (allocating new monotonic IDs, P06!).
+    pub fn instantiate(&self, project: &mut NleProject) -> Vec<EffectLayer> {
+        let evaluated = self.evaluate_stages_with_macros();
+        evaluated
+            .into_iter()
+            .map(|mut l| {
+                l.id = project.alloc_id();
+                l
+            })
+            .collect()
+    }
+}
+
+/// Convert all immutable built-in `StylePreset`s into inspectable v2 `PresetRecord` recipes (Doc 3 §4.5, P01/P07).
+pub fn builtin_preset_records() -> Vec<PresetRecord> {
+    builtin_style_presets()
+        .into_iter()
+        .map(|sp| {
+            let mut stages = Vec::new();
+            let mut requires_temporal = false;
+            if !sp.effect_chain.is_empty() {
+                for (i, layer) in sp.effect_chain.into_iter().enumerate() {
+                    if matches!(
+                        layer.kind,
+                        EffectKind::Datamosh | EffectKind::SlitScan | EffectKind::VideoFeedback | EffectKind::RgbTimeSplit | EffectKind::FrameHold
+                    ) {
+                        requires_temporal = true;
+                    }
+                    stages.push(RecipeStage {
+                        local_id: format!("stage_{}", i + 1),
+                        layer,
+                        unknown_kind_raw: None,
+                        unknown_raw_json: None,
+                    });
+                }
+            } else {
+                let mut d = EffectLayer::new(1, EffectKind::Dither);
+                d.name = format!("Dither: {}", sp.name);
+                d.dither_config = Some(sp.config);
+                stages.push(RecipeStage {
+                    local_id: "dither_1".to_string(),
+                    layer: d,
+                    unknown_kind_raw: None,
+                    unknown_raw_json: None,
+                });
+            }
+
+            // Provide helpful artist-facing Macro controls automatically on multi-pass recipes!
+            let mut macros = Vec::new();
+            if let Some(bloom_st) = stages.iter().find(|s| s.layer.kind == EffectKind::Bloom) {
+                macros.push(PresetMacro {
+                    id: "glow_intensity".into(),
+                    label: "Glow Intensity".into(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 0.45,
+                    value: 0.45,
+                    bindings: vec![MacroBinding {
+                        effect_local_id: bloom_st.local_id.clone(),
+                        parameter: "intensity".into(),
+                        curve: MacroCurve::Linear,
+                        out_min: 0.0,
+                        out_max: 3.5,
+                    }],
+                });
+            }
+            if let Some(sp_st) = stages.iter().find(|s| s.layer.kind == EffectKind::SpectralPhosphor) {
+                macros.push(PresetMacro {
+                    id: "phosphor_glow".into(),
+                    label: "Phosphor Glow".into(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 0.35,
+                    value: 0.35,
+                    bindings: vec![MacroBinding {
+                        effect_local_id: sp_st.local_id.clone(),
+                        parameter: "glow_strength".into(),
+                        curve: MacroCurve::Linear,
+                        out_min: 0.0,
+                        out_max: 4.0,
+                    }],
+                });
+            }
+
+            PresetRecord {
+                format: PRESET_FORMAT_TAG.to_string(),
+                schema_version: PRESET_SCHEMA_VERSION,
+                preset_id: format!("builtin:{}", sp.id),
+                revision: 1,
+                name: sp.name,
+                description: sp.description,
+                author: "Undithered".to_string(),
+                kind: if stages.len() > 1 {
+                    PresetKind::EffectStack
+                } else {
+                    PresetKind::Effect
+                },
+                builtin: true,
+                favorite: false,
+                tags: vec!["builtin".into()],
+                requires_temporal,
+                origin: None,
+                stages,
+                macros,
+            }
+        })
+        .collect()
+}
+
+/// Default OS application data directory for user presets (`$XDG_DATA_HOME/undithered/presets` on Linux).
+pub fn default_user_preset_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("undithered").join("presets");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("undithered")
+            .join("presets");
+    }
+    PathBuf::from("undithered_presets")
+}
+
+fn sanitize_filename_slug(id: &str) -> String {
+    let clean: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "preset".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Atomic save via same-directory temp file + flush + rename (Doc 3 §4.4).
+pub fn save_user_preset_to_dir(dir: &Path, preset: &PresetRecord) -> Result<PathBuf, String> {
+    if preset.builtin {
+        return Err("Built-in presets are immutable; fork as a user variant first".into());
+    }
+    preset.validate()?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create preset dir failed: {e}"))?;
+    let slug = sanitize_filename_slug(&preset.preset_id);
+    let final_path = dir.join(format!("{slug}.undither-preset.json"));
+    let tmp_path = dir.join(format!(".{slug}.tmp.json"));
+    let json = serde_json::to_string_pretty(preset).map_err(|e| format!("serialize preset failed: {e}"))?;
+    if json.len() > MAX_PRESET_BYTES {
+        return Err("Preset exceeds maximum allowed size (4 MiB)".into());
+    }
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path).map_err(|e| format!("create tmp preset failed: {e}"))?;
+        f.write_all(json.as_bytes()).map_err(|e| format!("write tmp preset failed: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync tmp preset failed: {e}"))?;
+    }
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("atomic rename failed: {e}"))?;
+    Ok(final_path)
+}
+
+pub fn delete_user_preset_from_dir(dir: &Path, preset_id: &str) -> Result<bool, String> {
+    if preset_id.starts_with("builtin:") {
+        return Err("Cannot delete immutable built-in preset".into());
+    }
+    let slug = sanitize_filename_slug(preset_id);
+    let path = dir.join(format!("{slug}.undither-preset.json"));
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| format!("delete preset failed: {e}"))?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Load a preset JSON file supporting BOTH v2 `.undither-preset.json` AND legacy v1 `RenderConfig`
+/// (`_effect_layers`), preserving unknown effects as disabled placeholders instead of corrupting (P09/P10).
+pub fn parse_preset_json(raw: &str) -> Result<(PresetRecord, Vec<String>), String> {
+    if raw.len() > MAX_PRESET_BYTES {
+        return Err("Preset JSON exceeds maximum size (4 MiB)".into());
+    }
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| format!("Invalid preset JSON: {e}"))?;
+    let obj = val.as_object().ok_or_else(|| "Preset JSON root must be an object".to_string())?;
+
+    // Check for v2 `undithered.preset` format
+    if obj.get("format").and_then(|v| v.as_str()) == Some(PRESET_FORMAT_TAG) {
+        // Parse stages leniently so unknown EffectKind values become disabled placeholders (P09!)
+        if let Ok(rec) = serde_json::from_value::<PresetRecord>(val.clone()) {
+            let warns = rec.validate()?;
+            return Ok((rec, warns));
+        }
+        // Fallback tolerant parser for forward-compatible unknown effect kinds
+        let mut rec = PresetRecord {
+            format: PRESET_FORMAT_TAG.to_string(),
+            schema_version: obj.get("schema_version").and_then(|v| v.as_u64()).unwrap_or(2) as u32,
+            preset_id: obj.get("preset_id").and_then(|v| v.as_str()).unwrap_or("usr:imported").to_string(),
+            revision: obj.get("revision").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+            name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("Imported Preset").to_string(),
+            description: obj.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            author: obj.get("author").and_then(|v| v.as_str()).unwrap_or("Imported").to_string(),
+            builtin: false,
+            ..PresetRecord::default()
+        };
+        let mut warns = Vec::new();
+        if let Some(arr) = obj.get("stages").and_then(|v| v.as_array()) {
+            for (i, st_v) in arr.iter().enumerate() {
+                if let Ok(st) = serde_json::from_value::<RecipeStage>(st_v.clone()) {
+                    rec.stages.push(st);
+                } else {
+                    let lid = st_v
+                        .get("local_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("unknown_{}", i + 1));
+                    let uk = st_v
+                        .get("layer")
+                        .and_then(|l| l.get("kind"))
+                        .and_then(|k| k.as_str())
+                        .unwrap_or("UnknownEffect")
+                        .to_string();
+                    let mut placeholder = EffectLayer::new(1, EffectKind::ColorGrade);
+                    placeholder.enabled = false;
+                    placeholder.name = format!("[Unknown: {uk}]");
+                    warns.push(format!("Unknown effect '{uk}' preserved as disabled placeholder"));
+                    rec.stages.push(RecipeStage {
+                        local_id: lid,
+                        layer: placeholder,
+                        unknown_kind_raw: Some(uk),
+                        unknown_raw_json: Some(st_v.clone()),
+                    });
+                }
+            }
+        }
+        let v_warns = rec.validate()?;
+        warns.extend(v_warns);
+        return Ok((rec, warns));
+    }
+
+    // Legacy v1 preset JSON migration (`RenderConfig` + optional `_effect_layers`)
+    let mut warnings = Vec::new();
+    let cfg: RenderConfig = serde_json::from_value(val.clone())
+        .map_err(|e| format!("Unrecognized preset format (neither v2 preset nor v1 RenderConfig): {e}"))?;
+    let mut stages = Vec::new();
+    if let Some(arr) = obj.get("_effect_layers").and_then(|v| v.as_array()) {
+        if !arr.is_empty() {
+            warnings.push("Migrated legacy v1 _effect_layers chain into v2 recipe (explicit workspace target required)".into());
+            for (i, lv) in arr.iter().enumerate() {
+                if let Ok(layer) = serde_json::from_value::<EffectLayer>(lv.clone()) {
+                    stages.push(RecipeStage {
+                        local_id: format!("legacy_{}", i + 1),
+                        layer,
+                        unknown_kind_raw: None,
+                        unknown_raw_json: None,
+                    });
+                }
+            }
+        }
+    }
+    if stages.is_empty() {
+        let mut d = EffectLayer::new(1, EffectKind::Dither);
+        d.name = format!("Dither: {:?}", cfg.dither.algorithm);
+        d.dither_config = Some(cfg);
+        stages.push(RecipeStage {
+            local_id: "legacy_dither".into(),
+            layer: d,
+            unknown_kind_raw: None,
+            unknown_raw_json: None,
+        });
+    }
+    let rec = PresetRecord {
+        preset_id: "usr:migrated_v1".into(),
+        name: "Migrated v1 Preset".into(),
+        description: "Imported from legacy v1 preset JSON".into(),
+        stages,
+        ..PresetRecord::default()
+    };
+    Ok((rec, warnings))
+}
+
+/// Load all built-in + user presets from `user_dir`, returning combined catalog + any load warnings.
+pub fn load_all_presets(user_dir: &Path) -> (Vec<PresetRecord>, Vec<String>) {
+    let mut out = builtin_preset_records();
+    let mut warnings = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(user_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for p in files {
+            match std::fs::read_to_string(&p) {
+                Ok(raw) => match parse_preset_json(&raw) {
+                    Ok((mut rec, w)) => {
+                        rec.builtin = false;
+                        warnings.extend(w);
+                        out.push(rec);
+                    }
+                    Err(e) => warnings.push(format!("Skipping {}: {e}", p.display())),
+                },
+                Err(e) => warnings.push(format!("Unreadable {}: {e}", p.display())),
+            }
+        }
+    }
+    (out, warnings)
+}
+
+/// Create a user-editable fork of any preset (e.g. built-in Phosphor Modulation -> `usr:spectral-garden`, P07).
+pub fn fork_preset_as_user(base: &PresetRecord, new_name: &str) -> PresetRecord {
+    let slug = sanitize_filename_slug(new_name);
+    let mut copy = base.clone();
+    copy.builtin = false;
+    copy.preset_id = format!("usr:{slug}");
+    copy.name = new_name.to_string();
+    copy.revision = 1;
+    copy.origin = Some(PresetOrigin {
+        base_preset_id: base.preset_id.clone(),
+        base_revision: base.revision,
+    });
+    copy.tags.retain(|t| t != "builtin");
+    if !copy.tags.iter().any(|t| t == "custom") {
+        copy.tags.push("custom".into());
+    }
+    copy
+}

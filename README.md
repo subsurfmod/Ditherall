@@ -5,30 +5,34 @@
 <h1 align="center">Undithered</h1>
 
 <p align="center">
-  <strong>High-performance Rust + LÖVE2D image dithering, signal-processing, and multi-track video editing studio.</strong>
+  <strong>Non-destructive Rust + LÖVE2D dithering, spectral phosphor synthesis, signal-processing, and multi-track video editing studio.</strong>
 </p>
 
 ---
 
 ## Features
 
-### Workspaces & Visual Gallery
-- **Decoupled `IMAGE` & `VIDEO` Workspaces**: Edit still images and multi-track video timelines independently — video projects start clean/undithered until you add a Dither layer onto the timeline.
-- **Live `DITHER EFFECTS` Gallery**: Full-canvas visual browser rendering all **51 algorithms** live on the default studio test image, filterable by category (`Ordered`, `Diffusion`, `Halftone & Print`, `Signal & FX`) with 1-click apply.
-- **Projects (`.undither`)**: `New`, `Open`, and `Save` full project files with built-in aspect ratio templates (`16:9 HD`, `720p`, `9:16 Vertical`, `1:1 Square`, `4:3 Retro CRT`, `4:5 Social`, `21:9 Cinema`, `640×360 Pixel Canvas`).
+### Four Unified Workspaces + Visual Gallery
+- **`IMAGE` Workspace (Non-Destructive Layers & FX Stack)**: Edit single images or multi-layer compositions (`Media`, `Text`, `Solid`, `Gradient`, `Generator`, `Adjustment`, `Group`) with W3C linear-light premultiplied compositing, per-layer FX stacks, Master FX, per-layer masks (`LumaRange`, `Ellipse`, `Rectangle`), independent palettes per Dither pass, and live diagnostic Scopes (`Histogram`, `Luma Waveform`, `RGB Parade`, `Vectorscope`).
+- **`VIDEO` Workspace (Multi-Track NLE)**: Rational-time multi-track video (`V1..Vn`) and 48 kHz audio (`A1..An` with waveform peaks, mute/solo/lock/pan/equal-power fades), Clip / Track / Adjustment / Master FX scopes, SMPTE drop-frame & non-drop-frame timecode, markers, work-area In/Out ranges, 10 timed two-input transitions (including monotonic `Ordered Bayer Dissolve`, `Palette Morph`, `Pixel Dissolve`, `Signal Tear`, `Datamosh Bridge`, `Halftone Wipe`, `CRT Power Cycle`), and professional NLE edit tools (`Split`, `Ripple`, `Roll`, `Slip`, `Slide`, `Insert`, `Overwrite`, `Lift/Extract`, `Rate Stretch`, `Freeze Frame`).
+- **`PRESET LAB` (Editable Versioned Recipes & Macros)**: Every built-in and user preset opens as an inspectable multi-pass `.undither-preset.json` (v2) recipe. Edit stages, macro knobs, gradients, and masks in an isolated preview workspace without mutating your open project, fork built-ins into `$XDG_DATA_HOME/undithered/presets` with atomic saves, and append or replace stacks per workspace.
+- **`EXPORT Q` (Immutable Snapshot Export Queue)**: Queue multiple delivery variants (`MP4 H.264 4:2:0`, `MP4 H.264 4:4:4`, lossless `MKV FFV1 bgr0`, `PNG Sequence`, `Animated GIF`, `48 kHz WAV Audio`) with work-area range scheduling, temporal preroll, multi-track audio mixdown, cancellation, and automatic `ffprobe` stream verification.
+- **`DITHER GALLERY`**: Full-canvas live visual browser rendering all **53 algorithms** on the studio test image without wiping existing FX passes.
 
-### 51 Dithering, Signal & Generative Modes
-- **Ordered & Blue Noise (15)**: 64×64 Void-and-Cluster Blue Noise, Temporal R2 Blue Noise, Bayer 2×2 / 4×4 / 8×8 / 16×16, Clustered Dot 4×4 & 8×8, Diagonal / Horizontal / Vertical / Crosshatch matrices, Interleaved Gradient Noise, Custom Pattern Tile, Nearest Quantize.
-- **Error Diffusion (16)**: Floyd-Steinberg, False Floyd-Steinberg, Jarvis-Judice-Ninke, Stucki, Atkinson, Burkes, Sierra, Sierra Two-Row, Sierra Lite, Stevenson-Arce, Fan, Shiau-Fan 4 & 5, Ostromoukhov, Zhou-Fang, Stochastic Error Diffusion — with serpentine scanning and error strength controls.
-- **Halftone, Print & Stipple (10)**: Riemersma Hilbert curve, White Noise 2D, Halftone Screen, CMYK 4-Plate Halftone (`15° / 75° / 0° / 45°`), Knuth Dot Diffusion, 2×2 & 3×3 Patterning, ASCII 8×8 Glyph Mosaic, Variable-Width Line Engraving (parallel/angled/concentric), Voronoi / Stippling.
-- **Signal, Analog & Temporal (10)**: Modulation Wave (scanline threshold, UV warp, vertical phosphor contour), Rutt/Etra 3D Scanline Displacement, Chroma / Luma Delay (VHS YUV bleed), FM / AM Radio Waveform, Pixel Sorting, JPEG / DCT 8×8 Block Quantization, Bit-Plane & Bitwise XOR/AND, Reaction-Diffusion (Gray-Scott Turing patterns), Datamosh Optical Flow Smear, Slit-Scan Time Displacement (48-frame ring buffer).
+### 53 Dithering, Spectral Phosphor, Print & Signal Modes
+- **Ordered & Blue Noise (16)**: 64×64 Void-and-Cluster Blue Noise, Temporal R2 Blue Noise (with locked/animated/loop policies), Bayer 2×2 / 4×4 / 8×8 / 16×16, Clustered Dot 4×4 & 8×8, Diagonal / Horizontal / Vertical / Crosshatch matrices, Interleaved Gradient Noise, Custom Pattern Tile, Nearest Quantize, and Raw Bypass.
+- **Error Diffusion (16)**: Floyd-Steinberg, False Floyd-Steinberg, Jarvis-Judice-Ninke, Stucki, Atkinson, Burkes, Sierra, Sierra Two-Row, Sierra Lite, Stevenson-Arce, Fan, Shiau-Fan 4 & 5, Ostromoukhov, Zhou-Fang, Stochastic Error Diffusion — with configurable scan order, border policy, error limiter, and exact vs. LUT quantization.
+- **Halftone, Print & Stipple (10)**: Riemersma Hilbert curve (`2..128` queue, locked/animated seeds), White Noise 2D, area-calibrated Halftone Screen (7 spot shapes), optical-density CMYK 4-Plate Halftone (`15° / 75° / 0° / 45°`, misregistration & plate previews), Knuth Dot Diffusion, 2×2 & 3×3 Patterning, scalable multi-charset ASCII Mosaic, Variable-Width Line Engraving (symmetric arbitrary angles, organic wobble, multiplicative crosshatch), and Voronoi / Weighted Centroidal Stippling.
+- **Spectral Phosphor & Signal / Temporal FX (11)**:
+  - **Spectral Phosphor Modulation**: Linear-light emission renderer separating carrier geometry (`DualCarrier`, `PhaseContours`, true integrated `AdaptiveFm`, `RgbSpectral`), physical pixel trace widths, Nyquist-triggered supersampling, 3 independent seeded noise streams (wander / jitter / dropout), reference-space stipple, editable multi-stop RGB/OkLab gradients, soft-knee 3-scale Gaussian glow, tone mapping, alpha policies, and 7 diagnostic views.
+  - **Modular Signal & Temporal Suite**: Legacy Modulation Wave (preserved bit-identically), true 3D perspective Rutt/Etra Terrain, BT.709/601 Chroma/Luma Delay (real 4:4:4/4:2:2/4:2:0/4:1:1 subsampling), multi-oscillator FM/AM Wave, stable multi-key Pixel Sorting (H/V/Angle/Radial), orthonormal 4/8/16 JPEG/DCT Blocks, exact 8-bit Bit-Plane XOR/AND/Rotate, Gray-Scott Turing Reaction-Diffusion (snapshot & CFL-guarded live modes), Optical-Flow / Block-Match Datamosh, and Per-Layer Slit-Scan Time Displacement.
 
-### Multi-Track Video NLE & 27 Keyframeable FX Layers
-- **Timeline Editing**: Add/delete video tracks (`V1, V2, ...`), add video or still image clips (still images extend to any duration via edge drag or Clip Inspector), drag clips horizontally & across tracks, split (`S`), delete, ripple delete, crop, scale, pan, speed, reverse, fades, and blend modes.
-- **27 Layered Video Effects + Keyframes**: Stack, reorder, blend, and keyframe (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Step`) standalone **Bloom Glow**, independent **Dither Engine** layers, Glitch Slice, VHS Warp, CRT & Scanlines, Chromatic Shift, Pixelate, Color Grade, Duotone Remap, Sobel Ink Edge, Blur, Sharpen, Vignette, Film Grain, Transform & Crop, plus all modular Signal/Generative/Temporal passes.
-- **21 Built-in Presets & Multi-Pass Chains**: Includes **`Phosphor Modulation`**, **`1-Bit Retro Print`**, **`Broken Broadcast`**, **`Liquid Data`**, **`Phosphor Rutt/Etra`**, `1-Bit Statue / Noid`, `Crimson Noir`, `Red & Blue Duotone`, `Game Boy`, `Vaporwave`, and more.
-- **Custom Colors & Palettes**: Inline swatch editor (`B&W`, `Red/Blu`, `B/W/Red`, arbitrary custom RGB palettes), Median-Cut & OkLab K-Means palette extraction, 30+ built-in palettes, `.gpl` / `.hex` / `.pal` import & `.gpl` export, and a cached O(1) RGB555 lookup table in OkLab / CIELAB / Linear / sRGB / Redmean.
-- **Flexible Resolution, Framerate & Hardware Export**: Edit project resolution and FPS live anytime, and override export resolution & framerate (`MP4 h264_nvenc`, `MP4 libx264`, `GIF`, `WebP`, `PNG sequence`).
+### 31 Schema-Driven Keyframeable FX Layers + Procedural Drivers
+- Authoritative Rust parameter registry (`schema_version = 2`) driving both UI controls (Basic/Advanced, units, log sliders, conditional visibility, hover tooltips) and validation across all **31 composable FX layers** — including `SpectralPhosphor`, linear-light `Bloom`, `CRT & Scanlines` (aperture grille / slot / shadow dot + halation), `VHS Analog Warp`, `Color Grade`, `Gradient / Duotone`, `Video Feedback`, `RGB Time Split`, and `Frame Hold / Strobe`.
+- **Per-Layer Temporal Isolation & Checkpoints**: 120 MiB exact byte-budgeted history store with per-layer state, same-frame slider idempotency, backward-seek reset, and periodic checkpoints for deterministic range exports.
+- **Keyframes & Procedural / Audio-Reactive Drivers**: `Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `Step`, and solved `Cubic Bezier` easing plus deterministic LFO, Seeded Noise, Marker Pulse, and Hann-windowed FFT Audio Band (`Bass`, `Mid`, `High`, `RMS`, `Peak`, `Onset`) modulation drivers.
+- **27 Built-in Presets**: Including **6 Spectral Phosphor recipes** (`Spectral Floral Phosphor`, `Amber Oscilloscope`, `Electric FM Engraving`, `RGB Signal Interference`, `Violet Phosphor`, `Coarse Analog Broadcast`), plus `Phosphor Modulation`, `1-Bit Retro Print`, `Broken Broadcast`, `Liquid Data`, and more.
+- **16-Entry LRU Palette Cache**: Multi-palette compositions (`OkLab`, `CIELAB`, `Linear`, `sRGB`, `Redmean`) without cache thrashing, plus Median-Cut / OkLab K-Means extraction and `.gpl` / `.hex` / `.pal` I/O.
 
 ---
 
@@ -37,7 +41,7 @@
 ### Requirements
 - **Rust** (`cargo`, `rustc`)
 - **LÖVE 11.5** (`love`)
-- **FFmpeg / ffprobe** (for video decoding & export; `h264_nvenc` supported on NVIDIA GPUs)
+- **FFmpeg / ffprobe** (for video/audio decoding & export; `h264_nvenc` supported on NVIDIA GPUs)
 - **zenity** (native Linux file dialogs)
 
 ### Build & Run
@@ -54,24 +58,28 @@ Rebuild the Rust core after code changes:
 
 ### Headless CLI
 ```bash
-./rust-core/target/release/dither-cli benchmark 640 360
+./rust-core/target/release/dither-cli benchmark 640 800
+./rust-core/target/release/dither-cli image input.png output.png --preset spectral_phosphor_floral_v1
 ./rust-core/target/release/dither-cli image input.png output.png --algo Bayer4 --palette mono_1bit
 ```
 
 ### Shortcuts
 | Key | Action |
 |---|---|
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
 | `Ctrl+N` / `Ctrl+Shift+O` / `Ctrl+Shift+S` | New / Open / Save `.undither` project |
 | `Ctrl+O` / `Ctrl+S` | Add media / Save image or project |
-| `Ctrl+1` / `Ctrl+2` | Switch `IMAGE` / `VIDEO` workspace |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch `IMAGE` / `VIDEO` / `PRESET LAB` workspace |
 | `Space` / `,` / `.` | Play-Pause / Step -1f / Step +1f |
 | `S` / `Delete` | Split clip at playhead / Delete clip |
-| `[` / `]` | Cycle dithering algorithm |
-| `C` / `H` / `F` | Split compare / Histogram / Fit canvas |
+| `I` / `O` / `M` | Set Work Area In / Out / Add Timeline Marker |
+| `[` / `]` | Cycle dithering algorithm on selected Dither instance |
+| `C` / `H` / `Shift+S` | Split compare / Toggle Scopes / Cycle Scope (`Hist/Wave/RGB/Vec`) |
+| `1` / `F` / `B` | 1:1 pixel zoom / Fit canvas / Cycle backdrop (`checker/dark/black/white`) |
 
 ---
 
 ## Credits
 
-- **[Krita](https://github.com/kde/krita)** — Reference inspiration for ordered dithering math, 64×64 void-and-cluster blue noise mask, bit-interleaved Bayer matrices, and palettization modes.
-- **[Shotcut](https://github.com/mltframework/shotcut)** — Architectural inspiration for the multi-track NLE timeline, attached effect-layer stack, and keyframe model.
+- **[Krita](https://github.com/kde/krita)** — Reference inspiration for ordered dithering math, 64×64 void-and-cluster blue noise mask, bit-interleaved Bayer matrices, non-destructive filter layers/masks, and gradient/palette mapping.
+- **[Shotcut](https://www.shotcut.org/)** — Architectural inspiration for the multi-track NLE timeline, filter scopes, attached effect-layer stack, and keyframe workflow.

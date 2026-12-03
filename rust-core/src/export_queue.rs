@@ -1,0 +1,492 @@
+//! Snapshot-Based Export Queue, Delivery Profiles & FFprobe Output Verification (Doc 3 §11.3, V15/V16/V19/V20/V21).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::audio::{decode_audio_pcm_48k, mix_audio_block, write_wav_s16, AudioBuffer, PROJECT_SAMPLE_RATE};
+use crate::config::RenderConfig;
+use crate::krita::CustomThresholdPattern;
+use crate::nle::NleProject;
+use crate::timecode::{RationalTime, RoundPolicy};
+use crate::video::{spawn_nle_video_render, VideoExportOptions, VideoRenderHandle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportProfileId {
+    #[default]
+    WebH264,
+    High444H264,
+    PixelPerfectMasterFfv1,
+    PngSequence,
+    GifLoop,
+    AudioWavOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportProfileSpec {
+    pub id: ExportProfileId,
+    pub label: String,
+    pub description: String,
+    pub extension: String,
+    pub pix_fmt: String,
+    pub lossless: bool,
+}
+
+pub fn builtin_export_profiles() -> Vec<ExportProfileSpec> {
+    vec![
+        ExportProfileSpec {
+            id: ExportProfileId::WebH264,
+            label: "Web Delivery (MP4 H.264 4:2:0)".into(),
+            description: "Universal MP4 H.264 (NVENC/x264) + 48 kHz AAC stereo".into(),
+            extension: "mp4".into(),
+            pix_fmt: "yuv420p".into(),
+            lossless: false,
+        },
+        ExportProfileSpec {
+            id: ExportProfileId::High444H264,
+            label: "Sharp Lines (MP4 H.264 4:4:4)".into(),
+            description: "Full chroma resolution for crisp 1px spectral/dither lines".into(),
+            extension: "mp4".into(),
+            pix_fmt: "yuv444p".into(),
+            lossless: false,
+        },
+        ExportProfileSpec {
+            id: ExportProfileId::PixelPerfectMasterFfv1,
+            label: "Pixel-Perfect Master (MKV FFV1)".into(),
+            description: "Bit-exact lossless RGB master archive + PCM audio".into(),
+            extension: "mkv".into(),
+            pix_fmt: "bgr0".into(),
+            lossless: true,
+        },
+        ExportProfileSpec {
+            id: ExportProfileId::PngSequence,
+            label: "PNG Image Sequence (RGBA)".into(),
+            description: "Lossless numbered PNG frames preserving full alpha channel".into(),
+            extension: "png".into(),
+            pix_fmt: "rgba".into(),
+            lossless: true,
+        },
+        ExportProfileSpec {
+            id: ExportProfileId::GifLoop,
+            label: "Animated GIF Loop".into(),
+            description: "Palette-aware animated GIF loop for social sharing".into(),
+            extension: "gif".into(),
+            pix_fmt: "pal8".into(),
+            lossless: false,
+        },
+        ExportProfileSpec {
+            id: ExportProfileId::AudioWavOnly,
+            label: "Audio Master (48 kHz WAV)".into(),
+            description: "Sample-accurate stereo 48 kHz multi-track audio mixdown".into(),
+            extension: "wav".into(),
+            pix_fmt: "pcm_s16le".into(),
+            lossless: true,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportVerification {
+    pub verified: bool,
+    pub codec: String,
+    pub pix_fmt: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_sec: f64,
+    pub has_audio: bool,
+    pub notes: Vec<String>,
+}
+
+/// Inspect a finished export file with `ffprobe` to verify actual streams, dimensions, pix_fmt, and expected audio (Doc 3 §11.3, V20, QA-018).
+pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> ExportVerification {
+    if !Path::new(path).exists() {
+        return ExportVerification {
+            verified: false,
+            codec: String::new(),
+            pix_fmt: String::new(),
+            width: 0,
+            height: 0,
+            duration_sec: 0.0,
+            has_audio: false,
+            notes: vec!["Output file does not exist".into()],
+        };
+    }
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-show_format", "-of", "json", path])
+        .output();
+    let Ok(out) = out else {
+        return ExportVerification {
+            verified: false,
+            codec: String::new(),
+            pix_fmt: String::new(),
+            width: 0,
+            height: 0,
+            duration_sec: 0.0,
+            has_audio: false,
+            notes: vec!["ffprobe unavailable".into()],
+        };
+    };
+    if !out.status.success() {
+        return ExportVerification {
+            verified: false,
+            codec: String::new(),
+            pix_fmt: String::new(),
+            width: 0,
+            height: 0,
+            duration_sec: 0.0,
+            has_audio: false,
+            notes: vec![format!("ffprobe error: {}", String::from_utf8_lossy(&out.stderr).trim())],
+        };
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return ExportVerification {
+            verified: false,
+            codec: String::new(),
+            pix_fmt: String::new(),
+            width: 0,
+            height: 0,
+            duration_sec: 0.0,
+            has_audio: false,
+            notes: vec!["Failed to parse ffprobe JSON".into()],
+        };
+    };
+    let mut codec = String::new();
+    let mut pix_fmt = String::new();
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut has_audio = false;
+    if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            let stype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+            if stype == "video" && codec.is_empty() {
+                codec = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                pix_fmt = s.get("pix_fmt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            } else if stype == "audio" {
+                has_audio = true;
+                if codec.is_empty() {
+                    codec = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                }
+            }
+        }
+    }
+    let duration_sec = json
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| d.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let mut notes = Vec::new();
+    if pix_fmt == "yuv420p" {
+        notes.push("4:2:0 chroma subsampling active (1px saturated lines may soften; use 4:4:4 or FFV1 for pixel-exact archive)".into());
+    }
+    let mut verified = !codec.is_empty();
+    if expect_audio && !has_audio {
+        verified = false;
+        notes.push("Expected audio stream is missing in exported output".into());
+    }
+    ExportVerification {
+        verified,
+        codec,
+        pix_fmt,
+        width,
+        height,
+        duration_sec,
+        has_audio,
+        notes,
+    }
+}
+
+pub fn verify_export_with_ffprobe(path: &str) -> ExportVerification {
+    verify_export_with_ffprobe_expected(path, false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportJobStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// Immutable snapshot of a render job so editing the live project while exporting NEVER affects it (V16!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportJobSummary {
+    pub job_id: u64,
+    pub label: String,
+    pub output_path: String,
+    pub profile: ExportProfileId,
+    pub status: ExportJobStatus,
+    pub phase: String,
+    pub progress: f32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub start_frame: u32,
+    pub end_frame: u32,
+    pub project_revision: u64,
+    pub elapsed_sec: f32,
+    pub error: Option<String>,
+    pub verification: Option<ExportVerification>,
+}
+
+struct QueuedJob {
+    summary: ExportJobSummary,
+    nle_snapshot: NleProject,
+    cfg_snapshot: RenderConfig,
+    pattern_snapshot: Option<CustomThresholdPattern>,
+    keep_audio: bool,
+    crf: u32,
+    handle: Option<VideoRenderHandle>,
+    started_at: Option<Instant>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+/// Manages immutable queued export jobs cleanly across preview edits.
+pub struct ExportQueue {
+    next_job_id: u64,
+    jobs: Vec<QueuedJob>,
+    audio_cache: Arc<Mutex<HashMap<String, AudioBuffer>>>,
+}
+
+impl Default for ExportQueue {
+    fn default() -> Self {
+        Self {
+            next_job_id: 1,
+            jobs: Vec::new(),
+            audio_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl ExportQueue {
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue(
+        &mut self,
+        label: String,
+        output_path: String,
+        profile: ExportProfileId,
+        nle: &NleProject,
+        cfg: &RenderConfig,
+        pattern: Option<&CustomThresholdPattern>,
+        width: u32,
+        height: u32,
+        fps: f64,
+        start_frame: u32,
+        end_frame: u32,
+        keep_audio: bool,
+        crf: u32,
+        project_revision: u64,
+    ) -> u64 {
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        let summary = ExportJobSummary {
+            job_id: id,
+            label,
+            output_path,
+            profile,
+            status: ExportJobStatus::Queued,
+            phase: "queued".into(),
+            progress: 0.0,
+            width,
+            height,
+            fps,
+            start_frame,
+            end_frame,
+            project_revision,
+            elapsed_sec: 0.0,
+            error: None,
+            verification: None,
+        };
+        self.jobs.push(QueuedJob {
+            summary,
+            nle_snapshot: nle.clone(),
+            cfg_snapshot: cfg.clone(),
+            pattern_snapshot: pattern.cloned(),
+            keep_audio,
+            crf,
+            handle: None,
+            started_at: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        });
+        self.poll_and_advance();
+        id
+    }
+
+    pub fn cancel_job(&mut self, job_id: u64) -> bool {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.summary.job_id == job_id) {
+            job.cancel_flag.store(true, Ordering::Relaxed);
+            if let Some(ref h) = job.handle {
+                h.cancel_flag.store(true, Ordering::Relaxed);
+            }
+            if job.summary.status == ExportJobStatus::Queued || job.summary.status == ExportJobStatus::Running {
+                job.summary.status = ExportJobStatus::Cancelled;
+                job.summary.phase = "cancelled".into();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn poll_and_advance(&mut self) {
+        let mut any_running = false;
+        for job in &mut self.jobs {
+            if job.summary.status == ExportJobStatus::Running {
+                if let Some(t0) = job.started_at {
+                    job.summary.elapsed_sec = t0.elapsed().as_secs_f32();
+                }
+                if let Some(ref h) = job.handle {
+                    let st = h.status();
+                    job.summary.progress = if st.total_frames > 0 {
+                        (st.current_frame as f32 / st.total_frames as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if st.done {
+                        if st.cancelled {
+                            job.summary.status = ExportJobStatus::Cancelled;
+                            job.summary.phase = "cancelled".into();
+                        } else if !st.error.is_empty() {
+                            job.summary.status = ExportJobStatus::Failed;
+                            job.summary.phase = "failed".into();
+                            job.summary.error = Some(st.error);
+                        } else {
+                            job.summary.status = ExportJobStatus::Done;
+                            job.summary.phase = "verified".into();
+                            job.summary.progress = 1.0;
+                            if job.summary.profile != ExportProfileId::PngSequence {
+                                let expects_audio = job.keep_audio
+                                    && matches!(
+                                        job.summary.profile,
+                                        ExportProfileId::WebH264
+                                            | ExportProfileId::High444H264
+                                            | ExportProfileId::PixelPerfectMasterFfv1
+                                    )
+                                    && !job.nle_snapshot.effective_audio_tracks().is_empty()
+                                    && job.nle_snapshot.effective_audio_tracks().iter().any(|t| {
+                                        t.clips.iter().any(|c| {
+                                            !c.path.is_empty() && crate::audio::probe_audio_info(&c.path).has_audio
+                                        })
+                                    });
+                                let ver = verify_export_with_ffprobe_expected(&job.summary.output_path, expects_audio);
+                                if !ver.verified {
+                                    job.summary.phase = "verification_failed".into();
+                                    job.summary.error = ver.notes.last().cloned();
+                                }
+                                job.summary.verification = Some(ver);
+                            }
+                        }
+                    } else {
+                        job.summary.phase = "rendering".into();
+                        any_running = true;
+                    }
+                }
+            }
+        }
+
+        if any_running {
+            return;
+        }
+
+        // Start next queued job
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.summary.status == ExportJobStatus::Queued) {
+            job.summary.status = ExportJobStatus::Running;
+            job.summary.phase = "preparing".into();
+            job.started_at = Some(Instant::now());
+
+            if job.summary.profile == ExportProfileId::AudioWavOnly {
+                // Synchronous fast WAV mixdown using explicit OR synthesized video-clip audio tracks (QA-018!)
+                let rate = job.nle_snapshot.project_rate();
+                let s0 = RationalTime::from_frames(job.summary.start_frame as i64, rate)
+                    .to_audio_sample(PROJECT_SAMPLE_RATE, RoundPolicy::Floor);
+                let s1 = RationalTime::from_frames(job.summary.end_frame as i64, rate)
+                    .to_audio_sample(PROJECT_SAMPLE_RATE, RoundPolicy::Ceil);
+                let count = (s1 - s0).max(0) as usize;
+                let eff_tracks = job.nle_snapshot.effective_audio_tracks();
+                let mut cache = self.audio_cache.lock().unwrap();
+                for atr in &eff_tracks {
+                    for ac in &atr.clips {
+                        if !ac.path.is_empty() && !cache.contains_key(&ac.path) {
+                            if let Ok(buf) = decode_audio_pcm_48k(&ac.path) {
+                                cache.insert(ac.path.clone(), buf);
+                            }
+                        }
+                    }
+                }
+                let (pcm, _meter) = mix_audio_block(
+                    &eff_tracks,
+                    rate,
+                    s0,
+                    count,
+                    PROJECT_SAMPLE_RATE,
+                    &cache,
+                );
+                match write_wav_s16(&job.summary.output_path, &pcm, PROJECT_SAMPLE_RATE as u32) {
+                    Ok(()) => {
+                        job.summary.status = ExportJobStatus::Done;
+                        job.summary.phase = "verified".into();
+                        job.summary.progress = 1.0;
+                        let ver = verify_export_with_ffprobe_expected(&job.summary.output_path, true);
+                        if !ver.verified {
+                            job.summary.phase = "verification_failed".into();
+                        }
+                        job.summary.verification = Some(ver);
+                    }
+                    Err(e) => {
+                        job.summary.status = ExportJobStatus::Failed;
+                        job.summary.phase = "failed".into();
+                        job.summary.error = Some(e);
+                    }
+                }
+                return;
+            }
+
+            let fmt = match job.summary.profile {
+                ExportProfileId::PngSequence => "png_seq",
+                ExportProfileId::GifLoop => "gif",
+                ExportProfileId::High444H264 => "mp4_x264_444",
+                ExportProfileId::PixelPerfectMasterFfv1 => "mkv_ffv1",
+                _ => "mp4_nvenc",
+            };
+            let opts = VideoExportOptions {
+                output_path: job.summary.output_path.clone(),
+                format: fmt.to_string(),
+                crf: job.crf,
+                start_frame: job.summary.start_frame,
+                end_frame: job.summary.end_frame,
+                keep_audio: job.keep_audio,
+                scale_width: 0,
+                export_width: job.summary.width,
+                export_height: job.summary.height,
+                export_fps: job.summary.fps,
+            };
+            let handle = spawn_nle_video_render(
+                job.nle_snapshot.clone(),
+                job.cfg_snapshot.clone(),
+                opts,
+                job.pattern_snapshot.clone(),
+            );
+            job.handle = Some(handle);
+        }
+    }
+
+    pub fn summaries(&self) -> Vec<ExportJobSummary> {
+        self.jobs.iter().map(|j| j.summary.clone()).collect()
+    }
+
+    pub fn clear_finished(&mut self) {
+        self.jobs.retain(|j| matches!(j.summary.status, ExportJobStatus::Queued | ExportJobStatus::Running));
+    }
+}

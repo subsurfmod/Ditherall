@@ -1,10 +1,12 @@
 use crate::adjust::{preprocess_image, upscale_nearest};
-use crate::config::RenderConfig;
-use crate::dither::apply_dithering;
+use crate::config::{Algorithm, RenderConfig};
+use crate::dither::apply_dithering_with_ctx;
 use crate::effects::apply_post_effects;
 use crate::keyframes::{apply_crop, evaluate_config_at_frame};
 use crate::krita::CustomThresholdPattern;
 use crate::palette::CompiledPalette;
+use crate::render_core::RenderContext;
+use crate::signal_fx::LayerTemporalState;
 use rayon::prelude::*;
 
 pub struct ProcessedFrame {
@@ -42,7 +44,7 @@ pub fn stabilize_temporal(current: &mut [u8], prev: &[u8], stability: f32) {
         });
 }
 
-/// Run the complete DitherStudio pipeline on one RGBA8 image/video frame,
+/// Run the complete Undithered pipeline on one RGBA8 image/video frame,
 /// evaluating any active keyframe tracks at `frame_idx` and applying crop.
 pub fn process_frame(
     src_rgba: &[u8],
@@ -52,26 +54,57 @@ pub fn process_frame(
     frame_idx: u32,
     custom_pattern: Option<&CustomThresholdPattern>,
 ) -> ProcessedFrame {
+    let ctx = RenderContext::for_frame(frame_idx, 30.0, src_w, src_h);
+    process_frame_with_ctx(src_rgba, src_w, src_h, base_cfg, &ctx, custom_pattern, None)
+}
+
+/// Context-aware pipeline entry point with explicit FPS/time & optional per-layer temporal state.
+pub fn process_frame_with_ctx(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    base_cfg: &RenderConfig,
+    ctx: &RenderContext,
+    custom_pattern: Option<&CustomThresholdPattern>,
+    temporal_state: Option<&mut LayerTemporalState>,
+) -> ProcessedFrame {
+    let frame_idx = ctx.frame_idx;
     // 0. Evaluate animated keyframe tracks for this exact frame
     let cfg = evaluate_config_at_frame(base_cfg, frame_idx);
 
     // 0b. Non-destructive crop
     let (cropped, cw, ch) = apply_crop(src_rgba, src_w, src_h, &cfg.timeline.edit);
 
-    // 1. Pre-dither editing & optional downscale
-    let (pre_rgba, pw, ph, geo_orig, gw, gh) = preprocess_image(&cropped, cw, ch, &cfg.adjust);
+    // 1. Pre-dither editing & optional downscale (SpectralPhosphor defaults to output-pixel geometry)
+    let mut adj = cfg.adjust.clone();
+    if cfg.dither.algorithm == Algorithm::SpectralPhosphor && adj.pixel_scale <= 1 {
+        adj.pixel_scale = 1;
+    }
+    let (pre_rgba, pw, ph, geo_orig, gw, gh) = preprocess_image(&cropped, cw, ch, &adj);
 
     // 2. Compile palette in chosen working color space
     let palette = CompiledPalette::from_settings(&cfg.palette, cfg.dither.color_space);
 
-    // 3. Apply selected dithering algorithm
-    let dithered_small = apply_dithering(&pre_rgba, pw, ph, &cfg.dither, &palette, frame_idx, custom_pattern);
+    // 3. Apply selected dithering algorithm with shared RenderContext
+    let mut d_ctx = *ctx;
+    d_ctx.output_width = pw;
+    d_ctx.output_height = ph;
+    let dithered_small = apply_dithering_with_ctx(
+        &pre_rgba,
+        pw,
+        ph,
+        &cfg.dither,
+        &palette,
+        &d_ctx,
+        custom_pattern,
+        temporal_state,
+    );
 
     // 4. Optional crisp nearest-neighbor upscale back to original size
-    let (dithered, out_w, out_h, orig_matched) = if cfg.adjust.upscale_output && (pw != gw || ph != gh) {
+    let (dithered, out_w, out_h, orig_matched) = if adj.upscale_output && (pw != gw || ph != gh) {
         (upscale_nearest(&dithered_small, pw, ph, gw, gh), gw, gh, geo_orig)
     } else if pw != gw || ph != gh {
-        let orig_small = crate::adjust::downsample_box(&geo_orig, gw, gh, cfg.adjust.pixel_scale.clamp(1, 16)).0;
+        let orig_small = crate::adjust::downsample_box(&geo_orig, gw, gh, adj.pixel_scale.clamp(1, 16)).0;
         (dithered_small, pw, ph, orig_small)
     } else {
         (dithered_small, pw, ph, geo_orig)
@@ -83,7 +116,7 @@ pub fn process_frame(
         &orig_matched,
         out_w,
         out_h,
-        cfg.adjust.pixel_scale.max(1),
+        adj.pixel_scale.max(1),
         &cfg.effects,
         frame_idx,
     );

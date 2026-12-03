@@ -1,44 +1,119 @@
--- Native Linux file dialogs via zenity (fallback kdialog)
+-- Native Linux file dialogs with real backend discovery & fallback (zenity -> kdialog -> yad -> qarma)
+-- QA-027: NEVER silently swallow missing executables or distinguish user cancel from missing tools!
 local Dialogs = {}
 
 local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
 
-local function run_cmd(cmd)
-    local f = io.popen(cmd .. " 2>/dev/null", "r")
-    if not f then return nil end
-    local out = f:read("*a")
+local function has_executable(name)
+    local f = io.popen("command -v " .. name .. " >/dev/null 2>&1 && printf yes || printf no", "r")
+    if not f then return false end
+    local out = f:read("*a") or ""
     f:close()
-    if not out then return nil end
-    out = out:gsub("[\r\n]+$", "")
-    if out == "" then return nil end
-    return out
+    return out:match("yes") ~= nil
+end
+
+function Dialogs.detect_backend()
+    if has_executable("zenity") then return "zenity" end
+    if has_executable("kdialog") then return "kdialog" end
+    if has_executable("yad") then return "yad" end
+    if has_executable("qarma") then return "qarma" end
+    return nil
+end
+
+-- Execute a dialog command, capturing stdout and exact shell exit code portably across LuaJIT/Lua 5.1+
+-- Returns: (path_or_nil, err_or_nil)
+--   * Exit 0 with non-empty path -> (path, nil)
+--   * Exit 1 or 5 (user cancelled/closed dialog) -> (nil, nil)
+--   * Missing binary (127) or unexpected error -> (nil, actionable error string)
+local function run_dialog_cmd(cmd)
+    local wrapped = cmd .. " 2>/dev/null; printf '\\n__UNDITHERED_EXIT:%d' \"$?\""
+    local f = io.popen(wrapped, "r")
+    if not f then
+        return nil, "Failed to spawn file dialog process"
+    end
+    local raw = f:read("*a") or ""
+    f:close()
+
+    local body, code_str = raw:match("^(.*)\n__UNDITHERED_EXIT:(%d+)$")
+    local exit_code = tonumber(code_str)
+    if not exit_code then
+        -- Fallback if output had no leading newline before marker
+        body, code_str = raw:match("^(.*)__UNDITHERED_EXIT:(%d+)$")
+        exit_code = tonumber(code_str) or -1
+    end
+    body = (body or ""):gsub("[\r\n]+$", "")
+
+    if exit_code == 0 then
+        if body == "" then return nil, nil end
+        return body, nil
+    elseif exit_code == 1 or exit_code == 5 or exit_code == 252 then
+        -- Standard cancel / Escape / window close across zenity, kdialog, yad, qarma
+        return nil, nil
+    elseif exit_code == 127 then
+        return nil, "No Linux file dialog found (install zenity or kdialog, or drag-and-drop files onto window)"
+    else
+        return nil, "File dialog failed (exit " .. tostring(exit_code) .. "); drag-and-drop files onto window instead"
+    end
+end
+
+local MISSING_MSG = "No Linux file dialog found (install zenity or kdialog, or drag-and-drop files onto window)"
+
+local function build_kdialog_filter(filter_label, patterns)
+    if not filter_label or not patterns then return "*" end
+    return patterns .. "|" .. filter_label .. "\n*|All files"
 end
 
 function Dialogs.open_file(title, filter_label, patterns)
-    local filter_arg = ""
-    if filter_label and patterns then
-        filter_arg = " --file-filter=" .. shell_quote(filter_label .. " | " .. patterns) .. " --file-filter='All files | *'"
+    local backend = Dialogs.detect_backend()
+    if not backend then return nil, MISSING_MSG end
+
+    local t = shell_quote(title or "Open File")
+    if backend == "zenity" or backend == "yad" or backend == "qarma" then
+        local filter_arg = ""
+        if filter_label and patterns then
+            filter_arg = " --file-filter=" .. shell_quote(filter_label .. " | " .. patterns) .. " --file-filter='All files | *'"
+        end
+        return run_dialog_cmd(backend .. " --file-selection --title=" .. t .. filter_arg)
+    elseif backend == "kdialog" then
+        local flt = shell_quote(build_kdialog_filter(filter_label, patterns))
+        return run_dialog_cmd("kdialog --title " .. t .. " --getopenfilename . " .. flt)
     end
-    local res = run_cmd("zenity --file-selection --title=" .. shell_quote(title or "Open File") .. filter_arg)
-    if res then return res end
-    return nil
+    return nil, MISSING_MSG
 end
 
 function Dialogs.save_file(title, default_name, filter_label, patterns)
-    local filter_arg = ""
-    if filter_label and patterns then
-        filter_arg = " --file-filter=" .. shell_quote(filter_label .. " | " .. patterns) .. " --file-filter='All files | *'"
+    local backend = Dialogs.detect_backend()
+    if not backend then return nil, MISSING_MSG end
+
+    local t = shell_quote(title or "Save File")
+    if backend == "zenity" or backend == "yad" or backend == "qarma" then
+        local filter_arg = ""
+        if filter_label and patterns then
+            filter_arg = " --file-filter=" .. shell_quote(filter_label .. " | " .. patterns) .. " --file-filter='All files | *'"
+        end
+        local name_arg = default_name and (" --filename=" .. shell_quote(default_name)) or ""
+        return run_dialog_cmd(backend .. " --file-selection --save --confirm-overwrite --title=" .. t .. name_arg .. filter_arg)
+    elseif backend == "kdialog" then
+        local start_path = shell_quote(default_name or ".")
+        local flt = shell_quote(build_kdialog_filter(filter_label, patterns))
+        return run_dialog_cmd("kdialog --title " .. t .. " --getsavefilename " .. start_path .. " " .. flt)
     end
-    local name_arg = default_name and (" --filename=" .. shell_quote(default_name)) or ""
-    local res = run_cmd("zenity --file-selection --save --confirm-overwrite --title=" .. shell_quote(title or "Save File") .. name_arg .. filter_arg)
-    if res then return res end
-    return nil
+    return nil, MISSING_MSG
 end
 
 function Dialogs.select_directory(title)
-    return run_cmd("zenity --file-selection --directory --title=" .. shell_quote(title or "Select Folder"))
+    local backend = Dialogs.detect_backend()
+    if not backend then return nil, MISSING_MSG end
+
+    local t = shell_quote(title or "Select Folder")
+    if backend == "zenity" or backend == "yad" or backend == "qarma" then
+        return run_dialog_cmd(backend .. " --file-selection --directory --title=" .. t)
+    elseif backend == "kdialog" then
+        return run_dialog_cmd("kdialog --title " .. t .. " --getexistingdirectory .")
+    end
+    return nil, MISSING_MSG
 end
 
 function Dialogs.is_video_path(path)

@@ -13,6 +13,8 @@ pub enum Easing {
     EaseOut,
     EaseInOut,
     Step,
+    /// Cubic Bezier easing with monotonic X time handles `[x1, y1, x2, y2]` solved via Newton/bisection.
+    Bezier,
 }
 
 impl Default for Easing {
@@ -27,6 +29,60 @@ pub struct Keyframe {
     pub value: f32,
     #[serde(default)]
     pub easing: Easing,
+    /// Monotonic cubic Bezier control points `[x1, y1, x2, y2]` (x1, x2 in `[0,1]`).
+    #[serde(default = "default_bezier_handles")]
+    pub bezier: [f32; 4],
+}
+
+fn default_bezier_handles() -> [f32; 4] {
+    [0.42, 0.0, 0.58, 1.0]
+}
+
+/// Solve cubic Bezier `x(u) = target_x` for `u in [0, 1]` with constrained monotonic handles,
+/// then evaluate `y(u)` (Doc 3 §8 — never treating `u` directly as `target_x`!).
+pub fn eval_cubic_bezier_easing(target_x: f32, handles: [f32; 4]) -> f32 {
+    let x1 = handles[0].clamp(0.0, 1.0);
+    let y1 = handles[1].clamp(-2.0, 3.0);
+    let x2 = handles[2].clamp(0.0, 1.0);
+    let y2 = handles[3].clamp(-2.0, 3.0);
+    let tx = target_x.clamp(0.0, 1.0);
+    if tx <= 0.0 {
+        return 0.0;
+    }
+    if tx >= 1.0 {
+        return 1.0;
+    }
+    let bez = |u: f32, p1: f32, p2: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+    };
+    let dbez = |u: f32, p1: f32, p2: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+    };
+    // Safeguarded Newton-Raphson + bisection bracket
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut u = tx;
+    for _ in 0..12 {
+        let x = bez(u, x1, x2) - tx;
+        if x.abs() < 1e-6 {
+            break;
+        }
+        if x < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dx = dbez(u, x1, x2);
+        if dx.abs() > 1e-5 {
+            let next = u - x / dx;
+            u = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+        } else {
+            u = 0.5 * (lo + hi);
+        }
+    }
+    bez(u, y1, y2)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,11 +185,94 @@ impl KeyframeTrack {
                     Easing::Step => {
                         if frame >= b.frame { 1.0 } else { 0.0 }
                     }
+                    Easing::Bezier => eval_cubic_bezier_easing(raw_t, a.bezier),
                 };
                 return Some(a.value + (b.value - a.value) * t);
             }
         }
         Some(last.value)
+    }
+
+    /// Split a keyframe track at `split_frame`, inserting exact evaluated boundary keys so both
+    /// halves preserve visual continuity (Doc 3 §7.2 / §8 / V12).
+    /// When `rebase_right` is true, right-half frames are shifted by `-split_frame` (clip-local mode).
+    pub fn split_at(&self, split_frame: u32, rebase_right: bool) -> (KeyframeTrack, KeyframeTrack) {
+        let mut sorted = self.keyframes.clone();
+        sorted.sort_by_key(|k| k.frame);
+        let boundary_val = self.evaluate(split_frame);
+
+        let mut left: Vec<Keyframe> = sorted.iter().filter(|k| k.frame < split_frame).cloned().collect();
+        let mut right: Vec<Keyframe> = sorted
+            .iter()
+            .filter(|k| k.frame > split_frame)
+            .cloned()
+            .map(|mut k| {
+                if rebase_right {
+                    k.frame = k.frame.saturating_sub(split_frame);
+                }
+                k
+            })
+            .collect();
+
+        if let Some(exact) = sorted.iter().find(|k| k.frame == split_frame) {
+            left.push(exact.clone());
+            let mut r0 = exact.clone();
+            if rebase_right {
+                r0.frame = 0;
+            }
+            right.insert(0, r0);
+        } else if let Some(bv) = boundary_val {
+            left.push(Keyframe {
+                frame: split_frame,
+                value: bv,
+                easing: Easing::Linear,
+                bezier: default_bezier_handles(),
+            });
+            right.insert(
+                0,
+                Keyframe {
+                    frame: if rebase_right { 0 } else { split_frame },
+                    value: bv,
+                    easing: Easing::Linear,
+                    bezier: default_bezier_handles(),
+                },
+            );
+        }
+
+        (
+            KeyframeTrack {
+                param: self.param.clone(),
+                keyframes: left,
+            },
+            KeyframeTrack {
+                param: self.param.clone(),
+                keyframes: right,
+            },
+        )
+    }
+
+    /// Rescale clip-local keyframes when clip duration changes via rate stretch (Doc 3 §8 / V12).
+    pub fn rescale_duration(&mut self, old_dur: u32, new_dur: u32) {
+        if old_dur == 0 || new_dur == 0 || old_dur == new_dur {
+            return;
+        }
+        let ratio = new_dur as f64 / old_dur as f64;
+        for k in &mut self.keyframes {
+            k.frame = ((k.frame as f64) * ratio).round().max(0.0) as u32;
+        }
+        // Deduplicate colliding frames keeping the later key
+        self.keyframes.sort_by_key(|k| k.frame);
+        let mut dedup: Vec<Keyframe> = Vec::with_capacity(self.keyframes.len());
+        for k in self.keyframes.drain(..) {
+            if let Some(last) = dedup.last_mut() {
+                if last.frame == k.frame {
+                    *last = k;
+                    continue;
+                }
+            }
+            dedup.push(k);
+        }
+        self.keyframes = dedup;
     }
 }
 

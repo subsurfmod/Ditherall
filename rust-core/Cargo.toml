@@ -1,6 +1,6 @@
 [package]
 name = "dither_core"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "High-performance Rust dithering, image editing, and video effects engine (with Krita KisDitherMaths port) for Love2D Studio & CLI"
 

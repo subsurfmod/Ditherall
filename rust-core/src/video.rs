@@ -1,7 +1,8 @@
 use crate::config::RenderConfig;
 use crate::keyframes::{apply_fade, build_edit_frame_schedule};
 use crate::krita::CustomThresholdPattern;
-use crate::pipeline::{process_frame, stabilize_temporal};
+use crate::pipeline::{process_frame_with_ctx, stabilize_temporal};
+use crate::render_core::RenderContext;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -619,7 +620,8 @@ pub fn render_video_sync(
             let results: Vec<(u32, Vec<u8>, u32, u32)> = batch
                 .into_par_iter()
                 .map(|(src_f, out_idx, raw)| {
-                    let mut pf = process_frame(&raw, dec_w, dec_h, &eff_cfg, src_f, custom_pattern);
+                    let ctx = RenderContext::for_frame(src_f, info.fps, dec_w, dec_h);
+                    let mut pf = process_frame_with_ctx(&raw, dec_w, dec_h, &eff_cfg, &ctx, custom_pattern, None);
                     apply_fade(&mut pf.rgba, out_idx, total_out_frames, edit.fade_in_frames, edit.fade_out_frames);
                     (out_idx, pf.rgba, pf.width, pf.height)
                 })
@@ -688,7 +690,8 @@ pub fn render_video_sync(
             let results: Vec<(u32, Vec<u8>, u32, u32)> = batch
                 .into_par_iter()
                 .map(|(src_f, out_idx, raw)| {
-                    let mut pf = process_frame(&raw, dec_w, dec_h, &eff_cfg, src_f, custom_pattern);
+                    let ctx = RenderContext::for_frame(src_f, info.fps, dec_w, dec_h);
+                    let mut pf = process_frame_with_ctx(&raw, dec_w, dec_h, &eff_cfg, &ctx, custom_pattern, None);
                     apply_fade(&mut pf.rgba, out_idx, total_out_frames, edit.fade_in_frames, edit.fade_out_frames);
                     (out_idx, pf.rgba, pf.width, pf.height)
                 })
@@ -846,11 +849,62 @@ pub fn render_nle_video_sync(
     let enc_h = if opts.format.starts_with("mp4") { (out_h / 2).max(1) * 2 } else { out_h };
 
     let is_png_seq = opts.format == "png_seq";
-    let mut encoder_opt = None;
+    let mut encoder_opt: Option<std::process::Child> = None;
     let mut enc_stdin_opt = None;
+    let proj_rate = render_proj.project_rate();
 
-    // Optional audio passthrough if V1 has a single continuous unreversed 1x video clip starting at start_f
-    let primary_audio_src: Option<(String, f64)> = if opts.keep_audio && opts.format.starts_with("mp4") {
+    // Pre-decode & mix multi-track audio (using explicit audio_tracks or auto-synthesized video-clip audio — QA-018!)
+    let mut mixed_wav_temp: Option<String> = None;
+    let mut audio_analysis: Vec<crate::audio::AudioAnalysisFrame> = Vec::new();
+    let eff_audio_tracks = render_proj.effective_audio_tracks();
+    let has_audio_clips = eff_audio_tracks.iter().any(|t| !t.clips.is_empty());
+    if has_audio_clips {
+        let mut audio_cache = std::collections::HashMap::new();
+        for atr in &eff_audio_tracks {
+            for ac in &atr.clips {
+                if !ac.path.is_empty() && !audio_cache.contains_key(&ac.path) {
+                    if let Ok(buf) = crate::audio::decode_audio_pcm_48k(&ac.path) {
+                        audio_cache.insert(ac.path.clone(), buf);
+                    }
+                }
+            }
+        }
+        if !audio_cache.is_empty() {
+            let s0 = crate::timecode::RationalTime::from_frames(start_f as i64, proj_rate)
+                .to_audio_sample(crate::audio::PROJECT_SAMPLE_RATE, crate::timecode::RoundPolicy::Floor);
+            let s1 = crate::timecode::RationalTime::from_frames(end_f as i64, proj_rate)
+                .to_audio_sample(crate::audio::PROJECT_SAMPLE_RATE, crate::timecode::RoundPolicy::Ceil);
+            let n_samples = (s1 - s0).max(0) as usize;
+            let (pcm, _meter) = crate::audio::mix_audio_block(
+                &eff_audio_tracks,
+                proj_rate,
+                s0,
+                n_samples,
+                crate::audio::PROJECT_SAMPLE_RATE,
+                &audio_cache,
+            );
+            if !render_proj.procedural_drivers.is_empty() {
+                audio_analysis = crate::audio::analyze_audio_timeline(
+                    &pcm,
+                    crate::audio::PROJECT_SAMPLE_RATE,
+                    proj_rate,
+                    proj_span,
+                );
+            }
+            if opts.keep_audio && (opts.format.starts_with("mp4") || opts.format == "mkv_ffv1") && n_samples > 0 {
+                let tmp_wav = format!("{}.undithered_mix_{}.wav", opts.output_path, std::process::id());
+                if crate::audio::write_wav_s16(&tmp_wav, &pcm, crate::audio::PROJECT_SAMPLE_RATE as u32).is_ok() {
+                    mixed_wav_temp = Some(tmp_wav);
+                }
+            }
+        }
+    }
+
+    // Fallback single-clip audio passthrough when no dedicated audio_tracks clips are present
+    let primary_audio_src: Option<(String, f64)> = if mixed_wav_temp.is_none()
+        && opts.keep_audio
+        && (opts.format.starts_with("mp4") || opts.format == "mkv_ffv1")
+    {
         render_proj.tracks.first().and_then(|t| {
             if t.clips.len() == 1 {
                 let c = &t.clips[0];
@@ -867,6 +921,8 @@ pub fn render_nle_video_sync(
     } else {
         None
     };
+
+    let has_any_audio_mux = mixed_wav_temp.is_some() || primary_audio_src.is_some();
 
     if is_png_seq {
         std::fs::create_dir_all(Path::new(&opts.output_path))
@@ -898,7 +954,16 @@ pub fn render_nle_video_sync(
             "pipe:0".to_string(),
         ];
 
-        if let Some((ref apath, audio_ss)) = primary_audio_src {
+        if let Some(ref wav_path) = mixed_wav_temp {
+            enc_args.extend([
+                "-i".to_string(),
+                wav_path.clone(),
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "1:a:0".to_string(),
+            ]);
+        } else if let Some((ref apath, audio_ss)) = primary_audio_src {
             enc_args.extend([
                 "-ss".to_string(),
                 format!("{:.6}", audio_ss),
@@ -932,6 +997,44 @@ pub fn render_nle_video_sync(
                     "0".to_string(),
                 ]);
             }
+            "mkv_ffv1" => {
+                // Bit-exact lossless RGB master archive (Doc 3 §11.3, V20!)
+                enc_args.extend([
+                    "-c:v".to_string(),
+                    "ffv1".to_string(),
+                    "-level".to_string(),
+                    "3".to_string(),
+                    "-pix_fmt".to_string(),
+                    "bgr0".to_string(),
+                ]);
+                if has_any_audio_mux {
+                    enc_args.extend(["-c:a".to_string(), "pcm_s16le".to_string(), "-shortest".to_string()]);
+                }
+            }
+            "mp4_x264_444" => {
+                if enc_w != out_w || enc_h != out_h {
+                    enc_args.push("-vf".to_string());
+                    enc_args.push(format!("scale={}:{}:flags=neighbor", enc_w, enc_h));
+                }
+                enc_args.extend([
+                    "-c:v".to_string(),
+                    "libx264".to_string(),
+                    "-preset".to_string(),
+                    "fast".to_string(),
+                    "-crf".to_string(),
+                    opts.crf.clamp(0, 32).to_string(),
+                    "-pix_fmt".to_string(),
+                    "yuv444p".to_string(),
+                ]);
+                if has_any_audio_mux {
+                    enc_args.extend([
+                        "-c:a".to_string(), "aac".to_string(),
+                        "-b:a".to_string(), "192k".to_string(),
+                        "-shortest".to_string(),
+                    ]);
+                }
+                enc_args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+            }
             _ => {
                 if enc_w != out_w || enc_h != out_h {
                     enc_args.push("-vf".to_string());
@@ -960,7 +1063,7 @@ pub fn render_nle_video_sync(
                         "yuv420p".to_string(),
                     ]);
                 }
-                if primary_audio_src.is_some() {
+                if has_any_audio_mux {
                     enc_args.extend([
                         "-c:a".to_string(), "aac".to_string(),
                         "-b:a".to_string(), "192k".to_string(),
@@ -986,10 +1089,76 @@ pub fn render_nle_video_sync(
     let mut video_cache = std::collections::HashMap::new();
     let mut image_cache = std::collections::HashMap::new();
     let mut streams = std::collections::HashMap::new();
-    let mut temporal = crate::signal_fx::TemporalHistory::default();
-    let has_temporal_fx = render_proj.effect_layers.iter().any(|l| {
-        l.enabled && matches!(l.kind, crate::nle::EffectKind::SlitScan | crate::nle::EffectKind::Datamosh)
-    });
+    let mut temporal = crate::signal_fx::LayerHistoryStore::default();
+    let layer_is_temporal = |l: &crate::nle::EffectLayer| -> bool {
+        if !l.enabled {
+            return false;
+        }
+        match l.kind {
+            crate::nle::EffectKind::SlitScan
+            | crate::nle::EffectKind::Datamosh
+            | crate::nle::EffectKind::VideoFeedback
+            | crate::nle::EffectKind::RgbTimeSplit
+            | crate::nle::EffectKind::FrameHold => true,
+            crate::nle::EffectKind::ReactionDiffusion => {
+                l.string_params.get("sim_mode").map(|s| s.as_str()) == Some("gray_scott_live")
+            }
+            crate::nle::EffectKind::Dither => {
+                let algo = l.dither_config.as_ref().unwrap_or(cfg).dither.algorithm;
+                matches!(algo, crate::config::Algorithm::DatamoshSmear | crate::config::Algorithm::SlitScanTime)
+            }
+            _ => false,
+        }
+    };
+    let has_temporal_fx = render_proj.effect_layers.iter().any(&layer_is_temporal)
+        || render_proj.tracks.iter().any(|t| {
+            t.effects.iter().any(&layer_is_temporal)
+                || t.clips.iter().any(|c| c.effects.iter().any(&layer_is_temporal))
+        });
+
+    let marker_times: Vec<f64> = render_proj
+        .markers
+        .iter()
+        .map(|m| crate::timecode::RationalTime::from_frames(m.frame as i64, proj_rate).to_seconds())
+        .collect();
+
+    // Temporal preroll when exporting a mid-sequence range `[start_f, end_f)` (Doc 3 §10.2, V15!)
+    if has_temporal_fx && start_f > 0 {
+        for pf in 0..start_f {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let (raw, cw, ch) = crate::nle::composite_nle_frame_full(
+                &render_proj,
+                pf,
+                max_w,
+                cfg,
+                custom_pattern,
+                &mut video_cache,
+                &mut image_cache,
+                &mut streams,
+                Some(&mut temporal),
+                None,
+            );
+            let ctx = RenderContext::for_frame(pf, proj_fps, cw, ch);
+            let _ = crate::nle::apply_effect_layers_v2_driven(
+                &raw,
+                cw,
+                ch,
+                &ctx,
+                true,
+                cfg,
+                &render_proj.effect_layers,
+                custom_pattern,
+                Some(&mut temporal),
+                &render_proj.procedural_drivers,
+                render_proj.project_seed,
+                None,
+                &marker_times,
+            );
+        }
+    }
+
     let batch_size = if has_temporal_fx { 1usize } else { 6usize };
     let mut out_idx = 0u32;
     let mut done_count = 0u32;
@@ -1009,13 +1178,18 @@ pub fn render_nle_video_sync(
             } else {
                 start_f + out_idx
             };
-            let (raw, cw, ch) = crate::nle::composite_nle_frame(
+            let af = audio_analysis.get((timeline_f.saturating_sub(start_f)) as usize).copied();
+            let (raw, cw, ch) = crate::nle::composite_nle_frame_full(
                 &render_proj,
                 timeline_f,
                 max_w,
+                cfg,
+                custom_pattern,
                 &mut video_cache,
                 &mut image_cache,
                 &mut streams,
+                if has_temporal_fx { Some(&mut temporal) } else { None },
+                af,
             );
             batch.push((out_idx, timeline_f, raw, cw, ch));
             out_idx += 1;
@@ -1024,21 +1198,27 @@ pub fn render_nle_video_sync(
             break;
         }
 
-        // Parallel effect-layer rendering across CPU cores (or sequential when temporal ring-buffer FX are active)
+        // Parallel effect-layer rendering across CPU cores (or sequential when per-layer temporal FX are active)
         let processed: Vec<(u32, Vec<u8>, u32, u32)> = if has_temporal_fx {
             batch
                 .into_iter()
                 .map(|(oi, tf, raw, cw, ch)| {
-                    let mut out = crate::nle::apply_effect_layers(
+                    let af = audio_analysis.get((tf.saturating_sub(start_f)) as usize).copied();
+                    let ctx = RenderContext::for_frame(tf, proj_fps, cw, ch);
+                    let mut out = crate::nle::apply_effect_layers_v2_driven(
                         &raw,
                         cw,
                         ch,
-                        tf,
+                        &ctx,
                         true,
                         cfg,
                         &render_proj.effect_layers,
                         custom_pattern,
                         Some(&mut temporal),
+                        &render_proj.procedural_drivers,
+                        render_proj.project_seed,
+                        af,
+                        &marker_times,
                     );
                     apply_fade(
                         &mut out,
@@ -1054,16 +1234,22 @@ pub fn render_nle_video_sync(
             batch
                 .into_par_iter()
                 .map(|(oi, tf, raw, cw, ch)| {
-                    let mut out = crate::nle::apply_effect_layers(
+                    let af = audio_analysis.get((tf.saturating_sub(start_f)) as usize).copied();
+                    let ctx = RenderContext::for_frame(tf, proj_fps, cw, ch);
+                    let mut out = crate::nle::apply_effect_layers_v2_driven(
                         &raw,
                         cw,
                         ch,
-                        tf,
+                        &ctx,
                         true,
                         cfg,
                         &render_proj.effect_layers,
                         custom_pattern,
                         None,
+                        &render_proj.procedural_drivers,
+                        render_proj.project_seed,
+                        af,
+                        &marker_times,
                     );
                     apply_fade(
                         &mut out,
@@ -1078,6 +1264,9 @@ pub fn render_nle_video_sync(
         };
 
         for (fidx, rgba, cw, ch) in processed {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
             if is_png_seq {
                 let p = Path::new(&opts.output_path).join(format!("frame_{:06}.png", fidx));
                 let img = image::RgbaImage::from_raw(cw, ch, rgba)
@@ -1096,16 +1285,29 @@ pub fn render_nle_video_sync(
     drop(streams);
     drop(enc_stdin_opt);
 
-    if let Some(enc) = encoder_opt {
+    if let Some(mut enc) = encoder_opt {
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = enc.kill();
+            let _ = enc.wait();
+            if let Some(ref tw) = mixed_wav_temp {
+                let _ = std::fs::remove_file(tw);
+            }
+            return Ok(());
+        }
         let out = enc
             .wait_with_output()
             .map_err(|e| format!("Failed waiting for NLE encoder: {e}"))?;
-        if !cancel_flag.load(Ordering::Relaxed) && !out.status.success() {
+        if let Some(ref tw) = mixed_wav_temp {
+            let _ = std::fs::remove_file(tw);
+        }
+        if !out.status.success() {
             return Err(format!(
                 "FFmpeg NLE encoder error: {}",
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
+    } else if let Some(ref tw) = mixed_wav_temp {
+        let _ = std::fs::remove_file(tw);
     }
 
     Ok(())

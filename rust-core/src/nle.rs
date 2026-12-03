@@ -4,14 +4,34 @@
 //! 14 reorderable blendable Effect Layers with per-layer keyframe tracks, and
 //! full multi-threaded Rayon frame rendering for live Love2D preview & NVENC export.
 
-use crate::adjust::{downsample_box, is_adjust_identity, preprocess_image_only, separable_box_blur, upscale_nearest};
-use crate::color::luma_rec709;
-use crate::config::{AdjustSettings, EffectsSettings, RenderConfig};
-use crate::dither::apply_dithering;
+use crate::adjust::{is_adjust_identity, preprocess_image_only, upscale_nearest};
+use crate::audio::{evaluate_driver, AudioAnalysisFrame, AudioTrack, ProceduralDriver};
+use crate::compositor::{
+    composite_rgba_premul_linear, render_generator_rgba, render_text_rgba, transform_rgba_to_canvas,
+    GeneratorKind, ImageDocument, ImageStackMode, SamplingKernel, Transform2D,
+};
+use crate::config::{Algorithm, RenderConfig};
+use crate::dither::apply_dithering_with_ctx;
 use crate::effects::apply_post_effects;
 use crate::keyframes::{apply_crop, evaluate_config_at_frame, Easing, Keyframe, KeyframeTrack, VideoEditSettings};
-use crate::krita::{krita_noise_2d, CustomThresholdPattern};
+use crate::krita::CustomThresholdPattern;
+use crate::layer_fx_v2::{
+    fx_blur_v2, fx_chromatic_v2, fx_color_grade_v2, fx_crt_v2, fx_duotone_gradient_v2,
+    fx_film_grain_v2, fx_glitch_slice_v2, fx_pixelate_v2, fx_sharpen_v2, fx_sobel_edge_v2,
+    fx_transform_v2, fx_vhs_warp_v2, fx_vignette_v2,
+};
+use crate::modulation::{render_spectral, SpectralMode, SpectralSettings};
 use crate::palette::CompiledPalette;
+use crate::render_core::{floral_spectral_stops, GradientStop, LayerMask, RenderContext};
+use crate::signal_fx::{LayerHistoryStore, TemporalHistory};
+use crate::signal_fx_v2::{
+    fx_bitplane_xor_v2, fx_bloom_v2, fx_chroma_delay_v2, fx_datamosh_v2, fx_fm_am_wave_v2,
+    fx_frame_hold_v2, fx_jpeg_dct_v2, fx_line_engraving_v2, fx_pixel_sort_v2,
+    fx_reaction_diffusion_v2, fx_rgb_time_split_v2, fx_rutt_etra_v2, fx_slit_scan_v2,
+    fx_video_feedback_v2, fx_voronoi_stipple_v2,
+};
+use crate::timecode::{clip_timeline_duration_rational, map_timeline_to_source_frame, Rate, RationalTime};
+use crate::transitions::{apply_transition, ClipTransition};
 use crate::video::{decode_video_frame, probe_video, PreviewStream, VideoInfo};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -24,6 +44,8 @@ pub enum BlendMode {
     Add,
     Multiply,
     Overlay,
+    Lighten,
+    Darken,
     Difference,
 }
 
@@ -36,6 +58,7 @@ impl Default for BlendMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffectKind {
     Dither,
+    SpectralPhosphor,
     ColorGrade,
     Pixelate,
     CrtScanlines,
@@ -62,6 +85,9 @@ pub enum EffectKind {
     ReactionDiffusion,
     Datamosh,
     SlitScan,
+    VideoFeedback,
+    RgbTimeSplit,
+    FrameHold,
 }
 
 impl EffectKind {
@@ -69,6 +95,7 @@ impl EffectKind {
         use EffectKind::*;
         match self {
             Dither => "Dither Engine",
+            SpectralPhosphor => "Spectral Phosphor",
             ColorGrade => "Color Grade",
             Pixelate => "Pixelate",
             CrtScanlines => "CRT & Scanlines",
@@ -80,23 +107,63 @@ impl EffectKind {
             Sharpen => "Sharpen",
             Vignette => "Vignette",
             FilmGrain => "Film Grain",
-            DuotoneMap => "Duotone Remap",
+            DuotoneMap => "Gradient / Duotone",
             Transform => "Transform & Crop",
             Bloom => "Bloom Glow",
-            ModulationWave => "Modulation Wave",
+            ModulationWave => "Modulation Wave (Legacy)",
             RuttEtra => "Rutt/Etra 3D",
             ChromaDelay => "Chroma Delay",
             FmAmWave => "FM / AM Wave",
             Engraving => "Line Engraving",
             VoronoiStipple => "Voronoi Stipple",
             PixelSort => "Pixel Sorting",
-            JpegDct => "JPEG / DCT 8x8",
+            JpegDct => "JPEG / DCT Blocks",
             BitPlaneXor => "Bit-Plane XOR",
             ReactionDiffusion => "Turing Diffusion",
             Datamosh => "Datamosh Smear",
             SlitScan => "Slit-Scan Time",
+            VideoFeedback => "Video Feedback",
+            RgbTimeSplit => "RGB Time Split",
+            FrameHold => "Frame Hold / Strobe",
         }
     }
+}
+
+fn default_renderer_version() -> u32 {
+    2
+}
+
+/// Migrate legacy saves where Lua's old json.lua serialized empty maps `{}` as `[]`,
+/// while strictly rejecting non-empty arrays on typed map fields (QA-002 / QA-026).
+fn deserialize_map_or_empty_seq<'de, D, V>(deserializer: D) -> Result<HashMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    struct MapOrEmptySeq<V>(std::marker::PhantomData<V>);
+    impl<'de, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for MapOrEmptySeq<V> {
+        type Value = HashMap<String, V>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map (or legacy empty array [])")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+            let mut map = HashMap::with_capacity(access.size_hint().unwrap_or(0));
+            while let Some((k, v)) = access.next_entry()? {
+                map.insert(k, v);
+            }
+            Ok(map)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::invalid_type(
+                    serde::de::Unexpected::Seq,
+                    &"a map (non-empty array is not valid for map field)",
+                ));
+            }
+            Ok(HashMap::new())
+        }
+    }
+    deserializer.deserialize_any(MapOrEmptySeq(std::marker::PhantomData))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,16 +175,29 @@ pub struct EffectLayer {
     pub enabled: bool,
     pub opacity: f32,
     pub blend_mode: BlendMode,
+    /// Explicit renderer version so legacy v1 files never silently change math (Audit §3.1)
+    #[serde(default = "default_renderer_version")]
+    pub renderer_version: u32,
     /// Frame range on video timeline (0..0 means always active on all frames / image mode)
     pub start_frame: u32,
     pub end_frame: u32,
     /// Numeric layer parameters (all keyframeable!)
+    #[serde(default, deserialize_with = "deserialize_map_or_empty_seq")]
     pub params: HashMap<String, f32>,
+    /// Typed discrete string choices & 64-bit decimal seeds (safe across Lua JSON!)
+    #[serde(default, deserialize_with = "deserialize_map_or_empty_seq")]
+    pub string_params: HashMap<String, String>,
     /// Per-layer keyframe tracks (keyed by param name, plus "opacity")
     pub keyframes: Vec<KeyframeTrack>,
     /// Optional 2-color endpoints for DuotoneMap
     pub color_a: [u8; 3],
     pub color_b: [u8; 3],
+    /// Editable multi-stop colour ramp (shared across SpectralPhosphor, Gradient/Duotone, Rutt/Etra, etc.)
+    pub gradient: Vec<GradientStop>,
+    /// Shared per-layer spatial/luma mask (Audit §3.2)
+    pub mask: LayerMask,
+    /// Typed Spectral Phosphor Modulation configuration (Modulation Spec §7.1)
+    pub spectral_config: Option<SpectralSettings>,
     /// Independent dither/palette/adjust config owned by this Dither layer (decoupled from Image mode)
     pub dither_config: Option<RenderConfig>,
 }
@@ -131,140 +211,45 @@ impl Default for EffectLayer {
 impl EffectLayer {
     pub fn new(id: u64, kind: EffectKind) -> Self {
         let mut params = HashMap::new();
-        match kind {
-            EffectKind::Dither => {
-                // Uses active RenderConfig dither + palette, plus optional layer-level strength override
-                params.insert("spread_mul".into(), 1.0);
-                params.insert("bias_add".into(), 0.0);
-            }
-            EffectKind::ColorGrade => {
-                params.insert("exposure".into(), 0.0);
-                params.insert("brightness".into(), 0.0);
-                params.insert("contrast".into(), 0.15);
-                params.insert("gamma".into(), 1.0);
-                params.insert("saturation".into(), 0.0);
-                params.insert("hue_shift".into(), 0.0);
-                params.insert("temperature".into(), 0.0);
-            }
-            EffectKind::Pixelate => {
-                params.insert("scale".into(), 4.0);
-            }
-            EffectKind::CrtScanlines => {
-                params.insert("scanlines".into(), 0.45);
-                params.insert("pitch".into(), 3.0);
-                params.insert("curvature".into(), 0.12);
-                params.insert("bloom".into(), 0.35);
-            }
-            EffectKind::ChromaticAberration => {
-                params.insert("amount".into(), 4.0);
-            }
-            EffectKind::GlitchSlice => {
-                params.insert("intensity".into(), 0.45);
-                params.insert("slices".into(), 18.0);
-                params.insert("rgb_split".into(), 6.0);
-            }
-            EffectKind::VhsWarp => {
-                params.insert("wave_amp".into(), 6.0);
-                params.insert("wave_freq".into(), 0.04);
-                params.insert("tracking".into(), 0.35);
-                params.insert("chroma_bleed".into(), 4.0);
-            }
-            EffectKind::SobelEdge => {
-                params.insert("strength".into(), 0.65);
-            }
-            EffectKind::Blur => {
-                params.insert("radius".into(), 2.0);
-            }
-            EffectKind::Sharpen => {
-                params.insert("amount".into(), 0.8);
-            }
-            EffectKind::Vignette => {
-                params.insert("strength".into(), 0.45);
-            }
-            EffectKind::FilmGrain => {
-                params.insert("amount".into(), 0.18);
-            }
-            EffectKind::DuotoneMap => {
-                params.insert("contrast".into(), 0.20);
-            }
-            EffectKind::Transform => {
-                params.insert("scale".into(), 1.0);
-                params.insert("pan_x".into(), 0.0);
-                params.insert("pan_y".into(), 0.0);
-                params.insert("crop_l".into(), 0.0);
-                params.insert("crop_r".into(), 0.0);
-                params.insert("crop_t".into(), 0.0);
-                params.insert("crop_b".into(), 0.0);
-            }
-            EffectKind::Bloom => {
-                params.insert("threshold".into(), 0.55);
-                params.insert("intensity".into(), 0.85);
-                params.insert("radius".into(), 5.0);
-            }
-            EffectKind::ModulationWave => {
-                params.insert("frequency".into(), 0.45);
-                params.insert("amplitude".into(), 9.0);
-                params.insert("threshold".into(), 0.50);
-                params.insert("warp".into(), 0.0);
-            }
-            EffectKind::RuttEtra => {
-                params.insert("line_spacing".into(), 5.0);
-                params.insert("elevation".into(), 0.95);
-                params.insert("thickness".into(), 1.5);
-                params.insert("glow".into(), 0.65);
-            }
-            EffectKind::ChromaDelay => {
-                params.insert("shift".into(), 8.0);
-                params.insert("blur".into(), 8.0);
-                params.insert("chroma_gain".into(), 1.25);
-            }
-            EffectKind::FmAmWave => {
-                params.insert("frequency".into(), 0.35);
-                params.insert("phase_mod".into(), 2.8);
-                params.insert("pwm_mix".into(), 0.65);
-                params.insert("vertical".into(), 1.0);
-            }
-            EffectKind::Engraving => {
-                params.insert("line_count".into(), 96.0);
-                params.insert("angle".into(), 0.0);
-                params.insert("concentric".into(), 0.0);
-            }
-            EffectKind::VoronoiStipple => {
-                params.insert("cell_size".into(), 8.0);
-                params.insert("stipple".into(), 1.0);
-            }
-            EffectKind::PixelSort => {
-                params.insert("low_thresh".into(), 0.25);
-                params.insert("high_thresh".into(), 0.78);
-                params.insert("vertical".into(), 0.0);
-                params.insert("reverse".into(), 0.0);
-            }
-            EffectKind::JpegDct => {
-                params.insert("quant".into(), 3.2);
-                params.insert("chroma_sub".into(), 2.5);
-            }
-            EffectKind::BitPlaneXor => {
-                params.insert("bit_plane".into(), 5.0);
-                params.insert("xor_scale".into(), 1.0);
-                params.insert("mode".into(), 1.0);
-            }
-            EffectKind::ReactionDiffusion => {
-                params.insert("iterations".into(), 16.0);
-                params.insert("feed".into(), 0.036);
-                params.insert("kill".into(), 0.062);
-                params.insert("edge_guide".into(), 1.0);
-            }
-            EffectKind::Datamosh => {
-                params.insert("smear".into(), 0.78);
-                params.insert("flow_scale".into(), 16.0);
-                params.insert("decay".into(), 0.20);
-            }
-            EffectKind::SlitScan => {
-                params.insert("depth".into(), 24.0);
-                params.insert("map_mode".into(), 1.0);
-                params.insert("freq".into(), 2.0);
+        let mut string_params = HashMap::new();
+        let mut gradient = Vec::new();
+        let mut spectral_config = None;
+        let renderer_version = if matches!(kind, EffectKind::ModulationWave | EffectKind::SpectralPhosphor) {
+            1
+        } else {
+            2
+        };
+
+        // Populate authoritative defaults directly from registry.rs so Rust core is the single source of truth!
+        let kind_str = serde_json::to_value(kind)
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        for schema in crate::registry::build_effect_schemas() {
+            if schema.kind == kind_str {
+                for p in schema.params {
+                    if let Some(dv) = p.default_num {
+                        params.insert(p.id.clone(), dv);
+                    }
+                    if let Some(ds) = p.default_str {
+                        string_params.insert(p.id.clone(), ds);
+                    }
+                }
+                break;
             }
         }
+
+        if kind == EffectKind::SpectralPhosphor {
+            let spec = SpectralSettings::preset_floral_spectral();
+            let (s_nums, s_strs) = spec.to_layer_maps();
+            params.extend(s_nums);
+            string_params.extend(s_strs);
+            gradient = spec.gradient.clone();
+            spectral_config = Some(spec);
+        } else if matches!(kind, EffectKind::DuotoneMap | EffectKind::RuttEtra | EffectKind::FmAmWave | EffectKind::ReactionDiffusion) {
+            gradient = floral_spectral_stops();
+        }
+
         Self {
             id,
             name: kind.label().to_string(),
@@ -272,18 +257,36 @@ impl EffectLayer {
             enabled: true,
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
+            renderer_version,
             start_frame: 0,
             end_frame: 0,
             params,
+            string_params,
             keyframes: Vec::new(),
             color_a: [14, 24, 96],
             color_b: [236, 36, 56],
+            gradient,
+            mask: LayerMask::default(),
+            spectral_config,
             dither_config: if kind == EffectKind::Dither {
                 Some(RenderConfig::default())
             } else {
                 None
             },
         }
+    }
+
+    /// Evaluate every numeric parameter (overlaying active keyframes) for this frame.
+    pub fn evaluated_params(&self, frame: u32) -> HashMap<String, f32> {
+        let mut map = self.params.clone();
+        for tr in &self.keyframes {
+            if tr.param != "opacity" {
+                if let Some(v) = tr.evaluate(frame) {
+                    map.insert(tr.param.clone(), v);
+                }
+            }
+        }
+        map
     }
 
     pub fn eval_param(&self, key: &str, frame: u32, default_v: f32) -> f32 {
@@ -325,14 +328,97 @@ impl EffectLayer {
                 k.value = value;
                 k.easing = easing;
             } else {
-                tr.keyframes.push(Keyframe { frame, value, easing });
+                tr.keyframes.push(Keyframe { frame, value, easing, bezier: [0.42, 0.0, 0.58, 1.0] });
                 tr.keyframes.sort_by_key(|k| k.frame);
             }
         } else {
             self.keyframes.push(KeyframeTrack {
                 param: param.to_string(),
-                keyframes: vec![Keyframe { frame, value, easing }],
+                keyframes: vec![Keyframe { frame, value, easing, bezier: [0.42, 0.0, 0.58, 1.0] }],
             });
+        }
+    }
+}
+
+/// Authoritative selection scope target shared between Rust & Lua (Doc 3 §3.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum StackTarget {
+    ImageRoot,
+    ImageLayer { layer_id: u64 },
+    ImageMaster,
+    VideoClip { track_id: u64, clip_id: u64 },
+    VideoTrack { track_id: u64 },
+    VideoMaster,
+    PresetDraft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipKind {
+    #[default]
+    Media,
+    Adjustment,
+    Text,
+    Solid,
+    Generator,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimelineMarker {
+    pub id: u64,
+    pub frame: u32,
+    pub name: String,
+    pub color: [u8; 3],
+    pub duration: u32,
+}
+
+impl Default for TimelineMarker {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            frame: 0,
+            name: "Marker".into(),
+            color: [235, 190, 50],
+            duration: 0,
+        }
+    }
+}
+
+/// Media Bin asset entry with metadata, tags, proxy path, and offline state (Doc 3 §7.4, V18).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssetRecord {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub kind: String, // "video" | "image" | "audio"
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration_frames: u32,
+    pub has_audio: bool,
+    pub tags: Vec<String>,
+    pub proxy_path: Option<String>,
+    pub offline: bool,
+}
+
+impl Default for AssetRecord {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            name: "Asset".into(),
+            path: String::new(),
+            kind: "video".into(),
+            width: 0,
+            height: 0,
+            fps: 30.0,
+            duration_frames: 0,
+            has_audio: false,
+            tags: Vec::new(),
+            proxy_path: None,
+            offline: false,
         }
     }
 }
@@ -362,10 +448,38 @@ pub struct VideoClip {
     pub crop_top: f32,
     pub crop_bottom: f32,
     pub scale: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub rotation_deg: f32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub sampling: SamplingKernel,
     pub pos_x: f32,
     pub pos_y: f32,
     pub fade_in: u32,
     pub fade_out: u32,
+    // Studio / Full NLE extensions (Doc 3 §§7.3–7.7, all #[serde(default)] for 100% v1 compat!)
+    pub clip_kind: ClipKind,
+    pub text: String,
+    pub text_size: f32,
+    pub text_color: [u8; 4],
+    pub solid_color: [u8; 4],
+    pub generator_kind: GeneratorKind,
+    pub source_start_pts: f64,
+    pub pts_table: Vec<f64>,
+    pub freeze_frame: Option<u32>,
+    /// Clip-scope FX stack traveling with the clip (evaluated in clip-local time!)
+    pub effects: Vec<EffectLayer>,
+    /// Optional mask applied to clip or adjustment clip
+    pub mask: LayerMask,
+    /// Shared sync group ID linking this video clip with corresponding audio clip(s)
+    pub sync_group: Option<u64>,
+    /// Optional timed two-input transition at the start of this clip
+    pub transition_in: Option<ClipTransition>,
+    /// Marked true when media file is missing (preserves trims, FX & keyframes cleanly — V18!)
+    pub offline: bool,
 }
 
 impl Default for VideoClip {
@@ -391,44 +505,94 @@ impl Default for VideoClip {
             crop_top: 0.0,
             crop_bottom: 0.0,
             scale: 1.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+            anchor_x: 0.5,
+            anchor_y: 0.5,
+            flip_h: false,
+            flip_v: false,
+            sampling: SamplingKernel::Bilinear,
             pos_x: 0.0,
             pos_y: 0.0,
             fade_in: 0,
             fade_out: 0,
+            clip_kind: ClipKind::Media,
+            text: String::new(),
+            text_size: 48.0,
+            text_color: [255, 255, 255, 255],
+            solid_color: [20, 20, 24, 255],
+            generator_kind: GeneratorKind::ColorBars,
+            source_start_pts: 0.0,
+            pts_table: Vec::new(),
+            freeze_frame: None,
+            effects: Vec::new(),
+            mask: LayerMask::default(),
+            sync_group: None,
+            transition_in: None,
+            offline: false,
         }
     }
 }
 
 impl VideoClip {
-    /// Duration on the master timeline in frames (respecting speed multiplier).
+    /// Legacy 1:1 duration helper (assumes source_fps == project_fps).
     pub fn timeline_duration(&self) -> u32 {
         let src_len = self.out_frame.saturating_sub(self.in_frame).max(1) as f32;
-        (src_len / self.speed.clamp(0.25, 4.0)).round().max(1.0) as u32
+        (src_len / self.speed.clamp(0.1, 16.0)).round().max(1.0) as u32
+    }
+
+    /// Authoritative rational duration at `project_rate` (Doc 3 §7.3, V01/V02).
+    pub fn timeline_duration_at(&self, project_rate: Rate) -> u32 {
+        let treat_as_still = self.is_image || self.clip_kind != ClipKind::Media;
+        clip_timeline_duration_rational(
+            self.in_frame,
+            self.out_frame,
+            self.speed,
+            treat_as_still,
+            Rate::from_f64(self.source_fps),
+            project_rate,
+        )
     }
 
     pub fn timeline_end(&self) -> u32 {
         self.timeline_start + self.timeline_duration()
     }
 
-    /// Map master timeline frame -> source media frame index if clip covers this frame.
+    pub fn timeline_end_at(&self, project_rate: Rate) -> u32 {
+        self.timeline_start + self.timeline_duration_at(project_rate)
+    }
+
+    /// Map master timeline frame -> `(source_frame, source_pts_sec, rel_frame, clip_dur)` using exact
+    /// rational CFR conversion, VFR `pts_table` intervals, speed, reverse, and freeze-frame (V01/V02/V07).
+    pub fn source_frame_at_rate(
+        &self,
+        timeline_frame: u32,
+        project_rate: Rate,
+    ) -> Option<(u32, f64, u32, u32)> {
+        let treat_as_still = self.is_image || self.clip_kind != ClipKind::Media;
+        map_timeline_to_source_frame(
+            timeline_frame,
+            self.timeline_start,
+            self.in_frame,
+            self.out_frame,
+            self.source_frames,
+            self.speed,
+            self.reverse,
+            treat_as_still,
+            self.freeze_frame,
+            Rate::from_f64(self.source_fps),
+            project_rate,
+            self.source_start_pts,
+            &self.pts_table,
+        )
+    }
+
+    /// Legacy compatibility mapping when project rate == source rate.
     pub fn source_frame_at(&self, timeline_frame: u32) -> Option<(u32, u32, u32)> {
-        let dur = self.timeline_duration();
-        if timeline_frame < self.timeline_start || timeline_frame >= self.timeline_start + dur {
-            return None;
-        }
-        let rel = timeline_frame - self.timeline_start;
-        if self.is_image {
-            return Some((0, rel, dur));
-        }
-        let scaled = ((rel as f32) * self.speed.clamp(0.25, 4.0)).floor() as u32;
-        let max_off = self.out_frame.saturating_sub(self.in_frame).saturating_sub(1);
-        let off = scaled.min(max_off);
-        let src_f = if self.reverse {
-            self.out_frame.saturating_sub(1).saturating_sub(off)
-        } else {
-            self.in_frame + off
-        };
-        Some((src_f.min(self.source_frames.saturating_sub(1)), rel, dur))
+        let r = Rate::from_f64(self.source_fps);
+        self.source_frame_at_rate(timeline_frame, r)
+            .map(|(sf, _pts, rel, dur)| (sf, rel, dur))
     }
 }
 
@@ -439,9 +603,14 @@ pub struct VideoTrack {
     pub name: String,
     pub visible: bool,
     pub locked: bool,
+    pub solo: bool,
+    pub muted: bool,
+    pub targeted: bool,
     pub opacity: f32,
     pub blend_mode: BlendMode,
     pub clips: Vec<VideoClip>,
+    /// Track-scope FX stack affecting all clips composited onto this track (Doc 3 §7.5, V08).
+    pub effects: Vec<EffectLayer>,
 }
 
 impl Default for VideoTrack {
@@ -451,11 +620,19 @@ impl Default for VideoTrack {
             name: "V1".into(),
             visible: true,
             locked: false,
+            solo: false,
+            muted: false,
+            targeted: true,
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
             clips: Vec::new(),
+            effects: Vec::new(),
         }
     }
+}
+
+fn default_true_nle() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,13 +644,33 @@ pub struct NleProject {
     pub fps_rational: String,
     /// When true, adding the first clip preserves the chosen project resolution/FPS
     pub lock_canvas: bool,
+    pub drop_frame_tc: bool,
+    pub project_seed: u64,
     pub next_id: u64,
     /// Tracks bottom-to-top: tracks[0] = V1 (base), tracks[1] = V2 (overlay), ...
     pub tracks: Vec<VideoTrack>,
-    /// Ordered layered effects stack (Dither layers are added explicitly onto the video timeline)
+    /// Independent multi-track audio subsystem (Doc 3 §9.1–§9.2, V10/V11)
+    pub audio_tracks: Vec<AudioTrack>,
+    /// Ordered Master FX layers stack in Video workspace
     pub effect_layers: Vec<EffectLayer>,
-    /// Optional multi-pass preset chain used in Image Mode (completely decoupled from Video timeline)
+    /// Ordered FX stack used in Image Mode (decoupled from Video timeline)
     pub image_effect_layers: Vec<EffectLayer>,
+    /// Distinguishes LegacySinglePipeline (v1 fallback) vs ExplicitStack (empty == identity, P11!)
+    pub image_stack_mode: ImageStackMode,
+    /// Optional full multi-layer non-destructive ImageDocument (Doc 3 §5.1–§5.3, P14!)
+    pub image_doc: Option<ImageDocument>,
+    /// Non-destructive toggle for ImageDocument rendering (QA-015: toggling OFF preserves `image_doc`!)
+    #[serde(default = "default_true_nle")]
+    pub image_doc_enabled: bool,
+    /// Timeline markers & work area range `[work_in, work_out)`
+    pub markers: Vec<TimelineMarker>,
+    pub work_in: Option<u32>,
+    pub work_out: Option<u32>,
+    pub loop_work_area: bool,
+    /// Media Bin assets table (Doc 3 §7.4)
+    pub assets: Vec<AssetRecord>,
+    /// Procedural & Audio-Reactive parameter drivers (Doc 3 §8, V22)
+    pub procedural_drivers: Vec<ProceduralDriver>,
 }
 
 impl Default for NleProject {
@@ -484,23 +681,43 @@ impl Default for NleProject {
             fps: 30.0,
             fps_rational: "30/1".to_string(),
             lock_canvas: false,
+            drop_frame_tc: false,
+            project_seed: 42,
             next_id: 10,
             tracks: vec![VideoTrack {
                 id: 1,
                 name: "V1".into(),
                 visible: true,
                 locked: false,
+                solo: false,
+                muted: false,
+                targeted: true,
                 opacity: 1.0,
                 blend_mode: BlendMode::Normal,
                 clips: Vec::new(),
+                effects: Vec::new(),
             }],
+            audio_tracks: vec![AudioTrack::default()],
             effect_layers: Vec::new(),
             image_effect_layers: Vec::new(),
+            image_stack_mode: ImageStackMode::LegacySinglePipeline,
+            image_doc: None,
+            image_doc_enabled: true,
+            markers: Vec::new(),
+            work_in: None,
+            work_out: None,
+            loop_work_area: false,
+            assets: Vec::new(),
+            procedural_drivers: Vec::new(),
         }
     }
 }
 
 impl NleProject {
+    pub fn project_rate(&self) -> Rate {
+        Rate::from_project(&self.fps_rational, self.fps)
+    }
+
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -508,10 +725,16 @@ impl NleProject {
     }
 
     pub fn total_frames(&self) -> u32 {
+        let rate = self.project_rate();
         let mut max_f = 0u32;
         for tr in &self.tracks {
             for c in &tr.clips {
-                max_f = max_f.max(c.timeline_end());
+                max_f = max_f.max(c.timeline_end_at(rate));
+            }
+        }
+        for atr in &self.audio_tracks {
+            for ac in &atr.clips {
+                max_f = max_f.max(ac.timeline_end(rate));
             }
         }
         max_f.max(1)
@@ -521,17 +744,59 @@ impl NleProject {
         self.tracks.iter().any(|t| !t.clips.is_empty())
     }
 
+    /// Return explicit `audio_tracks` when any audio clip is present; otherwise synthesize a
+    /// virtual track from audio-bearing video clips so multi-clip exports and WAV mixdowns
+    /// NEVER silently drop source audio (QA-018!).
+    pub fn effective_audio_tracks(&self) -> Vec<AudioTrack> {
+        if self.audio_tracks.iter().any(|t| !t.clips.is_empty()) {
+            return self.audio_tracks.clone();
+        }
+        let any_solo = self.tracks.iter().any(|t| t.solo);
+        let mut clips = Vec::new();
+        for tr in &self.tracks {
+            if !tr.visible || tr.muted || (any_solo && !tr.solo) {
+                continue;
+            }
+            for vc in &tr.clips {
+                if vc.offline || vc.is_image || vc.clip_kind != ClipKind::Media || vc.path.is_empty() {
+                    continue;
+                }
+                clips.push(crate::audio::AudioClip {
+                    id: vc.id.wrapping_add(1_000_000),
+                    name: vc.name.clone(),
+                    path: vc.path.clone(),
+                    timeline_start: vc.timeline_start,
+                    in_frame: vc.in_frame,
+                    out_frame: vc.out_frame,
+                    source_fps: vc.source_fps,
+                    source_frames: vc.source_frames,
+                    speed: vc.speed,
+                    reverse: vc.reverse,
+                    gain_db: 0.0,
+                    fade_in_frames: vc.fade_in,
+                    fade_out_frames: vc.fade_out,
+                    sync_group: vc.sync_group,
+                    offline: false,
+                });
+            }
+        }
+        if clips.is_empty() {
+            Vec::new()
+        } else {
+            vec![AudioTrack {
+                clips,
+                ..AudioTrack::default()
+            }]
+        }
+    }
+
     pub fn add_video_track(&mut self) -> u64 {
         let id = self.alloc_id();
         let num = self.tracks.len() + 1;
         self.tracks.push(VideoTrack {
             id,
             name: format!("V{}", num),
-            visible: true,
-            locked: false,
-            opacity: 1.0,
-            blend_mode: BlendMode::Normal,
-            clips: Vec::new(),
+            ..VideoTrack::default()
         });
         id
     }
@@ -627,6 +892,36 @@ impl NleProject {
                 self.fps = info.fps;
                 self.fps_rational = info.fps_rational.clone();
             }
+            // QA-018: Automatically create a linked AudioClip on A1 with a shared sync_group
+            // whenever the imported video contains an audio stream!
+            let sync_group = if info.has_audio {
+                let sg = self.alloc_id();
+                let aid = self.alloc_id();
+                if self.audio_tracks.is_empty() {
+                    self.audio_tracks.push(AudioTrack::default());
+                }
+                self.audio_tracks[0].clips.push(crate::audio::AudioClip {
+                    id: aid,
+                    name: name.clone(),
+                    path: path.to_string(),
+                    timeline_start,
+                    in_frame: 0,
+                    out_frame: info.total_frames,
+                    source_fps: info.fps,
+                    source_frames: info.total_frames,
+                    speed: 1.0,
+                    reverse: false,
+                    gain_db: 0.0,
+                    fade_in_frames: 0,
+                    fade_out_frames: 0,
+                    sync_group: Some(sg),
+                    offline: false,
+                });
+                self.audio_tracks[0].clips.sort_by_key(|c| c.timeline_start);
+                Some(sg)
+            } else {
+                None
+            };
             VideoClip {
                 id,
                 name,
@@ -639,6 +934,7 @@ impl NleProject {
                 timeline_start,
                 in_frame: 0,
                 out_frame: info.total_frames,
+                sync_group,
                 ..VideoClip::default()
             }
         };
@@ -722,24 +1018,38 @@ fn blend_channel(dst: f32, src: f32, mode: BlendMode) -> f32 {
                 1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
             }
         }
+        BlendMode::Lighten => dst.max(src),
+        BlendMode::Darken => dst.min(src),
         BlendMode::Difference => (dst - src).abs(),
     }
 }
 
 pub fn blend_buffers(dst: &mut [u8], src: &[u8], opacity: f32, mode: BlendMode) {
+    blend_buffers_masked(dst, src, opacity, mode, None);
+}
+
+pub fn blend_buffers_masked(
+    dst: &mut [u8],
+    src: &[u8],
+    opacity: f32,
+    mode: BlendMode,
+    mask: Option<&[f32]>,
+) {
     let op = opacity.clamp(0.0, 1.0);
-    if op <= 0.001 || dst.len() != src.len() {
+    if op <= 0.0 || dst.len() != src.len() {
         return;
     }
-    if op >= 0.999 && mode == BlendMode::Normal {
+    if op >= 0.9999 && mode == BlendMode::Normal && mask.is_none() {
         dst.copy_from_slice(src);
         return;
     }
     dst.par_chunks_exact_mut(4)
         .zip(src.par_chunks_exact(4))
-        .for_each(|(d, s)| {
-            let sa = (s[3] as f32 / 255.0) * op;
-            if sa <= 0.001 {
+        .enumerate()
+        .for_each(|(i, (d, s))| {
+            let m = mask.map(|mp| mp[i]).unwrap_or(1.0);
+            let sa = (s[3] as f32 / 255.0) * op * m;
+            if sa <= 1e-4 {
                 return;
             }
             for ch in 0..3 {
@@ -843,155 +1153,65 @@ pub fn composite_clip(
         });
 }
 
-// ---------------------------------------------------------------------------
-// Video-Specific FX Implementations (GlitchSlice, VhsWarp, DuotoneMap, Transform)
-// ---------------------------------------------------------------------------
-
-fn fx_glitch_slice(src: &[u8], w: u32, h: u32, intensity: f32, slices: f32, rgb_split: f32, frame: u32) -> Vec<u8> {
-    let mut out = src.to_vec();
-    let wi = w as i32;
-    let hi = h as i32;
-    let row_bytes = (w as usize) * 4;
-    let num_bands = slices.round().clamp(2.0, 96.0) as i32;
-    let band_h = (hi / num_bands).max(1);
-    let max_shift = (w as f32 * 0.22 * intensity.clamp(0.0, 1.5)) as i32;
-    let rsplit = (rgb_split * intensity.clamp(0.0, 1.5)).round() as i32;
-    let seed = 0xD17A_1337u64 ^ (frame as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-
-    out.par_chunks_exact_mut(row_bytes)
-        .enumerate()
-        .for_each(|(y, dst_row)| {
-            let band = (y as i32) / band_h;
-            let rnd = krita_noise_2d(band, frame as i32, seed);
-            let active = rnd > (1.0 - intensity.clamp(0.0, 1.0) * 0.65);
-            let shift = if active {
-                ((krita_noise_2d(band + 13, frame as i32 * 3, seed ^ 0x55AA) - 0.5) * 2.0 * max_shift as f32) as i32
-            } else {
-                0
-            };
-            let srow = &src[y * row_bytes..(y + 1) * row_bytes];
-            if shift == 0 && !active {
-                dst_row.copy_from_slice(srow);
-                return;
+/// Collect non-fatal engine warnings (missing CustomPattern asset, double bloom, RGB Spectral cost).
+pub fn collect_stack_warnings(
+    layers: &[EffectLayer],
+    active_cfg: &RenderConfig,
+    has_custom_pattern: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if active_cfg.dither.algorithm == Algorithm::CustomPattern && !has_custom_pattern {
+        warnings.push("CustomPattern active with no pattern image loaded (falling back to Blue Noise 64x64)".into());
+    }
+    if active_cfg.dither.algorithm == Algorithm::SpectralPhosphor {
+        if let Some(ref s) = active_cfg.dither.spectral {
+            if s.mode == SpectralMode::RgbSpectral {
+                warnings.push("RGB Spectral evaluates 3 independent phase fields (higher CPU cost)".into());
             }
-            for x in 0..wi {
-                let bx = (x + shift).rem_euclid(wi);
-                let rx = (bx - rsplit).clamp(0, wi - 1) as usize;
-                let gx = bx.clamp(0, wi - 1) as usize;
-                let bxx = (bx + rsplit).clamp(0, wi - 1) as usize;
-                let o = (x as usize) * 4;
-                dst_row[o] = srow[rx * 4];
-                dst_row[o + 1] = srow[gx * 4 + 1];
-                dst_row[o + 2] = srow[bxx * 4 + 2];
-                dst_row[o + 3] = srow[gx * 4 + 3];
+        }
+    }
+    let mut saw_internal_glow = false;
+    for l in layers {
+        if !l.enabled || l.opacity <= 0.001 {
+            continue;
+        }
+        match l.kind {
+            EffectKind::Dither => {
+                let cfg = l.dither_config.as_ref().unwrap_or(active_cfg);
+                if cfg.dither.algorithm == Algorithm::CustomPattern && !has_custom_pattern {
+                    warnings.push(format!("Layer '{}': CustomPattern has no tile image loaded", l.name));
+                }
+                if cfg.dither.algorithm == Algorithm::SpectralPhosphor
+                    && cfg.dither.spectral.as_ref().map(|s| s.glow.enabled && s.glow.strength > 0.05).unwrap_or(true)
+                {
+                    saw_internal_glow = true;
+                }
             }
-        });
-    out
+            EffectKind::SpectralPhosphor => {
+                let glow_on = l.params.get("glow_enabled").copied().unwrap_or(1.0) >= 0.5
+                    && l.params.get("glow_strength").copied().unwrap_or(1.2) > 0.05;
+                if glow_on {
+                    saw_internal_glow = true;
+                }
+                if l.string_params.get("mode").map(|s| s.as_str()) == Some("rgb_spectral") {
+                    warnings.push(format!("Layer '{}': RGB Spectral uses 3 phase fields", l.name));
+                }
+            }
+            EffectKind::Bloom => {
+                if saw_internal_glow {
+                    warnings.push(format!(
+                        "Double bloom: '{}' follows Spectral Phosphor internal glow (disable one if unintended)",
+                        l.name
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    warnings
 }
 
-fn fx_vhs_warp(src: &[u8], w: u32, h: u32, wave_amp: f32, wave_freq: f32, tracking: f32, chroma_bleed: f32, frame: u32) -> Vec<u8> {
-    let mut out = vec![0u8; src.len()];
-    let wi = w as i32;
-    let hi = h as i32;
-    let row_bytes = (w as usize) * 4;
-    let phase = (frame as f32) * 0.22;
-    let track_y = ((frame as f32 * 3.7) % (h.max(1) as f32)) as i32;
-    let bleed = chroma_bleed.round().clamp(0.0, 24.0) as i32;
-    let seed = 0x5648_5321u64 ^ (frame as u64).wrapping_mul(0xBF58_476D);
-
-    out.par_chunks_exact_mut(row_bytes)
-        .enumerate()
-        .for_each(|(y, dst_row)| {
-            let yi = y as i32;
-            let mut dx = ((yi as f32 * wave_freq + phase).sin() * wave_amp).round() as i32;
-            let dist_track = (yi - track_y).abs();
-            let in_track = tracking > 0.02 && dist_track < (12.0 * tracking) as i32;
-            if in_track {
-                dx += ((krita_noise_2d(yi, frame as i32, seed) - 0.5) * 34.0 * tracking) as i32;
-            }
-            let sy = yi.clamp(0, hi - 1) as usize;
-            let srow = &src[sy * row_bytes..(sy + 1) * row_bytes];
-            for x in 0..wi {
-                let sx = (x + dx).clamp(0, wi - 1) as usize;
-                let cx = (x + dx + bleed).clamp(0, wi - 1) as usize;
-                let o = (x as usize) * 4;
-                // Keep luma sharp at sx, bleed color from cx + optional white static line in tracking band
-                let l_r = srow[sx * 4] as f32;
-                let l_g = srow[sx * 4 + 1] as f32;
-                let l_b = srow[sx * 4 + 2] as f32;
-                let c_r = srow[cx * 4] as f32;
-                let c_b = srow[cx * 4 + 2] as f32;
-                let mut r = l_r * 0.65 + c_r * 0.35;
-                let mut g = l_g;
-                let mut b = l_b * 0.65 + c_b * 0.35;
-                if in_track && krita_noise_2d(x, yi, seed) > (0.94 - tracking * 0.25) {
-                    r = 245.0; g = 245.0; b = 240.0;
-                }
-                dst_row[o] = r.clamp(0.0, 255.0) as u8;
-                dst_row[o + 1] = g.clamp(0.0, 255.0) as u8;
-                dst_row[o + 2] = b.clamp(0.0, 255.0) as u8;
-                dst_row[o + 3] = srow[sx * 4 + 3];
-            }
-        });
-    out
-}
-
-fn fx_duotone_map(src: &[u8], col_a: [u8; 3], col_b: [u8; 3], contrast: f32) -> Vec<u8> {
-    let mut out = src.to_vec();
-    let cm = (1.0 + contrast).max(0.1);
-    out.par_chunks_exact_mut(4).for_each(|px| {
-        let l = luma_rec709(px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
-        let t = ((l - 0.5) * cm + 0.5).clamp(0.0, 1.0);
-        px[0] = (col_a[0] as f32 * (1.0 - t) + col_b[0] as f32 * t).round() as u8;
-        px[1] = (col_a[1] as f32 * (1.0 - t) + col_b[1] as f32 * t).round() as u8;
-        px[2] = (col_a[2] as f32 * (1.0 - t) + col_b[2] as f32 * t).round() as u8;
-    });
-    out
-}
-
-fn fx_transform_crop(src: &[u8], w: u32, h: u32, scale: f32, pan_x: f32, pan_y: f32, cl: f32, cr: f32, ct: f32, cb: f32) -> Vec<u8> {
-    let mut out = vec![0u8; src.len()];
-    let fw = w.max(1) as f32;
-    let fh = h.max(1) as f32;
-    let inv_s = 1.0 / scale.clamp(0.1, 8.0);
-    let row_bytes = (w as usize) * 4;
-    let x_min = (fw * cl.clamp(0.0, 0.45)) as usize;
-    let x_max = (fw * (1.0 - cr.clamp(0.0, 0.45))) as usize;
-    let y_min = (fh * ct.clamp(0.0, 0.45)) as usize;
-    let y_max = (fh * (1.0 - cb.clamp(0.0, 0.45))) as usize;
-
-    out.par_chunks_exact_mut(row_bytes)
-        .enumerate()
-        .for_each(|(y, dst_row)| {
-            if y < y_min || y >= y_max {
-                for x in 0..w as usize {
-                    dst_row[x * 4 + 3] = 255;
-                }
-                return;
-            }
-            let sy_f = ((y as f32 - fh * 0.5) * inv_s) + fh * 0.5 - pan_y * fh;
-            let sy_ok = sy_f >= 0.0 && sy_f < fh;
-            let sy = sy_f.clamp(0.0, fh - 1.0) as usize;
-            for x in 0..w as usize {
-                let o = x * 4;
-                if x < x_min || x >= x_max || !sy_ok {
-                    dst_row[o + 3] = 255;
-                    continue;
-                }
-                let sx_f = ((x as f32 - fw * 0.5) * inv_s) + fw * 0.5 - pan_x * fw;
-                if sx_f < 0.0 || sx_f >= fw {
-                    dst_row[o + 3] = 255;
-                    continue;
-                }
-                let sx = sx_f as usize;
-                let so = (sy * w as usize + sx) * 4;
-                dst_row[o..o + 4].copy_from_slice(&src[so..so + 4]);
-            }
-        });
-    out
-}
-
-/// Evaluate the full ordered **Effect Layers Stack** on an RGBA frame (shared between Image & Video!).
+/// Legacy wrapper preserving exact call signature for existing tests & callers.
 pub fn apply_effect_layers(
     src_rgba: &[u8],
     w: u32,
@@ -1001,279 +1221,205 @@ pub fn apply_effect_layers(
     base_cfg: &RenderConfig,
     layers: &[EffectLayer],
     custom_pattern: Option<&CustomThresholdPattern>,
-    mut temporal: Option<&mut crate::signal_fx::TemporalHistory>,
+    _temporal: Option<&mut TemporalHistory>,
 ) -> Vec<u8> {
+    let ctx = RenderContext::for_frame(frame_idx, 30.0, w, h);
+    apply_effect_layers_v2(src_rgba, w, h, &ctx, is_video, base_cfg, layers, custom_pattern, None)
+}
+
+/// Evaluate the full ordered **Effect Layers Stack** with shared RenderContext, per-layer
+/// isolated `LayerHistoryStore`, per-layer `LayerMask`, and optional `ProceduralDriver`s!
+pub fn apply_effect_layers_v2(
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    ctx: &RenderContext,
+    is_video: bool,
+    base_cfg: &RenderConfig,
+    layers: &[EffectLayer],
+    custom_pattern: Option<&CustomThresholdPattern>,
+    history: Option<&mut LayerHistoryStore>,
+) -> Vec<u8> {
+    apply_effect_layers_v2_driven(
+        src_rgba,
+        w,
+        h,
+        ctx,
+        is_video,
+        base_cfg,
+        layers,
+        custom_pattern,
+        history,
+        &[],
+        42,
+        None,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_effect_layers_v2_driven(
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    ctx: &RenderContext,
+    is_video: bool,
+    base_cfg: &RenderConfig,
+    layers: &[EffectLayer],
+    custom_pattern: Option<&CustomThresholdPattern>,
+    mut history: Option<&mut LayerHistoryStore>,
+    drivers: &[ProceduralDriver],
+    project_seed: u64,
+    audio_frame: Option<AudioAnalysisFrame>,
+    marker_times_sec: &[f64],
+) -> Vec<u8> {
+    let frame_idx = ctx.frame_idx;
     let mut buf = src_rgba.to_vec();
     let eval_base = evaluate_config_at_frame(base_cfg, frame_idx);
-
-    if let Some(ref mut th) = temporal {
-        let needs_ring = layers.iter().any(|l| l.enabled && matches!(l.kind, EffectKind::SlitScan | EffectKind::Datamosh));
-        if needs_ring {
-            th.push_frame(frame_idx, src_rgba, w, h);
-        }
-    }
 
     for layer in layers {
         if !layer.is_active_at(frame_idx, is_video) {
             continue;
         }
-        let op = layer.eval_opacity(frame_idx);
-        if op <= 0.001 {
+        let mut op = layer.eval_opacity(frame_idx);
+        let mut eval_nums = layer.evaluated_params(frame_idx);
+        // Apply procedural & audio-reactive drivers deterministically in both preview & export (Doc 3 §8, V22)
+        for drv in drivers {
+            if drv.enabled && drv.target_layer_id == layer.id {
+                if drv.target_param == "opacity" {
+                    op = evaluate_driver(drv, op, ctx.time_seconds, project_seed, audio_frame, marker_times_sec).clamp(0.0, 1.0);
+                } else {
+                    let base_v = eval_nums.get(&drv.target_param).copied().unwrap_or(0.0);
+                    let mod_v = evaluate_driver(drv, base_v, ctx.time_seconds, project_seed, audio_frame, marker_times_sec);
+                    eval_nums.insert(drv.target_param.clone(), mod_v);
+                }
+            }
+        }
+        if op <= 0.0 {
+            // Opacity = 0 is guaranteed bit-identical bypass (Modulation Spec §6.3!)
             continue;
         }
+        let strs = &layer.string_params;
 
         let processed: Vec<u8> = match layer.kind {
             EffectKind::Dither => {
-                // Each Dither layer owns its own independent RenderConfig (decoupled from Image mode)
                 let layer_cfg = match layer.dither_config {
                     Some(ref lc) => evaluate_config_at_frame(lc, frame_idx),
                     None => eval_base.clone(),
                 };
                 let mut d_cfg = layer_cfg.dither.clone();
-                d_cfg.spread *= layer.eval_param("spread_mul", frame_idx, 1.0);
-                d_cfg.threshold_bias += layer.eval_param("bias_add", frame_idx, 0.0);
+                // QA-023: read from `eval_nums` so ProceduralDrivers & keyframes both apply!
+                d_cfg.spread *= eval_nums.get("spread_mul").copied().unwrap_or(1.0);
+                d_cfg.threshold_bias += eval_nums.get("bias_add").copied().unwrap_or(0.0);
                 let pal = CompiledPalette::from_settings(&layer_cfg.palette, d_cfg.color_space);
-                if is_adjust_identity(&layer_cfg.adjust) {
-                    apply_dithering(&buf, w, h, &d_cfg, &pal, frame_idx, custom_pattern)
+                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+                let dith = if is_adjust_identity(&layer_cfg.adjust) {
+                    apply_dithering_with_ctx(&buf, w, h, &d_cfg, &pal, ctx, custom_pattern, lstate)
                 } else {
                     let (pre_rgba, pw, ph) = preprocess_image_only(&buf, w, h, &layer_cfg.adjust);
-                    let dith = apply_dithering(&pre_rgba, pw, ph, &d_cfg, &pal, frame_idx, custom_pattern);
+                    let mut pctx = *ctx;
+                    pctx.output_width = pw;
+                    pctx.output_height = ph;
+                    let d_out = apply_dithering_with_ctx(&pre_rgba, pw, ph, &d_cfg, &pal, &pctx, custom_pattern, lstate);
                     if pw != w || ph != h {
-                        upscale_nearest(&dith, pw, ph, w, h)
+                        upscale_nearest(&d_out, pw, ph, w, h)
                     } else {
-                        dith
+                        d_out
                     }
-                }
-            }
-            EffectKind::ColorGrade => {
-                let adj = AdjustSettings {
-                    exposure: layer.eval_param("exposure", frame_idx, 0.0),
-                    brightness: layer.eval_param("brightness", frame_idx, 0.0),
-                    contrast: layer.eval_param("contrast", frame_idx, 0.0),
-                    gamma: layer.eval_param("gamma", frame_idx, 1.0),
-                    saturation: layer.eval_param("saturation", frame_idx, 0.0),
-                    hue_shift: layer.eval_param("hue_shift", frame_idx, 0.0),
-                    temperature: layer.eval_param("temperature", frame_idx, 0.0),
-                    ..AdjustSettings::default()
                 };
-                preprocess_image_only(&buf, w, h, &adj).0
-            }
-            EffectKind::Pixelate => {
-                let s = layer.eval_param("scale", frame_idx, 4.0).round().clamp(1.0, 24.0) as u32;
-                if s > 1 {
-                    let (small, sw, sh) = downsample_box(&buf, w, h, s);
-                    upscale_nearest(&small, sw, sh, w, h)
+                // QA-011: honor embedded post-effects on single-stage migrated Dither presets!
+                if layer_cfg.effects.is_identity() {
+                    dith
                 } else {
-                    buf.clone()
+                    apply_post_effects(
+                        &dith,
+                        &buf,
+                        w,
+                        h,
+                        layer_cfg.adjust.pixel_scale.max(1),
+                        &layer_cfg.effects,
+                        frame_idx,
+                    )
                 }
             }
-            EffectKind::CrtScanlines => {
-                let fx = EffectsSettings {
-                    scanlines: layer.eval_param("scanlines", frame_idx, 0.45),
-                    scanline_spacing: layer.eval_param("pitch", frame_idx, 3.0).round().clamp(2.0, 10.0) as u32,
-                    crt_curvature: layer.eval_param("curvature", frame_idx, 0.12),
-                    bloom: layer.eval_param("bloom", frame_idx, 0.35),
-                    ..EffectsSettings::default()
-                };
-                apply_post_effects(&buf, &buf, w, h, 2, &fx, frame_idx)
+            EffectKind::SpectralPhosphor => {
+                let mut spec = layer.spectral_config.clone().unwrap_or_else(SpectralSettings::preset_floral_spectral);
+                if !layer.gradient.is_empty() {
+                    spec.gradient = layer.gradient.clone();
+                }
+                spec.apply_layer_overrides(&eval_nums, strs);
+                render_spectral(&buf, w, h, &spec, ctx)
             }
-            EffectKind::ChromaticAberration => {
-                let fx = EffectsSettings {
-                    chromatic_aberration: layer.eval_param("amount", frame_idx, 4.0),
-                    ..EffectsSettings::default()
-                };
-                apply_post_effects(&buf, &buf, w, h, 1, &fx, frame_idx)
-            }
-            EffectKind::GlitchSlice => fx_glitch_slice(
-                &buf,
-                w,
-                h,
-                layer.eval_param("intensity", frame_idx, 0.45),
-                layer.eval_param("slices", frame_idx, 18.0),
-                layer.eval_param("rgb_split", frame_idx, 6.0),
-                frame_idx,
-            ),
-            EffectKind::VhsWarp => fx_vhs_warp(
-                &buf,
-                w,
-                h,
-                layer.eval_param("wave_amp", frame_idx, 6.0),
-                layer.eval_param("wave_freq", frame_idx, 0.04),
-                layer.eval_param("tracking", frame_idx, 0.35),
-                layer.eval_param("chroma_bleed", frame_idx, 4.0),
-                frame_idx,
-            ),
-            EffectKind::SobelEdge => {
-                let adj = AdjustSettings {
-                    sobel_edge_mix: layer.eval_param("strength", frame_idx, 0.65),
-                    ..AdjustSettings::default()
-                };
-                preprocess_image_only(&buf, w, h, &adj).0
-            }
-            EffectKind::Blur => {
-                let r = layer.eval_param("radius", frame_idx, 2.0).round().clamp(0.0, 12.0) as i32;
-                if r >= 1 { separable_box_blur(&buf, w, h, r) } else { buf.clone() }
-            }
-            EffectKind::Sharpen => {
-                let adj = AdjustSettings {
-                    sharpen: layer.eval_param("amount", frame_idx, 0.8),
-                    ..AdjustSettings::default()
-                };
-                preprocess_image_only(&buf, w, h, &adj).0
-            }
-            EffectKind::Vignette => {
-                let fx = EffectsSettings {
-                    vignette: layer.eval_param("strength", frame_idx, 0.45),
-                    ..EffectsSettings::default()
-                };
-                apply_post_effects(&buf, &buf, w, h, 1, &fx, frame_idx)
-            }
-            EffectKind::FilmGrain => {
-                let fx = EffectsSettings {
-                    film_grain: layer.eval_param("amount", frame_idx, 0.18),
-                    ..EffectsSettings::default()
-                };
-                apply_post_effects(&buf, &buf, w, h, 1, &fx, frame_idx)
-            }
-            EffectKind::DuotoneMap => fx_duotone_map(
-                &buf,
-                layer.color_a,
-                layer.color_b,
-                layer.eval_param("contrast", frame_idx, 0.20),
-            ),
-            EffectKind::Transform => fx_transform_crop(
-                &buf,
-                w,
-                h,
-                layer.eval_param("scale", frame_idx, 1.0),
-                layer.eval_param("pan_x", frame_idx, 0.0),
-                layer.eval_param("pan_y", frame_idx, 0.0),
-                layer.eval_param("crop_l", frame_idx, 0.0),
-                layer.eval_param("crop_r", frame_idx, 0.0),
-                layer.eval_param("crop_t", frame_idx, 0.0),
-                layer.eval_param("crop_b", frame_idx, 0.0),
-            ),
-            EffectKind::Bloom => crate::signal_fx::fx_bloom(
-                &buf,
-                w,
-                h,
-                layer.eval_param("threshold", frame_idx, 0.55),
-                layer.eval_param("intensity", frame_idx, 0.85),
-                layer.eval_param("radius", frame_idx, 5.0).round() as i32,
-            ),
+            EffectKind::ColorGrade => fx_color_grade_v2(&buf, &eval_nums),
+            EffectKind::Pixelate => fx_pixelate_v2(&buf, w, h, &eval_nums, strs),
+            EffectKind::CrtScanlines => fx_crt_v2(&buf, w, h, &eval_nums, strs, ctx),
+            EffectKind::ChromaticAberration => fx_chromatic_v2(&buf, w, h, &eval_nums, strs),
+            EffectKind::GlitchSlice => fx_glitch_slice_v2(&buf, w, h, &eval_nums, strs, ctx),
+            EffectKind::VhsWarp => fx_vhs_warp_v2(&buf, w, h, &eval_nums, strs, ctx),
+            EffectKind::SobelEdge => fx_sobel_edge_v2(&buf, w, h, &eval_nums, strs),
+            EffectKind::Blur => fx_blur_v2(&buf, w, h, &eval_nums, strs),
+            EffectKind::Sharpen => fx_sharpen_v2(&buf, w, h, &eval_nums),
+            EffectKind::Vignette => fx_vignette_v2(&buf, w, h, &eval_nums),
+            EffectKind::FilmGrain => fx_film_grain_v2(&buf, w, h, &eval_nums, strs, ctx),
+            EffectKind::DuotoneMap => fx_duotone_gradient_v2(&buf, w, h, layer.color_a, layer.color_b, &layer.gradient, &eval_nums, strs),
+            EffectKind::Transform => fx_transform_v2(&buf, w, h, &eval_nums, strs),
+            EffectKind::Bloom => fx_bloom_v2(&buf, w, h, &eval_nums, strs, ctx),
+            // Legacy ModulationWave preserved bit-identically (and now receives ProceduralDrivers via eval_nums — QA-023!)
             EffectKind::ModulationWave => crate::signal_fx::fx_modulation_wave(
                 &buf,
                 w,
                 h,
-                layer.eval_param("frequency", frame_idx, 0.45),
-                layer.eval_param("amplitude", frame_idx, 9.0),
-                layer.eval_param("threshold", frame_idx, 0.50),
-                layer.eval_param("warp", frame_idx, 0.0),
+                eval_nums.get("frequency").copied().unwrap_or(0.45),
+                eval_nums.get("amplitude").copied().unwrap_or(9.0),
+                eval_nums.get("threshold").copied().unwrap_or(0.50),
+                eval_nums.get("warp").copied().unwrap_or(0.0),
                 frame_idx,
                 None,
             ),
-            EffectKind::RuttEtra => crate::signal_fx::fx_rutt_etra(
-                &buf,
-                w,
-                h,
-                layer.eval_param("line_spacing", frame_idx, 5.0),
-                layer.eval_param("elevation", frame_idx, 0.95),
-                layer.eval_param("thickness", frame_idx, 1.5),
-                layer.eval_param("glow", frame_idx, 0.65),
-                None,
-            ),
-            EffectKind::ChromaDelay => crate::signal_fx::fx_chroma_delay(
-                &buf,
-                w,
-                h,
-                layer.eval_param("shift", frame_idx, 8.0),
-                layer.eval_param("blur", frame_idx, 8.0),
-                layer.eval_param("chroma_gain", frame_idx, 1.25),
-            ),
-            EffectKind::FmAmWave => crate::signal_fx::fx_fm_am_wave(
-                &buf,
-                w,
-                h,
-                layer.eval_param("frequency", frame_idx, 0.35),
-                layer.eval_param("phase_mod", frame_idx, 2.8),
-                layer.eval_param("pwm_mix", frame_idx, 0.65),
-                layer.eval_param("vertical", frame_idx, 1.0) >= 0.5,
-                frame_idx,
-                None,
-            ),
-            EffectKind::Engraving => crate::signal_fx::fx_line_engraving(
-                &buf,
-                w,
-                h,
-                layer.eval_param("line_count", frame_idx, 96.0),
-                layer.eval_param("angle", frame_idx, 0.0),
-                layer.eval_param("concentric", frame_idx, 0.0) >= 0.5,
-                None,
-            ),
-            EffectKind::VoronoiStipple => crate::signal_fx::fx_voronoi_stipple(
-                &buf,
-                w,
-                h,
-                layer.eval_param("cell_size", frame_idx, 8.0),
-                layer.eval_param("stipple", frame_idx, 1.0) >= 0.5,
-                None,
-            ),
-            EffectKind::PixelSort => crate::signal_fx::fx_pixel_sort(
-                &buf,
-                w,
-                h,
-                layer.eval_param("low_thresh", frame_idx, 0.25),
-                layer.eval_param("high_thresh", frame_idx, 0.78),
-                layer.eval_param("vertical", frame_idx, 0.0) >= 0.5,
-                layer.eval_param("reverse", frame_idx, 0.0) >= 0.5,
-            ),
-            EffectKind::JpegDct => crate::signal_fx::fx_jpeg_dct(
-                &buf,
-                w,
-                h,
-                layer.eval_param("quant", frame_idx, 3.2),
-                layer.eval_param("chroma_sub", frame_idx, 2.5),
-            ),
-            EffectKind::BitPlaneXor => crate::signal_fx::fx_bitplane_xor(
-                &buf,
-                w,
-                h,
-                layer.eval_param("bit_plane", frame_idx, 5.0).round().clamp(0.0, 7.0) as u8,
-                layer.eval_param("xor_scale", frame_idx, 1.0),
-                layer.eval_param("mode", frame_idx, 1.0).round().clamp(0.0, 2.0) as u8,
-                frame_idx,
-            ),
-            EffectKind::ReactionDiffusion => crate::signal_fx::fx_reaction_diffusion(
-                &buf,
-                w,
-                h,
-                layer.eval_param("iterations", frame_idx, 16.0).round() as u32,
-                layer.eval_param("feed", frame_idx, 0.036),
-                layer.eval_param("kill", frame_idx, 0.062),
-                layer.eval_param("edge_guide", frame_idx, 1.0),
-                None,
-            ),
-            EffectKind::Datamosh => crate::signal_fx::fx_datamosh(
-                &buf,
-                w,
-                h,
-                layer.eval_param("smear", frame_idx, 0.78),
-                layer.eval_param("flow_scale", frame_idx, 16.0),
-                layer.eval_param("decay", frame_idx, 0.20),
-                temporal.as_deref_mut(),
-            ),
-            EffectKind::SlitScan => crate::signal_fx::fx_slit_scan(
-                &buf,
-                w,
-                h,
-                layer.eval_param("depth", frame_idx, 24.0),
-                layer.eval_param("map_mode", frame_idx, 1.0).round().clamp(0.0, 2.0) as u8,
-                layer.eval_param("freq", frame_idx, 2.0),
-                temporal.as_deref(),
-            ),
+            EffectKind::RuttEtra => fx_rutt_etra_v2(&buf, w, h, &eval_nums, strs, &layer.gradient, ctx),
+            EffectKind::ChromaDelay => fx_chroma_delay_v2(&buf, w, h, &eval_nums, strs),
+            EffectKind::FmAmWave => fx_fm_am_wave_v2(&buf, w, h, &eval_nums, strs, &layer.gradient, None, ctx),
+            EffectKind::Engraving => fx_line_engraving_v2(&buf, w, h, &eval_nums, &layer.gradient, None),
+            EffectKind::VoronoiStipple => fx_voronoi_stipple_v2(&buf, w, h, &eval_nums, strs, None),
+            EffectKind::PixelSort => fx_pixel_sort_v2(&buf, w, h, &eval_nums, strs),
+            EffectKind::JpegDct => fx_jpeg_dct_v2(&buf, w, h, &eval_nums, strs),
+            EffectKind::BitPlaneXor => fx_bitplane_xor_v2(&buf, w, h, &eval_nums, strs, ctx),
+            EffectKind::ReactionDiffusion => {
+                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+                fx_reaction_diffusion_v2(&buf, w, h, &eval_nums, strs, &layer.gradient, None, ctx, lstate)
+            }
+            EffectKind::Datamosh => {
+                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+                fx_datamosh_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
+            }
+            EffectKind::SlitScan => {
+                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+                fx_slit_scan_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
+            }
+            EffectKind::VideoFeedback => {
+                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+                fx_video_feedback_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
+            }
+            EffectKind::RgbTimeSplit => {
+                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+                fx_rgb_time_split_v2(&buf, w, h, &eval_nums, ctx, lstate)
+            }
+            EffectKind::FrameHold => {
+                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+                fx_frame_hold_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
+            }
         };
 
-        blend_buffers(&mut buf, &processed, op, layer.blend_mode);
+        let mask_plane = if layer.mask.is_active() {
+            Some(layer.mask.compute_plane(&buf, w, h))
+        } else {
+            None
+        };
+        blend_buffers_masked(&mut buf, &processed, op, layer.blend_mode, mask_plane.as_deref());
+    }
+
+    if let Some(h) = history {
+        h.enforce_budget();
     }
 
     // Global Post-FX only applies in non-video fallback; Video NLE uses explicit FX layers
@@ -1296,7 +1442,8 @@ pub fn apply_effect_layers(
 }
 
 /// Composite all active VideoTracks at `timeline_frame` into a single raw RGBA canvas,
-/// reusing per-clip streaming decoders for smooth sequential playback!
+/// supporting rational source frame mapping, Clip FX, Track FX, Adjustment Clips,
+/// Text/Solid/Generator clips, two-input Transitions, and offline placeholders (Doc 3 §7.5–§7.7, V08/V09/V18).
 pub fn composite_nle_frame(
     project: &NleProject,
     timeline_frame: u32,
@@ -1305,6 +1452,42 @@ pub fn composite_nle_frame(
     image_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
     streams: &mut HashMap<u64, PreviewStream>,
 ) -> (Vec<u8>, u32, u32) {
+    let default_cfg = RenderConfig::default();
+    composite_nle_frame_full(
+        project,
+        timeline_frame,
+        max_preview_w,
+        &default_cfg,
+        None,
+        video_cache,
+        image_cache,
+        streams,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn composite_nle_frame_full(
+    project: &NleProject,
+    timeline_frame: u32,
+    max_preview_w: u32,
+    base_cfg: &RenderConfig,
+    custom_pattern: Option<&CustomThresholdPattern>,
+    video_cache: &mut HashMap<String, VideoInfo>,
+    image_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
+    streams: &mut HashMap<u64, PreviewStream>,
+    mut history: Option<&mut LayerHistoryStore>,
+    audio_frame: Option<AudioAnalysisFrame>,
+) -> (Vec<u8>, u32, u32) {
+    let proj_rate = project.project_rate();
+    let proj_fps = proj_rate.to_f64();
+    let marker_times: Vec<f64> = project
+        .markers
+        .iter()
+        .map(|m| RationalTime::from_frames(m.frame as i64, proj_rate).to_seconds())
+        .collect();
+
     let (cw, ch) = if max_preview_w > 0 && project.width > max_preview_w {
         let nw = (max_preview_w / 2).max(1) * 2;
         let nh = (((project.height as f64 * nw as f64 / project.width.max(1) as f64).round() as u32) / 2).max(1) * 2;
@@ -1314,7 +1497,6 @@ pub fn composite_nle_frame(
     };
 
     let mut canvas = vec![0u8; (cw as usize) * (ch as usize) * 4];
-    // Fill opaque dark canvas background
     for px in canvas.chunks_exact_mut(4) {
         px[0] = 10;
         px[1] = 10;
@@ -1322,94 +1504,464 @@ pub fn composite_nle_frame(
         px[3] = 255;
     }
 
-    // Bottom-to-top track compositing (V1 -> V2 -> V3...)
-    for track in &project.tracks {
-        if !track.visible || track.opacity <= 0.001 {
-            continue;
-        }
-        for clip in &track.clips {
-            let Some((src_f, rel_f, dur)) = clip.source_frame_at(timeline_frame) else {
-                continue;
-            };
-            if clip.is_image {
-                let img_entry = if let Some(c) = image_cache.get(&clip.path) {
-                    Some(c.clone())
-                } else if let Ok(im) = image::open(&clip.path) {
-                    let rgba = im.to_rgba8();
-                    let tup = (rgba.as_raw().clone(), rgba.width(), rgba.height());
-                    image_cache.insert(clip.path.clone(), tup.clone());
-                    Some(tup)
-                } else {
-                    None
-                };
-                if let Some((rgba, sw, sh)) = img_entry {
-                    composite_clip(&mut canvas, cw, ch, &rgba, sw, sh, clip, rel_f, dur, track);
-                }
-            } else {
-                let info_opt = if let Some(i) = video_cache.get(&clip.path) {
-                    Some(i.clone())
-                } else if let Ok(probed) = probe_video(&clip.path) {
-                    video_cache.insert(clip.path.clone(), probed.clone());
-                    Some(probed)
-                } else {
-                    None
-                };
-                let Some(info) = info_opt else { continue };
+    let any_solo = project.tracks.iter().any(|t| t.solo && t.visible);
 
-                // Fast stream path: reuse open pipe for sequential or small forward skips (<=16 frames, ~2ms vs 145ms respawn)
-                let decoded = if let Some(st) = streams.get_mut(&clip.id) {
-                    if src_f >= st.next_frame_idx && src_f <= st.next_frame_idx.saturating_add(16) {
-                        let mut got = None;
-                        while st.next_frame_idx <= src_f {
-                            match st.read_next() {
-                                Ok(Some(bytes)) => {
-                                    if st.next_frame_idx - 1 == src_f {
-                                        got = Some((bytes, st.width, st.height));
+    // Helper to decode/synthesize a single clip frame onto `(cw, ch)` with Clip FX & Transform applied!
+    #[allow(clippy::too_many_arguments)]
+    fn render_clip_canvas(
+        clip: &VideoClip,
+        src_f: u32,
+        rel_f: u32,
+        cw: u32,
+        ch: u32,
+        proj_fps: f64,
+        max_preview_w: u32,
+        base_cfg: &RenderConfig,
+        custom_pattern: Option<&CustomThresholdPattern>,
+        project: &NleProject,
+        marker_times: &[f64],
+        audio_frame: Option<AudioAnalysisFrame>,
+        video_cache: &mut HashMap<String, VideoInfo>,
+        image_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
+        streams: &mut HashMap<u64, PreviewStream>,
+        history: Option<&mut LayerHistoryStore>,
+    ) -> Option<Vec<u8>> {
+        let (raw, sw, sh): (Vec<u8>, u32, u32) = match clip.clip_kind {
+            ClipKind::Adjustment => return None,
+            ClipKind::Solid => {
+                let mut b = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                for px in b.chunks_exact_mut(4) {
+                    px.copy_from_slice(&clip.solid_color);
+                }
+                (b, cw, ch)
+            }
+            ClipKind::Text => (
+                render_text_rgba(
+                    cw,
+                    ch,
+                    &clip.text,
+                    clip.text_size,
+                    clip.text_color,
+                    "center",
+                    1.0,
+                    1.25,
+                    2.0,
+                    [0, 0, 0, 220],
+                    3.0,
+                    [0, 0, 0, 0],
+                ),
+                cw,
+                ch,
+            ),
+            ClipKind::Generator => (render_generator_rgba(cw, ch, clip.generator_kind, project.project_seed ^ clip.id, 16.0), cw, ch),
+            ClipKind::Media => {
+                if clip.offline {
+                    // Explicit missing-media placeholder stripe pattern (never silent black/crash — V18!)
+                    let mut miss = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                    for y in 0..ch {
+                        for x in 0..cw {
+                            let i = (y as usize * cw as usize + x as usize) * 4;
+                            let s = ((x + y) / 14) % 2 == 0;
+                            miss[i] = if s { 165 } else { 22 };
+                            miss[i + 1] = 18;
+                            miss[i + 2] = if s { 120 } else { 26 };
+                            miss[i + 3] = 255;
+                        }
+                    }
+                    (miss, cw, ch)
+                } else if clip.is_image {
+                    let entry = if let Some(c) = image_cache.get(&clip.path) {
+                        Some(c.clone())
+                    } else if let Ok(im) = image::open(&clip.path) {
+                        let rgba = im.to_rgba8();
+                        let tup = (rgba.as_raw().clone(), rgba.width(), rgba.height());
+                        image_cache.insert(clip.path.clone(), tup.clone());
+                        Some(tup)
+                    } else {
+                        None
+                    };
+                    entry?
+                } else {
+                    let info_opt = if let Some(i) = video_cache.get(&clip.path) {
+                        Some(i.clone())
+                    } else if let Ok(probed) = probe_video(&clip.path) {
+                        video_cache.insert(clip.path.clone(), probed.clone());
+                        Some(probed)
+                    } else {
+                        None
+                    };
+                    let info = info_opt?;
+                    let decoded = if let Some(st) = streams.get_mut(&clip.id) {
+                        if src_f >= st.next_frame_idx && src_f <= st.next_frame_idx.saturating_add(16) {
+                            let mut got = None;
+                            while st.next_frame_idx <= src_f {
+                                match st.read_next() {
+                                    Ok(Some(bytes)) => {
+                                        if st.next_frame_idx - 1 == src_f {
+                                            got = Some((bytes, st.width, st.height));
+                                            break;
+                                        }
+                                    }
+                                    _ => {
+                                        got = None;
                                         break;
                                     }
                                 }
-                                _ => {
-                                    got = None;
-                                    break;
-                                }
                             }
-                        }
-                        if got.is_some() {
-                            got
-                        } else {
-                            streams.remove(&clip.id);
-                            decode_video_frame(&info, src_f, max_preview_w).ok()
-                        }
-                    } else {
-                        streams.remove(&clip.id);
-                        if let Ok(mut ns) = PreviewStream::open(&info, src_f, max_preview_w) {
-                            if let Ok(Some(bytes)) = ns.read_next() {
-                                let (sw, sh) = (ns.width, ns.height);
-                                streams.insert(clip.id, ns);
-                                Some((bytes, sw, sh))
+                            if got.is_some() {
+                                got
                             } else {
+                                streams.remove(&clip.id);
                                 decode_video_frame(&info, src_f, max_preview_w).ok()
                             }
                         } else {
+                            streams.remove(&clip.id);
+                            if let Ok(mut ns) = PreviewStream::open(&info, src_f, max_preview_w) {
+                                if let Ok(Some(bytes)) = ns.read_next() {
+                                    let (w0, h0) = (ns.width, ns.height);
+                                    streams.insert(clip.id, ns);
+                                    Some((bytes, w0, h0))
+                                } else {
+                                    decode_video_frame(&info, src_f, max_preview_w).ok()
+                                }
+                            } else {
+                                decode_video_frame(&info, src_f, max_preview_w).ok()
+                            }
+                        }
+                    } else if let Ok(mut ns) = PreviewStream::open(&info, src_f, max_preview_w) {
+                        if let Ok(Some(bytes)) = ns.read_next() {
+                            let (w0, h0) = (ns.width, ns.height);
+                            streams.insert(clip.id, ns);
+                            Some((bytes, w0, h0))
+                        } else {
                             decode_video_frame(&info, src_f, max_preview_w).ok()
                         }
-                    }
-                } else if let Ok(mut ns) = PreviewStream::open(&info, src_f, max_preview_w) {
-                    if let Ok(Some(bytes)) = ns.read_next() {
-                        let (sw, sh) = (ns.width, ns.height);
-                        streams.insert(clip.id, ns);
-                        Some((bytes, sw, sh))
                     } else {
                         decode_video_frame(&info, src_f, max_preview_w).ok()
-                    }
-                } else {
-                    decode_video_frame(&info, src_f, max_preview_w).ok()
-                };
-
-                if let Some((rgba, sw, sh)) = decoded {
-                    composite_clip(&mut canvas, cw, ch, &rgba, sw, sh, clip, rel_f, dur, track);
+                    };
+                    decoded?
                 }
             }
+        };
+
+        // 1. Apply clip crop
+        let edit_crop = VideoEditSettings {
+            crop_left: clip.crop_left,
+            crop_right: clip.crop_right,
+            crop_top: clip.crop_top,
+            crop_bottom: clip.crop_bottom,
+            ..VideoEditSettings::default()
+        };
+        let (cropped, crw, crh) = apply_crop(&raw, sw, sh, &edit_crop);
+
+        // 2. Transform clip into canvas coordinates (supports scale_x/y, rotation, anchor, flip, sampling!)
+        let tf = Transform2D {
+            pos_x: clip.pos_x,
+            pos_y: clip.pos_y,
+            scale_x: clip.scale * clip.scale_x,
+            scale_y: clip.scale * clip.scale_y,
+            rotation_deg: clip.rotation_deg,
+            anchor_x: clip.anchor_x,
+            anchor_y: clip.anchor_y,
+            flip_h: clip.flip_h,
+            flip_v: clip.flip_v,
+            sampling: clip.sampling,
+        };
+        let mut on_canvas = transform_rgba_to_canvas(&cropped, crw, crh, cw, ch, &tf);
+
+        // 3. Apply Clip-scope FX in clip-local time (Doc 3 §7.5, V08!)
+        if !clip.effects.is_empty() {
+            let clip_ctx = RenderContext::for_frame(rel_f, proj_fps, cw, ch);
+            on_canvas = apply_effect_layers_v2_driven(
+                &on_canvas,
+                cw,
+                ch,
+                &clip_ctx,
+                true,
+                base_cfg,
+                &clip.effects,
+                custom_pattern,
+                history,
+                &project.procedural_drivers,
+                project.project_seed,
+                audio_frame,
+                marker_times,
+            );
+        }
+        Some(on_canvas)
+    }
+
+    // Bottom-to-top track compositing (V1 -> V2 -> V3...)
+    for track in &project.tracks {
+        if !track.visible || track.muted || track.opacity <= 0.001 {
+            continue;
+        }
+        if any_solo && !track.solo {
+            continue;
+        }
+
+        let has_track_fx = !track.effects.is_empty();
+        let mut track_buf = if has_track_fx {
+            vec![0u8; (cw as usize) * (ch as usize) * 4]
+        } else {
+            Vec::new()
+        };
+        let mut track_touched = false;
+
+        // QA-020: Pre-resolve active two-input transitions on this track for BOTH:
+        //   (a) overlapping clips (`prev_end > curr_start`), blending over real overlapping frames
+        //   (b) adjacent cuts (`prev_end == curr_start`), honoring `alignment` ("start" | "center" | "end")
+        //       and sampling real outgoing/incoming source handles when available!
+        struct ActiveTransition {
+            prev_idx: usize,
+            curr_idx: usize,
+            progress: f32,
+        }
+        let mut active_transitions: Vec<ActiveTransition> = Vec::new();
+        let mut suppressed_clip_indices: Vec<usize> = Vec::new();
+
+        for ci in 1..track.clips.len() {
+            let clip = &track.clips[ci];
+            let Some(ref tr) = clip.transition_in else { continue; };
+            if tr.duration_frames == 0 || clip.clip_kind == ClipKind::Adjustment {
+                continue;
+            }
+            let prev_clip = &track.clips[ci - 1];
+            if prev_clip.clip_kind == ClipKind::Adjustment {
+                continue;
+            }
+            let prev_dur = prev_clip.timeline_duration_at(proj_rate);
+            let prev_end = prev_clip.timeline_start.saturating_add(prev_dur);
+            let curr_start = clip.timeline_start;
+            let curr_dur = clip.timeline_duration_at(proj_rate);
+            let curr_end = curr_start.saturating_add(curr_dur);
+
+            if prev_end > curr_start && curr_start >= prev_clip.timeline_start {
+                // Overlapping clip transition: spans [curr_start, curr_start + eff_dur)
+                let ov_len = prev_end.min(curr_end).saturating_sub(curr_start);
+                let eff_dur = tr.duration_frames.min(ov_len.max(1));
+                if eff_dur > 0 && timeline_frame >= curr_start && timeline_frame < curr_start + eff_dur {
+                    let progress = ((timeline_frame - curr_start) as f32 + 0.5) / eff_dur as f32;
+                    active_transitions.push(ActiveTransition { prev_idx: ci - 1, curr_idx: ci, progress });
+                    suppressed_clip_indices.push(ci - 1);
+                    suppressed_clip_indices.push(ci);
+                }
+            } else if prev_end == curr_start {
+                // Adjacent cut transition honoring alignment: "start" | "center" | "end"
+                let (win_start, eff_dur) = match tr.alignment.as_str() {
+                    "start" => {
+                        let d = tr.duration_frames.min(curr_dur.max(1));
+                        (curr_start, d)
+                    }
+                    "end" => {
+                        let d = tr.duration_frames.min(prev_dur.max(1));
+                        (curr_start.saturating_sub(d), d)
+                    }
+                    _ => {
+                        // "center"
+                        let max_before = prev_dur;
+                        let max_after = curr_dur;
+                        let desired_before = tr.duration_frames / 2;
+                        let desired_after = tr.duration_frames.saturating_sub(desired_before);
+                        let before = desired_before.min(max_before);
+                        let after = desired_after.min(max_after);
+                        let d = before.saturating_add(after);
+                        (curr_start.saturating_sub(before), d)
+                    }
+                };
+                if eff_dur > 0 && timeline_frame >= win_start && timeline_frame < win_start + eff_dur {
+                    let progress = ((timeline_frame - win_start) as f32 + 0.5) / eff_dur as f32;
+                    active_transitions.push(ActiveTransition { prev_idx: ci - 1, curr_idx: ci, progress });
+                    suppressed_clip_indices.push(ci - 1);
+                    suppressed_clip_indices.push(ci);
+                }
+            }
+        }
+
+        // Helper to sample a clip's source frame either normally inside its span or via its real handle!
+        let sample_clip_for_transition = |c: &VideoClip, is_incoming: bool| -> (u32, u32) {
+            if let Some((sf, _pts, rf, _dur)) = c.source_frame_at_rate(timeline_frame, proj_rate) {
+                return (sf, rf);
+            }
+            let c_dur = c.timeline_duration_at(proj_rate);
+            let c_end = c.timeline_start.saturating_add(c_dur);
+            if !is_incoming {
+                // Outgoing clip past its cut point -> step into outgoing handle if available
+                let delta = timeline_frame.saturating_sub(c_end);
+                let last_valid = c.source_frames.saturating_sub(1);
+                let sf = if c.is_image {
+                    0
+                } else if c.reverse {
+                    c.in_frame.saturating_sub(delta).min(last_valid)
+                } else {
+                    c.out_frame.saturating_add(delta).min(last_valid)
+                };
+                (sf, c_dur)
+            } else {
+                // Incoming clip before its cut point -> step back into incoming handle if available
+                let delta = c.timeline_start.saturating_sub(timeline_frame);
+                let last_valid = c.source_frames.saturating_sub(1);
+                let sf = if c.is_image {
+                    0
+                } else if c.reverse {
+                    c.out_frame.saturating_add(delta).min(last_valid)
+                } else {
+                    c.in_frame.saturating_sub(delta).min(last_valid)
+                };
+                (sf, 0)
+            }
+        };
+
+        // Render active transition pairs cleanly first (no double-compositing!)
+        for at in &active_transitions {
+            let prev_clip = &track.clips[at.prev_idx];
+            let clip = &track.clips[at.curr_idx];
+            let tr = clip.transition_in.as_ref().unwrap();
+            let (prev_sf, prev_rf) = sample_clip_for_transition(prev_clip, false);
+            let (curr_sf, curr_rf) = sample_clip_for_transition(clip, true);
+            let prev_rgba_opt = render_clip_canvas(
+                prev_clip, prev_sf, prev_rf, cw, ch, proj_fps, max_preview_w, base_cfg,
+                custom_pattern, project, &marker_times, audio_frame, video_cache, image_cache,
+                streams, history.as_deref_mut(),
+            );
+            let curr_rgba_opt = render_clip_canvas(
+                clip, curr_sf, curr_rf, cw, ch, proj_fps, max_preview_w, base_cfg,
+                custom_pattern, project, &marker_times, audio_frame, video_cache, image_cache,
+                streams, history.as_deref_mut(),
+            );
+            let Some(blended) = (match (prev_rgba_opt, curr_rgba_opt) {
+                (Some(a), Some(b)) => Some(apply_transition(&a, &b, cw, ch, at.progress, tr)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }) else {
+                continue;
+            };
+            let mode = if clip.blend_mode != BlendMode::Normal {
+                clip.blend_mode
+            } else {
+                track.blend_mode
+            };
+            if has_track_fx {
+                let op = clip.opacity.clamp(0.0, 1.0);
+                composite_rgba_premul_linear(&mut track_buf, &blended, cw, ch, op, clip.blend_mode, None);
+                track_touched = true;
+            } else {
+                let op = (clip.opacity * track.opacity).clamp(0.0, 1.0);
+                composite_rgba_premul_linear(&mut canvas, &blended, cw, ch, op, mode, None);
+            }
+        }
+
+        for (ci, clip) in track.clips.iter().enumerate() {
+            if suppressed_clip_indices.contains(&ci) {
+                continue;
+            }
+            let Some((src_f, _pts, rel_f, dur)) = clip.source_frame_at_rate(timeline_frame, proj_rate) else {
+                continue;
+            };
+
+            // Adjustment clip processes accumulated lower canvas, then mixes back by opacity × mask!
+            if clip.clip_kind == ClipKind::Adjustment {
+                if !clip.effects.is_empty() {
+                    let ctx = RenderContext::for_frame(timeline_frame, proj_fps, cw, ch);
+                    let processed = apply_effect_layers_v2_driven(
+                        &canvas,
+                        cw,
+                        ch,
+                        &ctx,
+                        true,
+                        base_cfg,
+                        &clip.effects,
+                        custom_pattern,
+                        history.as_deref_mut(),
+                        &project.procedural_drivers,
+                        project.project_seed,
+                        audio_frame,
+                        &marker_times,
+                    );
+                    let mask_plane = if clip.mask.is_active() {
+                        Some(clip.mask.compute_plane(&canvas, cw, ch))
+                    } else {
+                        None
+                    };
+                    let op = (clip.opacity * track.opacity).clamp(0.0, 1.0);
+                    blend_buffers_masked(&mut canvas, &processed, op, clip.blend_mode, mask_plane.as_deref());
+                }
+                continue;
+            }
+
+            let Some(clip_rgba) = render_clip_canvas(
+                clip,
+                src_f,
+                rel_f,
+                cw,
+                ch,
+                proj_fps,
+                max_preview_w,
+                base_cfg,
+                custom_pattern,
+                project,
+                &marker_times,
+                audio_frame,
+                video_cache,
+                image_cache,
+                streams,
+                history.as_deref_mut(),
+            ) else {
+                continue;
+            };
+
+            // Compute fade-in/out & effective opacity
+            let mut fade = 1.0f32;
+            if clip.fade_in > 0 && rel_f < clip.fade_in {
+                fade = fade.min(rel_f as f32 / clip.fade_in as f32);
+            }
+            if clip.fade_out > 0 && dur > 0 {
+                let rem = dur.saturating_sub(1).saturating_sub(rel_f);
+                if rem < clip.fade_out {
+                    fade = fade.min(rem as f32 / clip.fade_out as f32);
+                }
+            }
+            let mode = if clip.blend_mode != BlendMode::Normal {
+                clip.blend_mode
+            } else {
+                track.blend_mode
+            };
+            let mask_plane = if clip.mask.is_active() {
+                Some(clip.mask.compute_plane(&clip_rgba, cw, ch))
+            } else {
+                None
+            };
+
+            if has_track_fx {
+                let op = (clip.opacity * fade).clamp(0.0, 1.0);
+                composite_rgba_premul_linear(&mut track_buf, &clip_rgba, cw, ch, op, clip.blend_mode, mask_plane.as_deref());
+                track_touched = true;
+            } else {
+                let op = (clip.opacity * track.opacity * fade).clamp(0.0, 1.0);
+                composite_rgba_premul_linear(&mut canvas, &clip_rgba, cw, ch, op, mode, mask_plane.as_deref());
+            }
+        }
+
+        // Apply Track-scope FX if any clip rendered on this track (Doc 3 §7.5, V08!)
+        if has_track_fx && track_touched {
+            let ctx = RenderContext::for_frame(timeline_frame, proj_fps, cw, ch);
+            let processed_tr = apply_effect_layers_v2_driven(
+                &track_buf,
+                cw,
+                ch,
+                &ctx,
+                true,
+                base_cfg,
+                &track.effects,
+                custom_pattern,
+                history.as_deref_mut(),
+                &project.procedural_drivers,
+                project.project_seed,
+                audio_frame,
+                &marker_times,
+            );
+            composite_rgba_premul_linear(&mut canvas, &processed_tr, cw, ch, track.opacity, track.blend_mode, None);
         }
     }
 
@@ -1468,8 +2020,8 @@ mod tests {
         layer.keyframes.push(KeyframeTrack {
             param: "intensity".into(),
             keyframes: vec![
-                Keyframe { frame: 0, value: 0.0, easing: Easing::Linear },
-                Keyframe { frame: 10, value: 1.0, easing: Easing::Linear },
+                Keyframe { frame: 0, value: 0.0, easing: Easing::Linear, bezier: [0.42, 0.0, 0.58, 1.0] },
+                Keyframe { frame: 10, value: 1.0, easing: Easing::Linear, bezier: [0.42, 0.0, 0.58, 1.0] },
             ],
         });
         assert!((layer.eval_param("intensity", 5, 0.0) - 0.5).abs() < 1e-4);

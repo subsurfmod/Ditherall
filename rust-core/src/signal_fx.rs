@@ -7,11 +7,248 @@ use crate::color::luma_rec709;
 use crate::krita::krita_noise_2d;
 use crate::palette::CompiledPalette;
 use rayon::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
 
-/// Bounded temporal history ring buffer for Slit-Scan & Datamosh optical-flow smear.
-/// Auto-caps memory to ~120 MiB so 7 GiB RAM machines stay fast even at 1080p/4K.
+pub const DEFAULT_HISTORY_BUDGET_BYTES: usize = 120 * 1024 * 1024;
+
+/// Snapshot checkpoint of a layer's temporal state at frame `frame_idx` for deterministic
+/// random-access seek & range-export preroll replay (Doc 3 §10.2, V14/V15).
+#[derive(Clone)]
+pub struct LayerCheckpoint {
+    pub frame_idx: u32,
+    pub w: u32,
+    pub h: u32,
+    pub prev_input: Option<(u32, Vec<u8>)>,
+    pub prev_output: Option<(u32, Vec<u8>)>,
+    pub rd_a: Vec<f32>,
+    pub rd_b: Vec<f32>,
+    pub rd_gw: usize,
+    pub rd_gh: usize,
+    pub rd_last_frame: Option<u32>,
+}
+
+impl LayerCheckpoint {
+    pub fn memory_bytes(&self) -> usize {
+        self.prev_input.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
+            + self.prev_output.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
+            + (self.rd_a.len() + self.rd_b.len()) * std::mem::size_of::<f32>()
+    }
+}
+
+/// Per-layer temporal state (Audit §2.2 / §7.8 / §7.9 / §7.10, Doc 3 §10.2):
+/// Isolated by `layer_id`, never cross-contaminating stacked temporal layers,
+/// idempotent on same-frame slider re-renders, checkpointed for seek/range equivalence,
+/// and strictly bounded in total bytes.
+#[derive(Default)]
+pub struct LayerTemporalState {
+    pub w: u32,
+    pub h: u32,
+    pub last_frame_idx: Option<u32>,
+    /// Ring buffer of `(frame_idx, time_seconds, rgba8)` captured immediately before this layer runs.
+    pub ring: VecDeque<(u32, f64, Vec<u8>)>,
+    /// Separate previous INPUT frame (for optical flow / block motion estimation).
+    pub prev_input: Option<(u32, Vec<u8>)>,
+    /// Separate previous OUTPUT frame (for recursive feedback smear / datamosh / video feedback).
+    pub prev_output: Option<(u32, Vec<u8>)>,
+    /// Persistent Gray-Scott live chemical fields (A, B) for stateful Reaction-Diffusion.
+    pub rd_a: Vec<f32>,
+    pub rd_b: Vec<f32>,
+    pub rd_gw: usize,
+    pub rd_gh: usize,
+    pub rd_last_frame: Option<u32>,
+    /// Periodic checkpoints for bounded seek replay (kept under total history byte budget).
+    pub checkpoints: VecDeque<LayerCheckpoint>,
+    /// Frame hold cached frame `(held_frame_idx, rgba8)`.
+    pub held_frame: Option<(u32, Vec<u8>)>,
+}
+
+impl LayerTemporalState {
+    pub fn clear(&mut self) {
+        self.ring.clear();
+        self.prev_input = None;
+        self.prev_output = None;
+        self.rd_a.clear();
+        self.rd_b.clear();
+        self.rd_gw = 0;
+        self.rd_gh = 0;
+        self.rd_last_frame = None;
+        self.last_frame_idx = None;
+        self.checkpoints.clear();
+        self.held_frame = None;
+    }
+
+    /// Save a checkpoint at `frame_idx` (e.g. every 15 frames) for deterministic seek replay.
+    pub fn save_checkpoint(&mut self, frame_idx: u32, max_checkpoints: usize) {
+        if self.checkpoints.back().map(|c| c.frame_idx) == Some(frame_idx) {
+            return;
+        }
+        while self.checkpoints.len() >= max_checkpoints.max(1) {
+            self.checkpoints.pop_front();
+        }
+        self.checkpoints.push_back(LayerCheckpoint {
+            frame_idx,
+            w: self.w,
+            h: self.h,
+            prev_input: self.prev_input.clone(),
+            prev_output: self.prev_output.clone(),
+            rd_a: self.rd_a.clone(),
+            rd_b: self.rd_b.clone(),
+            rd_gw: self.rd_gw,
+            rd_gh: self.rd_gh,
+            rd_last_frame: self.rd_last_frame,
+        });
+    }
+
+    /// Restore the nearest checkpoint with `cp.frame_idx <= target_frame` and matching dims.
+    /// Returns the restored checkpoint's `frame_idx` so caller can replay `(cp_frame + 1)..=target_frame`.
+    pub fn restore_nearest_checkpoint(&mut self, target_frame: u32, w: u32, h: u32) -> Option<u32> {
+        let best = self
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|c| c.frame_idx <= target_frame && c.w == w && c.h == h)
+            .cloned()?;
+        let cf = best.frame_idx;
+        self.w = best.w;
+        self.h = best.h;
+        self.last_frame_idx = Some(cf);
+        self.prev_input = best.prev_input;
+        self.prev_output = best.prev_output;
+        self.rd_a = best.rd_a;
+        self.rd_b = best.rd_b;
+        self.rd_gw = best.rd_gw;
+        self.rd_gh = best.rd_gh;
+        self.rd_last_frame = best.rd_last_frame;
+        self.ring.clear();
+        Some(cf)
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        let ring_b: usize = self.ring.iter().map(|(_, _, b)| b.len()).sum();
+        let pi_b = self.prev_input.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
+        let po_b = self.prev_output.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
+        let rd_b = (self.rd_a.len() + self.rd_b.len()) * std::mem::size_of::<f32>();
+        let cp_b: usize = self.checkpoints.iter().map(|c| c.memory_bytes()).sum();
+        let hf_b = self.held_frame.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
+        ring_b + pi_b + po_b + rd_b + cp_b + hf_b
+    }
+
+    /// Record pre-layer input frame into this layer's ring buffer.
+    /// - Dimension mismatch or backward seek resets state cleanly.
+    /// - Re-rendering the exact same `frame_idx` NEVER mutates history (slider tweak idempotency!).
+    pub fn record_ring_input(
+        &mut self,
+        frame_idx: u32,
+        time_seconds: f64,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        max_frames: usize,
+    ) {
+        if self.w != w || self.h != h {
+            self.clear();
+            self.w = w;
+            self.h = h;
+        }
+        if let Some(last) = self.last_frame_idx {
+            if frame_idx < last {
+                // Backward seek -> reset temporal state cleanly for deterministic replay
+                self.clear();
+                self.w = w;
+                self.h = h;
+            } else if frame_idx == last && !self.ring.is_empty() {
+                return;
+            }
+        }
+        let cap = max_frames.clamp(2, 64);
+        while self.ring.len() >= cap {
+            self.ring.pop_front();
+        }
+        self.ring.push_back((frame_idx, time_seconds, rgba.to_vec()));
+        self.last_frame_idx = Some(frame_idx);
+    }
+
+    /// Prepare dimension & seek check without mutating ring (for Datamosh & Live RD).
+    pub fn check_frame_reset(&mut self, frame_idx: u32, w: u32, h: u32) {
+        if self.w != w || self.h != h {
+            self.clear();
+            self.w = w;
+            self.h = h;
+        } else if let Some(last) = self.last_frame_idx {
+            if frame_idx < last {
+                self.clear();
+                self.w = w;
+                self.h = h;
+            }
+        }
+    }
+}
+
+/// Multi-layer temporal state store with strict global memory budget (exact byte accounting).
+pub struct LayerHistoryStore {
+    pub layers: HashMap<u64, LayerTemporalState>,
+    pub budget_bytes: usize,
+}
+
+impl Default for LayerHistoryStore {
+    fn default() -> Self {
+        Self {
+            layers: HashMap::new(),
+            budget_bytes: DEFAULT_HISTORY_BUDGET_BYTES,
+        }
+    }
+}
+
+impl LayerHistoryStore {
+    pub fn with_budget(budget_bytes: usize) -> Self {
+        Self {
+            layers: HashMap::new(),
+            budget_bytes: budget_bytes.max(1024 * 1024),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.layers.clear();
+    }
+
+    pub fn clear_layer(&mut self, layer_id: u64) {
+        self.layers.remove(&layer_id);
+    }
+
+    pub fn get_or_create(&mut self, layer_id: u64) -> &mut LayerTemporalState {
+        self.layers.entry(layer_id).or_default()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.layers.values().map(|s| s.memory_bytes()).sum()
+    }
+
+    /// Evict oldest ring frames across layers until total memory fits strictly under `budget_bytes`.
+    pub fn enforce_budget(&mut self) {
+        let mut total = self.total_bytes();
+        while total > self.budget_bytes {
+            // Find layer with largest ring (> 2 frames) and pop its oldest frame
+            let victim = self
+                .layers
+                .iter()
+                .filter(|(_, st)| st.ring.len() > 2)
+                .max_by_key(|(_, st)| st.ring.len())
+                .map(|(&id, _)| id);
+            if let Some(id) = victim {
+                if let Some(st) = self.layers.get_mut(&id) {
+                    if let Some((_, _, popped)) = st.ring.pop_front() {
+                        total = total.saturating_sub(popped.len());
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+    }
+}
+
+/// Legacy single-slot temporal ring buffer (kept intact for existing callers & legacy tests).
 #[derive(Default)]
 pub struct TemporalHistory {
     pub w: u32,
@@ -121,7 +358,7 @@ pub fn fx_modulation_wave(
                         dst_row[o] = dark[0];
                         dst_row[o + 1] = dark[1];
                         dst_row[o + 2] = dark[2];
-                        dst_row[o + 3] = 255;
+                        dst_row[o + 3] = srow[o + 3];
                         continue;
                     }
                     // Normalized subject brightness with soft stippled falloff near shadow edge
@@ -136,7 +373,7 @@ pub fn fx_modulation_wave(
                     dst_row[o] = (dark[0] as f32 * (1.0 - intensity) + light[0] as f32 * intensity) as u8;
                     dst_row[o + 1] = (dark[1] as f32 * (1.0 - intensity) + light[1] as f32 * intensity) as u8;
                     dst_row[o + 2] = (dark[2] as f32 * (1.0 - intensity) + light[2] as f32 * intensity) as u8;
-                    dst_row[o + 3] = 255;
+                    dst_row[o + 3] = srow[o + 3];
                 }
             });
         return out;
@@ -190,11 +427,11 @@ pub fn fx_rutt_etra(
     let hi = h as usize;
     let (dark, light) = palette_dark_light(palette);
     let mut out = vec![0u8; src.len()];
-    for px in out.chunks_exact_mut(4) {
+    for (px, spx) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
         px[0] = dark[0];
         px[1] = dark[1];
         px[2] = dark[2];
-        px[3] = 255;
+        px[3] = spx[3];
     }
 
     let step = line_spacing.round().clamp(2.0, 20.0) as usize;
@@ -607,7 +844,7 @@ pub fn fx_voronoi_stipple(
                     dst_row[o + 1] = best_col[1];
                     dst_row[o + 2] = best_col[2];
                 }
-                dst_row[o + 3] = 255;
+                dst_row[o + 3] = src[y * row_bytes + o + 3];
             }
         });
     out
@@ -1053,7 +1290,7 @@ pub fn fx_reaction_diffusion(
                 dst_row[o] = (dark[0] as f32 * (1.0 - t) + light[0] as f32 * t) as u8;
                 dst_row[o + 1] = (dark[1] as f32 * (1.0 - t) + light[1] as f32 * t) as u8;
                 dst_row[o + 2] = (dark[2] as f32 * (1.0 - t) + light[2] as f32 * t) as u8;
-                dst_row[o + 3] = 255;
+                dst_row[o + 3] = src[y * row_bytes + o + 3];
             }
         });
     out
@@ -1070,6 +1307,9 @@ pub fn fx_datamosh(
     decay: f32,
     history: Option<&mut TemporalHistory>,
 ) -> Vec<u8> {
+    if w == 0 || h == 0 || src.len() < (w as usize) * (h as usize) * 4 {
+        return src.to_vec();
+    }
     let wi = w as i32;
     let hi = h as i32;
     let row_bytes = (w as usize) * 4;
@@ -1093,8 +1333,9 @@ pub fn fx_datamosh(
 
     for by in 0..mb_h {
         for bx in 0..mb_w {
-            let cx = (bx as i32 * bsz + bsz / 2).clamp(2, (wi - 3).max(2));
-            let cy = (by as i32 * bsz + bsz / 2).clamp(2, (hi - 3).max(2));
+            // QA-006: safely clamp block sample center inside [0, wi-1] x [0, hi-1] for 1x1 / 2x2 images!
+            let cx = (bx as i32 * bsz + bsz / 2).clamp(0, (wi - 1).max(0));
+            let cy = (by as i32 * bsz + bsz / 2).clamp(0, (hi - 1).max(0));
             let o = (cy as usize * w as usize + cx as usize) * 4;
             let cur_l = luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0);
             let prev_l = luma_rec709(prev_ref[o] as f32 / 255.0, prev_ref[o + 1] as f32 / 255.0, prev_ref[o + 2] as f32 / 255.0);
@@ -1125,6 +1366,8 @@ pub fn fx_datamosh(
         .for_each(|(y, dst_row)| {
             let yi = y as i32;
             let by = ((yi / bsz) as usize).min(mb_h - 1);
+            // QA-005: index current row `src_row` instead of row 0 `src[o + ..]`!
+            let src_row = &src[y * row_bytes..(y + 1) * row_bytes];
             for x in 0..wi {
                 let bx = ((x / bsz) as usize).min(mb_w - 1);
                 let (dx, dy, m_mag) = mv[by * mb_w + bx];
@@ -1136,9 +1379,9 @@ pub fn fx_datamosh(
                     mix
                 };
                 for ch in 0..3 {
-                    dst_row[o + ch] = (smeared[ch] as f32 * keep_old + src[o + ch] as f32 * (1.0 - keep_old)) as u8;
+                    dst_row[o + ch] = (smeared[ch] as f32 * keep_old + src_row[o + ch] as f32 * (1.0 - keep_old)) as u8;
                 }
-                dst_row[o + 3] = src[o + 3];
+                dst_row[o + 3] = src_row[o + 3];
             }
         });
 

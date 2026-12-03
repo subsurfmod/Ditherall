@@ -37,6 +37,7 @@ UI.hot_id = nil
 UI.last_click_id = nil
 UI.last_click_time = 0
 UI.clip_rect = nil
+UI.tooltip = nil
 UI.fonts = {}
 
 -- Event-buffered mouse state so fast clicks / trackpad taps are NEVER missed between frames
@@ -102,6 +103,7 @@ function UI.begin_frame()
     pending_press = false
     pending_release = false
     UI.hot_id = nil
+    UI.tooltip = nil
 end
 
 function UI.end_frame()
@@ -342,7 +344,25 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
 
     local slider_hov = (not kf_clicked) and UI.in_rect(x, y + 14, w, h - 14) or (not kf_clicked and UI.in_rect(x, y, val_right_x - x, 18))
     local hovered = slider_hov and (UI.active_id == nil or UI.active_id == id)
-    if hovered then UI.hot_id = id end
+    if hovered then
+        UI.hot_id = id
+        if opts.help and opts.help ~= "" then UI.tooltip = opts.help end
+    end
+
+    local use_log = opts.log and min_v > 0 and max_v > min_v
+    local function val_to_norm(v)
+        if use_log then
+            local clamped = math.max(min_v, math.min(max_v, v))
+            return math.log(clamped / min_v) / math.max(1e-6, math.log(max_v / min_v))
+        end
+        return math.max(0, math.min(1, (v - min_v) / math.max(1e-6, (max_v - min_v))))
+    end
+    local function norm_to_val(t)
+        if use_log then
+            return min_v * ((max_v / min_v) ^ t)
+        end
+        return min_v + t * (max_v - min_v)
+    end
 
     local changed = false
     if hovered and UI.pressed then
@@ -361,7 +381,7 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
     if UI.active_id == id and UI.down then
         local t = (UI.mx - x) / math.max(1, w)
         t = math.max(0, math.min(1, t))
-        local nv = min_v + t * (max_v - min_v)
+        local nv = norm_to_val(t)
         if opts.int then
             nv = math.floor(nv + 0.5)
         elseif opts.step then
@@ -388,8 +408,7 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
     UI.set_color(active and UI.theme.track_hi or UI.theme.track_dim)
     love.graphics.rectangle("fill", math.floor(x), track_y, math.floor(w), 1)
 
-    local norm = (value - min_v) / math.max(1e-6, (max_v - min_v))
-    norm = math.max(0, math.min(1, norm))
+    local norm = val_to_norm(value)
     local tx = math.floor(x + norm * (w - 1))
     UI.set_color((opts.kf_state == "key") and UI.theme.kf_active or (active and UI.theme.track_hi or UI.theme.text_dim))
     love.graphics.rectangle("fill", tx, track_y - 5, active and 2 or 1, 11)
