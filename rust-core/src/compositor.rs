@@ -85,6 +85,17 @@ pub enum GeneratorKind {
     Noise,
     LumaRamp,
     RadialEdge,
+    // Milestone 1 procedural signal & pattern generators (SYN-005 / SYN-008)
+    Wave,
+    SignalRamp,
+    SmoothNoise,
+    FractalNoise,
+    Voronoi,
+    Plasma,
+    Spiral,
+    Truchet,
+    Interference,
+    OpticalTestCard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -260,6 +271,9 @@ pub struct ImageLayer {
     pub parent_id: Option<u64>,
     pub track_matte: Option<TrackMatte>,
     pub guide_layer: bool,
+    /// Non-visual field source layer (hidden from composite, available to spatial `FieldBinding`s — SYN-004).
+    #[serde(default)]
+    pub field_only: bool,
     /// Active frame range in timed composition (0..0 = always active).
     pub in_frame: u32,
     pub out_frame: u32,
@@ -283,6 +297,7 @@ impl Default for ImageLayer {
             parent_id: None,
             track_matte: None,
             guide_layer: false,
+            field_only: false,
             in_frame: 0,
             out_frame: 0,
             start_offset: 0,
@@ -1039,8 +1054,14 @@ pub fn transform_rgba_to_canvas(
     out
 }
 
-/// Procedural generators (`ColorBars`, `Checker`, `Noise`, `LumaRamp`, `RadialEdge`)
+/// Procedural generators (classic 5 + Milestone 1 procedural signal & pattern generators)
 pub fn render_generator_rgba(w: u32, h: u32, kind: GeneratorKind, seed: u64, scale: f32) -> Vec<u8> {
+    if kind == GeneratorKind::OpticalTestCard {
+        return crate::modular::render_optical_test_card_rgba(w, h);
+    }
+    if let Some(ext) = crate::signal::render_extended_generator_rgba(w, h, kind, seed, scale, 0.0) {
+        return ext;
+    }
     let wi = w as usize;
     let hi = h as usize;
     let mut out = vec![0u8; wi * hi * 4];
@@ -1103,6 +1124,7 @@ pub fn render_generator_rgba(w: u32, h: u32, kind: GeneratorKind, seed: u64, sca
                         };
                         [v, v, v, 255]
                     }
+                    _ => [0, 0, 0, 255],
                 };
                 row[idx..idx + 4].copy_from_slice(&rgba);
             }
@@ -1560,6 +1582,112 @@ pub fn render_image_document_ex(
         miss
     }
 
+    fn has_external_field_refs(effects: &[EffectLayer]) -> bool {
+        effects.iter().any(|fx| {
+            fx.enabled
+                && fx.field_bindings.iter().any(|b| {
+                    b.enabled && b.strength.abs() > 1e-6 && b.source_layer_id != 0
+                })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fx_resolving_fields(
+        src_rgba: &[u8],
+        owner_layer_id: u64,
+        root_doc: &ImageDocument,
+        cw: u32,
+        ch: u32,
+        primary_rgba: &[u8],
+        primary_w: u32,
+        primary_h: u32,
+        base_cfg: &RenderConfig,
+        ctx: &RenderContext,
+        is_video: bool,
+        is_export: bool,
+        effects: &[EffectLayer],
+        comp_lookup: &HashMap<String, &ImageDocument>,
+        custom_pattern: Option<&crate::krita::CustomThresholdPattern>,
+        media_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
+        mut history: Option<&mut LayerHistoryStore>,
+        recursion_depth: u32,
+    ) -> Vec<u8> {
+        if !has_external_field_refs(effects) || recursion_depth >= 3 {
+            return apply_effect_layers_v2(
+                src_rgba,
+                cw,
+                ch,
+                ctx,
+                is_video,
+                base_cfg,
+                effects,
+                custom_pattern,
+                history,
+            );
+        }
+        let mut ref_ids: Vec<u64> = Vec::new();
+        for fx in effects {
+            if !fx.enabled {
+                continue;
+            }
+            for b in &fx.field_bindings {
+                if b.enabled
+                    && b.strength.abs() > 1e-6
+                    && b.source_layer_id != 0
+                    && b.source_layer_id != owner_layer_id
+                    && !ref_ids.contains(&b.source_layer_id)
+                {
+                    ref_ids.push(b.source_layer_id);
+                }
+            }
+        }
+        let mut owned_bufs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(ref_ids.len());
+        for rid in ref_ids {
+            if let Some(src_layer) = root_doc.find_layer(rid) {
+                if let Some(buf) = render_single_layer_buffer(
+                    src_layer,
+                    root_doc,
+                    cw,
+                    ch,
+                    primary_rgba,
+                    primary_w,
+                    primary_h,
+                    base_cfg,
+                    ctx,
+                    is_video,
+                    is_export,
+                    comp_lookup,
+                    custom_pattern,
+                    media_cache,
+                    history.as_deref_mut(),
+                    recursion_depth + 1,
+                ) {
+                    owned_bufs.push((rid, buf));
+                }
+            }
+        }
+        let mut fmap: crate::signal::FieldSourceMap<'_> = HashMap::with_capacity(owned_bufs.len());
+        for (rid, buf) in &owned_bufs {
+            fmap.insert(*rid, (buf.as_slice(), cw, ch));
+        }
+        crate::nle::apply_effect_layers_v2_with_fields(
+            src_rgba,
+            cw,
+            ch,
+            ctx,
+            is_video,
+            base_cfg,
+            effects,
+            custom_pattern,
+            history,
+            &[],
+            42,
+            None,
+            &[],
+            Some(&fmap),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_single_layer_buffer(
         layer: &ImageLayer,
@@ -1616,16 +1744,25 @@ pub fn render_image_document_ex(
                 let processed = if layer.effects.is_empty() {
                     sub
                 } else {
-                    apply_effect_layers_v2(
+                    apply_fx_resolving_fields(
                         &sub,
+                        layer.id,
+                        root_doc,
                         cw,
                         ch,
+                        primary_rgba,
+                        primary_w,
+                        primary_h,
+                        base_cfg,
                         ctx,
                         is_video,
-                        base_cfg,
+                        is_export,
                         &layer.effects,
+                        comp_lookup,
                         custom_pattern,
+                        media_cache,
                         history.as_deref_mut(),
+                        recursion_depth,
                     )
                 };
                 if world_tf.is_identity() {
@@ -1636,16 +1773,25 @@ pub fn render_image_document_ex(
             ImageLayerContent::PrimaryMedia => {
                 // Zero-copy fast path: pass primary_rgba directly into FX stack when size & transform match!
                 if primary_w == cw && primary_h == ch && world_tf.is_identity() && !layer.effects.is_empty() {
-                    return Some(apply_effect_layers_v2(
+                    return Some(apply_fx_resolving_fields(
                         primary_rgba,
+                        layer.id,
+                        root_doc,
                         cw,
                         ch,
+                        primary_rgba,
+                        primary_w,
+                        primary_h,
+                        base_cfg,
                         ctx,
                         is_video,
-                        base_cfg,
+                        is_export,
                         &layer.effects,
+                        comp_lookup,
                         custom_pattern,
+                        media_cache,
                         history.as_deref_mut(),
+                        recursion_depth,
                     ));
                 }
                 (primary_rgba.to_vec(), primary_w, primary_h)
@@ -1661,8 +1807,9 @@ pub fn render_image_document_ex(
                 }
                 if let Some((orig_len, orig_w, orig_h)) = media_cache.get(path).map(|(b, w, h)| (b.len(), *w, *h)) {
                     let _ = orig_len;
+                    let ext_fields = has_external_field_refs(&layer.effects);
                     // Fast path A: exact canvas size + identity transform -> ZERO-COPY borrow directly into FX stack!
-                    if orig_w == cw && orig_h == ch && world_tf.is_identity() && !layer.effects.is_empty() {
+                    if orig_w == cw && orig_h == ch && world_tf.is_identity() && !layer.effects.is_empty() && !ext_fields {
                         let slice = &media_cache.get(path).unwrap().0;
                         return Some(apply_effect_layers_v2(
                             slice,
@@ -1687,7 +1834,7 @@ pub fn render_image_document_ex(
                             };
                             media_cache.insert(scaled_key.clone(), (scaled, cw, ch));
                         }
-                        if !layer.effects.is_empty() {
+                        if !layer.effects.is_empty() && !ext_fields {
                             let slice = &media_cache.get(&scaled_key).unwrap().0;
                             return Some(apply_effect_layers_v2(
                                 slice,
@@ -1810,16 +1957,25 @@ pub fn render_image_document_ex(
         let processed = if layer.effects.is_empty() {
             on_canvas
         } else {
-            apply_effect_layers_v2(
+            apply_fx_resolving_fields(
                 &on_canvas,
+                layer.id,
+                root_doc,
                 cw,
                 ch,
+                primary_rgba,
+                primary_w,
+                primary_h,
+                base_cfg,
                 ctx,
                 is_video,
-                base_cfg,
+                is_export,
                 &layer.effects,
+                comp_lookup,
                 custom_pattern,
+                media_cache,
                 history.as_deref_mut(),
+                recursion_depth,
             )
         };
         Some(processed)
@@ -1926,7 +2082,7 @@ pub fn render_image_document_ex(
         recursion_depth: u32,
     ) {
         for layer in layers {
-            if !layer.visible || layer.opacity <= 1e-4 {
+            if !layer.visible || layer.opacity <= 1e-4 || layer.field_only {
                 continue;
             }
             if is_export && layer.guide_layer {
@@ -1950,16 +2106,25 @@ pub fn render_image_document_ex(
                     if canvas.is_empty() {
                         *canvas = vec![0u8; (cw as usize) * (ch as usize) * 4];
                     }
-                    let processed = apply_effect_layers_v2(
+                    let processed = apply_fx_resolving_fields(
                         canvas,
+                        layer.id,
+                        root_doc,
                         cw,
                         ch,
+                        primary_rgba,
+                        primary_w,
+                        primary_h,
+                        base_cfg,
                         ctx,
                         is_video,
-                        base_cfg,
+                        is_export,
                         &layer.effects,
+                        comp_lookup,
                         custom_pattern,
+                        media_cache,
                         history.as_deref_mut(),
+                        recursion_depth,
                     );
                     let mask_plane = compute_combined_mask(
                         layer,
@@ -2150,16 +2315,25 @@ pub fn render_image_document_ex(
         canvas = vec![0u8; canvas_len];
     }
     if !doc.master_fx.is_empty() {
-        canvas = apply_effect_layers_v2(
+        canvas = apply_fx_resolving_fields(
             &canvas,
+            0,
+            doc,
             cw,
             ch,
+            primary_rgba,
+            primary_w,
+            primary_h,
+            base_cfg,
             &local_ctx,
             is_video,
-            base_cfg,
+            is_export,
             &doc.master_fx,
+            comp_lookup,
             custom_pattern,
+            media_cache,
             hist_opt,
+            recursion_depth,
         );
     }
 

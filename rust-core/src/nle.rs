@@ -102,6 +102,43 @@ pub enum EffectKind {
     VideoFeedback,
     RgbTimeSplit,
     FrameHold,
+    /// Milestone 1 Procedural Graphics & Analog Video Synthesis (SYN-006..SYN-011)
+    SignalOscillator,
+    Wavefolder,
+    SignalColorEncoder,
+    SignalMixer,
+    /// Milestone 2 Analog Synthesis, Keys & Warps (SYN-014..SYN-018)
+    AnalogFilter,
+    AnalogCircuitBend,
+    CompositeVideo,
+    GeometricWarp,
+    SignalKeyer,
+    /// Milestone 3 Artistic Geometry, Print & Color Lab (SYN-019..SYN-027)
+    FlowEngraving,
+    TopographicContours,
+    ArtisticMosaic,
+    RisographPrint,
+    ColorLab,
+    /// Milestone 4 Temporal History, Time Maps & Optical Flow (SYN-028..SYN-031)
+    TemporalEcho,
+    TimeDisplacement,
+    OpticalFlowFx,
+    /// Mathematical Image Processing & DSP Expansion (DSP-01..DSP-20)
+    FrequencyProcessor,
+    BitPlaneProcessor,
+    CustomKernel,
+    TransferFunction,
+    WaveletProcessor,
+    MorphologyLab,
+    HistogramLab,
+    DctDpcmLab,
+    MathExpression,
+    /// Glare & Raster Weaver Modular Extensions (SG-06..SG-08, SG-14)
+    LissajousBeam,
+    SignalCompare,
+    SpatialSwitch,
+    VirtualRescan,
+    RecursiveSilhouettes,
     /// Forward-compatible placeholder preserving unknown future effects as disabled (SAVE-05)
     #[serde(other)]
     Unknown,
@@ -126,7 +163,7 @@ impl EffectKind {
             FilmGrain => "Film Grain",
             DuotoneMap => "Gradient / Duotone",
             Transform => "Transform & Crop",
-            Bloom => "Bloom Glow",
+            Bloom => "Glare & Bloom",
             ModulationWave => "Modulation Wave (Legacy)",
             RuttEtra => "Rutt/Etra 3D",
             ChromaDelay => "Chroma Delay",
@@ -142,6 +179,37 @@ impl EffectKind {
             VideoFeedback => "Video Feedback",
             RgbTimeSplit => "RGB Time Split",
             FrameHold => "Frame Hold / Strobe",
+            SignalOscillator => "Signal Oscillator",
+            Wavefolder => "Wavefolder / Shaper",
+            SignalColorEncoder => "Signal Color Encoder",
+            SignalMixer => "Signal Mixer",
+            AnalogFilter => "Analog Bandwidth & Ring",
+            AnalogCircuitBend => "Analog Circuit Bend",
+            CompositeVideo => "Composite NTSC / PAL",
+            GeometricWarp => "Polar / Kaleidoscope / XY",
+            SignalKeyer => "Signal Keyer / Synth BG",
+            FlowEngraving => "Flow-Field Engraving",
+            TopographicContours => "Topographic Contours",
+            ArtisticMosaic => "Quadtree / Kuwahara / Flow",
+            RisographPrint => "Risograph Spot Print",
+            ColorLab => "OKLCH / 3D LUT / Cycle",
+            TemporalEcho => "Temporal Echo & Feedback",
+            TimeDisplacement => "Time Displacement Map",
+            OpticalFlowFx => "Optical Flow & Motion",
+            FrequencyProcessor => "2-D FFT Frequency Processor",
+            BitPlaneProcessor => "Bit-Plane Processor",
+            CustomKernel => "Custom Convolution Kernel",
+            TransferFunction => "Transfer Function / Shaper",
+            WaveletProcessor => "Haar Wavelet Multiscale",
+            MorphologyLab => "Morphology / Canny / SDF",
+            HistogramLab => "Histogram / CLAHE Lab",
+            DctDpcmLab => "DCT-II / DPCM Codec Lab",
+            MathExpression => "Math Expression Filter",
+            LissajousBeam => "Lissajous Vector Beam",
+            SignalCompare => "Signal Compare / Logic",
+            SpatialSwitch => "Spatial Switch / Selector",
+            VirtualRescan => "Virtual Rescan / Deflect",
+            RecursiveSilhouettes => "Recursive Silhouettes",
             Unknown => "Unsupported Effect (Disabled)",
         }
     }
@@ -223,6 +291,9 @@ pub struct EffectLayer {
     pub spectral_config: Option<SpectralSettings>,
     /// Independent dither/palette/adjust config owned by this Dither layer (decoupled from Image mode)
     pub dither_config: Option<RenderConfig>,
+    /// Typed per-parameter spatial field modulation bindings (SYN-003)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_bindings: Vec<crate::signal::FieldBinding>,
     /// Original unknown effect kind string preserved across load/save cycles when `kind == EffectKind::Unknown`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_kind: Option<String>,
@@ -301,8 +372,16 @@ impl EffectLayer {
             } else {
                 None
             },
+            field_bindings: Vec::new(),
             unknown_kind: None,
         }
+    }
+
+    /// True if any spatial field binding on this effect is enabled with non-zero strength.
+    pub fn has_active_field_bindings(&self) -> bool {
+        self.field_bindings
+            .iter()
+            .any(|b| b.enabled && b.strength.abs() > 1e-6)
     }
 
     /// Evaluate every numeric parameter (overlaying active keyframes) for this frame.
@@ -1779,6 +1858,7 @@ fn apply_single_effect_layer_cpu(
     eval_nums: &HashMap<String, f32>,
     custom_pattern: Option<&CustomThresholdPattern>,
     history: &mut Option<&mut LayerHistoryStore>,
+    field_sources: Option<&crate::signal::FieldSourceMap<'_>>,
 ) {
     let frame_idx = ctx.frame_idx;
     let strs = &layer.string_params;
@@ -1795,14 +1875,29 @@ fn apply_single_effect_layer_cpu(
             d_cfg.threshold_bias += eval_nums.get("bias_add").copied().unwrap_or(0.0);
             let pal = CompiledPalette::from_settings(&layer_cfg.palette, d_cfg.color_space);
             let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            let has_fields = layer.has_active_field_bindings();
             let dith = if is_adjust_identity(&layer_cfg.adjust) {
-                apply_dithering_with_ctx(buf, w, h, &d_cfg, &pal, ctx, custom_pattern, lstate)
+                if has_fields {
+                    crate::dither::apply_dithering_with_fields(
+                        buf, w, h, &d_cfg, &pal, ctx, custom_pattern, lstate,
+                        &layer.field_bindings, field_sources,
+                    )
+                } else {
+                    apply_dithering_with_ctx(buf, w, h, &d_cfg, &pal, ctx, custom_pattern, lstate)
+                }
             } else {
                 let (pre_rgba, pw, ph) = preprocess_image_only(buf, w, h, &layer_cfg.adjust);
                 let mut pctx = *ctx;
                 pctx.output_width = pw;
                 pctx.output_height = ph;
-                let d_out = apply_dithering_with_ctx(&pre_rgba, pw, ph, &d_cfg, &pal, &pctx, custom_pattern, lstate);
+                let d_out = if has_fields {
+                    crate::dither::apply_dithering_with_fields(
+                        &pre_rgba, pw, ph, &d_cfg, &pal, &pctx, custom_pattern, lstate,
+                        &layer.field_bindings, field_sources,
+                    )
+                } else {
+                    apply_dithering_with_ctx(&pre_rgba, pw, ph, &d_cfg, &pal, &pctx, custom_pattern, lstate)
+                };
                 if pw != w || ph != h {
                     upscale_nearest(&d_out, pw, ph, w, h)
                 } else {
@@ -1845,7 +1940,61 @@ fn apply_single_effect_layer_cpu(
         EffectKind::FilmGrain => fx_film_grain_v2(buf, w, h, eval_nums, strs, ctx),
         EffectKind::DuotoneMap => fx_duotone_gradient_v2(buf, w, h, layer.color_a, layer.color_b, &layer.gradient, eval_nums, strs),
         EffectKind::Transform => fx_transform_v2(buf, w, h, eval_nums, strs),
-        EffectKind::Bloom => fx_bloom_v2(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::Bloom => {
+            if crate::glare::bloom_uses_glare_v3(eval_nums, strs) {
+                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+                crate::glare::fx_glare_v3(
+                    buf,
+                    w,
+                    h,
+                    eval_nums,
+                    strs,
+                    &layer.field_bindings,
+                    field_sources,
+                    ctx,
+                    lstate,
+                )
+            } else {
+                let mut out = fx_bloom_v2(buf, w, h, eval_nums, strs, ctx);
+                if let Some((bf, bb)) = crate::signal::resolve_param_field(
+                    &layer.field_bindings,
+                    "intensity",
+                    buf,
+                    w,
+                    h,
+                    field_sources,
+                )
+                .or_else(|| {
+                    crate::signal::resolve_param_field(
+                        &layer.field_bindings,
+                        "strength",
+                        buf,
+                        w,
+                        h,
+                        field_sources,
+                    )
+                }) {
+                    let base_int = eval_nums.get("intensity").copied().unwrap_or(1.2).max(1e-4);
+                    let wi = w as usize;
+                    let row_bytes = wi * 4;
+                    out.par_chunks_exact_mut(row_bytes).enumerate().for_each(|(y, row)| {
+                        let srow = &buf[y * row_bytes..(y + 1) * row_bytes];
+                        for x in 0..wi {
+                            let raw = bf.sample_aligned(x as u32, y as u32, w, h, bb.address);
+                            let eff = crate::signal::evaluate_field_binding(base_int, raw, bb).max(0.0);
+                            let ratio = (eff / base_int).clamp(0.0, 4.0);
+                            let o = x * 4;
+                            for c in 0..3 {
+                                let base_c = srow[o + c] as f32;
+                                let delta = row[o + c] as f32 - base_c;
+                                row[o + c] = (base_c + delta * ratio + 0.5).clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    });
+                }
+                out
+            }
+        }
         // Legacy ModulationWave preserved bit-identically, with manual & animatable `phase_turns` (A05!)
         EffectKind::ModulationWave => {
             let pt = eval_nums.get("phase_turns").copied();
@@ -1902,6 +2051,148 @@ fn apply_single_effect_layer_cpu(
             let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
             fx_frame_hold_v2(buf, w, h, eval_nums, strs, ctx, lstate)
         }
+        EffectKind::SignalOscillator => crate::signal::fx_signal_oscillator(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+            ctx,
+        ),
+        EffectKind::Wavefolder => crate::signal::fx_wavefolder(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+        ),
+        EffectKind::SignalColorEncoder => crate::signal::fx_signal_color_encoder(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+        ),
+        EffectKind::SignalMixer => crate::signal::fx_signal_mixer(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+        ),
+        EffectKind::AnalogFilter => crate::analog::fx_analog_filter(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+        ),
+        EffectKind::AnalogCircuitBend => crate::analog::fx_analog_circuit_bend(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+            ctx,
+        ),
+        EffectKind::CompositeVideo => crate::analog::fx_composite_video(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::GeometricWarp => crate::analog::fx_geometric_warp(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+        ),
+        EffectKind::SignalKeyer => crate::analog::fx_signal_keyer(buf, w, h, eval_nums, strs),
+        EffectKind::FlowEngraving => crate::artistic::fx_flow_engraving(buf, w, h, eval_nums, strs),
+        EffectKind::TopographicContours => crate::artistic::fx_topographic_contours(buf, w, h, eval_nums, strs),
+        EffectKind::ArtisticMosaic => crate::artistic::fx_artistic_mosaic(buf, w, h, eval_nums, strs),
+        EffectKind::RisographPrint => crate::artistic::fx_risograph_print(buf, w, h, eval_nums, strs),
+        EffectKind::ColorLab => crate::artistic::fx_color_lab(buf, w, h, eval_nums, strs),
+        EffectKind::TemporalEcho => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            crate::temporal::fx_temporal_echo(buf, w, h, eval_nums, strs, ctx, lstate)
+        }
+        EffectKind::TimeDisplacement => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            crate::temporal::fx_time_displacement(
+                buf,
+                w,
+                h,
+                eval_nums,
+                strs,
+                &layer.field_bindings,
+                field_sources,
+                ctx,
+                lstate,
+            )
+        }
+        EffectKind::OpticalFlowFx => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            crate::temporal::fx_optical_flow(buf, w, h, eval_nums, strs, ctx, lstate)
+        }
+        EffectKind::FrequencyProcessor => crate::dsp::fx_frequency_processor(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::BitPlaneProcessor => crate::dsp::fx_bit_plane_processor(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+        ),
+        EffectKind::CustomKernel => crate::dsp::fx_custom_kernel(buf, w, h, eval_nums, strs),
+        EffectKind::TransferFunction => crate::dsp::fx_transfer_function(buf, w, h, eval_nums, strs),
+        EffectKind::WaveletProcessor => crate::dsp::fx_wavelet_processor(buf, w, h, eval_nums, strs),
+        EffectKind::MorphologyLab => crate::dsp::fx_morphology_lab(buf, w, h, eval_nums, strs),
+        EffectKind::HistogramLab => crate::dsp::fx_histogram_lab(buf, w, h, eval_nums, strs),
+        EffectKind::DctDpcmLab => crate::dsp::fx_dct_dpcm_lab(buf, w, h, eval_nums, strs),
+        EffectKind::MathExpression => crate::dsp::fx_math_expression(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+            ctx,
+        ),
+        EffectKind::LissajousBeam => crate::modular::fx_lissajous_beam(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::SignalCompare => crate::modular::fx_signal_compare(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+        ),
+        EffectKind::SpatialSwitch => crate::modular::fx_spatial_switch(
+            buf,
+            w,
+            h,
+            eval_nums,
+            strs,
+            &layer.field_bindings,
+            field_sources,
+            ctx,
+        ),
+        EffectKind::VirtualRescan => crate::modular::fx_virtual_rescan(buf, w, h, eval_nums, strs),
+        EffectKind::RecursiveSilhouettes => crate::modular::fx_recursive_silhouettes(buf, w, h, eval_nums),
         EffectKind::Unknown => buf.clone(),
     };
 
@@ -1927,11 +2218,46 @@ pub fn apply_effect_layers_v2_driven(
     base_cfg: &RenderConfig,
     layers: &[EffectLayer],
     custom_pattern: Option<&CustomThresholdPattern>,
+    history: Option<&mut LayerHistoryStore>,
+    drivers: &[ProceduralDriver],
+    project_seed: u64,
+    audio_frame: Option<AudioAnalysisFrame>,
+    marker_times_sec: &[f64],
+) -> Vec<u8> {
+    apply_effect_layers_v2_with_fields(
+        src_rgba,
+        w,
+        h,
+        ctx,
+        is_video,
+        base_cfg,
+        layers,
+        custom_pattern,
+        history,
+        drivers,
+        project_seed,
+        audio_frame,
+        marker_times_sec,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_effect_layers_v2_with_fields(
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    ctx: &RenderContext,
+    is_video: bool,
+    base_cfg: &RenderConfig,
+    layers: &[EffectLayer],
+    custom_pattern: Option<&CustomThresholdPattern>,
     mut history: Option<&mut LayerHistoryStore>,
     drivers: &[ProceduralDriver],
     project_seed: u64,
     audio_frame: Option<AudioAnalysisFrame>,
     marker_times_sec: &[f64],
+    field_sources: Option<&crate::signal::FieldSourceMap<'_>>,
 ) -> Vec<u8> {
     let frame_idx = ctx.frame_idx;
     if layers.is_empty() && is_video {
@@ -1969,6 +2295,7 @@ pub fn apply_effect_layers_v2_driven(
                     &st.eval_nums,
                     custom_pattern,
                     history,
+                    field_sources,
                 );
             }
         }
@@ -2033,7 +2360,7 @@ pub fn apply_effect_layers_v2_driven(
             continue;
         }
 
-        if gpu_enabled {
+        if gpu_enabled && !layer.has_active_field_bindings() {
             if let Some(gpu_op) = crate::gpu::try_build_gpu_op(
                 layer,
                 &eval_nums,
@@ -2084,6 +2411,7 @@ pub fn apply_effect_layers_v2_driven(
             &eval_nums,
             custom_pattern,
             &mut history,
+            field_sources,
         );
     }
 

@@ -1,5 +1,5 @@
 Name:           undithered
-Version:        1.2.0
+Version:        2.0.0
 Release:        1%{?dist}
 Summary:        Non-destructive dithering, spectral phosphor, video NLE & loop studio
 License:        GPL-3.0-or-later
@@ -17,8 +17,10 @@ Recommends:     vulkan-loader
 
 %description
 Undithered Studio combines a parallel Rust dithering, spectral phosphor, and
-signal-processing engine (53 dithering/signal algorithms, 31 stackable effects,
-multi-track NLE, and exact seamless loop certification) with a LÖVE 11.5 UI.
+signal-processing engine (53 dithering/signal algorithms, 62 stackable effects,
+53 presets, 15 procedural generators, optical HDR Glare & Bloom v3, multi-track
+NLE, vector SVG / Risograph plate / 16-bit PNG / Radiance HDR export, and exact
+seamless loop certification) with a LÖVE 11.5 UI.
 
 %prep
 %autosetup -n Undithered-%{version}
@@ -46,6 +48,9 @@ cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 %{_datadir}/icons/hicolor/512x512/apps/undithered.png
 
 %changelog
+* Sat Dec 05 2026 Undithered Maintainers <maintainers@undithered.local> - 2.0.0-1
+- Major v2.0.0 release: Procedural Graphics & Analog Video Synthesis (31 new effects, 62 total), Mathematical Image & Signal Processing (2D FFT/IFFT, Bit Planes, Wavelets, Morphology/Canny, CLAHE, DCT/DPCM, Math Expression AST), Optical Linear-HDR Glare & Bloom v3 + Modular Raster Weaver (Lissajous, Logic, Spatial Switch, Virtual Rescan, Recursive Silhouettes, Optical Test Card), 53 built-in presets, SVG/Riso/16-bit/HDR export, Loop Seam Certification & Flash Safety QA
+
 * Sat Dec 05 2026 Undithered Maintainers <maintainers@undithered.local> - 1.2.0-1
 - Major performance & studio UX release (35x video playback, 14x export, resolution/scaling/cropping lists, editable dither colors, locking, 7 shapes, Group folders, cursors, closable tabs, Video zoom/res, clip colors, preset favorites)
 

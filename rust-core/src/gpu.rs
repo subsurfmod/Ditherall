@@ -363,7 +363,7 @@ pub fn try_build_gpu_op(
             vignette: p_f32(eval_nums, "vignette", 0.25).clamp(0.0, 1.0),
             phase_turns: p_f32(eval_nums, "phase_turns", 0.0).rem_euclid(1.0),
         }),
-        EffectKind::Bloom => Some(GpuOp::Bloom {
+        EffectKind::Bloom if !crate::glare::bloom_uses_glare_v3(eval_nums, strs) => Some(GpuOp::Bloom {
             opacity: op,
             blend,
             threshold: p_f32(eval_nums, "threshold", 0.55).clamp(0.0, 4.0),

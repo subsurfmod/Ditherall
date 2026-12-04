@@ -3364,11 +3364,34 @@ pub extern "C" fn ds_composition_command_json(
                         stops: crate::render_core::floral_spectral_stops(),
                         radial: false,
                     }),
-                    "generator" => ("Generator".into(), ImageLayerContent::Generator {
-                        kind: GeneratorKind::RadialEdge,
-                        seed: 42,
-                        scale: 16.0,
-                    }),
+                    "generator" => {
+                        let gkind = match str_f("generator_kind") {
+                            "color_bars" => GeneratorKind::ColorBars,
+                            "checker" => GeneratorKind::Checker,
+                            "noise" => GeneratorKind::Noise,
+                            "luma_ramp" => GeneratorKind::LumaRamp,
+                            "wave" => GeneratorKind::Wave,
+                            "signal_ramp" => GeneratorKind::SignalRamp,
+                            "smooth_noise" => GeneratorKind::SmoothNoise,
+                            "fractal_noise" => GeneratorKind::FractalNoise,
+                            "voronoi" => GeneratorKind::Voronoi,
+                            "plasma" => GeneratorKind::Plasma,
+                            "spiral" => GeneratorKind::Spiral,
+                            "truchet" => GeneratorKind::Truchet,
+                            "interference" => GeneratorKind::Interference,
+                            "optical_test_card" => GeneratorKind::OpticalTestCard,
+                            _ => GeneratorKind::RadialEdge,
+                        };
+                        let gscale = val.get("scale").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(16.0);
+                        let gseed = val.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+                        let label = str_f("name");
+                        let nm = if !label.is_empty() { label.to_string() } else { "Generator".into() };
+                        (nm, ImageLayerContent::Generator {
+                            kind: gkind,
+                            seed: gseed,
+                            scale: gscale,
+                        })
+                    }
                     "adjustment" => ("Adjustment Layer".into(), ImageLayerContent::Adjustment),
                     "media" => {
                         let p = str_f("path").to_string();
@@ -3381,10 +3404,12 @@ pub extern "C" fn ds_composition_command_json(
                     }
                     _ => ("Solid Layer".into(), ImageLayerContent::Solid { color: [24, 28, 36, 255] }),
                 };
+                let field_only = val.get("field_only").and_then(|v| v.as_bool()).unwrap_or(false);
                 doc.layers.push(ImageLayer {
                     id: lid,
                     name,
                     content,
+                    field_only,
                     ..ImageLayer::default()
                 });
                 lid
@@ -5070,4 +5095,198 @@ pub extern "C" fn ds_render_source_preview(
     if fitted.len() != need { return 0; }
     unsafe { std::ptr::copy_nonoverlapping(fitted.as_ptr(), dst_ptr, need); }
     1
+}
+
+// ============================================================================
+// Milestones 4–6 FFI Endpoints (SVG Vector, Riso Plates, 16-bit/HDR, Loop Cert,
+// Flash Safety, Custom WGSL Validator, Signal Graph DAG — SYN-032..SYN-042)
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn ds_export_svg_json(engine: *mut DitherEngine, req_json: *const c_char) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(req_json) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let val: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": format!("parse: {err}")}).to_string()),
+    };
+    let out_path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if out_path.is_empty() {
+        return string_to_c("{\"ok\":false,\"error\":\"missing output path\"}".into());
+    }
+    let opts: crate::vector_export::SvgExportOptions = serde_json::from_value(val.clone()).unwrap_or_default();
+    let (buf, w, h) = if !e.out_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
+        (&e.out_rgba, e.out_w, e.out_h)
+    } else if !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+        (&e.src_rgba, e.src_w, e.src_h)
+    } else {
+        return string_to_c("{\"ok\":false,\"error\":\"no rendered or source image loaded\"}".into());
+    };
+    match crate::vector_export::export_svg_file(buf, w, h, std::path::Path::new(out_path), &opts) {
+        Ok(rep) => string_to_c(serde_json::json!({"ok": true, "report": rep}).to_string()),
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_export_riso_plates_json(engine: *mut DitherEngine, req_json: *const c_char) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(req_json) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let val: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    let out_dir = val.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+    if out_dir.is_empty() {
+        return string_to_c("{\"ok\":false,\"error\":\"missing output dir\"}".into());
+    }
+    let preset = val.get("ink_set").and_then(|v| v.as_str()).unwrap_or("pink_blue_yellow");
+    let screen_px = val.get("screen_px").and_then(|v| v.as_f64()).unwrap_or(5.0) as f32;
+    let (buf, w, h) = if !e.out_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
+        (&e.out_rgba, e.out_w, e.out_h)
+    } else if !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+        (&e.src_rgba, e.src_w, e.src_h)
+    } else {
+        return string_to_c("{\"ok\":false,\"error\":\"no image loaded\"}".into());
+    };
+    match crate::vector_export::export_riso_plates_dir(buf, w, h, std::path::Path::new(out_dir), preset, screen_px) {
+        Ok(files) => string_to_c(serde_json::json!({"ok": true, "files": files}).to_string()),
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_export_high_bitdepth_json(engine: *mut DitherEngine, req_json: *const c_char) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(req_json) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let val: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let fmt = val.get("format").and_then(|v| v.as_str()).unwrap_or("png16");
+    if path.is_empty() {
+        return string_to_c("{\"ok\":false,\"error\":\"missing output path\"}".into());
+    }
+    let (buf, w, h) = if !e.out_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
+        (&e.out_rgba, e.out_w, e.out_h)
+    } else if !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+        (&e.src_rgba, e.src_w, e.src_h)
+    } else {
+        return string_to_c("{\"ok\":false,\"error\":\"no image loaded\"}".into());
+    };
+    let res = if fmt == "hdr" {
+        crate::vector_export::export_linear_hdr(buf, w, h, std::path::Path::new(path))
+    } else {
+        crate::vector_export::export_16bit_image(buf, w, h, std::path::Path::new(path))
+    };
+    match res {
+        Ok(p) => string_to_c(serde_json::json!({"ok": true, "path": p, "format": fmt}).to_string()),
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_certify_loop_json(engine: *mut DitherEngine, period_frames: u32) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let period = period_frames.max(2);
+    let saved_frame = e.current_frame;
+    e.current_frame = 0;
+    let _ = ds_render(e);
+    let f0 = e.out_rgba.clone();
+    e.current_frame = period;
+    let _ = ds_render(e);
+    let fp = e.out_rgba.clone();
+    e.current_frame = saved_frame;
+    let _ = ds_render(e);
+    let report = crate::temporal::certify_loop_frames(&f0, &fp);
+    string_to_c(serde_json::json!({"ok": true, "report": report}).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn ds_analyze_flash_json(engine: *mut DitherEngine, sample_frames: u32) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let count = sample_frames.clamp(2, 60);
+    let saved_frame = e.current_frame;
+    let mut owned: Vec<Vec<u8>> = Vec::with_capacity(count as usize);
+    for f in 0..count {
+        e.current_frame = f;
+        let _ = ds_render(e);
+        owned.push(e.out_rgba.clone());
+    }
+    e.current_frame = saved_frame;
+    let _ = ds_render(e);
+    let refs: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
+    let fps = e.nle.fps.max(1.0) as f32;
+    let report = crate::graph::analyze_photosensitivity(&refs, e.out_w, e.out_h, fps);
+    string_to_c(serde_json::json!({"ok": true, "report": report}).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn ds_validate_shader_pkg_json(pkg_json: *const c_char) -> *mut c_char {
+    let Some(raw) = cstr_to_str(pkg_json) else {
+        return string_to_c("{\"valid\":false,\"placeholder_disabled\":true,\"errors\":[\"null json\"]}".into());
+    };
+    let rep = crate::graph::validate_custom_shader_package_json(raw);
+    string_to_c(serde_json::to_string(&rep).unwrap_or_else(|_| "{\"valid\":false}".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_compile_signal_graph_json(graph_json: *const c_char) -> *mut c_char {
+    let Some(raw) = cstr_to_str(graph_json) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let g: crate::graph::SignalGraph = match serde_json::from_str(raw) {
+        Ok(g) => g,
+        Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": format!("parse: {err}")}).to_string()),
+    };
+    let plan = g.compile_plan();
+    string_to_c(serde_json::to_string(&plan).unwrap_or_else(|_| "{\"ok\":false}".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_signal_stats_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let stats = crate::dsp::compute_signal_statistics(
+        &e.out_rgba,
+        if e.src_rgba.len() == e.out_rgba.len() { Some(e.src_rgba.as_slice()) } else { None },
+    );
+    let qdiag = crate::dsp::compute_quantization_diagnostics(&e.src_rgba, &e.out_rgba);
+    string_to_c(serde_json::json!({"ok": true, "stats": stats, "quantization": qdiag}).to_string())
+}
+
+/// Redacted local studio diagnostics bundle (§23.3).
+#[no_mangle]
+pub extern "C" fn ds_export_diagnostics_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let gpu = crate::gpu::get_gpu_status();
+    let schemas = crate::registry::cached_effect_schemas().len();
+    let presets = crate::preset_store::builtin_preset_records().len();
+    string_to_c(
+        serde_json::json!({
+            "ok": true,
+            "schema_count": schemas,
+            "builtin_preset_count": presets,
+            "canvas": [e.out_w, e.out_h],
+            "current_frame": e.current_frame,
+            "gpu_active": crate::gpu::is_gpu_active(),
+            "gpu_info": gpu,
+            "redacted": true,
+        })
+        .to_string(),
+    )
 }

@@ -1,3 +1,11 @@
+undithered (2.0.0-1) trixie; urgency=medium
+
+  * Procedural Graphics & Analog Video Synthesis: 15 procedural generators, spatial Field Map modulation, Signal Oscillator/Wavefolder/Color Encoder/Mixer, Analog Filter, Circuit Bend, NTSC/PAL Composite, Geometric Warp, Flow Engraving, Topographic Contours, Risograph Print, OKLCH/.cube LUT Color Lab, Temporal Echo/Time Displacement/Optical Flow, and Vector SVG / Riso Plate / 16-bit PNG / Linear HDR export.
+  * Mathematical Image & Signal Processing: 2D FFT/IFFT Frequency Processor, Bit-Plane Lab, Custom Convolution Kernel, Transfer Functions, 2D Haar Wavelets, Morphology & Canny/SDF Lab, Histogram/CLAHE Lab, DCT/DPCM Lab, Math Expression evaluator, Signal Statistics, and Quantization Diagnostics.
+  * Optical Linear-HDR Glare & Bloom v3 (10 optical modes + legacy fallback, 15 new presets, original presets upgraded) and Modular Raster Weaver (Lissajous Beam, Signal Compare, Spatial Switch, Virtual Rescan, Recursive Silhouettes, Optical Test Card).
+
+ -- Undithered Maintainers <maintainers@undithered.local>  Sat, 05 Dec 2026 03:25:00 +0530
+
 undithered (1.2.0-1) trixie; urgency=medium
 
   * 35x faster video playback, 14x faster 1080p export, fast GIF export, and zero-allocation multi-layer compositing.

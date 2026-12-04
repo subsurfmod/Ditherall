@@ -3,7 +3,7 @@ function love.conf(t)
     t.version = "11.5"
     t.console = false
 
-    t.window.title = "Undithered Studio v1.2.0"
+    t.window.title = "Undithered Studio v2.0.0"
     t.window.icon = "assets/icon.png"
     t.window.width = 1440
     t.window.height = 900

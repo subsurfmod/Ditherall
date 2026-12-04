@@ -476,7 +476,97 @@ function Deliver.draw(W, H, state, dispatch)
                 sampling = Deliver.sampling,
             })
         end
-        ly = ly + 38
+        ly = ly + 40
+
+        -- Vector SVG, Risograph Print Plates & 16-bit / Linear HDR Masters (SYN-036)
+        UI.dotted_hline(lx, ly, lw); ly = ly + 8
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        love.graphics.print("VECTOR SVG, PRINT PLATES & HDR MASTERS", lx, ly)
+        ly = ly + 18
+
+        Deliver.svg_mode = Deliver.svg_mode or "flow_engraving"
+        local sv_m, sv_ch, sv_h = UI.select_list("del_svg_mode", "Vector SVG Mode", {
+            { value = "flow_engraving", label = "Flow-Field Engraving (.svg)" },
+            { value = "contours",       label = "Topographic Contours (.svg)" },
+            { value = "stipple",        label = "Weighted Stipple Dots (.svg)" },
+            { value = "halftone",       label = "Halftone Dot Grid (.svg)" },
+        }, Deliver.svg_mode, lx, ly, lw)
+        if sv_ch then Deliver.svg_mode = sv_m end
+        ly = ly + sv_h + 4
+
+        local home_out = (os.getenv("HOME") or "/tmp") .. "/Pictures"
+        local half_bw = math.floor((lw - 6) * 0.5)
+        if UI.button("del_exp_svg", "Export SVG Vector", lx, ly, half_bw, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export physically dimensioned SVG with 300 PPI & crop marks" }) then
+            if state.bridge and state.bridge.export_svg then
+                local outp = home_out .. "/undithered_" .. tostring(Deliver.svg_mode) .. ".svg"
+                local r = state.bridge:export_svg({ path = outp, mode = Deliver.svg_mode, ppi = 300, bleed_mm = 3.0, crop_marks = true })
+                if r and r.ok then
+                    Deliver.last_master_note = string.format("SVG saved (%d prims) -> %s", (r.report and r.report.primitive_count) or 0, outp)
+                    dispatch("ui.notify_ok", Deliver.last_master_note)
+                else
+                    dispatch("ui.notify_err", "SVG export failed: " .. tostring(r and r.error or "unknown"))
+                end
+            end
+        end
+        if UI.button("del_exp_riso", "Export Riso Plates", lx + half_bw + 6, ly, lw - half_bw - 6, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export separate grayscale Risograph ink plates + composite PNG" }) then
+            if state.bridge and state.bridge.export_riso_plates then
+                local outd = home_out .. "/undithered_riso_plates"
+                local r = state.bridge:export_riso_plates({ dir = outd, ink_set = "pink_blue_yellow", screen_px = 5.0 })
+                if r and r.ok then
+                    Deliver.last_master_note = string.format("Exported %d Riso plates -> %s", #(r.files or {}), outd)
+                    dispatch("ui.notify_ok", Deliver.last_master_note)
+                else
+                    dispatch("ui.notify_err", "Riso export failed: " .. tostring(r and r.error or "unknown"))
+                end
+            end
+        end
+        ly = ly + 30
+        if UI.button("del_exp_png16", "Export 16-Bit PNG", lx, ly, half_bw, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export 16-bit RGBA print master" }) then
+            if state.bridge and state.bridge.export_high_bitdepth then
+                local outp = home_out .. "/undithered_master_16bit.png"
+                local r = state.bridge:export_high_bitdepth({ path = outp, format = "png16" })
+                if r and r.ok then
+                    Deliver.last_master_note = "16-bit PNG saved -> " .. outp
+                    dispatch("ui.notify_ok", Deliver.last_master_note)
+                else
+                    dispatch("ui.notify_err", "16-bit export failed: " .. tostring(r and r.error or "unknown"))
+                end
+            end
+        end
+        if UI.button("del_exp_hdr", "Export Linear HDR", lx + half_bw + 6, ly, lw - half_bw - 6, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export linear-light 32-bit RGBE Radiance .hdr file" }) then
+            if state.bridge and state.bridge.export_high_bitdepth then
+                local outp = home_out .. "/undithered_linear.hdr"
+                local r = state.bridge:export_high_bitdepth({ path = outp, format = "hdr" })
+                if r and r.ok then
+                    Deliver.last_master_note = "Linear HDR saved -> " .. outp
+                    dispatch("ui.notify_ok", Deliver.last_master_note)
+                else
+                    dispatch("ui.notify_err", "HDR export failed: " .. tostring(r and r.error or "unknown"))
+                end
+            end
+        end
+        ly = ly + 32
+        if Deliver.last_master_note then
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.accent or UI.theme.text_dim)
+            love.graphics.print(UI.truncate(UI.fonts.xs, Deliver.last_master_note, lw), lx, ly)
+            ly = ly + 18
+        end
+        if UI.button("del_sig_stats", "Inspect Signal & Quantization Diagnostics", lx, ly, lw, 24, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Compute mean luma, std-dev, Pearson r, RMSE, MAE, and unique palette count" }) then
+            if state.bridge and state.bridge.get_signal_stats then
+                local r = state.bridge:get_signal_stats()
+                if r and r.ok and r.stats and r.quantization then
+                    local pr = r.stats.pearson_valid and string.format("%.3f", r.stats.pearson_r or 0) or "N/A"
+                    Deliver.last_master_note = string.format(
+                        "μ=%.2f σ=%.2f r=%s · RMSE=%.3f · %d colors",
+                        r.stats.mean_luma or 0, r.stats.std_dev or 0, pr, r.quantization.rmse or 0, r.quantization.unique_colors or 0
+                    )
+                    dispatch("ui.notify_ok", Deliver.last_master_note)
+                end
+            end
+        end
+        ly = ly + 30
 
     elseif Deliver.mode == "loop" then
         local v, ch, hh = UI.switcher("del_lprof", "Loop Delivery Format", LOOP_PROFILES, Deliver.loop_profile, lx, ly, lw)
@@ -492,10 +582,36 @@ function Deliver.draw(W, H, state, dispatch)
         local out_w, out_h, scale_desc
         ly, out_w, out_h, scale_desc = draw_resolution_controls("del_loop", loop_src_w, loop_src_h, true, lx, ly, lw)
 
-        if UI.button("del_val_loop", "Validate Seamless Loop Seam", lx, ly, lw, 26, { font = UI.fonts.xs, align = "center" }) then
+        local half_lw = math.floor((lw - 6) * 0.5)
+        if UI.button("del_val_loop", "Certify Loop Seam", lx, ly, half_lw, 26, { font = UI.fonts.xs, align = "center", tooltip = "Compare frame 0 vs period frame for honest seamless loop certification" }) then
             dispatch("motion.validate_loop")
+            if state.bridge and state.bridge.certify_loop then
+                local r = state.bridge:certify_loop(comp_frames)
+                if r and r.ok and r.report then
+                    Deliver.last_qa_note = "LOOP: " .. tostring(r.report.note or r.report.status)
+                end
+            end
+        end
+        if UI.button("del_chk_flash", "Check Flash Safety", lx + half_lw + 6, ly, lw - half_lw - 6, 26, { font = UI.fonts.xs, align = "center", tooltip = "Analyze WCAG 2.3.1 / ITU-R BT.1702 luminance flash safety (<= 3 flashes/s)" }) then
+            if state.bridge and state.bridge.analyze_flash then
+                local r = state.bridge:analyze_flash(math.min(30, comp_frames))
+                if r and r.ok and r.report then
+                    Deliver.last_qa_note = tostring(r.report.note)
+                    if r.report.safe then
+                        dispatch("ui.notify_ok", Deliver.last_qa_note)
+                    else
+                        dispatch("ui.notify_err", Deliver.last_qa_note)
+                    end
+                end
+            end
         end
         ly = ly + 32
+        if Deliver.last_qa_note then
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.accent or UI.theme.text_dim)
+            love.graphics.print(UI.truncate(UI.fonts.xs, Deliver.last_qa_note, lw), lx, ly)
+            ly = ly + 18
+        end
 
         local loop_cert = "Not validated yet (click Validate above)"
         local loop_col = UI.theme.warn

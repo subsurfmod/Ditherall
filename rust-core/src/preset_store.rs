@@ -561,12 +561,17 @@ pub fn decompose_render_config_to_stages(cfg: RenderConfig) -> Vec<EffectLayer> 
 
     if post_fx.bloom > 0.01 {
         let mut bm = EffectLayer::new(1, EffectKind::Bloom);
+        bm.string_params.insert("glare_mode".into(), "phosphor".into());
         bm.params
             .insert("intensity".into(), post_fx.bloom.clamp(0.0, 4.0));
         bm.params
             .insert("threshold".into(), post_fx.bloom_threshold.clamp(0.05, 0.98));
         bm.params
             .insert("radius".into(), (post_fx.bloom_radius as f32).clamp(0.5, 48.0));
+        bm.params.insert("near_weight".into(), 0.55);
+        bm.params.insert("medium_weight".into(), 0.28);
+        bm.params.insert("wide_weight".into(), 0.14);
+        bm.params.insert("air_weight".into(), 0.03);
         out.push(bm);
     }
 
@@ -625,7 +630,7 @@ pub fn decompose_render_config_to_stages(cfg: RenderConfig) -> Vec<EffectLayer> 
 /// Convert all immutable built-in `StylePreset`s into inspectable v2 `PresetRecord` recipes (Doc 3 §4.5, P01/P07).
 /// Every built-in preset is unpacked into real, individually editable effect stages with canonical tool names.
 pub fn builtin_preset_records() -> Vec<PresetRecord> {
-    builtin_style_presets()
+    let builtin_records = builtin_style_presets()
         .into_iter()
         .map(|sp| {
             let mut raw_layers: Vec<EffectLayer> = Vec::new();
@@ -665,6 +670,9 @@ pub fn builtin_preset_records() -> Vec<PresetRecord> {
                         | EffectKind::VideoFeedback
                         | EffectKind::RgbTimeSplit
                         | EffectKind::FrameHold
+                        | EffectKind::TemporalEcho
+                        | EffectKind::TimeDisplacement
+                        | EffectKind::OpticalFlowFx
                 ) {
                     requires_temporal = true;
                 }
@@ -751,7 +759,620 @@ pub fn builtin_preset_records() -> Vec<PresetRecord> {
                 macros,
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+
+    // Milestone 1-3 Flagship Procedural Synthesis & Print Presets (SYN-018 + SYN-019 + SYN-027)
+    let mut records = builtin_records;
+    records.push(build_spectral_portrait_preset());
+    records.push(build_three_carrier_interference_preset());
+    records.push(build_smooth_spectral_bands_preset());
+    records.push(build_circuit_bent_portrait_preset());
+    records.push(build_organic_mirrored_signal_preset());
+    records.push(build_keyed_synthetic_bg_preset());
+    records.push(build_risograph_poster_preset());
+    records.push(build_flow_banknote_engraving_preset());
+    records.push(build_dsp_directional_electronic_preset());
+    records.push(build_dsp_digital_spectral_glitch_preset());
+    records.push(build_dsp_recursive_sdf_outlines_preset());
+    records.extend(build_15_optical_glare_presets());
+    records
+}
+
+fn build_spectral_portrait_preset() -> PresetRecord {
+    let mut osc = EffectLayer::new(1, EffectKind::SignalOscillator);
+    osc.name = "Portrait Carrier Oscillator".into();
+    osc.string_params.insert("waveform".into(), "sine".into());
+    osc.string_params.insert("coord_mode".into(), "linear".into());
+    osc.string_params.insert("mod_mode".into(), "pm".into());
+    osc.string_params.insert("output_mode".into(), "unipolar".into());
+    osc.params.insert("cycles".into(), 26.0);
+    osc.params.insert("phase_turns".into(), 0.0);
+    osc.params.insert("angle_deg".into(), 84.0);
+    osc.params.insert("mod_depth".into(), 2.8);
+    osc.params.insert("fine_enable".into(), 1.0);
+    osc.params.insert("fine_ratio".into(), 4.0);
+    osc.params.insert("fine_gain".into(), 0.42);
+
+    let mut fold = EffectLayer::new(2, EffectKind::Wavefolder);
+    fold.name = "Harmonic Sine Fold".into();
+    fold.string_params.insert("mode".into(), "sine_fold".into());
+    fold.string_params.insert("domain".into(), "luma_signed".into());
+    fold.params.insert("gain".into(), 1.85);
+    fold.params.insert("bias".into(), 0.08);
+
+    let mut enc = EffectLayer::new(3, EffectKind::SignalColorEncoder);
+    enc.name = "Orange/Violet Spectral Encoder".into();
+    enc.string_params.insert("mode".into(), "spectral_gradient".into());
+    enc.params.insert("hue_offset".into(), 0.0);
+    enc.params.insert("luma_gain".into(), 1.05);
+    enc.params.insert("bg_mix".into(), 0.72);
+
+    let mut bloom = EffectLayer::new(4, EffectKind::Bloom);
+    bloom.name = "Phosphor Glare".into();
+    bloom.string_params.insert("glare_mode".into(), "phosphor".into());
+    bloom.params.insert("intensity".into(), 0.85);
+    bloom.params.insert("threshold".into(), 0.48);
+    bloom.params.insert("radius".into(), 14.0);
+    bloom.params.insert("near_weight".into(), 0.45);
+    bloom.params.insert("medium_weight".into(), 0.30);
+    bloom.params.insert("wide_weight".into(), 0.20);
+    bloom.params.insert("air_weight".into(), 0.05);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:spectral_portrait".into(),
+        revision: 1,
+        name: "Spectral Portrait (Orange/Violet)".into(),
+        description: "Dual-carrier PM scanline portrait with harmonic wavefolding and burnt-orange / violet spectral encoding.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "synthesis".into(), "analog".into(), "spectral".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: osc, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: fold, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_3".into(), layer: enc, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_4".into(), layer: bloom, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![
+            PresetMacro {
+                id: "carrier_depth".into(),
+                label: "Modulation Depth".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.35,
+                value: 0.35,
+                bindings: vec![MacroBinding {
+                    effect_local_id: "stage_1".into(),
+                    parameter: "mod_depth".into(),
+                    curve: MacroCurve::Linear,
+                    out_min: 0.0,
+                    out_max: 8.0,
+                }],
+            },
+            PresetMacro {
+                id: "fold_drive".into(),
+                label: "Wavefold Drive".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.3,
+                value: 0.3,
+                bindings: vec![MacroBinding {
+                    effect_local_id: "stage_2".into(),
+                    parameter: "gain".into(),
+                    curve: MacroCurve::Linear,
+                    out_min: 0.5,
+                    out_max: 5.0,
+                }],
+            },
+        ],
+    }
+}
+
+fn build_three_carrier_interference_preset() -> PresetRecord {
+    let mut osc = EffectLayer::new(1, EffectKind::SignalOscillator);
+    osc.name = "Symmetric Mirror Carrier".into();
+    osc.string_params.insert("waveform".into(), "triangle".into());
+    osc.string_params.insert("coord_mode".into(), "mirror_xy".into());
+    osc.string_params.insert("mod_mode".into(), "pm".into());
+    osc.string_params.insert("output_mode".into(), "unipolar".into());
+    osc.params.insert("cycles".into(), 14.0);
+    osc.params.insert("angle_deg".into(), 45.0);
+    osc.params.insert("mod_depth".into(), 1.6);
+    osc.params.insert("fine_enable".into(), 1.0);
+    osc.params.insert("fine_ratio".into(), 2.5);
+    osc.params.insert("fine_gain".into(), 0.55);
+
+    let mut mix = EffectLayer::new(2, EffectKind::SignalMixer);
+    mix.name = "Cross-Carrier Ring Mod".into();
+    mix.string_params.insert("op".into(), "ring_mul".into());
+    mix.params.insert("level_a".into(), 1.15);
+    mix.params.insert("level_b".into(), 1.15);
+    mix.params.insert("carrier_cycles".into(), 11.0);
+
+    let mut fold = EffectLayer::new(3, EffectKind::Wavefolder);
+    fold.name = "Triangle Wavefold".into();
+    fold.string_params.insert("mode".into(), "fold".into());
+    fold.string_params.insert("domain".into(), "luma_signed".into());
+    fold.params.insert("gain".into(), 2.4);
+
+    let mut enc = EffectLayer::new(4, EffectKind::SignalColorEncoder);
+    enc.name = "Chromatic Band Encoder".into();
+    enc.string_params.insert("mode".into(), "hsv_bands".into());
+    enc.params.insert("hue_cycles".into(), 1.6);
+    enc.params.insert("hue_offset".into(), 0.12);
+    enc.params.insert("saturation".into(), 0.92);
+    enc.params.insert("luma_gain".into(), 1.05);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:three_carrier_interference".into(),
+        revision: 1,
+        name: "3-Carrier Geometric Interference".into(),
+        description: "Mirror-symmetric oscillator ring-modulated against an orthogonal carrier, wavefolded into iridescent geometric bands.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "synthesis".into(), "geometric".into(), "op-art".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: osc, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: mix, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_3".into(), layer: fold, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_4".into(), layer: enc, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![
+            PresetMacro {
+                id: "fold_drive".into(),
+                label: "Fold Drive".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.4,
+                value: 0.4,
+                bindings: vec![MacroBinding {
+                    effect_local_id: "stage_3".into(),
+                    parameter: "gain".into(),
+                    curve: MacroCurve::Linear,
+                    out_min: 0.6,
+                    out_max: 5.1,
+                }],
+            },
+        ],
+    }
+}
+
+fn build_smooth_spectral_bands_preset() -> PresetRecord {
+    let mut osc = EffectLayer::new(1, EffectKind::SignalOscillator);
+    osc.name = "Smooth Spiral Carrier".into();
+    osc.string_params.insert("waveform".into(), "sine".into());
+    osc.string_params.insert("coord_mode".into(), "spiral".into());
+    osc.string_params.insert("mod_mode".into(), "pm".into());
+    osc.params.insert("cycles".into(), 9.0);
+    osc.params.insert("mod_depth".into(), 1.8);
+
+    let mut flt = EffectLayer::new(2, EffectKind::AnalogFilter);
+    flt.name = "Smooth Bandwidth LP".into();
+    flt.params.insert("bandwidth".into(), 0.35);
+    flt.params.insert("ringing".into(), 0.08);
+
+    let mut enc = EffectLayer::new(3, EffectKind::SignalColorEncoder);
+    enc.name = "HSV Spectral Bands".into();
+    enc.string_params.insert("mode".into(), "hsv_bands".into());
+    enc.params.insert("hue_cycles".into(), 1.25);
+    enc.params.insert("saturation".into(), 0.85);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:smooth_spectral_bands".into(),
+        revision: 1,
+        name: "Smooth Spectral Bands".into(),
+        description: "Bandwidth-smoothed spiral phase carrier encoded into continuous chromatic spectral ribbons.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "synthesis".into(), "spectral".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: osc, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: flt, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_3".into(), layer: enc, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+fn build_circuit_bent_portrait_preset() -> PresetRecord {
+    let mut bend = EffectLayer::new(1, EffectKind::AnalogCircuitBend);
+    bend.name = "Analog Circuit Bend".into();
+    bend.string_params.insert("recipe".into(), "custom".into());
+    bend.params.insert("rail_burn".into(), 0.55);
+    bend.params.insert("smear".into(), 0.32);
+    bend.params.insert("ringing".into(), 0.58);
+    bend.params.insert("sync_jitter".into(), 12.0);
+    bend.params.insert("chroma_delay".into(), 6.5);
+    bend.params.insert("crosstalk".into(), 0.28);
+
+    let mut comp = EffectLayer::new(2, EffectKind::CompositeVideo);
+    comp.name = "NTSC Composite Stage".into();
+    comp.string_params.insert("standard".into(), "ntsc".into());
+    comp.params.insert("luma_bleed".into(), 0.42);
+    comp.params.insert("chroma_bw".into(), 0.28);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:circuit_bent_portrait".into(),
+        revision: 1,
+        name: "Circuit-Bent Portrait".into(),
+        description: "Overdriven analog rail burn, horizontal sync tearing, chroma delay, and NTSC composite demodulation.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "analog".into(), "glitch".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: bend, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: comp, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+fn build_organic_mirrored_signal_preset() -> PresetRecord {
+    let mut warp = EffectLayer::new(1, EffectKind::GeometricWarp);
+    warp.name = "Kaleidoscope Fold".into();
+    warp.string_params.insert("mode".into(), "kaleidoscope".into());
+    warp.params.insert("segments".into(), 6.0);
+    warp.params.insert("swirl".into(), 1.4);
+
+    let mut fold = EffectLayer::new(2, EffectKind::Wavefolder);
+    fold.name = "Organic Sine Fold".into();
+    fold.string_params.insert("mode".into(), "sine_fold".into());
+    fold.params.insert("gain".into(), 2.2);
+
+    let mut col = EffectLayer::new(3, EffectKind::ColorLab);
+    col.name = "OKLCH Chroma Boost".into();
+    col.params.insert("chroma_mul".into(), 1.35);
+    col.params.insert("hue_shift".into(), 28.0);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:organic_mirrored_signal".into(),
+        revision: 1,
+        name: "Organic Mirrored Signal".into(),
+        description: "Swirled 6-fold kaleidoscope mirror routed into sine wavefolding and perceptual OKLCH color enhancement.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "synthesis".into(), "kaleidoscope".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: warp, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: fold, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_3".into(), layer: col, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+fn build_keyed_synthetic_bg_preset() -> PresetRecord {
+    let mut key = EffectLayer::new(1, EffectKind::SignalKeyer);
+    key.name = "Luma Key + Synth Backdrop".into();
+    key.string_params.insert("key_mode".into(), "luma".into());
+    key.string_params.insert("output_mode".into(), "synth_bg".into());
+    key.params.insert("clip_low".into(), 0.22);
+    key.params.insert("clip_high".into(), 0.56);
+    key.params.insert("bg_hue".into(), 0.62);
+    key.params.insert("bg_cycles".into(), 12.0);
+
+    let mut flt = EffectLayer::new(2, EffectKind::AnalogFilter);
+    flt.name = "Broadcast Glue".into();
+    flt.params.insert("bandwidth".into(), 0.72);
+    flt.params.insert("ringing".into(), 0.18);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:keyed_synthetic_bg".into(),
+        revision: 1,
+        name: "Keyed Synthetic BG".into(),
+        description: "Soft luma-keyed foreground composited onto a live synthetic wave backdrop with analog broadcast glue.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "analog".into(), "keyer".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: key, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: flt, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+fn build_risograph_poster_preset() -> PresetRecord {
+    let mut riso = EffectLayer::new(1, EffectKind::RisographPrint);
+    riso.name = "Risograph 3-Plate Spot Print".into();
+    riso.string_params.insert("ink_set".into(), "pink_blue_yellow".into());
+    riso.params.insert("misregistration".into(), 3.0);
+    riso.params.insert("screen_px".into(), 5.0);
+    riso.params.insert("paper_grain".into(), 0.22);
+    riso.params.insert("reg_marks".into(), 1.0);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:risograph_poster".into(),
+        revision: 1,
+        name: "Risograph 3-Plate Poster".into(),
+        description: "Fluorescent Pink, Medium Blue, and Yellow soy-ink overprint with drum misregistration and registration marks.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::Effect,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "print".into(), "risograph".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: riso, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+fn build_flow_banknote_engraving_preset() -> PresetRecord {
+    let mut eng = EffectLayer::new(1, EffectKind::FlowEngraving);
+    eng.name = "Structure-Tensor Flow Engraving".into();
+    eng.string_params.insert("style".into(), "banknote".into());
+    eng.params.insert("spacing".into(), 6.5);
+    eng.params.insert("stroke_len".into(), 32.0);
+    eng.params.insert("crosshatch".into(), 1.0);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:flow_banknote_engraving".into(),
+        revision: 1,
+        name: "Flow-Field Banknote Engraving".into(),
+        description: "RK2 streamlines aligned to image structure tensors with shadow crosshatching and vector SVG export parity.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::Effect,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "print".into(), "engraving".into(), "vector".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: eng, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+fn build_dsp_directional_electronic_preset() -> PresetRecord {
+    let mut osc = EffectLayer::new(1, EffectKind::SignalOscillator);
+    osc.name = "Carrier A (PM Raster)".into();
+    osc.string_params.insert("waveform".into(), "sine".into());
+    osc.string_params.insert("mod_mode".into(), "pm".into());
+    osc.params.insert("cycles".into(), 32.0);
+    osc.params.insert("angle_deg".into(), 6.0);
+    osc.params.insert("mod_depth".into(), 1.8);
+
+    let mut wv = EffectLayer::new(2, EffectKind::WaveletProcessor);
+    wv.name = "Haar Scale Emphasis".into();
+    wv.params.insert("levels".into(), 2.0);
+    wv.params.insert("lh_gain".into(), 2.1);
+    wv.params.insert("hl_gain".into(), 1.8);
+
+    let mut fold = EffectLayer::new(3, EffectKind::TransferFunction);
+    fold.name = "Nonlinear Wavefold".into();
+    fold.string_params.insert("mode".into(), "wavefold".into());
+    fold.params.insert("gain".into(), 2.1);
+
+    let mut enc = EffectLayer::new(4, EffectKind::SignalColorEncoder);
+    enc.name = "Spectral Electronic Color".into();
+    enc.string_params.insert("mode".into(), "spectral_gradient".into());
+    enc.params.insert("bg_mix".into(), 0.35);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:dsp_directional_electronic".into(),
+        revision: 1,
+        name: "DSP Directional Electronic Texture".into(),
+        description: "Dual-scale PM carrier, Haar wavelet detail isolation, wavefold shaping, and spectral encoding (§14.1).".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "dsp".into(), "synthesis".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: osc, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: wv, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_3".into(), layer: fold, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_4".into(), layer: enc, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+fn build_dsp_digital_spectral_glitch_preset() -> PresetRecord {
+    let mut bp = EffectLayer::new(1, EffectKind::BitPlaneProcessor);
+    bp.name = "Bit-Plane Spatial Shift".into();
+    bp.string_params.insert("mode".into(), "spatial_plane_shift".into());
+    bp.params.insert("bit_mask".into(), 248.0);
+    bp.params.insert("plane_shift_x".into(), 6.0);
+
+    let mut dct = EffectLayer::new(2, EffectKind::DctDpcmLab);
+    dct.name = "8x8 DCT-II Band Gain".into();
+    dct.string_params.insert("mode".into(), "dct_blocks".into());
+    dct.params.insert("block_size".into(), 8.0);
+    dct.params.insert("zigzag_keep".into(), 18.0);
+    dct.params.insert("ac_gain".into(), 1.65);
+
+    let mut fft = EffectLayer::new(3, EffectKind::FrequencyProcessor);
+    fft.name = "FFT Spectral Notch".into();
+    fft.string_params.insert("mode".into(), "notch".into());
+    fft.params.insert("notch_u".into(), 0.14);
+    fft.params.insert("notch_v".into(), 0.08);
+    fft.params.insert("bandwidth".into(), 0.06);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:dsp_digital_spectral_glitch".into(),
+        revision: 1,
+        name: "DSP Digital Spectral Glitch".into(),
+        description: "Deterministic bit-plane shift, 8x8 DCT-II band gain, and conjugate 2-D FFT frequency notch (§14.4).".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "dsp".into(), "glitch".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: bp, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: dct, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_3".into(), layer: fft, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+fn build_dsp_recursive_sdf_outlines_preset() -> PresetRecord {
+    let mut sdf = EffectLayer::new(1, EffectKind::MorphologyLab);
+    sdf.name = "Signed Distance Field".into();
+    sdf.string_params.insert("mode".into(), "distance_sdf".into());
+    sdf.params.insert("thresh_hi".into(), 0.42);
+    sdf.params.insert("sdf_scale".into(), 28.0);
+
+    let mut ctr = EffectLayer::new(2, EffectKind::TopographicContours);
+    ctr.name = "Chromatic SDF Isolines".into();
+    ctr.string_params.insert("palette".into(), "neon_radar".into());
+    ctr.params.insert("levels".into(), 14.0);
+    ctr.params.insert("line_width".into(), 0.14);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:dsp_recursive_sdf_outlines".into(),
+        revision: 1,
+        name: "DSP Recursive SDF Outlines".into(),
+        description: "Exact 2-pass Chamfer signed distance field contoured into glowing chromatic silhouette rings (§14.3).".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "dsp".into(), "contours".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: sdf, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: ctr, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![],
+    }
+}
+
+/// All 15 Curated Optical Glare Presets from Part I §8 (GL-13 / G31).
+fn build_15_optical_glare_presets() -> Vec<PresetRecord> {
+    let mk = |id: &str, name: &str, desc: &str, mode: &str, nums: &[(&str, f32)], strs: &[(&str, &str)]| -> PresetRecord {
+        let mut l = EffectLayer::new(1, EffectKind::Bloom);
+        l.name = name.into();
+        l.string_params.insert("glare_mode".into(), mode.into());
+        for &(k, v) in nums {
+            l.params.insert(k.into(), v);
+        }
+        for &(k, v) in strs {
+            l.string_params.insert(k.into(), v.into());
+        }
+        let orig_int = l.params.get("intensity").copied().unwrap_or(0.8);
+        let norm_int = (orig_int / 4.0).clamp(0.0, 1.0);
+        PresetRecord {
+            format: PRESET_FORMAT_TAG.to_string(),
+            schema_version: PRESET_SCHEMA_VERSION,
+            preset_id: format!("builtin:{id}"),
+            revision: 1,
+            name: name.into(),
+            description: desc.into(),
+            author: "Undithered".into(),
+            kind: PresetKind::Effect,
+            builtin: true,
+            favorite: false,
+            tags: vec!["builtin".into(), "glare".into(), "optical".into(), "hdr".into()],
+            requires_temporal: false,
+            origin: None,
+            stages: vec![RecipeStage { local_id: "stage_1".into(), layer: l, unknown_kind_raw: None, unknown_raw_json: None }],
+            macros: vec![PresetMacro {
+                id: "glare_strength".into(),
+                label: "Glare Strength".into(),
+                min: 0.0,
+                max: 1.0,
+                default: norm_int,
+                value: norm_int,
+                bindings: vec![MacroBinding {
+                    effect_local_id: "stage_1".into(),
+                    parameter: "intensity".into(),
+                    curve: MacroCurve::Linear,
+                    out_min: 0.0,
+                    out_max: 4.0,
+                }],
+            }],
+        }
+    };
+
+    vec![
+        mk("glare_soft_optical", "Glare: Soft Optical", "Clear crisp source with a faint multi-scale 4-band optical halo.", "multiscale",
+           &[("threshold", 0.90), ("knee", 0.20), ("intensity", 0.35), ("radius", 16.0), ("near_weight", 0.50), ("medium_weight", 0.30), ("wide_weight", 0.15), ("air_weight", 0.05)], &[]),
+        mk("glare_optical_fog", "Glare: Optical Fog", "Extended smooth long-tail fog glow inspired by optical scattering.", "fog_glow",
+           &[("threshold", 0.80), ("knee", 0.25), ("intensity", 0.80), ("radius", 24.0), ("fog_tail", 0.65)], &[]),
+        mk("glare_neon_tube", "Glare: Neon Tube", "Tight high-energy core glow keeping individual neon lines distinct.", "multiscale",
+           &[("threshold", 0.50), ("knee", 0.20), ("intensity", 1.20), ("radius", 12.0), ("near_weight", 0.65), ("medium_weight", 0.23), ("wide_weight", 0.10), ("air_weight", 0.02)], &[]),
+        mk("glare_spectral_phosphor", "Glare: Spectral Phosphor", "Layered phosphor emission glow tailored for thin wave traces.", "phosphor",
+           &[("threshold", 0.35), ("knee", 0.18), ("intensity", 1.20), ("radius", 18.0), ("near_weight", 0.45), ("medium_weight", 0.30), ("wide_weight", 0.20), ("air_weight", 0.05)], &[]),
+        mk("glare_crt_glass", "Glare: CRT Glass", "Subtle CRT phosphor glass bleed without washing out raster masks.", "phosphor",
+           &[("threshold", 0.45), ("knee", 0.15), ("intensity", 0.55), ("radius", 9.0), ("near_weight", 0.50), ("medium_weight", 0.32), ("wide_weight", 0.15), ("air_weight", 0.03)], &[]),
+        mk("glare_anamorphic_lens", "Glare: Anamorphic Lens", "Horizontal elongated anamorphic streak reflections with cool cyan tint.", "streaks",
+           &[("threshold", 0.75), ("knee", 0.25), ("intensity", 0.85), ("ray_angle_deg", 0.0), ("ray_length", 140.0), ("ray_decay", 0.72), ("tint_r", 0.72), ("tint_g", 0.92), ("tint_b", 1.25)], &[]),
+        mk("glare_star_filter", "Glare: Star Filter", "Six-ray optical diffraction star filter with subtle chromatic fringes.", "starburst",
+           &[("threshold", 0.80), ("knee", 0.25), ("intensity", 0.75), ("ray_count", 6.0), ("ray_angle_deg", 15.0), ("ray_length", 72.0), ("chroma_spread", 0.45)], &[]),
+        mk("glare_dream_bloom", "Glare: Dream Bloom", "Broad low-threshold dreamy atmospheric mist with warm highlight bloom.", "fog_glow",
+           &[("threshold", 0.30), ("knee", 0.25), ("intensity", 1.10), ("radius", 36.0), ("fog_tail", 0.85)], &[]),
+        mk("glare_photographic_halation", "Glare: Photographic Halation", "Warm red/orange film-base edge halation around intense highlights.", "halation",
+           &[("threshold", 0.75), ("knee", 0.20), ("intensity", 0.75), ("radius", 16.0), ("edge_sensitivity", 0.60)], &[]),
+        mk("glare_overdriven_signal", "Glare: Overdriven Signal", "Boosted +1 EV source gain producing intense emissive glow without clipping core.", "multiscale",
+           &[("threshold", 0.30), ("knee", 0.20), ("intensity", 2.40), ("source_gain_ev", 1.0), ("radius", 24.0), ("near_weight", 0.45), ("medium_weight", 0.30), ("wide_weight", 0.18), ("air_weight", 0.07)], &[]),
+        mk("glare_chromatic_atmosphere", "Glare: Chromatic Atmosphere", "Long-tail fog glow with wavelength-dependent R/G/B atmospheric dispersion.", "fog_glow",
+           &[("threshold", 0.65), ("knee", 0.20), ("intensity", 1.00), ("radius", 28.0), ("fog_tail", 0.75), ("chroma_spread", 0.85)], &[]),
+        mk("glare_pixel_perfect_glow", "Glare: Pixel Perfect Glow", "Ultra-tight core glow preserving razor-sharp dither cells.", "multiscale",
+           &[("threshold", 0.60), ("knee", 0.15), ("intensity", 0.45), ("radius", 5.0), ("near_weight", 0.75), ("medium_weight", 0.18), ("wide_weight", 0.06), ("air_weight", 0.01)], &[]),
+        mk("glare_custom_aperture", "Glare: Custom Aperture", "Six-blade procedural diffraction pupil PSF convolution.", "custom_aperture",
+           &[("threshold", 0.75), ("knee", 0.20), ("intensity", 0.90), ("ray_count", 6.0), ("ray_angle_deg", 0.0)], &[]),
+        mk("glare_prism_ghost", "Glare: Prism Ghost", "Four chromatic internal lens reflections mirrored across optical center.", "ghosts",
+           &[("threshold", 0.78), ("knee", 0.20), ("intensity", 0.65), ("ghost_count", 4.0), ("center_x", 0.5), ("center_y", 0.5), ("chroma_spread", 0.75)], &[]),
+        mk("glare_radial_light_shafts", "Glare: Radial Light Shafts", "Sun beams radiating smoothly from an animatable optical center.", "sun_beams",
+           &[("threshold", 0.75), ("knee", 0.20), ("intensity", 0.65), ("center_x", 0.5), ("center_y", 0.5), ("ray_length", 120.0), ("ray_decay", 0.70)], &[]),
+    ]
 }
 
 /// Default OS application data directory for user presets (`$XDG_DATA_HOME/undithered/presets` on Linux).
@@ -1143,7 +1764,7 @@ mod tests {
                 "Color Grade",
                 "Dither · Bayer 8x8",
                 "Chromatic Shift",
-                "Bloom Glow",
+                "Glare & Bloom",
                 "CRT & Scanlines",
                 "Vignette",
             ]

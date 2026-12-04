@@ -107,6 +107,37 @@ fn qa_006_all_53_algorithms_and_31_effects_tiny_odd_dimensions_no_panic() {
         EffectKind::VideoFeedback,
         EffectKind::RgbTimeSplit,
         EffectKind::FrameHold,
+        EffectKind::SignalOscillator,
+        EffectKind::Wavefolder,
+        EffectKind::SignalColorEncoder,
+        EffectKind::SignalMixer,
+        EffectKind::AnalogFilter,
+        EffectKind::AnalogCircuitBend,
+        EffectKind::CompositeVideo,
+        EffectKind::GeometricWarp,
+        EffectKind::SignalKeyer,
+        EffectKind::FlowEngraving,
+        EffectKind::TopographicContours,
+        EffectKind::ArtisticMosaic,
+        EffectKind::RisographPrint,
+        EffectKind::ColorLab,
+        EffectKind::TemporalEcho,
+        EffectKind::TimeDisplacement,
+        EffectKind::OpticalFlowFx,
+        EffectKind::FrequencyProcessor,
+        EffectKind::BitPlaneProcessor,
+        EffectKind::CustomKernel,
+        EffectKind::TransferFunction,
+        EffectKind::WaveletProcessor,
+        EffectKind::MorphologyLab,
+        EffectKind::HistogramLab,
+        EffectKind::DctDpcmLab,
+        EffectKind::MathExpression,
+        EffectKind::LissajousBeam,
+        EffectKind::SignalCompare,
+        EffectKind::SpatialSwitch,
+        EffectKind::VirtualRescan,
+        EffectKind::RecursiveSilhouettes,
     ];
 
     for (w, h) in dims {
@@ -585,11 +616,11 @@ fn qa_024_025_cli_strict_validation_and_list_effects() {
         assert!(!status.success(), "QA-024: CLI silently succeeded on invalid args: {:?}", args);
     }
 
-    // QA-025: list-effects --json returns all 31 EffectSchemas as valid JSON!
+    // QA-025: list-effects --json returns all 62 EffectSchemas as valid JSON!
     let res = Command::new(cli_bin).args(["list-effects", "--json"]).output().unwrap();
     assert!(res.status.success());
     let schemas: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
-    assert_eq!(schemas.as_array().unwrap().len(), 31);
+    assert_eq!(schemas.as_array().unwrap().len(), 62);
 
     // QA-011: CLI render-preset executes full multi-stage chain recipe cleanly!
     let rp = Command::new(cli_bin)
@@ -888,7 +919,7 @@ fn qa_029_same_frame_seek_invalidates_after_mutation() {
 fn qa_030_curated_vs_v2_preset_macro_parity_all_27() {
     let legacy_presets = dither_core::config::builtin_style_presets();
     let v2_presets = dither_core::preset_store::builtin_preset_records();
-    assert_eq!(legacy_presets.len(), v2_presets.len());
+    assert!(v2_presets.len() >= legacy_presets.len());
     assert!(legacy_presets.len() >= 27);
 
     let w = 96u32;
@@ -898,7 +929,8 @@ fn qa_030_curated_vs_v2_preset_macro_parity_all_27() {
 
     for (leg, v2) in legacy_presets.iter().zip(v2_presets.iter()) {
         assert_eq!(v2.preset_id, format!("builtin:{}", leg.id));
-
+    }
+    for v2 in &v2_presets {
         // Raw decomposed v2 stages (without macro evaluation) vs default macro-evaluated stages
         let raw_layers: Vec<EffectLayer> = v2.stages.iter().map(|s| s.layer.clone()).collect();
         let v2_layers = v2.evaluate_stages_with_macros();
@@ -906,12 +938,12 @@ fn qa_030_curated_vs_v2_preset_macro_parity_all_27() {
             raw_layers.len(),
             v2_layers.len(),
             "QA-030: stage count mismatch for '{}'",
-            leg.id
+            v2.preset_id
         );
         assert!(
             !v2_layers.is_empty(),
             "QA-030: preset '{}' must produce at least one stage",
-            leg.id
+            v2.preset_id
         );
 
         let out_raw = apply_effect_layers_v2(&src, w, h, &ctx, false, &RenderConfig::default(), &raw_layers, None, None);
@@ -919,7 +951,7 @@ fn qa_030_curated_vs_v2_preset_macro_parity_all_27() {
         assert_eq!(
             out_raw, out_v2,
             "QA-030: v2 macro defaults diverged from unpacked recipe stages for '{}'!",
-            leg.id
+            v2.preset_id
         );
     }
 }

@@ -104,6 +104,15 @@ ffi.cdef[[
     uint64_t ds_get_orig_rev(DitherEngine* engine);
     void ds_set_preview_cap(DitherEngine* engine, uint32_t max_w);
     void ds_set_interactive_drag(DitherEngine* engine, int dragging);
+    char* ds_export_svg_json(DitherEngine* engine, const char* req_json);
+    char* ds_export_riso_plates_json(DitherEngine* engine, const char* req_json);
+    char* ds_export_high_bitdepth_json(DitherEngine* engine, const char* req_json);
+    char* ds_certify_loop_json(DitherEngine* engine, uint32_t period_frames);
+    char* ds_analyze_flash_json(DitherEngine* engine, uint32_t sample_frames);
+    char* ds_validate_shader_pkg_json(const char* pkg_json);
+    char* ds_compile_signal_graph_json(const char* graph_json);
+    char* ds_signal_stats_json(DitherEngine* engine);
+    char* ds_export_diagnostics_json(DitherEngine* engine);
 ]]
 
 local function load_lib()
@@ -838,6 +847,42 @@ function Bridge:render_source_preview(source_key, frame_idx, w, h, rev_key)
     end
     self._src_prev_sig = sig
     return self.src_prev_img
+end
+
+function Bridge:export_svg(req_tbl)
+    return take_json(C.ds_export_svg_json(self.ptr, json.encode(req_tbl or {})))
+end
+
+function Bridge:export_riso_plates(req_tbl)
+    return take_json(C.ds_export_riso_plates_json(self.ptr, json.encode(req_tbl or {})))
+end
+
+function Bridge:export_high_bitdepth(req_tbl)
+    return take_json(C.ds_export_high_bitdepth_json(self.ptr, json.encode(req_tbl or {})))
+end
+
+function Bridge:certify_loop(period_frames)
+    return take_json(C.ds_certify_loop_json(self.ptr, period_frames or 60))
+end
+
+function Bridge:analyze_flash(sample_frames)
+    return take_json(C.ds_analyze_flash_json(self.ptr, sample_frames or 24))
+end
+
+function Bridge:validate_shader_pkg(raw_json)
+    return take_json(C.ds_validate_shader_pkg_json(raw_json or ""))
+end
+
+function Bridge:compile_signal_graph(graph_tbl)
+    return take_json(C.ds_compile_signal_graph_json(json.encode(graph_tbl or {})))
+end
+
+function Bridge:get_signal_stats()
+    return take_json(C.ds_signal_stats_json(self.ptr))
+end
+
+function Bridge:export_diagnostics()
+    return take_json(C.ds_export_diagnostics_json(self.ptr))
 end
 
 return Bridge

@@ -47,6 +47,9 @@ USAGE:
   dither-cli render-project <file.dith|file.undither> <output.png> [--frame <N>] [--input <override.png>]
   dither-cli video <input> <output> [--preset <id|file.json>] [--algo <Algorithm>] [--palette <id>] [--scale <1..16>] [--spread <0..4>] [--format mp4_nvenc|mp4_x264|gif|webp|png_seq] [--crf <0..51>]
   dither-cli test-pattern <output.png> [width] [height] [--preset <id|file.json>] [--algo <Algorithm>] [--palette <id>] [--scale <1..16>] [--spread <0..4>]
+  dither-cli export-svg <input> <output.svg> [--mode flow_engraving|contours|stipple|halftone] [--spacing <px>] [--ppi <dpi>]
+  dither-cli export-plates <input> <output-dir> [--inks pink_blue_yellow|pink_teal|sunflower_blue_black]
+  dither-cli validate-shader <manifest.json>
   dither-cli benchmark [width] [height]
 "#
         )
@@ -860,6 +863,62 @@ fn main() {
                 std::process::exit(1);
             });
             println!("Saved {ow}x{oh} test pattern -> '{output}'");
+        }
+        "export-svg" => {
+            if args.len() < 4 {
+                eprintln!("Usage: dither-cli export-svg <input> <output.svg> [--mode flow_engraving|contours|stipple|halftone] [--spacing <px>] [--ppi <dpi>]");
+                std::process::exit(2);
+            }
+            let inp = &args[2];
+            let outp = &args[3];
+            let mut opts = dither_core::vector_export::SvgExportOptions::default();
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--mode" => { opts.mode = require_value(&args, i, "--mode").unwrap_or("flow_engraving").into(); i += 2; }
+                    "--spacing" => { opts.spacing = require_value(&args, i, "--spacing").ok().and_then(|s| s.parse().ok()).unwrap_or(7.0); i += 2; }
+                    "--ppi" => { opts.ppi = require_value(&args, i, "--ppi").ok().and_then(|s| s.parse().ok()).unwrap_or(300.0); i += 2; }
+                    _ => { i += 1; }
+                }
+            }
+            let img = image::open(inp).unwrap_or_else(|e| { eprintln!("Failed to open '{inp}': {e}"); std::process::exit(1); }).to_rgba8();
+            let (w, h) = img.dimensions();
+            match dither_core::vector_export::export_svg_file(img.as_raw(), w, h, Path::new(outp), &opts) {
+                Ok(rep) => println!("Exported SVG ({}, {} primitives, {:.1}x{:.1}mm) -> '{}'", rep.mode, rep.primitive_count, rep.width_mm, rep.height_mm, rep.path),
+                Err(e) => { eprintln!("Error: {e}"); std::process::exit(1); }
+            }
+        }
+        "export-plates" => {
+            if args.len() < 4 {
+                eprintln!("Usage: dither-cli export-plates <input> <output-dir> [--inks pink_blue_yellow|pink_teal|sunflower_blue_black]");
+                std::process::exit(2);
+            }
+            let inp = &args[2];
+            let outd = &args[3];
+            let mut inks = "pink_blue_yellow".to_string();
+            let mut i = 4usize;
+            while i < args.len() {
+                if args[i] == "--inks" {
+                    inks = require_value(&args, i, "--inks").unwrap_or("pink_blue_yellow").into();
+                    i += 2;
+                } else { i += 1; }
+            }
+            let img = image::open(inp).unwrap_or_else(|e| { eprintln!("Failed to open '{inp}': {e}"); std::process::exit(1); }).to_rgba8();
+            let (w, h) = img.dimensions();
+            match dither_core::vector_export::export_riso_plates_dir(img.as_raw(), w, h, Path::new(outd), &inks, 5.0) {
+                Ok(files) => println!("Exported {} Risograph plates to '{outd}'", files.len()),
+                Err(e) => { eprintln!("Error: {e}"); std::process::exit(1); }
+            }
+        }
+        "validate-shader" => {
+            if args.len() < 3 {
+                eprintln!("Usage: dither-cli validate-shader <manifest.json>");
+                std::process::exit(2);
+            }
+            let raw = std::fs::read_to_string(&args[2]).unwrap_or_else(|e| { eprintln!("Error: {e}"); std::process::exit(1); });
+            let rep = dither_core::graph::validate_custom_shader_package_json(&raw);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            if !rep.valid { std::process::exit(1); }
         }
         "benchmark" => {
             let mut w: u32 = 1280;

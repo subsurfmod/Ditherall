@@ -288,7 +288,7 @@ local function hit_test_layers(doc, mx, my, dx, dy, dw, dh, iw, ih)
         if type(list) ~= "table" or (depth or 0) > 8 then return end
         for idx = #list, 1, -1 do
             local l = list[idx]
-            if l.visible ~= false then
+            if l.visible ~= false and not l.field_only then
                 local eff_locked = parent_locked or (l.locked == true)
                 if l.content and l.content.type == "group" and type(l.content.children) == "table" and #l.content.children > 0 then
                     walk(l.content.children, eff_locked, (depth or 0) + 1)
@@ -580,12 +580,12 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
             local kind_tag = (l.content and l.content.type) or "layer"
             local fx_n = (l.effects and #l.effects) or 0
             local lbl_max = math.max(14, rw_l - left_pad - r_btns - 4)
-            local name_prefix = (l.locked and "[L] " or "") .. (is_group and "[G] " or "")
+            local name_prefix = (l.locked and "[L] " or "") .. (l.field_only and "[FLD] " or "") .. (is_group and "[G] " or "")
             love.graphics.print(UI.truncate(UI.fonts.xs, name_prefix .. (l.name or "Layer"), lbl_max), rx_l + left_pad, ly + 4)
             UI.set_color(UI.theme.text_muted)
             local mask_tag = (l.mask and l.mask.shape and l.mask.shape ~= "none") and (" · MASK") or ""
             local child_tag = is_group and (" · " .. tostring(type(l.content.children) == "table" and #l.content.children or 0) .. "L") or ""
-            local meta = kind_tag .. child_tag .. (fx_n > 0 and (" · " .. fx_n .. " FX") or "") .. mask_tag .. (l.guide_layer and " · GUIDE" or "")
+            local meta = kind_tag .. child_tag .. (fx_n > 0 and (" · " .. fx_n .. " FX") or "") .. mask_tag .. (l.field_only and " · FIELD" or "") .. (l.guide_layer and " · GUIDE" or "")
             love.graphics.print(UI.truncate(UI.fonts.xs, meta, lbl_max), rx_l + left_pad, ly + 18)
 
             if hov and UI.pressed then

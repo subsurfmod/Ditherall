@@ -808,10 +808,15 @@ pub fn builtin_style_presets() -> Vec<StylePreset> {
         l1.dither_config = Some(c.clone());
 
         let mut l2 = EffectLayer::new(99, EffectKind::Bloom);
-        l2.name = "Cyan Phosphor Bloom".into();
+        l2.name = "Cyan Phosphor Glare".into();
+        l2.string_params.insert("glare_mode".into(), "phosphor".into());
         l2.params.insert("threshold".into(), 0.22);
         l2.params.insert("intensity".into(), 1.30);
-        l2.params.insert("radius".into(), 6.0);
+        l2.params.insert("radius".into(), 12.0);
+        l2.params.insert("near_weight".into(), 0.50);
+        l2.params.insert("medium_weight".into(), 0.30);
+        l2.params.insert("wide_weight".into(), 0.15);
+        l2.params.insert("air_weight".into(), 0.05);
 
         let mut l3 = EffectLayer::new(100, EffectKind::FilmGrain);
         l3.name = "Matte Grain".into();
@@ -889,10 +894,12 @@ pub fn builtin_style_presets() -> Vec<StylePreset> {
         l3.params.insert("bloom".into(), 0.45);
 
         let mut l4 = EffectLayer::new(107, EffectKind::Bloom);
-        l4.name = "Broadcast Bloom".into();
+        l4.name = "Broadcast Halation Glare".into();
+        l4.string_params.insert("glare_mode".into(), "halation".into());
         l4.params.insert("threshold".into(), 0.52);
         l4.params.insert("intensity".into(), 0.70);
-        l4.params.insert("radius".into(), 4.0);
+        l4.params.insert("radius".into(), 12.0);
+        l4.params.insert("edge_sensitivity".into(), 0.55);
 
         presets.push(StylePreset {
             id: "chain_broken_broadcast".into(),
@@ -950,10 +957,15 @@ pub fn builtin_style_presets() -> Vec<StylePreset> {
         l1.dither_config = Some(c.clone());
 
         let mut l2 = EffectLayer::new(112, EffectKind::Bloom);
-        l2.name = "Phosphor Bloom".into();
+        l2.name = "Phosphor Glare".into();
+        l2.string_params.insert("glare_mode".into(), "phosphor".into());
         l2.params.insert("threshold".into(), 0.30);
         l2.params.insert("intensity".into(), 1.15);
-        l2.params.insert("radius".into(), 5.0);
+        l2.params.insert("radius".into(), 12.0);
+        l2.params.insert("near_weight".into(), 0.48);
+        l2.params.insert("medium_weight".into(), 0.32);
+        l2.params.insert("wide_weight".into(), 0.15);
+        l2.params.insert("air_weight".into(), 0.05);
 
         presets.push(StylePreset {
             id: "chain_phosphor_rutt_etra".into(),

@@ -1070,6 +1070,167 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
         cy = cy + g_h
     end
 
+    -- Spatial Field Routing (SYN-003): bind any layer/generator/self field to supported effect parameters
+    local FIELD_TARGETS_BY_KIND = {
+        Dither = {
+            { value = "spread", label = "Dither Spread" },
+            { value = "threshold_bias", label = "Threshold Bias" },
+        },
+        SignalOscillator = {
+            { value = "phase_turns", label = "Phase Offset (turns)" },
+            { value = "mod_depth", label = "Mod Depth" },
+            { value = "guide", label = "Modulator Guide" },
+        },
+        Wavefolder = {
+            { value = "gain", label = "Fold Drive / Gain" },
+            { value = "bias", label = "Symmetry Bias" },
+        },
+        SignalColorEncoder = {
+            { value = "hue_offset", label = "Hue / Ramp Shift" },
+            { value = "luma_gain", label = "Luma Gain" },
+        },
+        SignalMixer = {
+            { value = "input_b", label = "Secondary Input B" },
+        },
+        Bloom = {
+            { value = "intensity", label = "Bloom Intensity" },
+        },
+        AnalogFilter = {
+            { value = "ringing", label = "Edge Ringing" },
+        },
+        AnalogCircuitBend = {
+            { value = "rail_burn", label = "Rail Burn" },
+            { value = "sync_jitter", label = "H-Sync Tear" },
+        },
+        GeometricWarp = {
+            { value = "disp_x", label = "Displace X" },
+            { value = "disp_y", label = "Displace Y" },
+        },
+        TimeDisplacement = {
+            { value = "time_map", label = "Spatial Time Map" },
+        },
+        BitPlaneProcessor = {
+            { value = "source_b", label = "Cross-Source Bits B" },
+        },
+        MathExpression = {
+            { value = "guide", label = "Formula Guide (m)" },
+        },
+        SignalCompare = {
+            { value = "source_b", label = "Compare Source B" },
+        },
+        SpatialSwitch = {
+            { value = "selector", label = "Spatial Selector Field" },
+            { value = "source_b", label = "Switch Slot B" },
+        },
+    }
+    local ftargets = FIELD_TARGETS_BY_KIND[fx.kind]
+    if ftargets then
+        UI.dotted_hline(x, cy + 2, w)
+        cy = cy + 8
+        fx.field_bindings = fx.field_bindings or {}
+        local fb_count = #fx.field_bindings
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(fb_count > 0 and (UI.theme.accent or UI.theme.text) or UI.theme.text_dim)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "SPATIAL FIELD MAP (" .. tostring(fb_count) .. ")", math.max(40, w - 82)), x, cy + 3)
+        if UI.button("fb_add_" .. tostring(fx.id), "+ Bind Field", x + w - 80, cy, 80, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Route a layer or procedural generator field to modulate a parameter spatially" }) then
+            local def_p = ftargets[1].value
+            local def_out_min = (def_p == "input_b" or def_p == "guide") and -1.0 or -0.5
+            local def_out_max = (def_p == "input_b" or def_p == "guide") and 1.0 or 0.5
+            local def_ch = (def_p == "input_b" or def_p == "guide") and "signed_luma" or "luma"
+            fx.field_bindings[#fx.field_bindings + 1] = {
+                param_id = def_p,
+                source_layer_id = 0,
+                channel = def_ch,
+                in_min = 0.0,
+                in_max = 1.0,
+                out_min = def_out_min,
+                out_max = def_out_max,
+                invert = false,
+                strength = 0.5,
+                combine = (def_p == "input_b" or def_p == "guide") and "replace" or "add",
+                address = "clamp",
+                enabled = true,
+            }
+            dirty_fx = true
+        end
+        cy = cy + 25
+
+        if fb_count > 0 then
+            local src_opts = { { value = 0, label = "Self Input (Current Buffer)" } }
+            local doc_l = state.nle and state.nle.image_doc and state.nle.image_doc.layers or {}
+            local function collect_field_layers(list)
+                for _, ly in ipairs(list or {}) do
+                    if ly.id and ly.id ~= owner_id then
+                        local tag = ly.field_only and "[FLD] " or ""
+                        src_opts[#src_opts + 1] = { value = ly.id, label = tag .. tostring(ly.name or ("Layer " .. tostring(ly.id))) }
+                    end
+                    if ly.content and ly.content.type == "group" and type(ly.content.children) == "table" then
+                        collect_field_layers(ly.content.children)
+                    end
+                end
+            end
+            collect_field_layers(doc_l)
+
+            local chan_opts = {
+                { value = "luma", label = "Luma [0..1]" },
+                { value = "signed_luma", label = "Signed Luma [-1..1]" },
+                { value = "red", label = "Red" },
+                { value = "green", label = "Green" },
+                { value = "blue", label = "Blue" },
+                { value = "alpha", label = "Alpha" },
+            }
+            local comb_opts = {
+                { value = "add", label = "Add" },
+                { value = "multiply", label = "Multiply" },
+                { value = "replace", label = "Replace" },
+                { value = "min", label = "Min" },
+                { value = "max", label = "Max" },
+            }
+
+            for bi, fb in ipairs(fx.field_bindings) do
+                local bid = "fb_" .. tostring(fx.id) .. "_" .. tostring(bi)
+                local en_lbl = (fb.enabled ~= false) and "ON" or "OFF"
+                if UI.button(bid .. "_en", en_lbl, x, cy, 34, 18, { active = fb.enabled ~= false, ghost = fb.enabled == false, font = UI.fonts.xs, align = "center" }) then
+                    fb.enabled = not (fb.enabled ~= false)
+                    dirty_fx = true
+                end
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "Map #" .. tostring(bi) .. " -> " .. tostring(fb.param_id or "spread"), math.max(30, w - 66)), x + 40, cy + 3)
+                if UI.button(bid .. "_rm", "×", x + w - 22, cy, 22, 18, { danger = true, font = UI.fonts.xs, align = "center", tooltip = "Remove spatial field binding" }) then
+                    table.remove(fx.field_bindings, bi)
+                    dirty_fx = true
+                    break
+                end
+                cy = cy + 22
+
+                local np, npch, nph = UI.select_list(bid .. "_p", "Target Param", ftargets, fb.param_id or ftargets[1].value, x, cy, w)
+                if npch then fb.param_id = np; dirty_fx = true end
+                cy = cy + nph
+
+                local ns, nsch, nsh = UI.select_list(bid .. "_s", "Field Source", src_opts, fb.source_layer_id or 0, x, cy, w)
+                if nsch then fb.source_layer_id = ns; dirty_fx = true end
+                cy = cy + nsh
+
+                local nc, ncch, nch = UI.select_list(bid .. "_c", "Channel", chan_opts, fb.channel or "luma", x, cy, w)
+                if ncch then fb.channel = nc; dirty_fx = true end
+                cy = cy + nch
+
+                local ncm, ncmch, ncmh = UI.select_list(bid .. "_m", "Combine", comb_opts, fb.combine or "add", x, cy, w)
+                if ncmch then fb.combine = ncm; dirty_fx = true end
+                cy = cy + ncmh
+
+                local stv, stch, sth = UI.slider(bid .. "_st", "Field Strength (0 = Off)", fb.strength ~= nil and fb.strength or 0.5, 0.0, 2.0, x, cy, w, { default = 0.5 })
+                if stch then fb.strength = stv; dirty_fx = true end
+                cy = cy + sth
+
+                local inv, invch, invh = UI.toggle(bid .. "_inv", "Invert Field", fb.invert == true, x, cy, w)
+                if invch then fb.invert = inv; dirty_fx = true end
+                cy = cy + invh + 4
+            end
+        end
+    end
+
     -- Show active animation channels on this effect
     if fx.animated_channels and #fx.animated_channels > 0 then
         UI.dotted_hline(x, cy + 2, w)
@@ -1739,6 +1900,48 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             local gl, glch, glh = UI.toggle("lp_guide", "Guide Layer (Omit on Export)", l.guide_layer == true, ix, dy, iw)
             if glch then l.guide_layer = gl; changed = true end
             dy = dy + glh
+
+            local fo, foch, foh = UI.toggle("lp_field_only", "Field Only (Hide Visual)", l.field_only == true, ix, dy, iw)
+            if foch then l.field_only = fo; changed = true end
+            dy = dy + foh
+
+            -- Procedural Generator controls (all 14 GeneratorKinds + Scale + Seed)
+            if l.content and l.content.type == "generator" then
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("PROCEDURAL GENERATOR", ix, dy)
+                dy = dy + 17
+
+                local gen_opts = {
+                    { value = "wave",          label = "Wave Field (Sine)" },
+                    { value = "signal_ramp",   label = "Signal Ramp (Linear)" },
+                    { value = "smooth_noise",  label = "Smooth Value Noise" },
+                    { value = "fractal_noise", label = "Fractal fBm Noise" },
+                    { value = "voronoi",       label = "Voronoi Cellular" },
+                    { value = "plasma",        label = "Interference Plasma" },
+                    { value = "spiral",        label = "Logarithmic Spiral" },
+                    { value = "truchet",       label = "Truchet Arc Tiles" },
+                    { value = "interference",  label = "3-Carrier Interference" },
+                    { value = "optical_test_card", label = "Optical Showcase Test Card" },
+                    { value = "radial_edge",   label = "Radial Falloff" },
+                    { value = "luma_ramp",     label = "Luma Ramp" },
+                    { value = "checker",       label = "Checkerboard" },
+                    { value = "noise",         label = "White Hash Noise" },
+                    { value = "color_bars",    label = "SMPTE Color Bars" },
+                }
+                local gk, gkch, gkh = UI.select_list("lp_gk_" .. tostring(l.id), "Generator Pattern", gen_opts, l.content.kind or "radial_edge", ix, dy, iw)
+                if gkch then l.content.kind = gk; changed = true end
+                dy = dy + gkh + 2
+
+                local gsc, gscch, gsch = UI.slider("lp_gsc_" .. tostring(l.id), "Scale / Density", l.content.scale or 16.0, 2.0, 128.0, ix, dy, iw, { default = 16.0 })
+                if gscch then l.content.scale = gsc; changed = true end
+                dy = dy + gsch
+
+                local gsd, gsdch, gsdh = UI.slider("lp_gsd_" .. tostring(l.id), "Seed", l.content.seed or 42, 0, 9999, ix, dy, iw, { int = true, default = 42 })
+                if gsdch then l.content.seed = math.floor(gsd + 0.5); changed = true end
+                dy = dy + gsdh
+            end
 
             -- Procedural Shape controls (all 7 SDF shapes + fill/stroke colors + size + corner radius)
             if l.content and l.content.type == "shape" then

@@ -584,6 +584,206 @@ fn dither_ordered_parallel(
     out
 }
 
+/// Spatial field-modulated dithering (SYN-003 / R03 & R04).
+/// - When no active `"spread"` / `"threshold_bias"` binding exists (or strength == 0), delegates
+///   directly to `apply_dithering_with_ctx` for exact identity (`R03`) and zero overhead.
+/// - For ordered / halftone / threshold algorithms, evaluates `spread` and `threshold_bias` per pixel
+///   using the exact same kernel as `dither_ordered_parallel` so a constant field is bit-identical
+///   to scalar uniform dithering (`R04`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_dithering_with_fields(
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    cfg: &DitherSettings,
+    palette: &CompiledPalette,
+    ctx: &RenderContext,
+    custom_pattern: Option<&CustomThresholdPattern>,
+    temporal_state: Option<&mut LayerTemporalState>,
+    bindings: &[crate::signal::FieldBinding],
+    sources: Option<&crate::signal::FieldSourceMap<'_>>,
+) -> Vec<u8> {
+    let spread_map = crate::signal::resolve_param_field(bindings, "spread", src_rgba, w, h, sources)
+        .or_else(|| crate::signal::resolve_param_field(bindings, "spread_mul", src_rgba, w, h, sources));
+    let bias_map = crate::signal::resolve_param_field(bindings, "threshold_bias", src_rgba, w, h, sources)
+        .or_else(|| crate::signal::resolve_param_field(bindings, "bias_add", src_rgba, w, h, sources));
+
+    if spread_map.is_none() && bias_map.is_none() {
+        return apply_dithering_with_ctx(src_rgba, w, h, cfg, palette, ctx, custom_pattern, temporal_state);
+    }
+
+    let is_ordered_path = matches!(
+        cfg.algorithm,
+        Algorithm::None
+            | Algorithm::KritaBlueNoise64
+            | Algorithm::BlueNoiseTemporal
+            | Algorithm::Bayer2
+            | Algorithm::Bayer4
+            | Algorithm::Bayer8
+            | Algorithm::Bayer16
+            | Algorithm::ClusteredDot4
+            | Algorithm::ClusteredDot8
+            | Algorithm::DiagonalOrdered4
+            | Algorithm::HorizontalLines4
+            | Algorithm::VerticalLines4
+            | Algorithm::Crosshatch8
+            | Algorithm::InterleavedGradientNoise
+            | Algorithm::CustomPattern
+            | Algorithm::WhiteNoise
+            | Algorithm::HalftoneDot
+    );
+
+    let frame_idx = ctx.frame_idx;
+    if !is_ordered_path {
+        // Modulate pre-dither luminance/threshold bias spatially before running diffusion/artistic kernel.
+        let wi = w as usize;
+        let row_bytes = wi * 4;
+        let mut mod_buf = src_rgba.to_vec();
+        mod_buf.par_chunks_exact_mut(row_bytes).enumerate().for_each(|(y, row)| {
+            for x in 0..wi {
+                let local_bias = if let Some((ref bf, bb)) = bias_map {
+                    crate::signal::evaluate_field_binding(
+                        0.0,
+                        bf.sample_aligned(x as u32, y as u32, w, h, bb.address),
+                        bb,
+                    )
+                } else {
+                    0.0
+                };
+                let local_spread_delta = if let Some((ref sf, sb)) = spread_map {
+                    let s_eff = crate::signal::evaluate_field_binding(
+                        cfg.spread,
+                        sf.sample_aligned(x as u32, y as u32, w, h, sb.address),
+                        sb,
+                    );
+                    let t = sample_threshold(x as i32, y as i32, cfg, frame_idx, custom_pattern);
+                    (t - 0.5) * (s_eff - cfg.spread)
+                } else {
+                    0.0
+                };
+                let delta = local_bias + local_spread_delta;
+                if delta.abs() > 1e-6 {
+                    let o = x * 4;
+                    for c in 0..3 {
+                        let v = (row[o + c] as f32 / 255.0 + delta).clamp(0.0, 1.0);
+                        row[o + c] = (v * 255.0 + 0.5) as u8;
+                    }
+                }
+            }
+        });
+        return apply_dithering_with_ctx(&mod_buf, w, h, cfg, palette, ctx, custom_pattern, temporal_state);
+    }
+
+    let row_bytes = (w as usize) * 4;
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let is_none = cfg.algorithm == Algorithm::None;
+
+    out.par_chunks_exact_mut(row_bytes)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let src_row = &src_rgba[y * row_bytes..(y + 1) * row_bytes];
+            for x in 0..w as usize {
+                let local_spread = if let Some((ref sf, sb)) = spread_map {
+                    let raw = sf.sample_aligned(x as u32, y as u32, w, h, sb.address);
+                    if sb.param_id == "spread_mul" {
+                        (cfg.spread * crate::signal::evaluate_field_binding(1.0, raw, sb)).clamp(0.0, 2.5)
+                    } else {
+                        crate::signal::evaluate_field_binding(cfg.spread, raw, sb).clamp(0.0, 2.5)
+                    }
+                } else {
+                    cfg.spread
+                };
+                let local_bias = if let Some((ref bf, bb)) = bias_map {
+                    let raw = bf.sample_aligned(x as u32, y as u32, w, h, bb.address);
+                    if bb.param_id == "bias_add" {
+                        (cfg.threshold_bias + crate::signal::evaluate_field_binding(0.0, raw, bb)).clamp(-1.0, 1.0)
+                    } else {
+                        crate::signal::evaluate_field_binding(cfg.threshold_bias, raw, bb).clamp(-1.0, 1.0)
+                    }
+                } else {
+                    cfg.threshold_bias
+                };
+
+                let o = x * 4;
+                let rgb = [
+                    (src_row[o] as f32 / 255.0 + local_bias).clamp(0.0, 1.0),
+                    (src_row[o + 1] as f32 / 255.0 + local_bias).clamp(0.0, 1.0),
+                    (src_row[o + 2] as f32 / 255.0 + local_bias).clamp(0.0, 1.0),
+                ];
+
+                let t_raw = sample_threshold(x as i32, y as i32, cfg, frame_idx, custom_pattern);
+                let out_rgb: [u8; 3] = if is_none {
+                    if cfg.exact_quant {
+                        palette.nearest_color_exact(rgb).0
+                    } else {
+                        palette.nearest_color(rgb).0
+                    }
+                } else if cfg.algorithm == Algorithm::HalftoneDot && cfg.halftone_softness > 0.01 {
+                    let l = luma_rec709(rgb[0], rgb[1], rgb[2]);
+                    let soft = (cfg.halftone_softness / cfg.halftone_cell.max(2.0)).clamp(0.005, 0.45);
+                    let cov = smoothstep((t_raw - soft).max(0.0), (t_raw + soft).min(1.0), l);
+                    let (i0, _, i1, _) = palette.nearest_two_krita(rgb);
+                    let ca = palette.srgb_u8[i0];
+                    let cb = palette.srgb_u8[i1];
+                    let la = luma_rec709(ca[0] as f32 / 255.0, ca[1] as f32 / 255.0, ca[2] as f32 / 255.0);
+                    let lb = luma_rec709(cb[0] as f32 / 255.0, cb[1] as f32 / 255.0, cb[2] as f32 / 255.0);
+                    let (dark_c, light_c) = if la <= lb { (ca, cb) } else { (cb, ca) };
+                    [
+                        (dark_c[0] as f32 * (1.0 - cov) + light_c[0] as f32 * cov).round() as u8,
+                        (dark_c[1] as f32 * (1.0 - cov) + light_c[1] as f32 * cov).round() as u8,
+                        (dark_c[2] as f32 * (1.0 - cov) + light_c[2] as f32 * cov).round() as u8,
+                    ]
+                } else {
+                    match cfg.krita_color_mode {
+                        KritaColorMode::NearestTwo if !palette.work.is_empty() => {
+                            let t = apply_krita_spread(t_raw, local_spread.clamp(0.0, 1.0));
+                            let (i0, d0, i1, d1) = palette.nearest_two_krita(rgb);
+                            let sum = d0 + d1;
+                            let sel = if sum > 1e-6 && (d0 / sum) > t { i1 } else { i0 };
+                            palette.srgb_u8[sel]
+                        }
+                        KritaColorMode::UnbiasedDepth => {
+                            let [lr, lg, lb] = palette.uniform_levels.unwrap_or_else(|| {
+                                let approx = (palette.srgb_u8.len() as f32).cbrt().round().clamp(2.0, 16.0) as u8;
+                                [approx, approx, approx]
+                            });
+                            let sr = (1.0 / lr.max(2) as f32) * local_spread.max(0.05) * 2.0;
+                            let sg = (1.0 / lg.max(2) as f32) * local_spread.max(0.05) * 2.0;
+                            let sb = (1.0 / lb.max(2) as f32) * local_spread.max(0.05) * 2.0;
+                            let dr = apply_dither(rgb[0], t_raw, sr.min(1.0)).clamp(0.0, 1.0);
+                            let dg = apply_dither(rgb[1], t_raw, sg.min(1.0)).clamp(0.0, 1.0);
+                            let db = apply_dither(rgb[2], t_raw, sb.min(1.0)).clamp(0.0, 1.0);
+                            palette.nearest_color([dr, dg, db]).0
+                        }
+                        _ => {
+                            if cfg.channel_decorrelate {
+                                let tg = sample_threshold(x as i32 + 19, y as i32 + 7, cfg, frame_idx, custom_pattern);
+                                let tb = sample_threshold(x as i32 + 41, y as i32 + 29, cfg, frame_idx, custom_pattern);
+                                let dr = (rgb[0] + (t_raw - 0.5) * local_spread).clamp(0.0, 1.0);
+                                let dg = (rgb[1] + (tg - 0.5) * local_spread).clamp(0.0, 1.0);
+                                let db = (rgb[2] + (tb - 0.5) * local_spread).clamp(0.0, 1.0);
+                                palette.nearest_color([dr, dg, db]).0
+                            } else {
+                                let offset = (t_raw - 0.5) * local_spread;
+                                let dr = (rgb[0] + offset).clamp(0.0, 1.0);
+                                let dg = (rgb[1] + offset).clamp(0.0, 1.0);
+                                let db = (rgb[2] + offset).clamp(0.0, 1.0);
+                                palette.nearest_color([dr, dg, db]).0
+                            }
+                        }
+                    }
+                };
+
+                dst_row[o] = out_rgb[0];
+                dst_row[o + 1] = out_rgb[1];
+                dst_row[o + 2] = out_rgb[2];
+                dst_row[o + 3] = resolve_alpha(src_row[o + 3], t_raw, cfg);
+            }
+        });
+
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Error Diffusion (16 Algorithms, including Ostromoukhov & Zhou-Fang)
 // ---------------------------------------------------------------------------
