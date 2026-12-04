@@ -29,6 +29,17 @@ VideoWS.source_out = 90
 VideoWS.bin_query = ""
 VideoWS.bin_scroll = 0
 VideoWS._bin_max_scroll = 0
+VideoWS.other_tabs_open = false -- Closed by default: cross-tab assets & videos dropdown
+VideoWS.zoom = 1.0
+VideoWS.fit_mode = true
+VideoWS.pan_x = 0
+VideoWS.pan_y = 0
+VideoWS.res_div = 2 -- 1=Full, 2=Half (1/2), 3=Third (1/3), 4=Quarter (1/4) of native sequence resolution
+VideoWS._pan_drag = false
+VideoWS._pan_mx = 0
+VideoWS._pan_my = 0
+VideoWS._pan_ox = 0
+VideoWS._pan_oy = 0
 
 local function clamp(v, lo, hi)
     if hi < lo then return lo end
@@ -253,6 +264,19 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
 
     local all_comps = (state.nle and state.nle.compositions) or {}
     local all_assets = (state.nle and state.nle.assets) or {}
+    local active_comp_id = (state.status and state.status.active_comp_id) or (state.nle and state.nle.active_comp_id) or ""
+
+    -- Separate assets & videos from OTHER tabs into a closed-by-default dropdown!
+    local other_tab_items = {}
+    local seen_ot = {}
+    for _, item in ipairs(state.cross_tab_assets or {}) do
+        if item.source_comp_id ~= active_comp_id and item.path and item.path ~= "" and not seen_ot[item.path] then
+            if matches_query(VideoWS.bin_query, item.name, item.kind, item.path, item.source_tab) then
+                seen_ot[item.path] = true
+                other_tab_items[#other_tab_items + 1] = item
+            end
+        end
+    end
 
     local comps = {}
     for _, c in ipairs(all_comps) do
@@ -290,6 +314,15 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
         content_h = content_h + 46
     else
         content_h = content_h + #assets * asset_step
+    end
+    -- Collapsible "From Other Tabs" dropdown (closed by default!)
+    content_h = content_h + 8 + 26
+    if VideoWS.other_tabs_open then
+        if #other_tab_items == 0 then
+            content_h = content_h + 24
+        else
+            content_h = content_h + #other_tab_items * asset_step
+        end
     end
     content_h = content_h + 8
 
@@ -491,6 +524,43 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
         end
     end
 
+    -- Collapsible "From Other Tabs" cross-import dropdown (closed by default!)
+    ly = ly + 8
+    local ot_hdr = (VideoWS.other_tabs_open and "v " or "> ") .. string.format("From Other Tabs (%d)", #other_tab_items)
+    if ly + 24 >= list_y and ly <= list_y + list_h then
+        if UI.button("vbin_ot_tog", ot_hdr, ix, ly, row_w, 22, { active = VideoWS.other_tabs_open, ghost = not VideoWS.other_tabs_open, font = UI.fonts.xs, align = "left", tooltip = "Assets & videos from other open/recent project tabs (closed by default)" }) then
+            VideoWS.other_tabs_open = not VideoWS.other_tabs_open
+        end
+    end
+    ly = ly + 26
+    if VideoWS.other_tabs_open then
+        if #other_tab_items == 0 then
+            if ly + 22 >= list_y and ly <= list_y + list_h then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print("No assets from other tabs yet.", ix + 4, ly + 4)
+            end
+            ly = ly + 24
+        else
+            for oi, ot in ipairs(other_tab_items) do
+                if ly + asset_h >= list_y and ly <= list_y + list_h then
+                    UI.set_color(UI.theme.bg)
+                    love.graphics.rectangle("fill", ix + 4, ly, math.max(30, row_w - 4), asset_h)
+                    UI.dotted_rect(ix + 4, ly, math.max(30, row_w - 4), asset_h)
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.text)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, ot.name or "Media", math.max(20, row_w - 76)), ix + 10, ly + 5)
+                    UI.set_color(UI.theme.text_muted)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%s · %s", tostring(ot.kind or "media"), tostring(ot.source_tab or "Other Tab")), math.max(20, row_w - 76)), ix + 10, ly + 22)
+                    if UI.button("vbin_ot_imp_" .. tostring(oi), "+Import", ix + row_w - 60, ly + 11, 56, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Import asset/video from '" .. tostring(ot.source_tab or "Other Tab") .. "' into this timeline" }) then
+                        dispatch("media.cross_import", { path = ot.path, target = "video" })
+                    end
+                end
+                ly = ly + asset_step
+            end
+        end
+    end
+
     UI.pop_clip()
     local ns_b, _ = UI.draw_scrollbar("vid_bin_sb", x, list_y, w, list_h, VideoWS.bin_scroll, content_h)
     VideoWS.bin_scroll = ns_b
@@ -664,6 +734,36 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
     love.graphics.print(UI.truncate(UI.fonts.xs, pm_hdr, math.max(30, rx - x - 12)), x + 8, y + 5)
 
     local vy, vh = y + bar_h, math.max(40, h - bar_h - ctrl_h)
+    -- Mouse-wheel zoom on Project Monitor viewport (z = 1)
+    UI.register_scroll_region("vid_proj_mon", x, vy, w, vh, 1, function(dy)
+        local fac = dy > 0 and 1.15 or (1 / 1.15)
+        VideoWS.fit_mode = false
+        VideoWS.zoom = clamp((VideoWS.zoom or 1.0) * fac, 0.15, 8.0)
+        return true
+    end)
+
+    local in_pm = UI.in_rect(x, vy, w, vh)
+    local mmb = love.mouse.isDown(3)
+    if in_pm and UI.active_id == nil then
+        if VideoWS._pan_drag then
+            UI.set_cursor("sizeall", 6)
+        elseif not VideoWS.fit_mode then
+            UI.set_cursor("hand", 2)
+        end
+    end
+    if in_pm and ((UI.pressed and not VideoWS.fit_mode and UI.active_id == nil) or (mmb and not VideoWS._pan_drag)) then
+        VideoWS._pan_drag = true
+        VideoWS._pan_mx, VideoWS._pan_my = UI.mx, UI.my
+        VideoWS._pan_ox, VideoWS._pan_oy = VideoWS.pan_x, VideoWS.pan_y
+    elseif VideoWS._pan_drag and not (UI.down or mmb) then
+        VideoWS._pan_drag = false
+    end
+    if VideoWS._pan_drag then
+        VideoWS.fit_mode = false
+        VideoWS.pan_x = VideoWS._pan_ox + (UI.mx - VideoWS._pan_mx)
+        VideoWS.pan_y = VideoWS._pan_oy + (UI.my - VideoWS._pan_my)
+    end
+
     local out_img = state.bridge and state.bridge.out_img
     if out_img and state.nle and state.nle.tracks then
         local has_clips = false
@@ -671,10 +771,18 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
             if tr.clips and #tr.clips > 0 then has_clips = true; break end
         end
         if has_clips then
-            local sc = math.min((w - 16) / math.max(1, out_img:getWidth()), (vh - 12) / math.max(1, out_img:getHeight()))
+            local fit_sc = math.min((w - 16) / math.max(1, out_img:getWidth()), (vh - 12) / math.max(1, out_img:getHeight()))
+            if VideoWS.fit_mode then
+                VideoWS.zoom = fit_sc
+                VideoWS.pan_x = 0
+                VideoWS.pan_y = 0
+            end
+            local sc = VideoWS.zoom or fit_sc
             local dw, dh = out_img:getWidth() * sc, out_img:getHeight() * sc
+            UI.push_clip(x + 1, vy + 1, math.max(1, w - 2), math.max(1, vh - 2))
             love.graphics.setColor(1, 1, 1, 1)
-            love.graphics.draw(out_img, math.floor(x + (w - dw) * 0.5), math.floor(vy + (vh - dh) * 0.5), 0, sc, sc)
+            love.graphics.draw(out_img, math.floor(x + (w - dw) * 0.5 + (VideoWS.pan_x or 0)), math.floor(vy + (vh - dh) * 0.5 + (VideoWS.pan_y or 0)), 0, sc, sc)
+            UI.pop_clip()
         else
             love.graphics.setFont(UI.fonts.sm)
             UI.set_color(UI.theme.text_dim)
@@ -704,20 +812,87 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
         end
     end
 
-    -- Transport Bar: |< < Play/Pause > >| Loop Work Area
+    -- Transport Bar: Left [Zoom -/Fit/+] | Center [|< < Play > Loop] | Right [Viewport Res: Full / 1/2 / 1/3 / 1/4]
     local cy = y + h - ctrl_h
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", x, cy, w, ctrl_h)
     UI.dotted_hline(x, cy, w)
     local total_f = st.nle_total_frames or 150
     local cur_f = st.current_frame or 0
-    local compact_t = (w < 240)
-    local b_home = compact_t and 24 or 32
-    local b_step = compact_t and 22 or 28
-    local b_play = compact_t and 46 or 64
-    local b_loop = compact_t and 38 or 48
+
+    -- Left: Viewport Zoom controls ([-], [Fit / %], [+])
+    local zx = x + 6
+    local show_zoom = (w >= 430)
+    if show_zoom then
+        if UI.button("pm_zout", "-", zx, cy + 5, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Zoom out viewport" }) then
+            VideoWS.fit_mode = false
+            VideoWS.zoom = clamp((VideoWS.zoom or 1.0) / 1.25, 0.15, 8.0)
+        end
+        zx = zx + 22
+        local zlbl = VideoWS.fit_mode and "Fit" or string.format("%d%%", math.floor((VideoWS.zoom or 1.0) * 100 + 0.5))
+        if UI.button("pm_zfit", zlbl, zx, cy + 5, 38, 22, { active = VideoWS.fit_mode, ghost = not VideoWS.fit_mode, font = UI.fonts.xs, align = "center", tooltip = "Click to toggle Fit / 100% (scroll wheel zooms, drag pans)" }) then
+            if VideoWS.fit_mode then
+                VideoWS.fit_mode = false
+                VideoWS.zoom = 1.0
+                VideoWS.pan_x, VideoWS.pan_y = 0, 0
+            else
+                VideoWS.fit_mode = true
+                VideoWS.pan_x, VideoWS.pan_y = 0, 0
+            end
+        end
+        zx = zx + 40
+        if UI.button("pm_zin", "+", zx, cy + 5, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Zoom in viewport" }) then
+            VideoWS.fit_mode = false
+            VideoWS.zoom = clamp((VideoWS.zoom or 1.0) * 1.25, 0.15, 8.0)
+        end
+        zx = zx + 26
+    end
+
+    -- Right: Viewport Resolution selector (Full | 1/2 | 1/3 | 1/4 of native resolution!)
+    local res_defs = {
+        { div = 1, lbl = "Full", tip = "Full native sequence viewport resolution (1/1)" },
+        { div = 2, lbl = "1/2",  tip = "Half of native sequence resolution (faster playback)" },
+        { div = 3, lbl = "1/3",  tip = "Third of native sequence resolution" },
+        { div = 4, lbl = "1/4",  tip = "Quarter of native sequence resolution (fastest playback)" },
+    }
+    local res_right = x + w - 6
+    local show_res_pills = (w >= 340)
+    if show_res_pills then
+        for i = #res_defs, 1, -1 do
+            local rd = res_defs[i]
+            local rw_b = (rd.div == 1) and 32 or 26
+            res_right = res_right - rw_b
+            if UI.button("pm_res_" .. tostring(rd.div), rd.lbl, res_right, cy + 5, rw_b, 22, {
+                active = (VideoWS.res_div == rd.div),
+                ghost = (VideoWS.res_div ~= rd.div),
+                font = UI.fonts.xs,
+                align = "center",
+                tooltip = rd.tip,
+            }) then
+                VideoWS.res_div = rd.div
+                dispatch("video.set_viewport_res", rd.div)
+            end
+            res_right = res_right - 2
+        end
+    else
+        local cur_rd = res_defs[VideoWS.res_div] or res_defs[2]
+        res_right = res_right - 36
+        if UI.button("pm_res_cyc", cur_rd.lbl, res_right, cy + 5, 36, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Cycle viewport resolution: Full -> 1/2 -> 1/3 -> 1/4" }) then
+            VideoWS.res_div = (VideoWS.res_div % 4) + 1
+            dispatch("video.set_viewport_res", VideoWS.res_div)
+        end
+        res_right = res_right - 4
+    end
+
+    -- Center: Transport controls strictly inside [zx, res_right]
+    local mid_avail = math.max(60, res_right - zx)
+    local compact_t = (mid_avail < 210)
+    local b_home = compact_t and 22 or 28
+    local b_step = compact_t and 20 or 26
+    local b_play = compact_t and 44 or 56
+    local b_loop = compact_t and 36 or 44
     local total_tw = b_home + b_step * 2 + b_play + b_loop + 16
-    local cx = math.max(x + 4, math.floor(x + (w - total_tw) * 0.5))
+    local cx = math.max(zx, math.floor(zx + (mid_avail - total_tw) * 0.5))
     local bx = cx
     if UI.button("pt_home", "|<", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to frame 0" }) then dispatch("playback.seek", 0) end
     bx = bx + b_home + 4
@@ -727,7 +902,7 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
     bx = bx + b_play + 4
     if UI.button("pt_next", ">", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step forward 1 frame [Right]" }) then dispatch("playback.seek", math.min(total_f - 1, cur_f + 1)) end
     bx = bx + b_step + 4
-    if bx + b_loop <= x + w - 2 then
+    if bx + b_loop <= res_right then
         if UI.button("pt_loop", "Loop", bx, cy + 5, b_loop, 22, { active = state.nle and state.nle.loop_work_area, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle Work Area loop playback" }) then
             if state.nle then state.nle.loop_work_area = not state.nle.loop_work_area; dispatch("nle.commit_live") end
         end

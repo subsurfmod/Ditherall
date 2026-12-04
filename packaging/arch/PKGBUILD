@@ -1,6 +1,6 @@
 # Maintainer: Undithered Maintainers <maintainers@undithered.local>
 pkgname=undithered
-pkgver=1.1.2
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Non-destructive dithering, spectral phosphor, video NLE & seamless loop studio"
 arch=('x86_64')

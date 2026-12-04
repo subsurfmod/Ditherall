@@ -2,7 +2,7 @@
   <img src="love-ui/assets/icon.png" alt="Undithered" width="220" />
 </p>
 
-<h1 align="center">Undithered Studio v1.1.2</h1>
+<h1 align="center">Undithered Studio v1.2.0</h1>
 
 <p align="center">
   <strong>Non-destructive Rust + LÖVE2D dithering, spectral phosphor synthesis, signal-processing, multi-track video editing, and seamless loop animation studio — with Vulkan/DX12 GPU compute acceleration.</strong>
@@ -28,8 +28,8 @@
   ```
   *(Prefer a specific format? Pass `UNDITHERED_METHOD=flatpak` / `apt` / `dnf` / `pacman`, or grab packages directly from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest).)*
 - **Windows 10 / 11 (x64)** — from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest):
-  - **Installer:** `Undithered-1.1.2-win64-Setup.exe`
-  - **Portable (no install / no admin):** `Undithered-1.1.2-win64-Portable.exe` (or `Undithered-1.1.2-win64-Portable.zip`)
+  - **Installer:** `Undithered-1.2.0-win64-Setup.exe`
+  - **Portable (no install / no admin):** `Undithered-1.2.0-win64-Portable.exe` (or `Undithered-1.2.0-win64-Portable.zip`)
 
 ---
 

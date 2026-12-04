@@ -86,6 +86,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.2.0" date="2026-12-05">
+      <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v1.2.0</url>
+      <description>
+        <p>Major performance and studio UX update: 35x faster video playback, 14x faster 1080p MP4 export, fast 1080p GIF export, zero-allocation multi-layer compositing, Deliver resolution/scaling/cropping controls, editable dither palette swatches, layer and FX locking, 7 procedural SDF shapes, working Group folders, native OS cursors, closable dynamic project tabs with cross-tab bin dropdown, Video viewport zoom and Full/Half/Third/Quarter resolution, custom timeline clip colors, and persistent preset favorites.</p>
+      </description>
+    </release>
     <release version="1.1.2" date="2026-12-04">
       <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v1.1.2</url>
       <description>

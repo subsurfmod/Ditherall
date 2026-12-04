@@ -57,6 +57,7 @@ ffi.cdef[[
     char* ds_nle_command_json(DitherEngine* engine, const char* cmd_json);
     char* ds_get_presets_v2_json(DitherEngine* engine);
     char* ds_save_preset_v2_json(DitherEngine* engine, const char* preset_json);
+    int ds_toggle_preset_favorite(DitherEngine* engine, const char* preset_id);
     int ds_delete_preset_v2(DitherEngine* engine, const char* preset_id);
     char* ds_parse_preset_json(const char* preset_json);
     char* ds_instantiate_preset_v2_json(DitherEngine* engine, const char* preset_json);
@@ -188,7 +189,7 @@ function Bridge.new()
 end
 
 function Bridge:set_preview_cap(max_w)
-    self.preview_max_width = math.max(240, math.min(1920, math.floor(tonumber(max_w) or 960)))
+    self.preview_max_width = math.max(240, math.min(4096, math.floor(tonumber(max_w) or 960)))
     if self.ptr ~= nil then
         C.ds_set_preview_cap(self.ptr, self.preview_max_width)
     end
@@ -411,8 +412,10 @@ function Bridge:sync_textures()
     self.h = h
     self.out_data = slot.data
     self.out_img = slot.img
+end
 
-    -- Only copy & upload orig_img when orig_rev actually changed (saves 50% FFI/GPU upload on every edit!)
+-- Lazily sync `orig_img` ONLY when Compare mode is active (cuts OpenGL upload bandwidth in half during editing & video playback!)
+function Bridge:ensure_orig_texture()
     local orev = tonumber(C.ds_get_orig_rev(self.ptr)) or 0
     local ow = tonumber(C.ds_get_orig_width(self.ptr)) or 0
     local oh = tonumber(C.ds_get_orig_height(self.ptr)) or 0
@@ -431,6 +434,7 @@ function Bridge:sync_textures()
         end
         self.orig_rev = orev
     end
+    return self.orig_img
 end
 
 function Bridge:load_test_pattern(w, h)
@@ -533,6 +537,13 @@ function Bridge:save_preset_v2(preset_tbl)
     local payload, enc_err = safe_encode(preset_tbl)
     if not payload then return { ok = false, error = enc_err } end
     return take_json(C.ds_save_preset_v2_json(self.ptr, payload))
+end
+
+function Bridge:toggle_preset_favorite(preset_id)
+    if not self.ptr or not preset_id or preset_id == "" then return nil end
+    local r = tonumber(C.ds_toggle_preset_favorite(self.ptr, tostring(preset_id)))
+    if r == 1 then return true elseif r == 0 then return false end
+    return nil
 end
 
 function Bridge:delete_preset_v2(preset_id)

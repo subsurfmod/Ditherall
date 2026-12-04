@@ -316,6 +316,8 @@ function UI.begin_frame()
 
     UI.hot_id = nil
     UI.tooltip = nil
+    UI._desired_cursor = "arrow"
+    UI._cursor_prio = 0
     UI._clip_stack = {}
     UI.clip_rect = nil
     UI._scroll_regions = {}
@@ -324,6 +326,35 @@ function UI.begin_frame()
     if QA_INTROSPECT then
         UI.qa_controls = {}
     end
+end
+
+-- Native OS cursor manager ("arrow" | "hand" | "ibeam" | "sizeall" | "sizewe" | "sizens" | "sizenwse" | "sizenesw" | "no")
+UI._cursor_cache = {}
+UI._applied_cursor = nil
+function UI.set_cursor(kind, priority)
+    local p = priority or 1
+    if p >= (UI._cursor_prio or 0) then
+        UI._desired_cursor = kind or "arrow"
+        UI._cursor_prio = p
+    end
+end
+
+local function apply_desired_cursor()
+    if not (love and love.mouse and love.mouse.getSystemCursor and love.mouse.setCursor) then return end
+    local want = UI._desired_cursor or "arrow"
+    if want == UI._applied_cursor then return end
+    local cur = UI._cursor_cache[want]
+    if cur == nil then
+        local ok, c = pcall(love.mouse.getSystemCursor, want)
+        cur = ok and c or false
+        UI._cursor_cache[want] = cur
+    end
+    if cur then
+        pcall(love.mouse.setCursor, cur)
+    else
+        pcall(love.mouse.setCursor)
+    end
+    UI._applied_cursor = want
 end
 
 function UI.draw_tooltip(W, H)
@@ -376,6 +407,7 @@ end
 
 function UI.end_frame()
     UI.prune_hidden_focus()
+    apply_desired_cursor()
     if UI.released then
         UI.press_id = nil
         UI.active_id = nil
@@ -584,6 +616,7 @@ function UI.drawer_link(id, label, active, x, y, w, opts)
     local hovered = UI.in_rect(x, y, w, h) and UI.active_id == nil and (UI.press_id == nil or UI.press_id == id)
     if hovered then
         UI.hot_id = id
+        UI.set_cursor("hand", 2)
         if opts.tooltip or opts.help then UI.set_tooltip(opts.tooltip or opts.help) end
     end
     if hovered and UI.pressed then
@@ -626,6 +659,7 @@ function UI.button(id, label, x, y, w, h, opts)
     local hovered = (not disabled) and in_box and UI.active_id == nil and (UI.press_id == nil or UI.press_id == id)
     if hovered then
         UI.hot_id = id
+        UI.set_cursor("hand", 2)
         if opts.tooltip or opts.help then UI.set_tooltip(opts.tooltip or opts.help) end
     elseif disabled and in_box and (opts.tooltip or opts.help) then
         UI.set_tooltip(opts.tooltip or opts.help)
@@ -721,6 +755,7 @@ function UI.toggle(id, label, value, x, y, w, opts)
     local hovered = (not disabled) and in_box and UI.active_id == nil and (UI.press_id == nil or UI.press_id == id)
     if hovered then
         UI.hot_id = id
+        UI.set_cursor("hand", 2)
         if opts.tooltip or opts.help then UI.set_tooltip(opts.tooltip or opts.help) end
     elseif disabled and in_box and (opts.tooltip or opts.help) then
         UI.set_tooltip(opts.tooltip or opts.help)
@@ -1030,6 +1065,11 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
     end
 
     -- Value readout click (without dragging) -> enter inline numeric edit mode
+    if is_editing or val_hov then
+        UI.set_cursor("ibeam", 3)
+    elseif track_hov or UI.active_id == id then
+        UI.set_cursor("sizewe", UI.active_id == id and 6 or 2)
+    end
     if val_hov and UI.pressed and not is_editing then
         UI.press_id = val_id
         UI._val_press_x = UI.mx
@@ -1324,6 +1364,118 @@ function UI.dropdown(id, label, options, current_val, x, y, w, opts)
     return out, changed, total_h
 end
 
+-- Clean expandable vertical select list (bordered header + full-width option rows, ideal for Resolution / Framing / Shapes)
+UI._open_select_id = nil
+function UI.select_list(id, label, options, current_val, x, y, w, opts)
+    opts = opts or {}
+    local disabled = opts.disabled == true
+    local h = opts.h or (UI.compact_spacing and 24 or 26)
+    local row_h = opts.row_h or 23
+    local orig_y = y
+    local top_pad = 0
+    local f = opts.font or UI.fonts.xs
+    if label and label ~= "" then
+        love.graphics.setFont(UI.fonts.sm)
+        UI.set_color(disabled and UI.theme.text_muted or UI.theme.text_dim)
+        love.graphics.print(UI.truncate(UI.fonts.sm, label, math.max(24, w)), math.floor(x), math.floor(y + 1))
+        y = y + 18
+        top_pad = 18
+    end
+    local rx, ry, rw, rh = math.floor(x), math.floor(y), math.floor(w), math.floor(h)
+    local cur_lbl = tostring(current_val or "")
+    for _, opt in ipairs(options or {}) do
+        local ov = type(opt) == "table" and opt.value or opt
+        local ol = type(opt) == "table" and (opt.label or tostring(ov)) or tostring(opt)
+        if ov == current_val then cur_lbl = ol; break end
+    end
+    local is_open = (not disabled) and (UI._open_select_id == id)
+    if UI._esc_pressed and is_open then
+        UI._open_select_id = nil
+        is_open = false
+    end
+
+    local in_hdr = UI.in_rect(rx, ry, rw, rh)
+    local hov_hdr = (not disabled) and in_hdr and UI.active_id == nil and (UI.press_id == nil or UI.press_id == id)
+    if hov_hdr then
+        UI.hot_id = id
+        UI.set_cursor("hand", 2)
+        if opts.tooltip or opts.help then UI.set_tooltip(opts.tooltip or opts.help) end
+    end
+    if hov_hdr and UI.pressed then UI.press_id = id end
+    if (not disabled) and UI.released and UI.press_id == id and hov_hdr then
+        UI._open_select_id = is_open and nil or id
+        is_open = (UI._open_select_id == id)
+    end
+
+    UI.set_color(is_open and UI.theme.surface_active or (hov_hdr and UI.theme.surface_hi or UI.theme.surface))
+    love.graphics.rectangle("fill", rx, ry, rw, rh)
+    if is_open or hov_hdr then
+        UI.solid_rect_outline(rx, ry, rw, rh, is_open and (UI.theme.accent or UI.theme.border_solid) or UI.theme.border_solid)
+    else
+        UI.dotted_rect(rx, ry, rw, rh)
+    end
+    love.graphics.setFont(f)
+    UI.set_color(disabled and UI.theme.text_muted or UI.theme.text)
+    local ty = math.floor(ry + (rh - f:getHeight()) * 0.5)
+    love.graphics.print(UI.truncate(f, cur_lbl, math.max(16, rw - 24)), rx + 8, ty)
+    UI.set_color(is_open and (UI.theme.accent or UI.theme.text) or UI.theme.text_dim)
+    love.graphics.print(is_open and "^" or "v", rx + rw - 14, ty)
+
+    local out = current_val
+    local changed = false
+    local list_h = 0
+    if is_open and options and #options > 0 then
+        local ly = ry + rh + 2
+        local total_list_h = #options * row_h + 2
+        UI.set_color(UI.theme.bg)
+        love.graphics.rectangle("fill", rx, ly, rw, total_list_h)
+        UI.solid_rect_outline(rx, ly, rw, total_list_h, UI.theme.border_solid)
+        for i, opt in ipairs(options) do
+            local ov = type(opt) == "table" and opt.value or opt
+            local ol = type(opt) == "table" and (opt.label or tostring(ov)) or tostring(opt)
+            local sub = type(opt) == "table" and opt.sub or nil
+            local oy = ly + 1 + (i - 1) * row_h
+            local oid = id .. "_opt_" .. tostring(i)
+            local is_act = (ov == current_val)
+            local ohov = UI.in_rect(rx + 1, oy, rw - 2, row_h) and UI.active_id == nil and (UI.press_id == nil or UI.press_id == oid)
+            if ohov then
+                UI.hot_id = oid
+                UI.set_cursor("hand", 3)
+            end
+            if ohov and UI.pressed then UI.press_id = oid end
+            if ohov and UI.released and UI.press_id == oid then
+                if ov ~= current_val then
+                    out = ov
+                    changed = true
+                end
+                UI._open_select_id = nil
+            end
+            if is_act then
+                UI.set_color(UI.theme.surface_active)
+                love.graphics.rectangle("fill", rx + 1, oy, rw - 2, row_h)
+            elseif ohov then
+                UI.set_color(UI.theme.surface_hi)
+                love.graphics.rectangle("fill", rx + 1, oy, rw - 2, row_h)
+            end
+            local rty = math.floor(oy + (row_h - f:getHeight()) * 0.5)
+            local prefix = is_act and "[*] " or "    "
+            UI.set_color(is_act and (UI.theme.accent or UI.theme.text) or UI.theme.text)
+            local sub_w = sub and (f:getWidth(sub) + 10) or 0
+            love.graphics.print(UI.truncate(f, prefix .. ol, math.max(16, rw - 14 - sub_w)), rx + 6, rty)
+            if sub and sub ~= "" then
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print(sub, rx + rw - f:getWidth(sub) - 8, rty)
+            end
+        end
+        list_h = total_list_h + 2
+    end
+    local total_h = top_pad + rh + list_h + 4
+    if QA_INTROSPECT then
+        qa_record(id, label or cur_lbl, "select_list", rx, math.floor(orig_y), rw, total_h, not disabled, out)
+    end
+    return out, changed, total_h
+end
+
 function UI.group_header(id, title, expanded, x, y, w)
     local h = UI.compact_spacing and 20 or 24
     local hovered = UI.in_rect(x, y, w, h) and UI.active_id == nil and (UI.press_id == nil or UI.press_id == id)
@@ -1365,6 +1517,7 @@ function UI.color_swatch(id, rgb, x, y, w, h, selected, opts)
     local hovered = UI.in_rect(x, y, w, h) and UI.active_id == nil and (UI.press_id == nil or UI.press_id == id)
     if hovered then
         UI.hot_id = id
+        UI.set_cursor("hand", 2)
         if opts.tooltip or opts.help then UI.set_tooltip(opts.tooltip or opts.help) end
     end
     if hovered and UI.pressed then
@@ -1692,6 +1845,7 @@ function UI.text_box(id, value, placeholder, x, y, w, h, opts)
     local hovered = (not clr_hov) and UI.in_rect(x, y, w - clr_w, h) and UI.active_id == nil
     if hovered then
         UI.hot_id = id
+        UI.set_cursor("ibeam", 3)
         if opts.tooltip or opts.help then UI.set_tooltip(opts.tooltip or opts.help) end
     end
     local clicked = false

@@ -37,6 +37,10 @@ pub struct VideoExportOptions {
     pub export_width: u32,  // 0 = match project width
     pub export_height: u32, // 0 = match project height
     pub export_fps: f64,    // 0.0 = match project fps
+    /// Framing mode when target resolution differs: "fit" | "fill" | "crop" | "stretch"
+    pub fit_mode: String,
+    /// Resampling filter when scaling: "smooth" | "nearest"
+    pub sampling: String,
 }
 
 impl Default for VideoExportOptions {
@@ -52,6 +56,8 @@ impl Default for VideoExportOptions {
             export_width: 0,
             export_height: 0,
             export_fps: 0.0,
+            fit_mode: "fit".to_string(),
+            sampling: "smooth".to_string(),
         }
     }
 }
@@ -373,21 +379,24 @@ pub fn decode_video_frame(
     ))
 }
 
-/// Probe whether RTX NVENC `h264_nvenc` is working on this machine (at >=256x256).
+/// Probe whether RTX NVENC `h264_nvenc` is working on this machine (cached once per process).
 pub fn nvenc_available() -> bool {
-    let status = host_command("ffmpeg")
-        .args([
-            "-v", "error",
-            "-f", "lavfi",
-            "-i", "color=c=black:s=256x256:d=0.1:r=30",
-            "-c:v", "h264_nvenc",
-            "-f", "null",
-            "-",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    matches!(status, Ok(s) if s.success())
+    static NVENC_CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NVENC_CACHED.get_or_init(|| {
+        let status = host_command("ffmpeg")
+            .args([
+                "-v", "error",
+                "-f", "lavfi",
+                "-i", "color=c=black:s=256x256:d=0.1:r=30",
+                "-c:v", "h264_nvenc",
+                "-f", "null",
+                "-",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        matches!(status, Ok(s) if s.success())
+    })
 }
 
 /// Render an entire video (or trimmed range) through the Rust dithering + effects pipeline
@@ -542,7 +551,7 @@ pub fn render_video_sync(
             "gif" => {
                 enc_args.extend([
                     "-vf".to_string(),
-                    "split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=none".to_string(),
+                    "split[s0][s1];[s0]scale='min(iw,480)':-1:flags=fast_bilinear,palettegen=max_colors=256:stats_mode=diff:reserve_transparent=0[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle".to_string(),
                 ]);
             }
             "webp" => {
@@ -851,28 +860,47 @@ pub fn render_nle_video_sync(
     };
     total_frames_out.store(num_frames, Ordering::Relaxed);
 
-    // Clone project with target export dimensions if user overrode resolution for export
+    // Resolve target output resolution & framing strategy ("fit" | "fill" | "crop" | "stretch" x "smooth" | "nearest")
     let mut render_proj = project.clone();
-    if opts.export_width >= 16 && opts.export_height >= 16 {
-        render_proj.width = (opts.export_width / 2).max(1) * 2;
-        render_proj.height = (opts.export_height / 2).max(1) * 2;
-    }
-    let max_w = if opts.export_width >= 16 && opts.export_height >= 16 {
-        0
-    } else if opts.scale_width > 0 {
-        opts.scale_width
-    } else {
-        0
-    };
-    let (out_w, out_h) = if max_w > 0 && render_proj.width > max_w {
-        let nw = (max_w / 2).max(1) * 2;
-        let nh = (((render_proj.height as f64 * nw as f64 / render_proj.width.max(1) as f64).round() as u32) / 2).max(1) * 2;
+    let src_w = render_proj.width.max(2);
+    let src_h = render_proj.height.max(2);
+    let (out_w, out_h) = if opts.export_width >= 16 && opts.export_height >= 16 {
+        ((opts.export_width / 2).max(1) * 2, (opts.export_height / 2).max(1) * 2)
+    } else if opts.scale_width >= 16 && src_w > opts.scale_width {
+        let nw = (opts.scale_width / 2).max(1) * 2;
+        let nh = (((src_h as f64 * nw as f64 / src_w as f64).round() as u32) / 2).max(1) * 2;
         (nw, nh)
     } else {
-        (render_proj.width.max(2), render_proj.height.max(2))
+        (src_w, src_h)
     };
     let enc_w = if opts.format.starts_with("mp4") { (out_w / 2).max(1) * 2 } else { out_w };
     let enc_h = if opts.format.starts_with("mp4") { (out_h / 2).max(1) * 2 } else { out_h };
+
+    let fit_mode = if opts.fit_mode.trim().is_empty() { "fit" } else { opts.fit_mode.trim() };
+    let sampling = if opts.sampling.trim().is_empty() { "smooth" } else { opts.sampling.trim() };
+    let same_size = enc_w == src_w && enc_h == src_h;
+    let same_aspect = ((enc_w as f64 / enc_h.max(1) as f64) - (src_w as f64 / src_h.max(1) as f64)).abs() < 0.015;
+    let is_fit = fit_mode.eq_ignore_ascii_case("fit");
+    let is_crop = fit_mode.eq_ignore_ascii_case("crop");
+    let is_nearest = sampling.eq_ignore_ascii_case("nearest");
+
+    let needs_reframe = if same_size || (is_fit && same_aspect && !is_nearest) {
+        // Fast direct-resolution render (e.g. 1920x1080 -> 1280x720 Fit Smooth renders directly at 720p!)
+        render_proj.width = enc_w;
+        render_proj.height = enc_h;
+        false
+    } else {
+        // Keep source aspect for accurate Fill/Crop/Stretch/Letterbox/Pixel-Upscale reframing.
+        // Cap ultra-high-res (>2560px) compositions to <= 2x target when NOT doing 1:1 pixel crop.
+        let max_work = enc_w.max(enc_h).max(1280).saturating_mul(2);
+        if !is_crop && (src_w > 2560 || src_h > 2560) && src_w.max(src_h) > max_work {
+            let s = max_work as f64 / src_w.max(src_h) as f64;
+            render_proj.width = (((src_w as f64 * s).round() as u32) / 2).max(1) * 2;
+            render_proj.height = (((src_h as f64 * s).round() as u32) / 2).max(1) * 2;
+        }
+        true
+    };
+    let max_w = 0u32;
 
     let is_png_seq = opts.format == "png_seq";
     let mut encoder_opt: Option<std::process::Child> = None;
@@ -1008,7 +1036,7 @@ pub fn render_nle_video_sync(
             "gif" => {
                 enc_args.extend([
                     "-vf".to_string(),
-                    "split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=none".to_string(),
+                    "split[s0][s1];[s0]scale='min(iw,480)':-1:flags=fast_bilinear,palettegen=max_colors=256:stats_mode=diff:reserve_transparent=0[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle".to_string(),
                 ]);
             }
             "webp" => {
@@ -1185,7 +1213,28 @@ pub fn render_nle_video_sync(
         }
     }
 
-    let batch_size = if has_temporal_fx { 1usize } else { 6usize };
+    // Dedicated async FFmpeg pipe writer thread so GPU/CPU rendering overlaps 100% with NVENC/x264 encoding!
+    let mut writer_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>> = None;
+    let mut writer_handle: Option<std::thread::JoinHandle<Result<(), String>>> = None;
+    if let Some(mut stdin) = enc_stdin_opt.take() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let h = std::thread::spawn(move || -> Result<(), String> {
+            while let Ok(frame_bytes) = rx.recv() {
+                stdin
+                    .write_all(&frame_bytes)
+                    .map_err(|e| format!("NLE encoder pipe error: {e}"))?;
+            }
+            Ok(())
+        });
+        writer_tx = Some(tx);
+        writer_handle = Some(h);
+    }
+
+    let has_master_fx = !render_proj.effect_layers.is_empty();
+    let gpu_on = crate::gpu::is_gpu_active();
+    // Stream 1-by-1 into the bounded writer channel when GPU is active or no parallel CPU master FX exist,
+    // so Frame 0 hits NVENC immediately and GPU render + NVENC encode run concurrently!
+    let batch_size = if has_temporal_fx || !has_master_fx || gpu_on { 1usize } else { 6usize };
     let mut out_idx = 0u32;
     let mut done_count = 0u32;
 
@@ -1224,8 +1273,22 @@ pub fn render_nle_video_sync(
             break;
         }
 
-        // Parallel effect-layer rendering across CPU cores (or sequential when per-layer temporal FX are active)
-        let processed: Vec<(u32, Vec<u8>, u32, u32)> = if has_temporal_fx {
+        // Apply master effect layers (skip zero-work clones when effect_layers is empty!)
+        let processed: Vec<(u32, Vec<u8>, u32, u32)> = if !has_master_fx {
+            batch
+                .into_iter()
+                .map(|(oi, _tf, mut raw, cw, ch)| {
+                    apply_fade(
+                        &mut raw,
+                        oi,
+                        num_frames,
+                        cfg.timeline.edit.fade_in_frames,
+                        cfg.timeline.edit.fade_out_frames,
+                    );
+                    (oi, raw, cw, ch)
+                })
+                .collect()
+        } else if has_temporal_fx || batch_size == 1 {
             batch
                 .into_iter()
                 .map(|(oi, tf, raw, cw, ch)| {
@@ -1240,7 +1303,7 @@ pub fn render_nle_video_sync(
                         cfg,
                         &render_proj.effect_layers,
                         custom_pattern,
-                        Some(&mut temporal),
+                        if has_temporal_fx { Some(&mut temporal) } else { None },
                         &render_proj.procedural_drivers,
                         render_proj.project_seed,
                         af,
@@ -1289,19 +1352,33 @@ pub fn render_nle_video_sync(
                 .collect()
         };
 
-        for (fidx, rgba, cw, ch) in processed {
+        for (fidx, mut rgba, mut cw, mut ch) in processed {
             if cancel_flag.load(Ordering::Relaxed) {
                 break;
+            }
+            if needs_reframe || cw != enc_w || ch != enc_h {
+                rgba = crate::compositor::rescale_frame_rgba(
+                    &rgba,
+                    cw,
+                    ch,
+                    enc_w,
+                    enc_h,
+                    fit_mode,
+                    sampling,
+                    [0, 0, 0, 255],
+                );
+                cw = enc_w;
+                ch = enc_h;
             }
             if is_png_seq {
                 let p = Path::new(&opts.output_path).join(format!("frame_{:06}.png", fidx));
                 let img = image::RgbaImage::from_raw(cw, ch, rgba)
                     .ok_or_else(|| "Buffer mismatch saving PNG".to_string())?;
                 img.save(&p).map_err(|e| format!("Failed saving {}: {e}", p.display()))?;
-            } else if let Some(ref mut stdin) = enc_stdin_opt {
-                stdin
-                    .write_all(&rgba)
-                    .map_err(|e| format!("NLE encoder pipe error: {e}"))?;
+            } else if let Some(ref tx) = writer_tx {
+                if tx.send(rgba).is_err() {
+                    break;
+                }
             }
             done_count += 1;
             progress_frame.store(done_count, Ordering::Relaxed);
@@ -1309,6 +1386,14 @@ pub fn render_nle_video_sync(
     }
 
     drop(streams);
+    drop(writer_tx);
+    if let Some(h) = writer_handle {
+        if let Ok(Err(e)) = h.join() {
+            if !cancel_flag.load(Ordering::Relaxed) {
+                return Err(e);
+            }
+        }
+    }
     drop(enc_stdin_opt);
 
     if let Some(mut enc) = encoder_opt {

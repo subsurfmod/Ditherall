@@ -10,7 +10,8 @@ local Popovers = require("widgets.popovers")
 
 local ImageWS = {}
 
-ImageWS.left_tab = "layers" -- "layers" | "assets" | "effects"
+ImageWS.left_tab = "effects" -- "layers" | "assets" | "effects" (opens Effects by default!)
+ImageWS.other_tabs_open = false -- Closed by default: cross-tab assets & videos dropdown under Project Bin
 ImageWS.left_w = 256
 ImageWS.right_w = 340
 ImageWS.tool = "select" -- "select" | "hand" | "zoom" | "brush" | "eyedropper" | "text" | "crop"
@@ -265,24 +266,48 @@ local function point_in_layer_bounds(mx, my, b)
     return px >= b.x and px <= b.x + b.w and py >= b.y and py <= b.y + b.h
 end
 
+-- Recursive cycle-safe layer lookup (supports top-level layers AND children inside Group layers)
+local function find_layer_rec(list, target_id, parent_group, depth)
+    if type(list) ~= "table" or target_id == nil or (depth or 0) > 8 then return nil end
+    for idx, l in ipairs(list) do
+        if l.id == target_id then
+            return l, list, idx, parent_group
+        end
+        if l.content and l.content.type == "group" and type(l.content.children) == "table" then
+            local fl, plist, pidx, pg = find_layer_rec(l.content.children, target_id, l, (depth or 0) + 1)
+            if fl then return fl, plist, pidx, pg end
+        end
+    end
+    return nil
+end
+
 local function hit_test_layers(doc, mx, my, dx, dy, dw, dh, iw, ih)
-    local layers = (doc and doc.layers) or {}
     local hit_unlocked = nil
     local hit_locked = nil
-    for idx = #layers, 1, -1 do
-        local l = layers[idx]
-        if l.visible ~= false then
-            local b = compute_layer_bounds(l, dx, dy, dw, dh, iw, ih)
-            if point_in_layer_bounds(mx, my, b) then
-                if l.locked then
-                    if not hit_locked then hit_locked = l end
+    local function walk(list, parent_locked, depth)
+        if type(list) ~= "table" or (depth or 0) > 8 then return end
+        for idx = #list, 1, -1 do
+            local l = list[idx]
+            if l.visible ~= false then
+                local eff_locked = parent_locked or (l.locked == true)
+                if l.content and l.content.type == "group" and type(l.content.children) == "table" and #l.content.children > 0 then
+                    walk(l.content.children, eff_locked, (depth or 0) + 1)
+                    if hit_unlocked then return end
                 else
-                    hit_unlocked = l
-                    break
+                    local b = compute_layer_bounds(l, dx, dy, dw, dh, iw, ih)
+                    if point_in_layer_bounds(mx, my, b) then
+                        if eff_locked then
+                            if not hit_locked then hit_locked = l end
+                        else
+                            hit_unlocked = l
+                            return
+                        end
+                    end
                 end
             end
         end
     end
+    walk((doc and doc.layers) or {}, false, 0)
     return hit_unlocked, hit_locked
 end
 
@@ -296,9 +321,7 @@ function ImageWS.cancel_drag(state, dispatch)
     local tgt = state and ImageWS.resolve_target(state)
     local drag_lyr = nil
     if state and state.nle and state.nle.image_doc and ImageWS._drag_layer_id then
-        for _, l in ipairs(state.nle.image_doc.layers or {}) do
-            if l.id == ImageWS._drag_layer_id then drag_lyr = l; break end
-        end
+        drag_lyr = find_layer_rec(state.nle.image_doc.layers, ImageWS._drag_layer_id)
     end
     drag_lyr = drag_lyr or (tgt and tgt.layer)
     if mode == "transform" and drag_lyr and drag_lyr.transform then
@@ -375,10 +398,7 @@ function ImageWS.resolve_target(state)
         }
     end
     local layers = doc.layers or {}
-    local sel = nil
-    for _, l in ipairs(layers) do
-        if l.id == ImageWS.selected_layer_id then sel = l; break end
-    end
+    local sel = find_layer_rec(layers, ImageWS.selected_layer_id)
     if not sel and ImageWS.selected_layer_id == nil and layers[1] then
         sel = layers[#layers]
         ImageWS.selected_layer_id = sel.id
@@ -453,14 +473,44 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
     end
     cy = cy + 34
 
-    -- UX-09: Scrollable layer list (supports 30+ layers cleanly with clip stack + visible scroll region + scrollbar!)
+    -- UX-09: Scrollable collapsible layer tree (supports top-level layers + Group folders holding multiple child layers!)
+    ImageWS._collapsed_groups = ImageWS._collapsed_groups or {}
     local layers = doc.layers or {}
+    local flat_rows = {}
+    local first_group = nil
+    local selected_group = nil
+    for _, l in ipairs(layers) do
+        if l.content and l.content.type == "group" then
+            if not first_group then first_group = l end
+            if l.id == ImageWS.selected_layer_id then selected_group = l end
+        end
+    end
+    local target_group = selected_group or first_group
+
+    local function flatten_layers(list, depth, parent_grp)
+        if type(list) ~= "table" or depth > 6 then return end
+        for idx = #list, 1, -1 do
+            local l = list[idx]
+            flat_rows[#flat_rows + 1] = {
+                layer = l,
+                list = list,
+                idx = idx,
+                depth = depth,
+                parent_grp = parent_grp,
+            }
+            if l.content and l.content.type == "group" and type(l.content.children) == "table" and not ImageWS._collapsed_groups[l.id] then
+                flatten_layers(l.content.children, depth + 1, l)
+            end
+        end
+    end
+    flatten_layers(layers, 0, nil)
+
     local list_y = cy
     local footer_h = 38
     local list_h = math.max(60, (y + h) - list_y - footer_h)
     local row_h = 34
     local row_gap = 4
-    local content_h = #layers * (row_h + row_gap)
+    local content_h = #flat_rows * (row_h + row_gap)
     ImageWS._layer_max_scroll = math.max(0, content_h - list_h)
     ImageWS.layer_scroll = clamp(ImageWS.layer_scroll or 0, 0, ImageWS._layer_max_scroll)
 
@@ -476,58 +526,129 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
     UI.push_clip(x, list_y, math.max(1, w - sb_reserve), list_h)
     local ly = list_y - ImageWS.layer_scroll
     local changed = false
-    for idx = #layers, 1, -1 do
-        local l = layers[idx]
+    for _, row in ipairs(flat_rows) do
+        local l = row.layer
+        local list = row.list
+        local idx = row.idx
+        local depth = row.depth
+        local parent_grp = row.parent_grp
+        local is_group = (l.content and l.content.type == "group")
         local is_sel = (ImageWS.selected_layer_id == l.id)
         if ly + row_h >= list_y and ly <= list_y + list_h then
-            local compact_l = (row_w < 190)
-            local btn_w = compact_l and 17 or 20
-            local r_btns = btn_w * 4 + 10
-            local hov = UI.in_rect(ix + 24, ly, math.max(24, row_w - 24 - r_btns), row_h) and UI.active_id == nil
+            local indent = math.min(28, depth * 12)
+            local rx_l = ix + indent
+            local rw_l = math.max(40, row_w - indent)
+            local compact_l = (rw_l < 196)
+            local btn_w = compact_l and 16 or 18
+            local has_grp_btn = (not is_group and parent_grp ~= nil)
+                or (not is_group and parent_grp == nil and target_group ~= nil)
+                or (is_group and type(l.content.children) == "table" and #l.content.children > 0)
+            local grp_btn_w = has_grp_btn and (compact_l and 22 or 26) or 0
+            local r_btns = btn_w * 4 + 10 + (has_grp_btn and (grp_btn_w + 2) or 0)
+            local left_pad = is_group and 42 or 24
+            local hov = UI.in_rect(rx_l + left_pad, ly, math.max(16, rw_l - left_pad - r_btns), row_h) and UI.active_id == nil
+            if hov then UI.set_cursor("hand", 1) end
+
+            if depth > 0 then
+                UI.set_color(UI.theme.border_solid)
+                love.graphics.line(rx_l - 6, ly, rx_l - 6, ly + row_h * 0.5, rx_l, ly + row_h * 0.5)
+            end
+
             UI.set_color(is_sel and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.surface))
-            love.graphics.rectangle("fill", ix, ly, row_w, row_h)
-            if is_sel then UI.solid_rect_outline(ix, ly, row_w, row_h, UI.theme.accent or UI.theme.border_solid) else UI.dotted_rect(ix, ly, row_w, row_h) end
+            love.graphics.rectangle("fill", rx_l, ly, rw_l, row_h)
+            if is_sel then
+                UI.solid_rect_outline(rx_l, ly, rw_l, row_h, l.locked and UI.theme.warn or (UI.theme.accent or UI.theme.border_solid))
+            else
+                UI.dotted_rect(rx_l, ly, rw_l, row_h)
+            end
 
             -- Eye toggle
-            if UI.button("ly_vis_" .. tostring(l.id), l.visible ~= false and "V" or "-", ix + 3, ly + 6, 20, 22, { active = l.visible ~= false, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle layer visibility" }) then
+            if UI.button("ly_vis_" .. tostring(l.id), l.visible ~= false and "V" or "-", rx_l + 3, ly + 6, 18, 22, { active = l.visible ~= false, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle layer visibility" }) then
                 l.visible = not (l.visible ~= false)
                 changed = true
+            end
+            -- Collapse/expand chevron for Group folders
+            if is_group then
+                local col_g = ImageWS._collapsed_groups[l.id] == true
+                if UI.button("ly_fold_" .. tostring(l.id), col_g and ">" or "v", rx_l + 22, ly + 6, 17, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = col_g and "Expand group folder" or "Collapse group folder" }) then
+                    ImageWS._collapsed_groups[l.id] = not col_g
+                end
             end
 
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(l.locked and UI.theme.warn or (l.visible ~= false and UI.theme.text or UI.theme.text_muted))
             local kind_tag = (l.content and l.content.type) or "layer"
             local fx_n = (l.effects and #l.effects) or 0
-            local lbl_max = math.max(16, row_w - 30 - r_btns)
-            love.graphics.print(UI.truncate(UI.fonts.xs, (l.locked and "[L] " or "") .. (l.name or "Layer"), lbl_max), ix + 26, ly + 4)
+            local lbl_max = math.max(14, rw_l - left_pad - r_btns - 4)
+            local name_prefix = (l.locked and "[L] " or "") .. (is_group and "[G] " or "")
+            love.graphics.print(UI.truncate(UI.fonts.xs, name_prefix .. (l.name or "Layer"), lbl_max), rx_l + left_pad, ly + 4)
             UI.set_color(UI.theme.text_muted)
             local mask_tag = (l.mask and l.mask.shape and l.mask.shape ~= "none") and (" · MASK") or ""
-            local meta = kind_tag .. (fx_n > 0 and (" · " .. fx_n .. " FX") or "") .. mask_tag .. (l.guide_layer and " · GUIDE" or "")
-            love.graphics.print(UI.truncate(UI.fonts.xs, meta, lbl_max), ix + 26, ly + 18)
+            local child_tag = is_group and (" · " .. tostring(type(l.content.children) == "table" and #l.content.children or 0) .. "L") or ""
+            local meta = kind_tag .. child_tag .. (fx_n > 0 and (" · " .. fx_n .. " FX") or "") .. mask_tag .. (l.guide_layer and " · GUIDE" or "")
+            love.graphics.print(UI.truncate(UI.fonts.xs, meta, lbl_max), rx_l + left_pad, ly + 18)
 
             if hov and UI.pressed then
                 ImageWS.selected_layer_id = l.id
                 state.selected_fx_id = nil
             end
 
-            -- Lock, Reorder & Delete buttons
-            local bx = ix + row_w - r_btns + 2
-            if UI.button("ly_lk_" .. tostring(l.id), "L", bx, ly + 6, btn_w, 22, { active = l.locked == true, danger = l.locked == true, ghost = not l.locked, font = UI.fonts.xs, align = "center", tooltip = "Lock/unlock layer" }) then
+            -- Group Membership ([>G] / [Out] / [Ung]), Lock, Reorder & Delete buttons
+            local bx = rx_l + rw_l - r_btns + 2
+            if has_grp_btn then
+                if is_group then
+                    if UI.button("ly_ung_" .. tostring(l.id), "Ung", bx, ly + 6, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Ungroup children back to top level" }) then
+                        local ch_list = l.content.children or {}
+                        for ci = 1, #ch_list do
+                            table.insert(list, idx + ci, ch_list[ci])
+                        end
+                        table.remove(list, idx)
+                        if ImageWS.selected_layer_id == l.id then ImageWS.selected_layer_id = nil end
+                        changed = true
+                        break
+                    end
+                elseif parent_grp then
+                    if UI.button("ly_out_" .. tostring(l.id), "Out", bx, ly + 6, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer out of group to top level" }) then
+                        local moved = table.remove(list, idx)
+                        if moved then
+                            doc.layers[#doc.layers + 1] = moved
+                            changed = true
+                            break
+                        end
+                    end
+                elseif target_group then
+                    if UI.button("ly_ing_" .. tostring(l.id), ">G", bx, ly + 6, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer inside '" .. tostring(target_group.name or "Group") .. "'" }) then
+                        local moved = table.remove(list, idx)
+                        if moved then
+                            target_group.content.children = target_group.content.children or {}
+                            target_group.content.children[#target_group.content.children + 1] = moved
+                            ImageWS._collapsed_groups[target_group.id] = false
+                            changed = true
+                            break
+                        end
+                    end
+                end
+                bx = bx + grp_btn_w + 2
+            end
+
+            if UI.button("ly_lk_" .. tostring(l.id), "L", bx, ly + 6, btn_w, 22, { active = l.locked == true, danger = l.locked == true, ghost = not l.locked, font = UI.fonts.xs, align = "center", tooltip = l.locked and "Unlock layer" or "Lock layer to prevent edits/movement" }) then
                 l.locked = not (l.locked == true)
                 changed = true
             end
             bx = bx + btn_w + 2
-            if UI.button("ly_up_" .. tostring(l.id), "↑", bx, ly + 6, btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer up" }) and idx < #layers then
-                layers[idx], layers[idx + 1] = layers[idx + 1], layers[idx]
+            if UI.button("ly_up_" .. tostring(l.id), "↑", bx, ly + 6, btn_w, 22, { ghost = true, disabled = (idx >= #list), font = UI.fonts.xs, align = "center", tooltip = "Move layer up" }) and idx < #list then
+                list[idx], list[idx + 1] = list[idx + 1], list[idx]
                 changed = true
+                break
             end
             bx = bx + btn_w + 2
-            if UI.button("ly_dn_" .. tostring(l.id), "↓", bx, ly + 6, btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer down" }) and idx > 1 then
-                layers[idx], layers[idx - 1] = layers[idx - 1], layers[idx]
+            if UI.button("ly_dn_" .. tostring(l.id), "↓", bx, ly + 6, btn_w, 22, { ghost = true, disabled = (idx <= 1), font = UI.fonts.xs, align = "center", tooltip = "Move layer down" }) and idx > 1 then
+                list[idx], list[idx - 1] = list[idx - 1], list[idx]
                 changed = true
+                break
             end
             bx = bx + btn_w + 2
-            if UI.button("ly_rm_" .. tostring(l.id), "×", bx, ly + 6, btn_w + 1, 22, { danger = true, font = UI.fonts.xs, align = "center", tooltip = "Delete layer" }) then
+            if UI.button("ly_rm_" .. tostring(l.id), "×", bx, ly + 6, btn_w + 1, 22, { danger = true, disabled = l.locked == true, font = UI.fonts.xs, align = "center", tooltip = l.locked and "Unlock layer before deleting" or "Delete layer" }) then
                 dispatch("layer.delete", l.id)
                 break
             end
@@ -581,6 +702,39 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
 
     local all_comps = (state.nle and state.nle.compositions) or {}
     local all_assets = (state.nle and state.nle.assets) or {}
+    local active_comp_id = (state.status and state.status.active_comp_id) or (state.nle and state.nle.active_comp_id) or ""
+
+    -- Separate assets from OTHER tabs/projects into a dedicated closed-by-default dropdown!
+    local cur_asset_paths = {}
+    for _, a in ipairs(all_assets) do
+        if a.path and a.path ~= "" then cur_asset_paths[a.path] = true end
+    end
+    local other_tab_items = {}
+    for _, item in ipairs(state.cross_tab_assets or {}) do
+        if item.source_comp_id ~= active_comp_id and item.path and item.path ~= "" then
+            if matches_query(ImageWS.bin_query, item.name, item.kind, item.path, item.source_tab) then
+                other_tab_items[#other_tab_items + 1] = item
+            end
+        end
+    end
+    -- Also expose other compositions' media layers not yet in current assets
+    for _, c in ipairs(all_comps) do
+        if c.comp_id ~= active_comp_id then
+            for _, cl in ipairs(c.layers or {}) do
+                local p = cl.content and cl.content.path
+                if p and p ~= "" and not cur_asset_paths[p] then
+                    cur_asset_paths[p] = true
+                    local nm = p:match("([^/\\]+)$") or cl.name or "Media"
+                    if matches_query(ImageWS.bin_query, nm, c.name, p) then
+                        other_tab_items[#other_tab_items + 1] = {
+                            name = nm, path = p, kind = "image",
+                            source_tab = c.name or c.comp_id, source_comp_id = c.comp_id,
+                        }
+                    end
+                end
+            end
+        end
+    end
 
     local comps = {}
     for _, c in ipairs(all_comps) do
@@ -612,6 +766,15 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
         content_h = content_h + 24
     else
         content_h = content_h + #assets * row_step
+    end
+    -- Collapsible "Assets from Other Tabs" dropdown (closed by default!)
+    content_h = content_h + 8 + 26
+    if ImageWS.other_tabs_open then
+        if #other_tab_items == 0 then
+            content_h = content_h + 24
+        else
+            content_h = content_h + #other_tab_items * row_step
+        end
     end
     content_h = content_h + 6
 
@@ -674,6 +837,7 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
             UI.set_color(UI.theme.text_muted)
             love.graphics.print(ImageWS.bin_query ~= "" and "No matching media assets." or "No media assets registered yet.", ix, ly + 4)
         end
+        ly = ly + 24
     else
         for _, a in ipairs(assets) do
             if ly + row_h >= list_y and ly <= list_y + list_h then
@@ -693,18 +857,52 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
         end
     end
 
+    -- Collapsible "From Other Tabs" cross-import dropdown (closed by default!)
+    ly = ly + 8
+    local ot_hdr = (ImageWS.other_tabs_open and "v " or "> ") .. string.format("From Other Tabs (%d)", #other_tab_items)
+    if ly + 24 >= list_y and ly <= list_y + list_h then
+        if UI.button("img_bin_ot_tog", ot_hdr, ix, ly, row_w, 22, { active = ImageWS.other_tabs_open, ghost = not ImageWS.other_tabs_open, font = UI.fonts.xs, align = "left", tooltip = "Assets & videos from other open/recent project tabs (closed by default)" }) then
+            ImageWS.other_tabs_open = not ImageWS.other_tabs_open
+        end
+    end
+    ly = ly + 26
+    if ImageWS.other_tabs_open then
+        if #other_tab_items == 0 then
+            if ly + 22 >= list_y and ly <= list_y + list_h then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print("No assets from other tabs yet.", ix + 4, ly + 4)
+            end
+            ly = ly + 24
+        else
+            for oi, ot in ipairs(other_tab_items) do
+                if ly + row_h >= list_y and ly <= list_y + list_h then
+                    UI.set_color(UI.theme.bg)
+                    love.graphics.rectangle("fill", ix + 4, ly, math.max(30, row_w - 4), row_h)
+                    UI.dotted_rect(ix + 4, ly, math.max(30, row_w - 4), row_h)
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.text)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, ot.name or "Media", math.max(20, row_w - 70)), ix + 10, ly + 4)
+                    UI.set_color(UI.theme.text_muted)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%s · %s", tostring(ot.kind or "media"), tostring(ot.source_tab or "Other Tab")), math.max(20, row_w - 70)), ix + 10, ly + 18)
+                    if UI.button("img_ot_imp_" .. tostring(oi), "+Import", ix + row_w - 58, ly + 6, 54, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Cross-import asset from '" .. tostring(ot.source_tab or "Other Tab") .. "' into this tab" }) then
+                        dispatch("media.cross_import", { path = ot.path, target = "image" })
+                    end
+                end
+                ly = ly + row_step
+            end
+        end
+    end
+
     UI.pop_clip()
     local ns_b, _ = UI.draw_scrollbar("img_bin_sb", x, list_y, w, list_h, ImageWS.bin_scroll, content_h)
     ImageWS.bin_scroll = ns_b
 end
 
--- Helper to build visible open composition tabs (active comp is always un-closed & revealed!) (UX-11)
+-- Helper to build visible open composition tabs (every tab is individually closable!) (UX-11)
 local function collect_open_comps(state)
     local all_comps = (state.nle and state.nle.compositions) or {}
     local active_id = (state.status and state.status.active_comp_id) or (state.nle and state.nle.active_comp_id)
-    if active_id then
-        ImageWS.closed_comp_ids[active_id] = nil
-    end
     local open_list = {}
     local closed_list = {}
     for _, c in ipairs(all_comps) do
@@ -712,15 +910,6 @@ local function collect_open_comps(state)
             closed_list[#closed_list + 1] = c
         else
             open_list[#open_list + 1] = c
-        end
-    end
-    if #open_list == 0 and all_comps[1] then
-        ImageWS.closed_comp_ids[all_comps[1].comp_id] = nil
-        open_list[1] = all_comps[1]
-        for i = #closed_list, 1, -1 do
-            if closed_list[i].comp_id == all_comps[1].comp_id then
-                table.remove(closed_list, i)
-            end
         end
     end
     return open_list, closed_list, active_id
@@ -780,8 +969,7 @@ local function draw_comp_overflow_dropdown(open_comps, closed_comps, active_id, 
     for _, comp in ipairs(open_comps) do
         if ry + row_h >= list_y and ry <= list_y + body_h then
             local act = (active_id == comp.comp_id)
-            local can_close = (#open_comps > 1)
-            local close_w = can_close and 22 or 0
+            local close_w = 22
             local hov = UI.in_rect(list_x, ry, rw - close_w, row_h) and UI.active_id == nil
             UI.set_color(act and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.surface))
             love.graphics.rectangle("fill", list_x, ry, rw, row_h)
@@ -799,15 +987,16 @@ local function draw_comp_overflow_dropdown(open_comps, closed_comps, active_id, 
                 dispatch("comp.select", comp.comp_id)
                 close_after = true
             end
-            if can_close then
-                if UI.button("cov_x_" .. tostring(comp.comp_id), "×", list_x + rw - close_w, ry + 3, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Close tab (keeps composition in Bin & Video)" }) then
-                    ImageWS.closed_comp_ids[comp.comp_id] = true
-                    if act then
-                        for _, other in ipairs(open_comps) do
-                            if other.comp_id ~= comp.comp_id then
-                                dispatch("comp.select", other.comp_id)
-                                break
-                            end
+            if UI.button("cov_x_" .. tostring(comp.comp_id), "×", list_x + rw - close_w, ry + 3, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = (#open_comps <= 1) and "Close last tab & return to Home" or "Close tab (keeps composition in Bin & Video)" }) then
+                ImageWS.closed_comp_ids[comp.comp_id] = true
+                if #open_comps <= 1 then
+                    close_after = true
+                    dispatch("project.home")
+                elseif act then
+                    for _, other in ipairs(open_comps) do
+                        if other.comp_id ~= comp.comp_id then
+                            dispatch("comp.select", other.comp_id)
+                            break
                         end
                     end
                 end
@@ -924,24 +1113,27 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
         tx = tx + bw + 3
     end
 
-    -- UX-11: Composition tabs (always reveals active composition, adds [▾ N] overflow dropdown & safe [×] close!)
+    -- UX-11: Dynamically-sized, individually closable composition/project tabs (closing last tab returns to Home!)
     if #open_comps > 0 then
         UI.dotted_vline(tx, y + 4, top_strip_h - 8)
         tx = tx + 5
-        local can_close_tab = (#open_comps > 1)
-        local close_btn_w = can_close_tab and 16 or 0
+        local close_btn_w = 18
+
+        local avail_tabs_w = math.max(60, (cx + cw - 6) - tx)
+        local dyn_max_w = clamp(math.floor((avail_tabs_w - (#open_comps * 4)) / math.max(1, #open_comps)), 76, 224)
+        local dyn_min_w = math.min(dyn_max_w, (#open_comps <= 2) and 136 or 76)
 
         local tab_widths = {}
         local total_tabs_w = 0
         local active_idx = 1
         for i, comp in ipairs(open_comps) do
             if comp.comp_id == active_comp_id then active_idx = i end
-            local tw = math.min(132, math.max(54, UI.fonts.xs:getWidth(comp.name or comp.comp_id) + 14 + close_btn_w))
+            local natural_w = UI.fonts.xs:getWidth(comp.name or comp.comp_id) + 18 + close_btn_w
+            local tw = clamp(natural_w, dyn_min_w, dyn_max_w)
             tab_widths[i] = tw
             total_tabs_w = total_tabs_w + tw + 4
         end
 
-        local avail_tabs_w = (cx + cw - 6) - tx
         local has_overflow = (total_tabs_w > avail_tabs_w) or (#closed_comps > 0)
         local ov_lbl = "▾ " .. tostring(#open_comps)
         local ov_w = has_overflow and math.max(36, UI.fonts.xs:getWidth(ov_lbl) + 12) or 0
@@ -950,9 +1142,8 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
 
         -- Build ordered visible slice guaranteed to include `active_idx`!
         local vis_indices = {}
-        if #open_comps > 0 and tabs_budget >= 42 then
+        if #open_comps > 0 and tabs_budget >= 52 then
             local used = 0
-            -- Always include active tab first, then expand outward symmetrically
             local act_w = math.min(tabs_budget, tab_widths[active_idx])
             used = act_w + 4
             local lo, hi = active_idx, active_idx
@@ -977,8 +1168,8 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
         for _, idx in ipairs(vis_indices) do
             local comp = open_comps[idx]
             local act = (active_comp_id == comp.comp_id)
-            local tw = math.min(tab_widths[idx], math.max(38, tabs_end_x - tab_x))
-            local main_w = math.max(22, tw - close_btn_w)
+            local tw = math.min(tab_widths[idx], math.max(46, tabs_end_x - tab_x))
+            local main_w = math.max(26, tw - close_btn_w)
             local cname = comp.name or comp.comp_id
             if UI.button("ctab_" .. tostring(comp.comp_id), UI.truncate(UI.fonts.xs, cname, main_w - 8), tab_x, y + 4, main_w, 22, {
                 active = act,
@@ -989,19 +1180,19 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
             }) then
                 dispatch("comp.select", comp.comp_id)
             end
-            if can_close_tab and close_btn_w > 0 then
-                if UI.button("ctab_x_" .. tostring(comp.comp_id), "×", tab_x + main_w, y + 4, close_btn_w, 22, {
-                    active = act,
-                    ghost = true,
-                    font = UI.fonts.xs,
-                    align = "center",
-                    tooltip = "Close tab (keeps composition in Project Bin & Video timeline)",
-                }) then
-                    ImageWS.closed_comp_ids[comp.comp_id] = true
-                    if act then
-                        local nxt = open_comps[idx + 1] or open_comps[idx - 1]
-                        if nxt then dispatch("comp.select", nxt.comp_id) end
-                    end
+            if UI.button("ctab_x_" .. tostring(comp.comp_id), "×", tab_x + main_w, y + 4, close_btn_w, 22, {
+                active = act,
+                ghost = true,
+                font = UI.fonts.xs,
+                align = "center",
+                tooltip = (#open_comps <= 1) and "Close tab & return to Home" or "Close tab (keeps composition in Project Bin)",
+            }) then
+                ImageWS.closed_comp_ids[comp.comp_id] = true
+                if #open_comps <= 1 then
+                    dispatch("project.home")
+                elseif act then
+                    local nxt = open_comps[idx + 1] or open_comps[idx - 1]
+                    if nxt then dispatch("comp.select", nxt.comp_id) end
                 end
             end
             tab_x = tab_x + tw + 4
@@ -1072,7 +1263,8 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
         end
     else
         local out_img = state.bridge and state.bridge.out_img
-        local orig_img = state.bridge and state.bridge.orig_img
+        local orig_img = (ImageWS.compare_mode and state.bridge and state.bridge.ensure_orig_texture)
+            and state.bridge:ensure_orig_texture() or nil
         if out_img then
             local doc_ref = state.nle and state.nle.image_doc
             local out_w, out_h = out_img:getWidth(), out_img:getHeight()
@@ -1192,6 +1384,29 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                 return o
             end
 
+            -- Native OS cursors on stage (arrow/sizeall/ibeam/sizewe/crosshair/no)
+            if in_vp and UI.active_id == nil then
+                local split_x_cur = dx + dw * ImageWS.compare_split
+                if ImageWS._drag_mode == "split" or (ImageWS.compare_variant == "split" and math.abs(UI.mx - split_x_cur) < 12) then
+                    UI.set_cursor("sizewe", 5)
+                elseif ImageWS._drag_mode == "pan" or ImageWS._drag_mode == "transform" then
+                    UI.set_cursor("sizeall", 6)
+                elseif ImageWS.tool == "hand" or love.keyboard.isDown("space") then
+                    UI.set_cursor("hand", 4)
+                elseif ImageWS.tool == "text" then
+                    UI.set_cursor("ibeam", 4)
+                elseif ImageWS.tool == "crop" or ImageWS.tool == "brush" or ImageWS.tool == "eyedropper" then
+                    UI.set_cursor("crosshair", 4)
+                elseif ImageWS.tool == "select" and doc then
+                    local hu, hl = hit_test_layers(doc, UI.mx, UI.my, dx, dy, dw, dh, iw, ih)
+                    if hu then
+                        UI.set_cursor("sizeall", 3)
+                    elseif hl then
+                        UI.set_cursor("no", 3)
+                    end
+                end
+            end
+
             -- Viewport pointer interactions: compare divider, pan, safe Select hit-test/drag, cursor-anchored Zoom, Brush, Eyedropper, Text, Crop!
             if in_vp and UI.pressed and UI.active_id == nil and not mmb_down then
                 local split_x = dx + dw * ImageWS.compare_split
@@ -1217,12 +1432,16 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                     end
                 elseif ImageWS.tool == "text" then
                     if target and target.layer and target.layer.content and target.layer.content.type == "text" then
-                        UI.focused_input_id = "layer_text_edit"
-                        Inspector.tab = "props"
+                        if target.layer.locked then
+                            dispatch("ui.notify_err", "Text layer '" .. tostring(target.layer.name or "Text") .. "' is locked")
+                        else
+                            Inspector.tab = "props"
+                            UI.focused_input_id = "layer_text_edit"
+                        end
                     else
                         dispatch("layer.add_kind", "text")
-                        UI.focused_input_id = "layer_text_edit"
                         Inspector.tab = "props"
+                        UI.focused_input_id = "layer_text_edit"
                     end
                 elseif ImageWS.tool == "brush" and target and target.layer then
                     if target.layer.locked then
@@ -1279,14 +1498,13 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                 end
             end
 
-            -- Resolve exact dragged layer (by _drag_layer_id) so drag never mutates the wrong layer
+            -- Resolve exact dragged layer recursively (supports Group children) and never drag locked layers!
             local drag_layer = nil
             if doc and ImageWS._drag_layer_id then
-                for _, l in ipairs(doc.layers or {}) do
-                    if l.id == ImageWS._drag_layer_id then drag_layer = l; break end
-                end
+                drag_layer = find_layer_rec(doc.layers, ImageWS._drag_layer_id)
             end
             drag_layer = drag_layer or (target and target.layer)
+            if drag_layer and drag_layer.locked then drag_layer = nil end
 
             if ImageWS._drag_mode and (UI.down or ImageWS._mmb_panning) then
                 if ImageWS._drag_mode == "split" then

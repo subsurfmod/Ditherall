@@ -221,10 +221,10 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
         local is_rev = (live_clip.reverse == true)
         local has_link = (live_clip.sync_group ~= nil)
 
-        local pw = 216
+        local pw = 224
         local row_h = 25
-        local item_count = 6 + (is_comp and 2 or 0) -- header + Split + Speed row + Reverse + Unlink + [Edit Src + Make Unique] + Ripple Del + Delete
-        local ph = 24 + item_count * (row_h + 2) + 12
+        local item_count = 6 + (is_comp and 2 or 0)
+        local ph = 24 + item_count * (row_h + 2) + 36 -- extra 36px for Clip Color palette row
         local px = math.floor(clamp(cm.x, 8, W - pw - 8))
         local py = math.floor(clamp(cm.y, 8, H - ph - 8))
         if cm.y + ph > H - 8 then
@@ -290,7 +290,40 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
             KTimeline.context_menu = nil
             return
         end
-        ry = ry + row_h + 2
+        ry = ry + row_h + 4
+
+        -- Clip Color swatches (custom color-coding for easy identification across clips & comps!)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print("Color:", bx + 2, ry + 3)
+        local cx_sw = bx + 44
+        local clip_palette = {
+            { 36, 178, 152 }, -- Teal
+            { 66, 135, 245 }, -- Cobalt
+            { 156, 98, 240 }, -- Violet
+            { 230, 76, 118 }, -- Rose
+            { 238, 168, 48 }, -- Amber
+            { 82, 198, 108 }, -- Emerald
+            { 236, 112, 70 }, -- Coral
+            { 118, 134, 158 },-- Slate
+        }
+        for ci, rgb in ipairs(clip_palette) do
+            local is_cur = live_clip.color and live_clip.color[1] == rgb[1] and live_clip.color[2] == rgb[2] and live_clip.color[3] == rgb[3]
+            if UI.color_swatch("ktcm_col_" .. ci, rgb, cx_sw, ry + 2, 16, 16, is_cur, { tooltip = "Set clip timeline color" }) then
+                live_clip.color = { rgb[1], rgb[2], rgb[3] }
+                dispatch("nle.commit_live")
+                KTimeline.context_menu = nil
+                return
+            end
+            cx_sw = cx_sw + 18
+        end
+        if UI.button("ktcm_col_rst", "×", cx_sw + 2, ry + 1, 18, 18, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Reset to auto clip color" }) then
+            live_clip.color = nil
+            dispatch("nle.commit_live")
+            KTimeline.context_menu = nil
+            return
+        end
+        ry = ry + 24
 
         if is_comp then
             UI.dotted_hline(px + 4, ry + 1, pw - 8)
@@ -762,21 +795,41 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
 
         -- Clips on this video track (clipped strictly to lane bounds!)
         UI.push_clip(lane_x, tracks_y, lane_draw_w, tracks_h)
-        for _, clip in ipairs(tr.clips or {}) do
+        local auto_clip_palette = {
+            { 36, 178, 152 }, -- Teal
+            { 66, 135, 245 }, -- Cobalt
+            { 156, 98, 240 }, -- Violet
+            { 230, 76, 118 }, -- Rose
+            { 238, 168, 48 }, -- Amber
+            { 82, 198, 108 }, -- Emerald
+            { 236, 112, 70 }, -- Coral
+            { 118, 134, 158 },-- Slate
+        }
+        for ci_clip, clip in ipairs(tr.clips or {}) do
             local dur = clip_dur(clip, pfps)
             local cx1 = frame_to_x(clip.timeline_start or 0, lane_x)
             local cw = math.max(8, dur * KTimeline.px_per_frame)
             local is_sel = (KTimeline.selected_clip_id == clip.id)
             local is_comp = (clip.clip_kind == "composition")
-            local bg_col = clip.offline and UI.theme.danger_bg
-                or (is_comp and UI.theme.accent_bg or (is_sel and UI.theme.surface_active or UI.theme.surface_hi))
-            UI.set_color(bg_col)
-            love.graphics.rectangle("fill", cx1, ry + 3, cw, VTRACK_H - 7)
+            local c_rgb = (type(clip.color) == "table" and #clip.color >= 3) and clip.color
+                or auto_clip_palette[((tonumber(clip.id) or ci_clip) % #auto_clip_palette) + 1]
+            if clip.offline then
+                UI.set_color(UI.theme.danger_bg)
+                love.graphics.rectangle("fill", cx1, ry + 3, cw, VTRACK_H - 7)
+            else
+                -- Distinct custom or auto clip color tint + crisp saturated top/left accent stripe!
+                local boost = is_sel and 0.42 or 0.28
+                love.graphics.setColor((c_rgb[1] / 255) * boost + 0.06, (c_rgb[2] / 255) * boost + 0.06, (c_rgb[3] / 255) * boost + 0.07, 1.0)
+                love.graphics.rectangle("fill", cx1, ry + 3, cw, VTRACK_H - 7)
+                love.graphics.setColor(c_rgb[1] / 255, c_rgb[2] / 255, c_rgb[3] / 255, 0.92)
+                love.graphics.rectangle("fill", math.floor(cx1), ry + 3, math.min(4, cw), VTRACK_H - 7)
+            end
             if is_sel then
-                UI.solid_rect_outline(cx1, ry + 3, cw, VTRACK_H - 7, UI.theme.accent or UI.theme.border_solid)
+                local outline_c = clip.offline and UI.theme.danger or { c_rgb[1] / 255, c_rgb[2] / 255, c_rgb[3] / 255, 1.0 }
+                UI.solid_rect_outline(cx1, ry + 3, cw, VTRACK_H - 7, outline_c)
                 -- Crisp left/right trim handles on selected clip
                 if cw >= 18 then
-                    UI.set_color(UI.theme.accent or UI.theme.border_solid)
+                    UI.set_color(outline_c)
                     love.graphics.rectangle("fill", math.floor(cx1 + 1), ry + 4, 3, VTRACK_H - 9)
                     love.graphics.rectangle("fill", math.floor(cx1 + cw - 4), ry + 4, 3, VTRACK_H - 9)
                 end

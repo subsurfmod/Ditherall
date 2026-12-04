@@ -952,8 +952,44 @@ pub fn parse_preset_json(raw: &str) -> Result<(PresetRecord, Vec<String>), Strin
     Ok((rec, warnings))
 }
 
+pub fn load_favorite_preset_ids(user_dir: &Path) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    let p = user_dir.join("favorites.txt");
+    if let Ok(raw) = std::fs::read_to_string(p) {
+        for line in raw.lines() {
+            let id = line.trim();
+            if !id.is_empty() {
+                set.insert(id.to_string());
+            }
+        }
+    }
+    set
+}
+
+pub fn toggle_favorite_preset_in_dir(user_dir: &Path, preset_id: &str) -> Result<bool, String> {
+    let id = preset_id.trim();
+    if id.is_empty() {
+        return Err("Empty preset_id".into());
+    }
+    std::fs::create_dir_all(user_dir).map_err(|e| format!("Failed creating preset dir: {e}"))?;
+    let mut favs = load_favorite_preset_ids(user_dir);
+    let now_fav = if favs.contains(id) {
+        favs.remove(id);
+        false
+    } else {
+        favs.insert(id.to_string());
+        true
+    };
+    let mut sorted: Vec<String> = favs.into_iter().collect();
+    sorted.sort();
+    let body = sorted.join("\n");
+    std::fs::write(user_dir.join("favorites.txt"), body).map_err(|e| format!("Failed writing favorites: {e}"))?;
+    Ok(now_fav)
+}
+
 /// Load all built-in + user presets from `user_dir`, returning combined catalog + any load warnings.
 pub fn load_all_presets(user_dir: &Path) -> (Vec<PresetRecord>, Vec<String>) {
+    let favs = load_favorite_preset_ids(user_dir);
     let mut out = builtin_preset_records();
     let mut warnings = Vec::new();
     if let Ok(entries) = std::fs::read_dir(user_dir) {
@@ -974,6 +1010,11 @@ pub fn load_all_presets(user_dir: &Path) -> (Vec<PresetRecord>, Vec<String>) {
                 },
                 Err(e) => warnings.push(format!("Unreadable {}: {e}", p.display())),
             }
+        }
+    }
+    for rec in &mut out {
+        if favs.contains(&rec.preset_id) {
+            rec.favorite = true;
         }
     }
     (out, warnings)

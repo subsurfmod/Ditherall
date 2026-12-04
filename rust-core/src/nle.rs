@@ -191,6 +191,8 @@ pub struct EffectLayer {
     pub name: String,
     pub kind: EffectKind,
     pub enabled: bool,
+    #[serde(default)]
+    pub locked: bool,
     pub opacity: f32,
     pub blend_mode: BlendMode,
     /// Explicit renderer version so legacy v1 files never silently change math (Audit §3.1)
@@ -279,6 +281,7 @@ impl EffectLayer {
             name: kind.label().to_string(),
             kind,
             enabled: true,
+            locked: false,
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
             renderer_version,
@@ -548,6 +551,9 @@ pub struct VideoClip {
     pub source_comp_id: Option<String>,
     /// Optional stable Project Bin asset reference ID (ST-05!)
     pub source_asset_id: Option<u64>,
+    /// Optional user-chosen custom clip color `[R, G, B]` for timeline identification
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
 }
 
 impl Default for VideoClip {
@@ -601,6 +607,7 @@ impl Default for VideoClip {
             offline: false,
             source_comp_id: None,
             source_asset_id: None,
+            color: None,
         }
     }
 }
@@ -1927,6 +1934,9 @@ pub fn apply_effect_layers_v2_driven(
     marker_times_sec: &[f64],
 ) -> Vec<u8> {
     let frame_idx = ctx.frame_idx;
+    if layers.is_empty() && is_video {
+        return src_rgba.to_vec();
+    }
     let mut buf = src_rgba.to_vec();
     let eval_base = evaluate_config_at_frame(base_cfg, frame_idx);
     let mut prior_resolved: HashMap<String, f64> = HashMap::new();
@@ -2268,21 +2278,88 @@ pub fn composite_nle_frame_full(
                     if let Some(ref d) = project.image_doc {
                         lookup.entry(d.comp_id.clone()).or_insert(d);
                     }
-                    // Resolve primary image bytes if the comp uses PrimaryMedia and clip.path points to source
-                    let (prim_buf, pw, ph) = if !clip.path.is_empty() {
-                        if let Some(c) = image_cache.get(&clip.path) {
-                            c.clone()
-                        } else if let Ok(im) = image::open(&clip.path) {
-                            let rgba = im.to_rgba8();
-                            let tup = (rgba.as_raw().clone(), rgba.width(), rgba.height());
-                            image_cache.insert(clip.path.clone(), tup.clone());
-                            tup
+                    // Target-resolution composition rendering: if the composition canvas exceeds the
+                    // sequence target `(cw, ch)` (e.g. 5016x2823 comp playing at 960x540 or exporting
+                    // at 1920x1080), render directly at the aspect-matched target dimensions and cache
+                    // the downscaled primary image ONCE instead of shading 14+ MP every frame!
+                    let mut full_w = comp.canvas_width;
+                    let mut full_h = comp.canvas_height;
+                    if (full_w == 0 || full_h == 0) && !clip.path.is_empty() {
+                        if let Some((_, iw, ih)) = image_cache.get(&clip.path) {
+                            full_w = *iw;
+                            full_h = *ih;
+                        } else if let Ok((iw, ih)) = image::image_dimensions(&clip.path) {
+                            full_w = iw;
+                            full_h = ih;
+                        }
+                    }
+                    let full_w = full_w.max(1);
+                    let full_h = full_h.max(1);
+                    let downscale_comp = full_w > cw || full_h > ch;
+                    let (tcw, tch, comp_scale) = if downscale_comp {
+                        let s = (cw as f32 / full_w as f32).min(ch as f32 / full_h as f32);
+                        let mut tw = (full_w as f32 * s).round().max(2.0) as u32;
+                        let mut th = (full_h as f32 * s).round().max(2.0) as u32;
+                        // Snap within 1px of canvas so downstream transform hits zero-copy identity!
+                        if tw.abs_diff(cw) <= 1 && th.abs_diff(ch) <= 1 {
+                            tw = cw;
+                            th = ch;
+                        }
+                        (tw, th, tw as f32 / full_w as f32)
+                    } else {
+                        (full_w, full_h, 1.0f32)
+                    };
+
+                    // Only load/clone primary_rgba if a layer in the comp actually uses PrimaryMedia!
+                    fn doc_uses_primary(layers: &[crate::compositor::ImageLayer]) -> bool {
+                        layers.iter().any(|l| match &l.content {
+                            ImageLayerContent::PrimaryMedia => true,
+                            ImageLayerContent::Group { children } => doc_uses_primary(children),
+                            _ => false,
+                        })
+                    }
+                    let need_primary = doc_uses_primary(&comp.layers);
+                    let (prim_buf, pw, ph) = if need_primary && !clip.path.is_empty() {
+                        let cache_key = if downscale_comp {
+                            format!("{}@@{}x{}", clip.path, tcw, tch)
                         } else {
-                            (vec![0u8; (cw as usize) * (ch as usize) * 4], cw, ch)
+                            clip.path.clone()
+                        };
+                        if let Some(c) = image_cache.get(&cache_key) {
+                            c.clone()
+                        } else {
+                            // Ensure base full-res is loaded once, then downscale once for target size
+                            if !image_cache.contains_key(&clip.path) {
+                                if let Ok(im) = image::open(&clip.path) {
+                                    let rgba = im.to_rgba8();
+                                    let tup = (rgba.as_raw().clone(), rgba.width(), rgba.height());
+                                    image_cache.insert(clip.path.clone(), tup);
+                                }
+                            }
+                            if let Some((base_rgba, bw, bh)) = image_cache.get(&clip.path) {
+                                if downscale_comp && (*bw != tcw || *bh != tch) {
+                                    let scaled = transform_rgba_to_canvas(
+                                        base_rgba,
+                                        *bw,
+                                        *bh,
+                                        tcw,
+                                        tch,
+                                        &Transform2D::default(),
+                                    );
+                                    let tup = (scaled, tcw, tch);
+                                    image_cache.insert(cache_key, tup.clone());
+                                    tup
+                                } else {
+                                    (base_rgba.clone(), *bw, *bh)
+                                }
+                            } else {
+                                (Vec::new(), 0, 0)
+                            }
                         }
                     } else {
-                        (vec![0u8; (cw as usize) * (ch as usize) * 4], cw, ch)
+                        (Vec::new(), 0, 0)
                     };
+
                     let comp_fps = comp.timing.as_ref().map(|t| t.fps()).unwrap_or(proj_fps);
                     let comp_f = if let Some(ff) = clip.freeze_frame {
                         ff
@@ -2294,7 +2371,7 @@ pub fn composite_nle_frame_full(
                             clip.in_frame.saturating_add(scaled)
                         }
                     };
-                    let comp_ctx = RenderContext::for_frame(comp_f, comp_fps, cw, ch).with_domains(
+                    let mut comp_ctx = RenderContext::for_frame(comp_f, comp_fps, tcw, tch).with_domains(
                         timeline_frame as f64,
                         Some(rel_f as f64),
                         Some(anim_src_f),
@@ -2302,21 +2379,43 @@ pub fn composite_nle_frame_full(
                         work_in,
                         work_period,
                     );
-                    render_image_document_ex(
-                        comp,
-                        &prim_buf,
-                        pw,
-                        ph,
-                        base_cfg,
-                        &comp_ctx,
-                        true,
-                        false,
-                        &lookup,
-                        custom_pattern,
-                        image_cache,
-                        history.as_deref_mut(),
-                        0,
-                    )
+                    comp_ctx.preview_scale = comp_scale;
+                    if downscale_comp {
+                        let mut scaled_comp = comp.clone();
+                        scaled_comp.canvas_width = tcw;
+                        scaled_comp.canvas_height = tch;
+                        render_image_document_ex(
+                            &scaled_comp,
+                            &prim_buf,
+                            pw,
+                            ph,
+                            base_cfg,
+                            &comp_ctx,
+                            true,
+                            false,
+                            &lookup,
+                            custom_pattern,
+                            image_cache,
+                            history.as_deref_mut(),
+                            0,
+                        )
+                    } else {
+                        render_image_document_ex(
+                            comp,
+                            &prim_buf,
+                            pw,
+                            ph,
+                            base_cfg,
+                            &comp_ctx,
+                            true,
+                            false,
+                            &lookup,
+                            custom_pattern,
+                            image_cache,
+                            history.as_deref_mut(),
+                            0,
+                        )
+                    }
                 } else {
                     // Missing composition placeholder stripe
                     let mut miss = vec![0u8; (cw as usize) * (ch as usize) * 4];
@@ -2423,17 +2522,25 @@ pub fn composite_nle_frame_full(
             }
         };
 
-        // 1. Apply clip crop
-        let edit_crop = VideoEditSettings {
-            crop_left: clip.crop_left,
-            crop_right: clip.crop_right,
-            crop_top: clip.crop_top,
-            crop_bottom: clip.crop_bottom,
-            ..VideoEditSettings::default()
+        // 1. Apply clip crop (zero-copy fast path when uncropped)
+        let (cropped, crw, crh) = if clip.crop_left.abs() < 1e-4
+            && clip.crop_right.abs() < 1e-4
+            && clip.crop_top.abs() < 1e-4
+            && clip.crop_bottom.abs() < 1e-4
+        {
+            (raw, sw, sh)
+        } else {
+            let edit_crop = VideoEditSettings {
+                crop_left: clip.crop_left,
+                crop_right: clip.crop_right,
+                crop_top: clip.crop_top,
+                crop_bottom: clip.crop_bottom,
+                ..VideoEditSettings::default()
+            };
+            apply_crop(&raw, sw, sh, &edit_crop)
         };
-        let (cropped, crw, crh) = apply_crop(&raw, sw, sh, &edit_crop);
 
-        // 2. Transform clip into canvas coordinates (supports scale_x/y, rotation, anchor, flip, sampling!)
+        // 2. Transform clip into canvas coordinates (zero-copy fast path when size & transform are identity!)
         let tf = Transform2D {
             pos_x: clip.pos_x,
             pos_y: clip.pos_y,
@@ -2446,7 +2553,11 @@ pub fn composite_nle_frame_full(
             flip_v: clip.flip_v,
             sampling: clip.sampling,
         };
-        let mut on_canvas = transform_rgba_to_canvas(&cropped, crw, crh, cw, ch, &tf);
+        let mut on_canvas = if crw == cw && crh == ch && tf.is_identity() {
+            cropped
+        } else {
+            transform_rgba_to_canvas(&cropped, crw, crh, cw, ch, &tf)
+        };
 
         // 3. Apply Clip-scope FX with full 5-domain evaluation context (V1-007!)
         if !clip.effects.is_empty() {

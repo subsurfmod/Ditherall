@@ -713,12 +713,23 @@ pub struct ExportJobSummary {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    #[serde(default = "default_fit_mode_eq")]
+    pub fit_mode: String,
+    #[serde(default = "default_sampling_eq")]
+    pub sampling: String,
     pub start_frame: u32,
     pub end_frame: u32,
     pub project_revision: u64,
     pub elapsed_sec: f32,
     pub error: Option<String>,
     pub verification: Option<ExportVerification>,
+}
+
+fn default_fit_mode_eq() -> String {
+    "fit".into()
+}
+fn default_sampling_eq() -> String {
+    "smooth".into()
 }
 
 struct QueuedJob {
@@ -804,8 +815,50 @@ impl ExportQueue {
         crf: u32,
         project_revision: u64,
     ) -> u64 {
+        self.enqueue_with_framing(
+            label,
+            output_path,
+            profile,
+            nle,
+            cfg,
+            pattern,
+            width,
+            height,
+            fps,
+            "fit".into(),
+            "smooth".into(),
+            start_frame,
+            end_frame,
+            keep_audio,
+            crf,
+            project_revision,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_with_framing(
+        &mut self,
+        label: String,
+        output_path: String,
+        profile: ExportProfileId,
+        nle: &NleProject,
+        cfg: &RenderConfig,
+        pattern: Option<&CustomThresholdPattern>,
+        width: u32,
+        height: u32,
+        fps: f64,
+        fit_mode: String,
+        sampling: String,
+        start_frame: u32,
+        end_frame: u32,
+        keep_audio: bool,
+        crf: u32,
+        project_revision: u64,
+    ) -> u64 {
         let id = self.next_job_id;
         self.next_job_id += 1;
+        let fit_mode = if fit_mode.trim().is_empty() { "fit".into() } else { fit_mode.trim().to_ascii_lowercase() };
+        let sampling = if sampling.trim().is_empty() { "smooth".into() } else { sampling.trim().to_ascii_lowercase() };
         let summary = ExportJobSummary {
             job_id: id,
             label,
@@ -817,6 +870,8 @@ impl ExportQueue {
             width,
             height,
             fps,
+            fit_mode,
+            sampling,
             start_frame,
             end_frame,
             project_revision,
@@ -1000,7 +1055,11 @@ impl ExportQueue {
                             job.summary.verification = Some(ver);
                         }
                     } else {
-                        job.summary.phase = "rendering".into();
+                        job.summary.phase = if st.total_frames > 0 && st.current_frame >= st.total_frames {
+                            "finalizing".into()
+                        } else {
+                            "rendering".into()
+                        };
                         any_running = true;
                     }
                 }
@@ -1154,6 +1213,8 @@ impl ExportQueue {
                 export_width: job.summary.width,
                 export_height: job.summary.height,
                 export_fps: job.summary.fps,
+                fit_mode: job.summary.fit_mode.clone(),
+                sampling: job.summary.sampling.clone(),
             };
             let handle = spawn_nle_video_render(
                 job.nle_snapshot.clone(),

@@ -29,6 +29,8 @@ local state = {
     presets_v2        = {},
     motion_presets    = {},
     recent_projects   = {},
+    cross_tab_assets  = {},
+    _opened_image_once = false,
     recovery_sessions = {},
     missing_media     = {},
     export_queue      = {},
@@ -685,8 +687,21 @@ dispatch = function(action, payload)
                 state.selected_fx_ref = nil
                 ImageWS.reset_view()
                 refresh_state(false)
+                -- Open Effects tab by default when opening an image for the first time!
+                if not state._opened_image_once then
+                    ImageWS.left_tab = "effects"
+                    state._opened_image_once = true
+                end
+                local cid = (state.status and state.status.active_comp_id) or (state.nle and state.nle.active_comp_id)
+                if cid then ImageWS.closed_comp_ids[cid] = nil end
+                local fname = path:match("([^/\\]+)$") or path
+                state.cross_tab_assets[#state.cross_tab_assets + 1] = {
+                    name = fname, path = path, kind = "image",
+                    source_tab = (state.status and state.status.title) or fname,
+                    source_comp_id = cid or "",
+                }
                 switch_workspace("image")
-                notify("Opened " .. (path:match("([^/]+)$") or path))
+                notify("Opened " .. fname)
             else
                 refresh_state(true)
                 UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to open image: " .. tostring(path))), { retry_action = "media.open_image" })
@@ -711,6 +726,13 @@ dispatch = function(action, payload)
             end
             if ok_add then
                 refresh_state(false)
+                local fname = path:match("([^/\\]+)$") or path
+                state.cross_tab_assets[#state.cross_tab_assets + 1] = {
+                    name = fname, path = path,
+                    kind = Dialogs.is_video_path(path) and "video" or "image",
+                    source_tab = (state.status and state.status.title) or "Video Tab",
+                    source_comp_id = (state.status and state.status.active_comp_id) or "",
+                }
                 -- Honor `editor.link_audio_on_import == false` preference cleanly
                 if state.prefs and state.prefs.editor and state.prefs.editor.link_audio_on_import == false then
                     local tr1 = state.nle and state.nle.tracks and state.nle.tracks[1]
@@ -723,7 +745,7 @@ dispatch = function(action, payload)
                     end
                 end
                 switch_workspace("video")
-                notify("Imported " .. (path:match("([^/]+)$") or path))
+                notify("Imported " .. fname)
             else
                 refresh_state(true)
                 UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to import media: " .. tostring(path))), { retry_action = "media.import_video" })
@@ -736,11 +758,49 @@ dispatch = function(action, payload)
             local res = state.bridge:composition_command({ op = "import_bin_asset", path = path })
             if res and res.ok then
                 refresh_state(false)
-                notify("Added to Project Bin: " .. (path:match("([^/]+)$") or path))
+                local fname = path:match("([^/\\]+)$") or path
+                state.cross_tab_assets[#state.cross_tab_assets + 1] = {
+                    name = fname, path = path,
+                    kind = Dialogs.is_video_path(path) and "video" or "media",
+                    source_tab = (state.status and state.status.title) or "Project Bin",
+                    source_comp_id = (state.status and state.status.active_comp_id) or "",
+                }
+                notify("Added to Project Bin: " .. fname)
             else
                 UI.show_error_dialog("Import Failed", tostring(res and res.error or ("Failed to import asset into Project Bin: " .. tostring(path))), { retry_action = "media.import_bin" })
             end
         end
+    elseif action == "media.cross_import" and type(payload) == "table" and payload.path then
+        local path = payload.path
+        local fname = path:match("([^/\\]+)$") or path
+        if payload.target == "video" then
+            state.bridge:composition_command({ op = "import_bin_asset", path = path })
+            local end_f = (state.status and state.status.nle_total_frames) or 0
+            local cid_new = state.bridge:nle_add_clip(0, path, end_f)
+            refresh_state(false)
+            notify((cid_new and cid_new > 0) and ("Cross-imported '" .. fname .. "' to Video timeline") or ("Added '" .. fname .. "' to Project Bin"))
+        else
+            local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = "media", path = path })
+            if res and res.ok then
+                ImageWS.selected_layer_id = res.layer_id
+                refresh_state(false)
+                notify("Cross-imported '" .. fname .. "' as layer")
+            else
+                state.bridge:composition_command({ op = "import_bin_asset", path = path })
+                refresh_state(false)
+                notify("Imported '" .. fname .. "' into Project Bin")
+            end
+        end
+    elseif action == "video.set_viewport_res" and payload then
+        local div = math.max(1, math.min(4, math.floor(tonumber(payload) or 2)))
+        local native_w = (state.nle and state.nle.width and state.nle.width > 0 and state.nle.width) or 1920
+        local cap_w = math.max(240, math.min(4096, math.floor(native_w / div + 0.5)))
+        state.preview_max_width = state.bridge:set_preview_cap(cap_w)
+        local cur_f = (state.status and state.status.current_frame) or 0
+        state.bridge:seek_video_frame(cur_f)
+        state.status = state.bridge:get_status() or state.status
+        local labels = { "Full (1/1)", "Half (1/2)", "Third (1/3)", "Quarter (1/4)" }
+        notify(string.format("Video viewport: %s (%dpx max width)", labels[div] or "Half", cap_w))
     elseif action == "media.relink" then
         Modals.open_relink(state.missing_media)
     elseif action == "media.relink_one" then
@@ -770,10 +830,28 @@ dispatch = function(action, payload)
                 UI.show_error_dialog("Import Failed", err, { retry_action = "layer.add_kind", retry_payload = "image" })
                 return { ok = false, error = err }
             elseif path then
+                local prev_sel_id = ImageWS.selected_layer_id
                 local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = "media", path = path })
                 if res and res.ok then
-                    ImageWS.selected_layer_id = res.layer_id
                     refresh_state(false)
+                    -- If a Group layer was selected, place the new non-FX layer inside that Group!
+                    local doc = state.nle and state.nle.image_doc
+                    if doc and doc.layers and prev_sel_id then
+                        local grp, new_idx
+                        for i, l in ipairs(doc.layers) do
+                            if l.id == prev_sel_id and l.content and l.content.type == "group" then grp = l end
+                            if l.id == res.layer_id then new_idx = i end
+                        end
+                        if grp and new_idx then
+                            local moved = table.remove(doc.layers, new_idx)
+                            grp.content.children = grp.content.children or {}
+                            grp.content.children[#grp.content.children + 1] = moved
+                            ImageWS._collapsed_groups = ImageWS._collapsed_groups or {}
+                            ImageWS._collapsed_groups[grp.id] = false
+                            commit_nle_live("Add Image to Group")
+                        end
+                    end
+                    ImageWS.selected_layer_id = res.layer_id
                     notify("Added image layer: " .. (path:match("([^/]+)$") or path))
                 else
                     UI.show_error_dialog("Import Failed", tostring(res and res.error or "Failed to add image layer."), { retry_action = "layer.add_kind", retry_payload = "image" })
@@ -820,10 +898,34 @@ dispatch = function(action, payload)
             notify("Added group layer")
             return { ok = true, layer_id = lid }
         else
+            local prev_sel_id = ImageWS.selected_layer_id
             local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = kind })
             if res and res.ok then
-                ImageWS.selected_layer_id = res.layer_id
                 refresh_state(false)
+                -- If a Group layer was selected, nest the new layer inside that Group!
+                local doc = state.nle and state.nle.image_doc
+                if doc and doc.layers and prev_sel_id then
+                    local grp, new_idx
+                    for i, l in ipairs(doc.layers) do
+                        if l.id == prev_sel_id and l.content and l.content.type == "group" then grp = l end
+                        if l.id == res.layer_id then new_idx = i end
+                    end
+                    if grp and new_idx then
+                        local moved = table.remove(doc.layers, new_idx)
+                        grp.content.children = grp.content.children or {}
+                        grp.content.children[#grp.content.children + 1] = moved
+                        ImageWS._collapsed_groups = ImageWS._collapsed_groups or {}
+                        ImageWS._collapsed_groups[grp.id] = false
+                        commit_nle_live("Add " .. tostring(kind) .. " to Group")
+                    end
+                end
+                ImageWS.selected_layer_id = res.layer_id
+                if kind == "text" or kind == "shape" then
+                    Inspector.tab = "props"
+                    if kind == "text" then
+                        UI.focused_input_id = "layer_text_edit"
+                    end
+                end
                 notify("Added " .. tostring(kind) .. " layer")
             else
                 notify(tostring(res and res.error or ("Failed to add " .. tostring(kind) .. " layer")), true)
@@ -855,6 +957,7 @@ dispatch = function(action, payload)
     elseif action == "comp.select" or action == "comp.edit_source" then
         local res = state.bridge:composition_command({ op = "select_comp", comp_id = payload })
         if res and res.ok then
+            if payload then ImageWS.closed_comp_ids[payload] = nil end
             ImageWS.selected_layer_id = nil
             refresh_state(false)
             switch_workspace("image")
@@ -1890,6 +1993,10 @@ dispatch = function(action, payload)
             source_mode = (payload.profile == "gif_loop" or payload.profile == "webp_loop") and "loop" or "sequence",
             profile = payload.profile or "web_h264",
             output_path = payload.output_path,
+            width = payload.width or 0,
+            height = payload.height or 0,
+            fit_mode = payload.fit_mode or Deliver.fit_mode or "fit",
+            sampling = payload.sampling or Deliver.sampling or "smooth",
             start_frame = payload.start_frame or 0,
             end_frame = payload.end_frame or 150,
             fps = payload.fps or (select(3, resolve_sequence_fps_parts())),
@@ -1986,7 +2093,8 @@ function love.update(dt)
             local nxt = cur + dir * step
             if nxt >= hi then nxt = lo elseif nxt < lo then nxt = hi - 1 end
             state.bridge:seek_video_frame(nxt)
-            refresh_state(true)
+            -- Lightweight playback status refresh (zero missing-media scan, zero queue poll, zero window-title churn!)
+            state.status = state.bridge:get_status() or state.status
         end
     end
 
@@ -2214,9 +2322,10 @@ function love.textinput(t)
     if VideoWS.handle_text and VideoWS.handle_text(t) then return end
     if Library.handle_text(t) then return end
     if MotionWS.handle_text(t) then return end
+    if PresetLab.handle_text and PresetLab.handle_text(t) then return end
     if UI.focused_input_id == "layer_text_edit" then
         local tgt = active_fx_target()
-        if tgt and tgt.layer and tgt.layer.content and tgt.layer.content.type == "text" then
+        if tgt and tgt.layer and not tgt.layer.locked and tgt.layer.content and tgt.layer.content.type == "text" then
             tgt.layer.content.text = UI.text_edit_insert("layer_text_edit", tgt.layer.content.text or "", t)
             commit_nle_live(nil)
         end
@@ -2251,10 +2360,11 @@ function love.keypressed(key)
     if VideoWS.handle_key and VideoWS.handle_key(key) then return end
     if Library.handle_key(key) then return end
     if MotionWS.handle_key(key) then return end
+    if PresetLab.handle_key and PresetLab.handle_key(key) then return end
 
     if UI.focused_input_id == "layer_text_edit" then
         local tgt = active_fx_target()
-        if tgt and tgt.layer and tgt.layer.content and tgt.layer.content.type == "text" then
+        if tgt and tgt.layer and not tgt.layer.locked and tgt.layer.content and tgt.layer.content.type == "text" then
             local cur = tgt.layer.content.text or ""
             local nt, _, submitted, cancelled = UI.text_edit_key("layer_text_edit", cur, key)
             if nt ~= cur then

@@ -492,21 +492,29 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
     }
 
     -- Header bar for selected effect
+    local fx_locked = (fx.locked == true)
     UI.set_color(UI.theme.surface_hi)
     love.graphics.rectangle("fill", x, cy, w, 28)
-    if fx_ctx.is_source then
+    if fx_locked then
+        UI.solid_rect_outline(x, cy, w, 28, UI.theme.warn or UI.theme.danger)
+    elseif fx_ctx.is_source then
         UI.solid_rect_outline(x, cy, w, 28, UI.theme.accent or UI.theme.border_solid)
     else
         UI.dotted_rect(x, cy, w, 28)
     end
     love.graphics.setFont(UI.fonts.xs)
-    UI.set_color(UI.theme.text)
-    love.graphics.print(UI.truncate(UI.fonts.xs, (sc and sc.label or fx.kind), math.max(24, w - 122)), x + 8, cy + 7)
-    if UI.button("fx_en_" .. tostring(fx.id), fx.enabled ~= false and "ON" or "OFF", x + w - 114, cy + 4, 42, 20, { active = fx.enabled ~= false, font = UI.fonts.xs, align = "center" }) then
+    UI.set_color(fx_locked and UI.theme.warn or UI.theme.text)
+    love.graphics.print(UI.truncate(UI.fonts.xs, (fx_locked and "[LOCKED] " or "") .. (sc and sc.label or fx.kind), math.max(24, w - 150)), x + 8, cy + 7)
+    if UI.button("fx_lk_" .. tostring(fx.id), fx_locked and "Unlk" or "Lock", x + w - 146, cy + 4, 38, 20, { active = fx_locked, danger = fx_locked, ghost = not fx_locked, font = UI.fonts.xs, align = "center", tooltip = fx_locked and "Unlock effect layer" or "Lock effect layer to prevent accidental edits" }) then
+        fx.locked = not fx_locked
+        dirty_fx = true
+        return cy + 32, true
+    end
+    if UI.button("fx_en_" .. tostring(fx.id), fx.enabled ~= false and "ON" or "OFF", x + w - 104, cy + 4, 38, 20, { active = fx.enabled ~= false, disabled = fx_locked, font = UI.fonts.xs, align = "center" }) then
         fx.enabled = not (fx.enabled ~= false)
         dirty_fx = true
     end
-    if UI.button("fx_rm_" .. tostring(fx.id), "Remove", x + w - 68, cy + 4, 64, 20, { danger = true, font = UI.fonts.xs, align = "center" }) then
+    if UI.button("fx_rm_" .. tostring(fx.id), "Remove", x + w - 62, cy + 4, 58, 20, { danger = true, disabled = fx_locked, font = UI.fonts.xs, align = "center" }) then
         if (owner_scope == "comp_layer" or owner_scope == "comp_master") and fx_ctx.fx_list then
             for i = #fx_ctx.fx_list, 1, -1 do
                 if fx_ctx.fx_list[i].id == fx.id then
@@ -522,6 +530,24 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
         return cy + 32, false
     end
     cy = cy + 31
+
+    if fx_locked then
+        local lmsg = "Effect '" .. tostring(fx.name or fx.kind) .. "' is locked and cannot be edited. Unlock it to change parameters."
+        love.graphics.setFont(UI.fonts.xs)
+        local _, wrapped = UI.fonts.xs:getWrap(lmsg, math.max(60, w - 16))
+        local bh = math.max(42, #wrapped * (UI.fonts.xs:getHeight() + 3) + 14)
+        UI.set_color(UI.theme.warn_bg)
+        love.graphics.rectangle("fill", x, cy + 2, w, bh)
+        UI.solid_rect_outline(x, cy + 2, w, bh, UI.theme.warn)
+        UI.set_color(UI.theme.warn)
+        love.graphics.printf(lmsg, x + 8, cy + 9, math.max(60, w - 16), "left")
+        cy = cy + bh + 8
+        if UI.button("fx_unlk_banner_" .. tostring(fx.id), "Unlock Effect Layer", x, cy, w, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
+            fx.locked = false
+            return cy + 32, true
+        end
+        return cy + 34, false
+    end
 
     -- Explicit Source Artwork time-mapping status banner when inspecting a linked comp effect inside Video (FU-02)
     if fx_ctx.is_source then
@@ -710,7 +736,9 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
 
             local p_opts = {}
             for _, pid in ipairs(QUICK_PALETTES) do p_opts[#p_opts + 1] = { value = pid, label = pid } end
-            local np, pch, ph = UI.switcher("d_pal_" .. tostring(fx.id), "Built-in Palettes", p_opts, dc.palette.preset_id or "pico8", x, cy, w)
+            local active_pal_val = (dc.palette.source == "Custom") and "__custom__" or (dc.palette.preset_id or "pico8")
+            local pal_hdr = (dc.palette.source == "Custom") and "Built-in Palettes (Custom Active)" or "Built-in Palettes"
+            local np, pch, ph = UI.switcher("d_pal_" .. tostring(fx.id), pal_hdr, p_opts, active_pal_val, x, cy, w)
             if pch then
                 dc.palette.source = "Preset"
                 dc.palette.preset_id = np
@@ -724,9 +752,9 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
                 dispatch("palette.extract_to_effect", { fx = fx, count = 8 })
                 dirty_fx = true
             end
-            cy = cy + 30
+            cy = cy + 28
 
-            -- Render swatches of active custom or preset palette
+            -- Resolve active swatches & allow clicking ANY swatch to customize colors live!
             local swatches = nil
             if dc.palette.source == "Custom" and dc.palette.custom_colors and #dc.palette.custom_colors > 0 then
                 swatches = dc.palette.custom_colors
@@ -735,18 +763,95 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
                     if p.id == dc.palette.preset_id then swatches = p.colors; break end
                 end
             end
+            local function ensure_custom_palette()
+                if dc.palette.source ~= "Custom" or not dc.palette.custom_colors or #dc.palette.custom_colors == 0 then
+                    local copied = {}
+                    for _, c in ipairs(swatches or { { 0, 0, 0 }, { 255, 255, 255 } }) do
+                        copied[#copied + 1] = { c[1] or 0, c[2] or 0, c[3] or 0 }
+                    end
+                    dc.palette.custom_colors = copied
+                    dc.palette.source = "Custom"
+                end
+                swatches = dc.palette.custom_colors
+            end
+
+            Inspector._pal_sel = Inspector._pal_sel or {}
+            local sel_ci = Inspector._pal_sel[fx.id]
             if swatches and #swatches > 0 then
-                local sx = x
-                local sw_sz = math.max(6, math.min(20, math.floor((w - 8) / math.min(16, #swatches)) - 2))
-                for i = 1, math.min(16, #swatches) do
+                if sel_ci and sel_ci > #swatches then sel_ci = #swatches; Inspector._pal_sel[fx.id] = sel_ci end
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print("Palette Colors (click any swatch to edit):", x, cy)
+                cy = cy + 15
+
+                local cols_per_row = math.max(4, math.min(8, math.floor((w + 3) / 25)))
+                local sw_sz = math.max(16, math.min(26, math.floor((w - (cols_per_row - 1) * 3) / cols_per_row)))
+                local count = math.min(32, #swatches)
+                for i = 1, count do
                     local c = swatches[i]
                     if type(c) == "table" and #c >= 3 then
-                        love.graphics.setColor(c[1] / 255, c[2] / 255, c[3] / 255, 1)
-                        love.graphics.rectangle("fill", sx, cy, sw_sz, 16)
-                        sx = sx + sw_sz + 2
+                        local col_i = (i - 1) % cols_per_row
+                        local row_i = math.floor((i - 1) / cols_per_row)
+                        local sx = x + col_i * (sw_sz + 3)
+                        local sy = cy + row_i * (20 + 3)
+                        if UI.color_swatch("d_sw_" .. tostring(fx.id) .. "_" .. tostring(i), c, sx, sy, sw_sz, 20, sel_ci == i, {
+                            tooltip = string.format("Color #%d (%d, %d, %d) — click to edit", i, c[1] or 0, c[2] or 0, c[3] or 0),
+                        }) then
+                            Inspector._pal_sel[fx.id] = (sel_ci == i) and nil or i
+                            sel_ci = Inspector._pal_sel[fx.id]
+                        end
                     end
                 end
-                cy = cy + 22
+                local rows_used = math.max(1, math.ceil(count / cols_per_row))
+                cy = cy + rows_used * 23 + 3
+
+                -- [+ Add Color] / [- Remove Color] row
+                local half_w = math.floor((w - 4) * 0.5)
+                if UI.button("d_sw_add_" .. tostring(fx.id), "+ Add Color", x, cy, half_w, 22, { ghost = true, disabled = count >= 32, font = UI.fonts.xs, align = "center", tooltip = "Add a new custom color swatch" }) then
+                    ensure_custom_palette()
+                    local base = (sel_ci and swatches[sel_ci]) or { 80, 235, 195 }
+                    swatches[#swatches + 1] = { math.min(255, (base[1] or 0) + 24), math.min(255, (base[2] or 0) + 24), math.min(255, (base[3] or 0) + 24) }
+                    Inspector._pal_sel[fx.id] = #swatches
+                    sel_ci = #swatches
+                    dirty_fx = true
+                end
+                if UI.button("d_sw_del_" .. tostring(fx.id), "- Remove", x + half_w + 4, cy, w - half_w - 4, 22, { danger = true, disabled = (not sel_ci) or (#swatches <= 2), font = UI.fonts.xs, align = "center", tooltip = "Remove selected palette color (minimum 2)" }) then
+                    ensure_custom_palette()
+                    if sel_ci and #swatches > 2 then
+                        table.remove(swatches, sel_ci)
+                        Inspector._pal_sel[fx.id] = math.min(sel_ci, #swatches)
+                        sel_ci = Inspector._pal_sel[fx.id]
+                        dirty_fx = true
+                    end
+                end
+                cy = cy + 26
+
+                -- Inline RGB Color Editor for selected swatch
+                if sel_ci and swatches[sel_ci] then
+                    local sc_col = swatches[sel_ci]
+                    local box_h = 114
+                    UI.set_color(UI.theme.bg)
+                    love.graphics.rectangle("fill", x, cy, w, box_h)
+                    UI.solid_rect_outline(x, cy, w, box_h, UI.theme.accent or UI.theme.border_solid)
+                    local ex, ew, ey = x + 6, w - 12, cy + 5
+                    love.graphics.setColor((sc_col[1] or 0) / 255, (sc_col[2] or 0) / 255, (sc_col[3] or 0) / 255, 1)
+                    love.graphics.rectangle("fill", ex, ey, 18, 14)
+                    UI.solid_rect_outline(ex, ey, 18, 14, UI.theme.border_solid)
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.text)
+                    love.graphics.print(string.format("Edit Color #%d  #%02X%02X%02X", sel_ci, sc_col[1] or 0, sc_col[2] or 0, sc_col[3] or 0), ex + 24, ey)
+                    ey = ey + 18
+
+                    local rv, rch, rh = UI.slider("d_c_r_" .. tostring(fx.id), "Red", sc_col[1] or 0, 0, 255, ex, ey, ew, { int = true })
+                    if rch then ensure_custom_palette(); swatches[sel_ci][1] = math.floor(rv + 0.5); dirty_fx = true end
+                    ey = ey + rh
+                    local gv, gch, gh = UI.slider("d_c_g_" .. tostring(fx.id), "Green", sc_col[2] or 0, 0, 255, ex, ey, ew, { int = true })
+                    if gch then ensure_custom_palette(); swatches[sel_ci][2] = math.floor(gv + 0.5); dirty_fx = true end
+                    ey = ey + gh
+                    local bv, bch, bh = UI.slider("d_c_b_" .. tostring(fx.id), "Blue", sc_col[3] or 0, 0, 255, ex, ey, ew, { int = true })
+                    if bch then ensure_custom_palette(); swatches[sel_ci][3] = math.floor(bv + 0.5); dirty_fx = true end
+                    cy = cy + box_h + 6
+                end
             end
 
         elseif is_spectral_dither then
@@ -1283,19 +1388,23 @@ local function layer_kind_tag(layer)
     else return "IMG" end
 end
 
--- Per-effect compact 2-line card row with ON/OFF, Dup, Rst, ↑, ↓, × (UX-08) — preserves Inspector.scroll on select!
+-- Per-effect compact 2-line card row with ON/OFF, L (Lock), Dup, Rst, ↑, ↓, × (UX-08) — full card clickable!
 -- Returns: row_advance_h, selected_now, mutated_nle, removed_from_list
 local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix, state, dispatch)
     local row_h = 44
     local uid = uid_prefix .. "_" .. tostring(fx.id) .. "_" .. tostring(idx)
-    local top_hov = UI.in_rect(rx, ry, rw, 21) and UI.active_id == nil
     local card_hov = UI.in_rect(rx, ry, rw, row_h) and UI.active_id == nil
     local enabled = (fx.enabled ~= false)
+    local locked = (fx.locked == true)
+
+    if card_hov then
+        UI.set_cursor("hand", 1)
+    end
 
     UI.set_color(is_sel and UI.theme.surface_active or (card_hov and UI.theme.surface_hi or UI.theme.bg))
     love.graphics.rectangle("fill", rx, ry, rw, row_h)
     if is_sel then
-        UI.solid_rect_outline(rx, ry, rw, row_h, UI.theme.accent or UI.theme.border_solid)
+        UI.solid_rect_outline(rx, ry, rw, row_h, locked and UI.theme.warn or (UI.theme.accent or UI.theme.border_solid))
     else
         UI.dotted_rect(rx, ry, rw, row_h)
     end
@@ -1316,7 +1425,7 @@ local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix
         right_x = bx - 4
     end
 
-    local lbl = (enabled and "[*] " or "[ ] ") .. tostring(fx.name or fx.kind)
+    local lbl = (locked and "[L] " or (enabled and "[*] " or "[ ] ")) .. tostring(fx.name or fx.kind)
     if fx.kind == "Dither" and fx.dither_config and fx.dither_config.dither then
         local al_id = tostring(fx.dither_config.dither.algorithm or "Bayer4")
         local al_info = find_algo_info(state.catalog, al_id)
@@ -1325,19 +1434,20 @@ local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix
             lbl = lbl .. " · " .. al_name
         end
     end
-    UI.set_color(enabled and UI.theme.text or UI.theme.text_muted)
+    UI.set_color(locked and UI.theme.warn or (enabled and UI.theme.text or UI.theme.text_muted))
     love.graphics.print(UI.truncate(UI.fonts.xs, lbl, math.max(24, right_x - (rx + 6))), rx + 6, ry + 4)
 
-    -- Line 2: Row actions [ON/OFF] [Dup] [Rst] [↑] [↓] [×]
+    -- Line 2: Row actions [ON/OFF] [L] [Dup] [Rst]  [↑] [↓] [×]
     local ay = ry + 22
     local ah = 18
     local gap = 3
-    local compact_row = (rw < 200)
-    local w_on  = compact_row and 26 or 32
-    local w_dup = compact_row and 26 or 30
-    local w_rst = compact_row and 26 or 30
-    local w_mv  = 19
-    local w_rm  = 19
+    local compact_row = (rw < 218)
+    local w_on  = compact_row and 24 or 28
+    local w_lk  = 18
+    local w_dup = compact_row and 24 or 28
+    local w_rst = compact_row and 24 or 28
+    local w_mv  = 18
+    local w_rm  = 18
     local bx = rx + 6
 
     local selected_now = false
@@ -1345,19 +1455,28 @@ local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix
     local removed = false
 
     if UI.button(uid .. "_en", enabled and "ON" or "OFF", bx, ay, w_on, ah, {
-        ghost = not enabled, active = enabled, font = UI.fonts.xs, align = "center", tooltip = "Toggle Effect On/Off",
+        ghost = not enabled, active = enabled, disabled = locked, font = UI.fonts.xs, align = "center", tooltip = locked and "Locked (unlock to toggle)" or "Toggle Effect On/Off",
     }) then
         fx.enabled = not enabled
         mutated = true
     end
     bx = bx + w_on + gap
 
+    if UI.button(uid .. "_lk", "L", bx, ay, w_lk, ah, {
+        active = locked, danger = locked, ghost = not locked, font = UI.fonts.xs, align = "center", tooltip = locked and "Unlock Effect Layer" or "Lock Effect Layer (prevent edits)",
+    }) then
+        fx.locked = not locked
+        mutated = true
+    end
+    bx = bx + w_lk + gap
+
     if UI.button(uid .. "_dup", "Dup", bx, ay, w_dup, ah, {
-        ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Duplicate Effect (fresh unique ID)",
+        ghost = true, disabled = locked, font = UI.fonts.xs, align = "center", tooltip = "Duplicate Effect (fresh unique ID)",
     }) then
         local copy = json.deep_copy(fx)
         copy.id = next_unique_fx_id(state)
         copy.name = tostring(fx.name or fx.kind) .. " Copy"
+        copy.locked = false
         table.insert(list, idx + 1, copy)
         state.selected_fx_id = copy.id
         state.selected_fx_ref = make_fx_ref(copy, fx_ctx)
@@ -1367,7 +1486,7 @@ local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix
     bx = bx + w_dup + gap
 
     if UI.button(uid .. "_rst", "Rst", bx, ay, w_rst, ah, {
-        ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Reset Effect Parameters to Defaults",
+        ghost = true, disabled = locked, font = UI.fonts.xs, align = "center", tooltip = "Reset Effect Parameters to Defaults",
     }) then
         reset_effect_to_defaults(fx, state.catalog)
         mutated = true
@@ -1379,19 +1498,19 @@ local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix
     local up_x = dn_x - w_mv - gap
 
     if UI.button(uid .. "_up", "↑", up_x, ay, w_mv, ah, {
-        ghost = true, disabled = (idx <= 1), font = UI.fonts.xs, align = "center", tooltip = "Move Effect Up",
-    }) and idx > 1 then
+        ghost = true, disabled = locked or (idx <= 1), font = UI.fonts.xs, align = "center", tooltip = "Move Effect Up",
+    }) and not locked and idx > 1 then
         list[idx], list[idx - 1] = list[idx - 1], list[idx]
         mutated = true
     end
     if UI.button(uid .. "_dn", "↓", dn_x, ay, w_mv, ah, {
-        ghost = true, disabled = (idx >= #list), font = UI.fonts.xs, align = "center", tooltip = "Move Effect Down",
-    }) and idx < #list then
+        ghost = true, disabled = locked or (idx >= #list), font = UI.fonts.xs, align = "center", tooltip = "Move Effect Down",
+    }) and not locked and idx < #list then
         list[idx], list[idx + 1] = list[idx + 1], list[idx]
         mutated = true
     end
     if UI.button(uid .. "_rm", "×", rm_x, ay, w_rm, ah, {
-        danger = true, font = UI.fonts.xs, align = "center", tooltip = "Remove Effect",
+        danger = true, disabled = locked, font = UI.fonts.xs, align = "center", tooltip = "Remove Effect",
     }) then
         if fx_ctx.scope == "comp_layer" or fx_ctx.scope == "comp_master" then
             table.remove(list, idx)
@@ -1411,8 +1530,9 @@ local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix
         end
     end
 
-    -- Clicking Line 1 selects this effect WITHOUT resetting Inspector.scroll (UX-08)!
-    if top_hov and UI.pressed and not removed then
+    -- Entire card rectangle (excluding Line 2 action buttons) selects this effect cleanly!
+    local over_action_btn = (UI.press_id ~= nil) or (UI.hot_id ~= nil and tostring(UI.hot_id):sub(1, #uid) == uid)
+    if card_hov and not over_action_btn and UI.pressed and not removed then
         state.selected_fx_id = fx.id
         state.selected_fx_ref = make_fx_ref(fx, fx_ctx)
         selected_now = true
@@ -1518,6 +1638,24 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             dy = dy + 34
         end
 
+    elseif target.layer and target.layer.locked == true then
+        local l = target.layer
+        local msg = "Layer '" .. tostring(l.name or "Layer") .. "' is locked and cannot be edited or moved on the stage."
+        love.graphics.setFont(UI.fonts.xs)
+        local _, wrapped = UI.fonts.xs:getWrap(msg, math.max(60, iw - 16))
+        local bh = math.max(48, #wrapped * (UI.fonts.xs:getHeight() + 3) + 16)
+        UI.set_color(UI.theme.warn_bg)
+        love.graphics.rectangle("fill", ix, dy, iw, bh)
+        UI.solid_rect_outline(ix, dy, iw, bh, UI.theme.warn)
+        UI.set_color(UI.theme.warn)
+        love.graphics.printf(msg, ix + 8, dy + 8, math.max(60, iw - 16), "left")
+        dy = dy + bh + 10
+        if UI.button("insp_unlock_layer_" .. tostring(l.id), "Unlock Layer", ix, dy, iw, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
+            l.locked = false
+            changed = true
+        end
+        dy = dy + 34
+
     elseif Inspector.tab == "props" then
         if target.layer then
             local l = target.layer
@@ -1602,18 +1740,156 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             if glch then l.guide_layer = gl; changed = true end
             dy = dy + glh
 
-            -- Text layer inline content editing
+            -- Procedural Shape controls (all 7 SDF shapes + fill/stroke colors + size + corner radius)
+            if l.content and l.content.type == "shape" then
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("PROCEDURAL SHAPE", ix, dy)
+                dy = dy + 17
+
+                local shape_opts = {
+                    { value = "rect",         label = "Rectangle" },
+                    { value = "rounded_rect", label = "Rounded Rectangle" },
+                    { value = "ellipse",      label = "Circle / Ellipse" },
+                    { value = "triangle",     label = "Triangle" },
+                    { value = "diamond",      label = "Diamond / Rhombus" },
+                    { value = "star",         label = "5-Point Star" },
+                    { value = "ring",         label = "Hollow Ring" },
+                }
+                local sk, skch, skh = UI.select_list("lp_sk_" .. tostring(l.id), "Shape Type", shape_opts, l.content.shape or "rect", ix, dy, iw)
+                if skch then l.content.shape = sk; changed = true end
+                dy = dy + skh + 2
+
+                local wf, wfch, wfh = UI.slider("lp_swf", "Shape Width", (l.content.width_frac or 0.45) * 100.0, 2.0, 100.0, ix, dy, iw, { default = 45.0, suffix = "%" })
+                if wfch then l.content.width_frac = wf / 100.0; changed = true end
+                dy = dy + wfh
+                local hf, hfch, hfh = UI.slider("lp_shf", "Shape Height", (l.content.height_frac or 0.45) * 100.0, 2.0, 100.0, ix, dy, iw, { default = 45.0, suffix = "%" })
+                if hfch then l.content.height_frac = hf / 100.0; changed = true end
+                dy = dy + hfh
+
+                if (l.content.shape or "rect") == "rounded_rect" then
+                    local cr_val = tonumber(l.content.corner_radius) or 0.14
+                    if cr_val > 1.0 then cr_val = math.min(1.0, cr_val / 200.0) end
+                    local cr, crch, crh = UI.slider("lp_scr", "Corner Radius", cr_val * 100.0, 0.0, 100.0, ix, dy, iw, { default = 14.0, suffix = "%" })
+                    if crch then l.content.corner_radius = cr / 100.0; changed = true end
+                    dy = dy + crh
+                end
+
+                l.content.fill = l.content.fill or { 240, 240, 250, 255 }
+                local fc = l.content.fill
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print("Fill Color:", ix, dy + 2)
+                local fx_sw = ix + 68
+                for ci, qc in ipairs({ { 245, 245, 250 }, { 18, 20, 26 }, { 40, 230, 200 }, { 255, 78, 108 }, { 250, 204, 65 }, { 108, 130, 255 } }) do
+                    if UI.color_swatch("lp_sfill_" .. ci, qc, fx_sw, dy, 18, 16, fc[1] == qc[1] and fc[2] == qc[2] and fc[3] == qc[3]) then
+                        fc[1], fc[2], fc[3] = qc[1], qc[2], qc[3]; changed = true
+                    end
+                    fx_sw = fx_sw + 21
+                end
+                dy = dy + 22
+                local fr, frch, frh = UI.slider("lp_sfr", "Fill R", fc[1] or 240, 0, 255, ix, dy, iw, { int = true })
+                if frch then fc[1] = math.floor(fr + 0.5); changed = true end
+                dy = dy + frh
+                local fg, fgch, fgh = UI.slider("lp_sfg", "Fill G", fc[2] or 240, 0, 255, ix, dy, iw, { int = true })
+                if fgch then fc[2] = math.floor(fg + 0.5); changed = true end
+                dy = dy + fgh
+                local fb, fbch, fbh = UI.slider("lp_sfb", "Fill B", fc[3] or 250, 0, 255, ix, dy, iw, { int = true })
+                if fbch then fc[3] = math.floor(fb + 0.5); changed = true end
+                dy = dy + fbh
+                local fa, fach, fah = UI.slider("lp_sfa", "Fill Alpha", (fc[4] or 255) / 2.55, 0, 100, ix, dy, iw, { int = true, default = 100, suffix = "%" })
+                if fach then fc[4] = math.floor(fa * 2.55 + 0.5); changed = true end
+                dy = dy + fah
+
+                local spx, spxch, spxh = UI.slider("lp_sstk", "Stroke Width", l.content.stroke_px or 0.0, 0.0, 80.0, ix, dy, iw, { default = 0.0, suffix = " px" })
+                if spxch then l.content.stroke_px = spx; changed = true end
+                dy = dy + spxh
+                if (l.content.stroke_px or 0) > 0.1 then
+                    l.content.stroke = l.content.stroke or { 40, 230, 200, 255 }
+                    local sc = l.content.stroke
+                    sc[4] = 255
+                    local sr, srch, srh = UI.slider("lp_ssr", "Stroke R", sc[1] or 40, 0, 255, ix, dy, iw, { int = true })
+                    if srch then sc[1] = math.floor(sr + 0.5); changed = true end
+                    dy = dy + srh
+                    local sg, sgch, sgh = UI.slider("lp_ssg", "Stroke G", sc[2] or 230, 0, 255, ix, dy, iw, { int = true })
+                    if sgch then sc[2] = math.floor(sg + 0.5); changed = true end
+                    dy = dy + sgh
+                    local sb, sbch, sbh = UI.slider("lp_ssb", "Stroke B", sc[3] or 200, 0, 255, ix, dy, iw, { int = true })
+                    if sbch then sc[3] = math.floor(sb + 0.5); changed = true end
+                    dy = dy + sbh
+                end
+            end
+
+            -- Text layer full controls (content, size up to 800px, align, tracking, color, outline, shadow, bg matte)
             if l.content and l.content.type == "text" then
                 UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
                 love.graphics.setFont(UI.fonts.xs)
-                UI.set_color(UI.theme.text_dim)
-                love.graphics.print("Text Content:", ix, dy)
-                dy = dy + 16
-                UI.text_box("layer_text_edit", l.content.text or "", "Enter text…", ix, dy, iw, 26)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("TEXT CONTENT & STYLE", ix, dy)
+                dy = dy + 17
+                UI.text_box("layer_text_edit", l.content.text or "", "Type title text…", ix, dy, iw, 26, {
+                    on_change = function(nv)
+                        l.content.text = nv
+                        changed = true
+                    end,
+                })
                 dy = dy + 32
-                local sz, szch, szh = UI.slider("lp_tsz", "Font Size", l.content.size_px or 48, 12, 220, ix, dy, iw, { int = true, default = 48, suffix = " px" })
+                local sz, szch, szh = UI.slider("lp_tsz", "Font Size", l.content.size_px or 96, 16, 800, ix, dy, iw, { int = true, default = 96, suffix = " px" })
                 if szch then l.content.size_px = sz; changed = true end
                 dy = dy + szh
+
+                local al, alch, alh = UI.switcher("lp_tal", "Alignment", {
+                    { value = "left", label = "Left" },
+                    { value = "center", label = "Center" },
+                    { value = "right", label = "Right" },
+                }, l.content.align or "center", ix, dy, iw)
+                if alch then l.content.align = al; changed = true end
+                dy = dy + alh + 2
+
+                local trk, trkch, trkh = UI.slider("lp_ttrk", "Letter Tracking", l.content.tracking_px or 2.0, -4.0, 48.0, ix, dy, iw, { int = true, default = 2, suffix = " px" })
+                if trkch then l.content.tracking_px = trk; changed = true end
+                dy = dy + trkh
+
+                local outp, outch, outh = UI.slider("lp_tout", "Outline", l.content.outline_px or 0.0, 0.0, 16.0, ix, dy, iw, { int = true, default = 3, suffix = " px" })
+                if outch then l.content.outline_px = outp; changed = true end
+                dy = dy + outh
+
+                local shdp, shdch, shdh = UI.slider("lp_tshd", "Drop Shadow", l.content.shadow_px or 0.0, 0.0, 48.0, ix, dy, iw, { int = true, default = 4, suffix = " px" })
+                if shdch then l.content.shadow_px = shdp; changed = true end
+                dy = dy + shdh
+
+                l.content.color = l.content.color or { 245, 245, 250, 255 }
+                local tc = l.content.color
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print("Text Color:", ix, dy + 2)
+                local tx_sw = ix + 72
+                for ci, qc in ipairs({ { 245, 245, 250 }, { 15, 17, 22 }, { 40, 230, 200 }, { 255, 78, 108 }, { 250, 204, 65 }, { 112, 255, 140 } }) do
+                    if UI.color_swatch("lp_tcol_" .. ci, qc, tx_sw, dy, 18, 16, tc[1] == qc[1] and tc[2] == qc[2] and tc[3] == qc[3]) then
+                        tc[1], tc[2], tc[3], tc[4] = qc[1], qc[2], qc[3], 255; changed = true
+                    end
+                    tx_sw = tx_sw + 21
+                end
+                dy = dy + 22
+                local tr, trch, trh = UI.slider("lp_tcr", "Text R", tc[1] or 245, 0, 255, ix, dy, iw, { int = true })
+                if trch then tc[1] = math.floor(tr + 0.5); changed = true end
+                dy = dy + trh
+                local tg, tgch, tgh = UI.slider("lp_tcg", "Text G", tc[2] or 245, 0, 255, ix, dy, iw, { int = true })
+                if tgch then tc[2] = math.floor(tg + 0.5); changed = true end
+                dy = dy + tgh
+                local tb, tbch, tbh = UI.slider("lp_tcb", "Text B", tc[3] or 250, 0, 255, ix, dy, iw, { int = true })
+                if tbch then tc[3] = math.floor(tb + 0.5); changed = true end
+                dy = dy + tbh
+
+                l.content.bg_color = l.content.bg_color or { 0, 0, 0, 0 }
+                local has_bg = (l.content.bg_color[4] or 0) > 0
+                local bgv, bgch, bgh = UI.toggle("lp_tbg", "Text Background Box", has_bg, ix, dy, iw)
+                if bgch then
+                    l.content.bg_color = bgv and { 12, 14, 20, 210 } or { 0, 0, 0, 0 }
+                    changed = true
+                end
+                dy = dy + bgh
             end
         elseif target.clip then
             local c = target.clip
@@ -1623,6 +1899,30 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             local ov, och, oh = UI.slider("cp_op", "Clip Opacity", c.opacity or 1.0, 0.0, 1.0, ix, dy, iw, { default = 1.0 })
             if och then c.opacity = ov; changed = true end
             dy = dy + oh
+
+            -- Custom Timeline Clip Color picker (8 studio colors + Auto reset)
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text_dim)
+            love.graphics.print("Timeline Color:", ix, dy + 3)
+            local cl_sw_x = ix
+            dy = dy + 18
+            local clip_colors = {
+                { 36, 178, 152 }, { 66, 135, 245 }, { 156, 98, 240 }, { 230, 76, 118 },
+                { 238, 168, 48 }, { 82, 198, 108 }, { 236, 112, 70 }, { 118, 134, 158 },
+            }
+            for ci, rgb in ipairs(clip_colors) do
+                local is_cur = c.color and c.color[1] == rgb[1] and c.color[2] == rgb[2] and c.color[3] == rgb[3]
+                if UI.color_swatch("cp_col_" .. ci, rgb, cl_sw_x, dy, 20, 18, is_cur, { tooltip = "Set custom timeline clip color" }) then
+                    c.color = { rgb[1], rgb[2], rgb[3] }
+                    changed = true
+                end
+                cl_sw_x = cl_sw_x + 23
+            end
+            if UI.button("cp_col_auto", "Auto", cl_sw_x + 2, dy, math.max(36, ix + iw - cl_sw_x - 2), 18, { ghost = true, active = (c.color == nil), font = UI.fonts.xs, align = "center", tooltip = "Use automatic distinct color per clip" }) then
+                c.color = nil
+                changed = true
+            end
+            dy = dy + 24
 
             -- V1-010: Route Playback Speed & Reverse through authoritative Rust NLE commands (syncs linked audio + checks locks!)
             local drag = Inspector._speed_drag

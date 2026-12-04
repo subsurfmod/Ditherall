@@ -1392,7 +1392,7 @@ pub extern "C" fn ds_get_orig_rev(engine: *mut DitherEngine) -> u64 {
 #[no_mangle]
 pub extern "C" fn ds_set_preview_cap(engine: *mut DitherEngine, max_w: u32) {
     if let Some(e) = unsafe { engine.as_mut() } {
-        e.preview_max_width = if max_w == 0 { 960 } else { max_w.clamp(240, 1920) };
+        e.preview_max_width = if max_w == 0 { 960 } else { max_w.clamp(240, 4096) };
     }
 }
 
@@ -1970,6 +1970,18 @@ pub extern "C" fn ds_get_presets_v2_json(engine: *mut DitherEngine) -> *mut c_ch
 }
 
 #[no_mangle]
+pub extern "C" fn ds_toggle_preset_favorite(engine: *mut DitherEngine, id_ptr: *const c_char) -> c_int {
+    let Some(_e) = (unsafe { engine.as_mut() }) else { return -1; };
+    let Some(pid) = cstr_to_str(id_ptr) else { return -1; };
+    let dir = crate::preset_store::default_user_preset_dir();
+    match crate::preset_store::toggle_favorite_preset_in_dir(&dir, pid) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn ds_save_preset_v2_json(engine: *mut DitherEngine, json_ptr: *const c_char) -> *mut c_char {
     let Some(e) = (unsafe { engine.as_ref() }) else {
         return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
@@ -2230,6 +2242,12 @@ struct EnqueueExportReq {
     /// "sequence" | "composition" | "loop" (ST-11 unified Deliver queue)
     #[serde(default)]
     source_mode: String,
+    /// "fit" | "fill" | "crop" | "stretch"
+    #[serde(default)]
+    fit_mode: String,
+    /// "smooth" | "nearest"
+    #[serde(default)]
+    sampling: String,
 }
 fn default_true_ffi() -> bool { true }
 fn default_crf_ffi() -> u32 { 18 }
@@ -2297,7 +2315,7 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
             .unwrap_or("Export Job")
             .to_string()
     });
-    e.export_queue.enqueue(
+    e.export_queue.enqueue_with_framing(
         lbl,
         req.output_path,
         req.profile,
@@ -2307,6 +2325,8 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
         w,
         h,
         fps,
+        req.fit_mode,
+        req.sampling,
         req.start_frame,
         end_f,
         req.keep_audio && !use_comp_snapshot,
@@ -3305,6 +3325,10 @@ pub extern "C" fn ds_composition_command_json(
                         let sk = match str_f("shape") {
                             "ellipse" => ShapeKind::Ellipse,
                             "rounded_rect" => ShapeKind::RoundedRect,
+                            "triangle" => ShapeKind::Triangle,
+                            "diamond" => ShapeKind::Diamond,
+                            "star" => ShapeKind::Star,
+                            "ring" => ShapeKind::Ring,
                             _ => ShapeKind::Rect,
                         };
                         ("Shape Layer".into(), ImageLayerContent::Shape {
@@ -3312,23 +3336,25 @@ pub extern "C" fn ds_composition_command_json(
                             fill: [240, 240, 250, 255],
                             stroke: [40, 230, 200, 255],
                             stroke_px: 0.0,
-                            corner_radius: 0.08,
+                            corner_radius: 0.14,
                             width_frac: 0.45,
                             height_frac: 0.45,
                         })
                     }
                     "text" => {
                         let t = if str_f("text").is_empty() { "TITLE" } else { str_f("text") };
+                        let auto_sz = (doc.canvas_height.max(480) as f32 * 0.085).round().clamp(48.0, 420.0);
+                        let req_sz = u32_f("size_px");
                         ("Text Layer".into(), ImageLayerContent::Text {
                             text: t.into(),
                             color: [245, 245, 250, 255],
-                            size_px: u32_f("size_px").max(48) as f32,
+                            size_px: if req_sz > 0 { req_sz as f32 } else { auto_sz },
                             align: "center".into(),
-                            tracking_px: 1.0,
+                            tracking_px: 2.0,
                             line_spacing: 1.25,
-                            outline_px: 0.0,
-                            outline_color: [0, 0, 0, 255],
-                            shadow_px: 0.0,
+                            outline_px: 3.0,
+                            outline_color: [10, 12, 18, 255],
+                            shadow_px: 4.0,
                             bg_color: [0, 0, 0, 0],
                         })
                     }
@@ -3377,17 +3403,26 @@ pub extern "C" fn ds_composition_command_json(
             let mut removed = false;
             e.undo_history.push_before_edit("Delete Layer", &e.config, &e.nle);
             if let Some(ref mut doc) = e.nle.image_doc {
-                let before = doc.layers.len();
-                doc.layers.retain(|l| l.id != lid);
-                removed = doc.layers.len() < before;
-                for l in &mut doc.layers {
-                    if l.parent_id == Some(lid) {
-                        l.parent_id = None;
+                fn remove_rec(list: &mut Vec<ImageLayer>, lid: u64) -> bool {
+                    let before = list.len();
+                    list.retain(|l| l.id != lid);
+                    let mut hit = list.len() < before;
+                    for l in list.iter_mut() {
+                        if l.parent_id == Some(lid) {
+                            l.parent_id = None;
+                        }
+                        if l.track_matte.as_ref().map(|m| m.source_layer_id) == Some(lid) {
+                            l.track_matte = None;
+                        }
+                        if let ImageLayerContent::Group { ref mut children } = l.content {
+                            if remove_rec(children, lid) {
+                                hit = true;
+                            }
+                        }
                     }
-                    if l.track_matte.as_ref().map(|m| m.source_layer_id) == Some(lid) {
-                        l.track_matte = None;
-                    }
+                    hit
                 }
+                removed = remove_rec(&mut doc.layers, lid);
             }
             if removed {
                 e.sync_active_comp_to_registry();
@@ -4794,6 +4829,13 @@ struct ImageExportSpec {
     quality: u8,
     flatten_alpha: bool,
     flatten_bg: [u8; 3],
+    /// Optional target export resolution (0 = native canvas)
+    width: u32,
+    height: u32,
+    /// "fit" | "fill" | "crop" | "stretch"
+    fit_mode: String,
+    /// "smooth" | "nearest"
+    sampling: String,
 }
 
 impl Default for ImageExportSpec {
@@ -4804,6 +4846,10 @@ impl Default for ImageExportSpec {
             quality: 92,
             flatten_alpha: false,
             flatten_bg: [0, 0, 0],
+            width: 0,
+            height: 0,
+            fit_mode: "fit".into(),
+            sampling: "smooth".into(),
         }
     }
 }
@@ -4831,7 +4877,7 @@ pub extern "C" fn ds_export_image_spec_json(
     }
 
     // Re-render with `is_export = true` when image_doc is active so Guide Layers are excluded!
-    let (mut rgba, w, h) = if e.workspace_mode == 0 && e.nle.image_doc_enabled && e.nle.image_doc.is_some() {
+    let (mut rgba, mut w, mut h) = if e.workspace_mode == 0 && e.nle.image_doc_enabled && e.nle.image_doc.is_some() {
         let doc = e.nle.image_doc.as_ref().unwrap().clone();
         let comp_lookup: HashMap<String, &ImageDocument> = e
             .nle
@@ -4867,6 +4913,18 @@ pub extern "C" fn ds_export_image_spec_json(
 
     let fmt = spec.format.to_lowercase();
     let needs_flatten = spec.flatten_alpha || fmt == "jpeg" || fmt == "jpg";
+    if spec.width >= 16 && spec.height >= 16 && (spec.width != w || spec.height != h) {
+        let matte = if needs_flatten {
+            [spec.flatten_bg[0], spec.flatten_bg[1], spec.flatten_bg[2], 255]
+        } else {
+            [0, 0, 0, 0]
+        };
+        let fit_mode = if spec.fit_mode.trim().is_empty() { "fit" } else { spec.fit_mode.trim() };
+        let sampling = if spec.sampling.trim().is_empty() { "smooth" } else { spec.sampling.trim() };
+        rgba = crate::compositor::rescale_frame_rgba(&rgba, w, h, spec.width, spec.height, fit_mode, sampling, matte);
+        w = spec.width;
+        h = spec.height;
+    }
     if needs_flatten {
         let [br, bg, bb] = spec.flatten_bg;
         for px in rgba.chunks_exact_mut(4) {

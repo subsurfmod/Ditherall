@@ -285,6 +285,53 @@ function PresetLab.reload(engine)
     end
 end
 
+function PresetLab.create_blank_draft(name)
+    local st = PresetLab.state
+    local nm = (name and name ~= "") and name or ("My Preset " .. tostring(os.time() % 1000))
+    st.draft = {
+        preset_id = "usr:" .. (nm:lower():gsub("[^a-z0-9]+", "_")) .. "_" .. tostring(os.time() % 100000),
+        name = nm,
+        description = "Custom user preset",
+        builtin = false,
+        favorite = false,
+        revision = 1,
+        stages = json.array({}),
+        macros = json.array({}),
+    }
+    st.draft_stage_idx = 0
+    st.draft_dirty = true
+    st.draft_needs_render = true
+    st.draft_sig = nil
+    st.confirm_replace_key = nil
+end
+
+function PresetLab.handle_text(t)
+    local st = PresetLab.state
+    if st.draft and UI.focused_input_id == "pl_draft_name" then
+        st.draft.name = UI.text_edit_insert("pl_draft_name", st.draft.name or "", t)
+        st.draft_dirty = true
+        return true
+    end
+    return false
+end
+
+function PresetLab.handle_key(key)
+    local st = PresetLab.state
+    if st.draft and UI.focused_input_id == "pl_draft_name" then
+        local cur = st.draft.name or ""
+        local nt, _, submitted, cancelled = UI.text_edit_key("pl_draft_name", cur, key)
+        if nt ~= cur then
+            st.draft.name = nt
+            st.draft_dirty = true
+        end
+        if submitted or cancelled then
+            UI.focused_input_id = nil
+        end
+        return true
+    end
+    return false
+end
+
 function PresetLab.open_draft_from_record(rec, fork_copy)
     local st = PresetLab.state
     local d = deep_copy(rec)
@@ -354,9 +401,21 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
     UI.dotted_hline(gx, gy + hh, gw)
     love.graphics.setFont(UI.fonts.title)
     UI.set_color(UI.theme.text)
-    local hdr = st.draft and ("PRESET LAB: " .. (st.draft.name or "Draft") .. (st.draft_dirty and "*" or ""))
-        or ("PRESET LIBRARY (" .. tostring(#st.records) .. ")")
-    love.graphics.print(hdr, gx + 16, gy + 12)
+    if st.draft then
+        love.graphics.print("PRESET LAB:", gx + 16, gy + 12)
+        local name_x = gx + 142
+        local name_w = math.max(120, math.min(260, gw - 490))
+        UI.text_box("pl_draft_name", st.draft.name or "", "Preset name…", name_x, gy + 9, name_w, 28, {
+            font = UI.fonts.sm,
+            tooltip = "Click to rename this custom preset",
+            on_change = function(nv)
+                st.draft.name = nv
+                st.draft_dirty = true
+            end,
+        })
+    else
+        love.graphics.print("PRESET LIBRARY (" .. tostring(#st.records) .. ")", gx + 16, gy + 12)
+    end
 
     local bx = gx + gw - 16
     if st.draft then
@@ -385,18 +444,19 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         bx = bx - 90
         if UI.button("pl_save", "Save Preset", bx - 96, gy + 9, 96, 28, { primary = true, align = "center", font = UI.fonts.xs }) then
             st.draft.builtin = false
+            if not st.draft.name or st.draft.name == "" then st.draft.name = "My Custom Preset" end
             st.draft.revision = (st.draft.revision or 0) + 1
             local res = engine:save_preset_v2(st.draft)
             if res and res.ok then
                 PresetLab.reload(engine)
                 st.draft_dirty = false
-                cb.notify("saved preset rev " .. tostring(st.draft.revision))
+                cb.notify("saved preset '" .. tostring(st.draft.name) .. "' (rev " .. tostring(st.draft.revision) .. ")")
             else
                 cb.notify("save failed: " .. tostring(res and res.error), true)
             end
         end
     else
-        if UI.button("pl_imp", "Import .json", bx - 102, gy + 9, 102, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        if UI.button("pl_imp", "Import .json", bx - 96, gy + 9, 96, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
             local path, dlg_err = Dialogs.open_file("Import Preset JSON", "Undithered Preset", "*.json")
             if dlg_err then cb.notify(dlg_err, true)
             elseif path then
@@ -413,10 +473,16 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
                 end
             end
         end
-        bx = bx - 110
-        if UI.button("pl_from_cur", "+ From Active Stack", bx - 140, gy + 9, 140, 28, { primary = true, align = "center", font = UI.fonts.xs }) then
+        bx = bx - 104
+        if UI.button("pl_new_blank", "+ New Preset", bx - 104, gy + 9, 104, 28, { ghost = true, align = "center", font = UI.fonts.xs, tooltip = "Create a brand-new blank custom preset from scratch" }) then
+            PresetLab.create_blank_draft("My New Preset")
+            UI.focused_input_id = "pl_draft_name"
+        end
+        bx = bx - 112
+        if UI.button("pl_from_cur", "+ Save Active Stack", bx - 144, gy + 9, 144, 28, { primary = true, align = "center", font = UI.fonts.xs, tooltip = "Create a new preset from the currently active FX stack" }) then
             local stack = cb.get_active_stack()
             PresetLab.create_draft_from_stack("My Custom Look", stack)
+            UI.focused_input_id = "pl_draft_name"
         end
     end
 
@@ -775,7 +841,11 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         local is_sel = (st.selected_id == rec.preset_id)
         if is_sel then sel_rec = rec end
         if cy + card_h >= list_y - 20 and cy <= list_y + list_h + 20 then
-            local hov = UI.in_rect(cx, cy, card_w, card_h)
+            local fav_x = cx + card_w - 28
+            local fav_y = cy + 6
+            local in_fav_btn = UI.in_rect(fav_x, fav_y, 22, 20)
+            local hov = UI.in_rect(cx, cy, card_w, card_h) and not in_fav_btn
+            if hov then UI.set_cursor("hand", 1) end
             if hov and UI.pressed then
                 if st.selected_id ~= rec.preset_id then
                     st.confirm_replace_key = nil
@@ -789,8 +859,23 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             if is_sel then UI.solid_rect_outline(cx, cy, card_w, card_h, UI.theme.kf_active) else UI.dotted_rect(cx, cy, card_w, card_h) end
             love.graphics.setFont(UI.fonts.sm)
             UI.set_color(is_sel and UI.theme.kf_active or UI.theme.text)
-            local nm = UI.truncate(UI.fonts.sm, rec.name or rec.preset_id, math.max(24, card_w - 20))
+            local nm = UI.truncate(UI.fonts.sm, rec.name or rec.preset_id, math.max(24, card_w - 42))
             love.graphics.print(nm, cx + 10, cy + 8)
+            -- Persistent Favorite star button on every preset card!
+            if UI.button("pl_fav_" .. tostring(rec.preset_id), rec.favorite and "★" or "☆", fav_x, fav_y, 22, 20, {
+                active = rec.favorite == true,
+                ghost = not rec.favorite,
+                font = UI.fonts.sm,
+                align = "center",
+                tooltip = rec.favorite and "Remove from Favorites" or "Add to Favorites",
+            }) then
+                local nf = engine and engine.toggle_preset_favorite and engine:toggle_preset_favorite(rec.preset_id)
+                if nf ~= nil then
+                    rec.favorite = nf
+                else
+                    rec.favorite = not (rec.favorite == true)
+                end
+            end
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
             local meta = string.format("%d pass%s · %s · r%d", #(rec.stages or {}), (#(rec.stages or {}) == 1 and "" or "es"), rec.builtin and "factory" or "user", rec.revision or 1)
@@ -876,6 +961,13 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             dy = dy + 16
         end
         dy = dy + 8
+
+        local fav_lbl = sel_rec.favorite and "★ Favorited (Click to Unstar)" or "☆ Add to Favorites"
+        if UI.button("pl_det_fav", fav_lbl, dx + 12, dy, inner_w, 24, { active = sel_rec.favorite == true, ghost = not sel_rec.favorite, align = "center", font = UI.fonts.xs }) then
+            local nf = engine and engine.toggle_preset_favorite and engine:toggle_preset_favorite(sel_rec.preset_id)
+            if nf ~= nil then sel_rec.favorite = nf else sel_rec.favorite = not (sel_rec.favorite == true) end
+        end
+        dy = dy + 28
 
         dy = dy + draw_apply_actions("pl_lib", st, cb, sel_rec, dx + 12, dy, inner_w) + 2
 

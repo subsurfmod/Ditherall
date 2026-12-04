@@ -5,7 +5,7 @@
 !include "FileFunc.nsh"
 
 !define APP_NAME "Undithered Studio"
-!define APP_VERSION "1.1.2"
+!define APP_VERSION "1.2.0"
 !define APP_EXE "Undithered.exe"
 
 Name "${APP_NAME} ${APP_VERSION} Portable"
@@ -17,7 +17,7 @@ AutoCloseWindow true
 Icon "${ICON_FILE}"
 SetCompressor /SOLID lzma
 
-VIProductVersion "1.1.2.0"
+VIProductVersion "1.2.0.0"
 VIAddVersionKey "ProductName" "${APP_NAME} Portable"
 VIAddVersionKey "CompanyName" "Undithered"
 VIAddVersionKey "FileDescription" "${APP_NAME} Portable (Windows 10+ x64)"

@@ -738,6 +738,7 @@ fn v16_v19_v20_v21_v24_export_snapshot_ffv1_lossless_verify_and_scopes() {
         export_width: 64,
         export_height: 48,
         export_fps: 24.0,
+        ..VideoExportOptions::default()
     };
     let cancel = AtomicBool::new(false);
     let cur = AtomicU32::new(0);

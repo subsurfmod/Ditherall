@@ -1,5 +1,5 @@
 Name:           undithered
-Version:        1.1.2
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Non-destructive dithering, spectral phosphor, video NLE & loop studio
 License:        GPL-3.0-or-later
@@ -46,6 +46,9 @@ cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 %{_datadir}/icons/hicolor/512x512/apps/undithered.png
 
 %changelog
+* Sat Dec 05 2026 Undithered Maintainers <maintainers@undithered.local> - 1.2.0-1
+- Major performance & studio UX release (35x video playback, 14x export, resolution/scaling/cropping lists, editable dither colors, locking, 7 shapes, Group folders, cursors, closable tabs, Video zoom/res, clip colors, preset favorites)
+
 * Fri Dec 04 2026 Undithered Maintainers <maintainers@undithered.local> - 1.1.2-1
 - Unpack all built-in presets into real individual editable FX stack stages
 - High-resolution 4K/24MP rendering optimizations (LUT linear/sRGB, drag proxy, zero-copy stack)

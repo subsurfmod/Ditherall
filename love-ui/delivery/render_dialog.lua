@@ -17,6 +17,12 @@ Deliver.vid_profile = "web_h264"  -- "web_h264" | "high444_h264" | "pixel_perfec
 Deliver.crf = 18
 Deliver.keep_audio = true
 Deliver.use_work_area = false
+Deliver.res_preset = "native" -- "native" | "4k" | "1440p" | "1080p" | "720p" | "480p" | "vert_1080" | "square_1080" | "half" | "double" | "custom"
+Deliver.custom_w = 1920
+Deliver.custom_h = 1080
+Deliver.lock_aspect = true
+Deliver.fit_mode = "fit"      -- "fit" | "fill" | "crop" | "stretch"
+Deliver.sampling = "smooth"   -- "smooth" | "nearest"
 Deliver.last_loop_report = nil
 Deliver.last_export_msg = nil
 
@@ -47,6 +53,148 @@ local VID_PROFILES = {
     { value = "audio_wav_only",            label = "Audio Mixdown WAV",  ext = "wav" },
 }
 
+local RES_PRESETS = {
+    { value = "native",      label = "Native (Source Resolution)", sub = "1:1" },
+    { value = "4k",          label = "4K Ultra HD",                sub = "3840x2160" },
+    { value = "1440p",       label = "1440p Quad HD",              sub = "2560x1440" },
+    { value = "1080p",       label = "1080p Full HD",              sub = "1920x1080" },
+    { value = "720p",        label = "720p HD",                    sub = "1280x720" },
+    { value = "480p",        label = "480p Standard",              sub = "854x480" },
+    { value = "vert_1080",   label = "Vertical 9:16 (Reels/Shorts)", sub = "1080x1920" },
+    { value = "square_1080", label = "Square 1:1 (Social)",        sub = "1080x1080" },
+    { value = "half",        label = "Half Scale",                 sub = "50%" },
+    { value = "double",      label = "Double Scale",               sub = "200%" },
+    { value = "custom",      label = "Custom Width x Height…",     sub = "Manual" },
+}
+
+local FIT_MODES = {
+    { value = "fit",     label = "Fit (Downscale / Upscale)", sub = "Keep full frame" },
+    { value = "fill",    label = "Fill (Scale + Center Crop)", sub = "No black bars" },
+    { value = "crop",    label = "Crop (1:1 Center Window)",  sub = "Zero scaling" },
+    { value = "stretch", label = "Stretch to Target",         sub = "Exact WxH" },
+}
+
+local SAMPLING_MODES = {
+    { value = "smooth",  label = "Smooth (Anti-Aliased)",     sub = "Area / Bilinear" },
+    { value = "nearest", label = "Crisp Pixel (Nearest)",     sub = "Sharp dither" },
+}
+
+local function snap_dim(v, force_even)
+    local n = math.max(16, math.min(7680, math.floor((tonumber(v) or 16) + 0.5)))
+    if force_even then
+        n = math.max(16, math.floor(n / 2) * 2)
+    end
+    return n
+end
+
+local function resolve_output_dims(src_w, src_h, force_even)
+    local sw = math.max(16, math.floor(tonumber(src_w) or 1920))
+    local sh = math.max(16, math.floor(tonumber(src_h) or 1080))
+    local p = Deliver.res_preset or "native"
+    local w, h = sw, sh
+    if p == "4k" then w, h = 3840, 2160
+    elseif p == "1440p" then w, h = 2560, 1440
+    elseif p == "1080p" then w, h = 1920, 1080
+    elseif p == "720p" then w, h = 1280, 720
+    elseif p == "480p" then w, h = 854, 480
+    elseif p == "vert_1080" then w, h = 1080, 1920
+    elseif p == "square_1080" then w, h = 1080, 1080
+    elseif p == "half" then w, h = sw * 0.5, sh * 0.5
+    elseif p == "double" then w, h = sw * 2.0, sh * 2.0
+    elseif p == "custom" then w, h = Deliver.custom_w or sw, Deliver.custom_h or sh
+    end
+    return snap_dim(w, force_even), snap_dim(h, force_even)
+end
+
+local function describe_scaling_action(src_w, src_h, out_w, out_h, fit_mode, sampling)
+    if out_w == src_w and out_h == src_h then
+        return "Native 1:1 (No Rescaling)"
+    end
+    local fm = fit_mode or "fit"
+    local sm = (sampling == "nearest") and "Nearest" or "Smooth"
+    if fm == "crop" then
+        if out_w <= src_w and out_h <= src_h then
+            return string.format("Center Crop 1:1 (from %dx%d)", src_w, src_h)
+        end
+        return string.format("Center Pad/Crop 1:1 (from %dx%d)", src_w, src_h)
+    end
+    local ratio = math.sqrt((out_w * out_h) / math.max(1, src_w * src_h))
+    local dir = (ratio < 0.995) and "Downscale" or ((ratio > 1.005) and "Upscale" or "Reframe")
+    local mode_lbl = (fm == "fill" and "Fill+Crop") or (fm == "stretch" and "Stretch") or "Fit"
+    return string.format("%s %.2fx (%s · %s)", dir, ratio, mode_lbl, sm)
+end
+
+local function draw_resolution_controls(prefix, src_w, src_h, force_even, lx, ly, lw)
+    local sw = math.max(16, math.floor(tonumber(src_w) or 1920))
+    local sh = math.max(16, math.floor(tonumber(src_h) or 1080))
+    local opts_dyn = {}
+    for i, o in ipairs(RES_PRESETS) do
+        if o.value == "native" then
+            opts_dyn[i] = { value = "native", label = "Native (Source)", sub = string.format("%dx%d", sw, sh) }
+        elseif o.value == "half" then
+            opts_dyn[i] = { value = "half", label = "Half Scale (50%)", sub = string.format("%dx%d", snap_dim(sw * 0.5, force_even), snap_dim(sh * 0.5, force_even)) }
+        elseif o.value == "double" then
+            opts_dyn[i] = { value = "double", label = "Double Scale (200%)", sub = string.format("%dx%d", snap_dim(sw * 2.0, force_even), snap_dim(sh * 2.0, force_even)) }
+        else
+            opts_dyn[i] = o
+        end
+    end
+    local v, ch, hh = UI.select_list(prefix .. "_res", string.format("Output Resolution (Source %dx%d)", sw, sh), opts_dyn, Deliver.res_preset, lx, ly, lw)
+    if ch then
+        Deliver.res_preset = v
+        if v == "custom" then
+            Deliver.custom_w = snap_dim(sw, force_even)
+            Deliver.custom_h = snap_dim(sh, force_even)
+        end
+    end
+    ly = ly + hh + 4
+
+    if Deliver.res_preset == "custom" then
+        local aspect = sw / math.max(1, sh)
+        local la, lch, lhh = UI.toggle(prefix .. "_lock_ar", "Lock Source Aspect Ratio", Deliver.lock_aspect, lx, ly, lw)
+        if lch then
+            Deliver.lock_aspect = la
+            if la then
+                Deliver.custom_h = snap_dim((Deliver.custom_w or sw) / aspect, force_even)
+            end
+        end
+        ly = ly + lhh + 4
+
+        local cw, cw_ch, cw_h = UI.slider(prefix .. "_cw", "Width (px — click value to type)", Deliver.custom_w or sw, 64, 7680, lx, ly, lw, { int = true, default = sw, suffix = "px" })
+        if cw_ch then
+            Deliver.custom_w = snap_dim(cw, force_even)
+            if Deliver.lock_aspect then
+                Deliver.custom_h = snap_dim(Deliver.custom_w / aspect, force_even)
+            end
+        end
+        ly = ly + cw_h + 4
+
+        local chv, ch_ch, ch_h = UI.slider(prefix .. "_ch", "Height (px — click value to type)", Deliver.custom_h or sh, 64, 4320, lx, ly, lw, { int = true, default = sh, suffix = "px" })
+        if ch_ch then
+            Deliver.custom_h = snap_dim(chv, force_even)
+            if Deliver.lock_aspect then
+                Deliver.custom_w = snap_dim(Deliver.custom_h * aspect, force_even)
+            end
+        end
+        ly = ly + ch_h + 6
+    end
+
+    local out_w, out_h = resolve_output_dims(sw, sh, force_even)
+    if out_w ~= sw or out_h ~= sh then
+        local fm, fch, fhh = UI.select_list(prefix .. "_fit", "Scaling / Cropping Mode", FIT_MODES, Deliver.fit_mode, lx, ly, lw)
+        if fch then Deliver.fit_mode = fm end
+        ly = ly + fhh + 4
+
+        if Deliver.fit_mode ~= "crop" then
+            local sm, sch, shh = UI.select_list(prefix .. "_samp", "Resample Filter", SAMPLING_MODES, Deliver.sampling, lx, ly, lw)
+            if sch then Deliver.sampling = sm end
+            ly = ly + shh + 4
+        end
+    end
+
+    return ly, out_w, out_h, describe_scaling_action(sw, sh, out_w, out_h, Deliver.fit_mode, Deliver.sampling)
+end
+
 local PROFILE_CHROMA_NOTE = {
     png                       = "RGBA Lossless · Full alpha preserved (unless flattened)",
     jpeg                      = "YUV 4:2:0 Lossy · Flattened matte, fine 1px dither may soften",
@@ -66,8 +214,10 @@ local function format_job_log(j)
         "Status: " .. tostring(j.status or "unknown") .. " (Phase: " .. tostring(j.phase or "") .. ")",
         "Profile: " .. tostring(j.profile or "unknown"),
         "Output Path: " .. tostring(j.output_path or ""),
-        string.format("Dimensions: %dx%d @ %.2f fps · Range [%d..%d] · Elapsed %.2fs",
-            tonumber(j.width) or 0, tonumber(j.height) or 0, tonumber(j.fps) or 0,
+        string.format("Dimensions: %dx%d (%s/%s) @ %.2f fps · Range [%d..%d] · Elapsed %.2fs",
+            tonumber(j.width) or 0, tonumber(j.height) or 0,
+            tostring(j.fit_mode or "fit"), tostring(j.sampling or "smooth"),
+            tonumber(j.fps) or 0,
             tonumber(j.start_frame) or 0, tonumber(j.end_frame) or 0, tonumber(j.elapsed_sec) or 0),
     }
     if j.verification then
@@ -134,6 +284,7 @@ local function draw_preflight_summary(x, y, w, info)
 
     local rows = {
         { k = "Source: ",   v = info.source,  col = UI.theme.text },
+        { k = "Output: ",   v = info.output,  col = UI.theme.accent or UI.theme.text },
         { k = "Range: ",    v = info.range,   col = UI.theme.text },
         { k = "Frames: ",   v = info.frames,  col = UI.theme.text },
         { k = "Format: ",   v = info.chroma,  col = info.chroma_warn and UI.theme.warn or UI.theme.text_dim },
@@ -253,6 +404,7 @@ function Deliver.draw(W, H, state, dispatch)
 
     local preflight = {
         source = "",
+        output = "",
         range = "",
         frames = "",
         chroma = "",
@@ -297,7 +449,13 @@ function Deliver.draw(W, H, state, dispatch)
             end
         end
 
-        preflight.source = string.format("Active Canvas (%dx%d · Guide layers excluded)", st.out_w or 0, st.out_h or 0)
+        local img_src_w = (nle.image_doc and nle.image_doc.canvas_width and nle.image_doc.canvas_width > 0 and nle.image_doc.canvas_width) or st.out_w or 1920
+        local img_src_h = (nle.image_doc and nle.image_doc.canvas_height and nle.image_doc.canvas_height > 0 and nle.image_doc.canvas_height) or st.out_h or 1080
+        local out_w, out_h, scale_desc
+        ly, out_w, out_h, scale_desc = draw_resolution_controls("del_img", img_src_w, img_src_h, false, lx, ly, lw)
+
+        preflight.source = string.format("Active Canvas (%dx%d · Guide layers excluded)", img_src_w, img_src_h)
+        preflight.output = string.format("%dx%d · %s", out_w, out_h, scale_desc)
         preflight.range = string.format("Current Frame #%d", tonumber(st.current_frame) or 0)
         preflight.frames = "1 still frame"
         preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.img_fmt] or Deliver.img_fmt:upper()
@@ -312,6 +470,10 @@ function Deliver.draw(W, H, state, dispatch)
                 quality = Deliver.img_quality,
                 flatten_alpha = Deliver.img_flatten or (Deliver.img_fmt == "jpeg"),
                 flatten_bg = Deliver.img_bg,
+                width = (Deliver.res_preset ~= "native") and out_w or 0,
+                height = (Deliver.res_preset ~= "native") and out_h or 0,
+                fit_mode = Deliver.fit_mode,
+                sampling = Deliver.sampling,
             })
         end
         ly = ly + 38
@@ -324,6 +486,11 @@ function Deliver.draw(W, H, state, dispatch)
         local cv, cch, chh = UI.slider("del_lcrf", "Quality (CRF — lower is sharper)", Deliver.crf, 8, 32, lx, ly, lw, { int = true, default = 18 })
         if cch then Deliver.crf = math.floor(cv) end
         ly = ly + chh + 6
+
+        local loop_src_w = (nle.image_doc and nle.image_doc.canvas_width and nle.image_doc.canvas_width > 0 and nle.image_doc.canvas_width) or nle.width or st.out_w or 1920
+        local loop_src_h = (nle.image_doc and nle.image_doc.canvas_height and nle.image_doc.canvas_height > 0 and nle.image_doc.canvas_height) or nle.height or st.out_h or 1080
+        local out_w, out_h, scale_desc
+        ly, out_w, out_h, scale_desc = draw_resolution_controls("del_loop", loop_src_w, loop_src_h, true, lx, ly, lw)
 
         if UI.button("del_val_loop", "Validate Seamless Loop Seam", lx, ly, lw, 26, { font = UI.fonts.xs, align = "center" }) then
             dispatch("motion.validate_loop")
@@ -348,7 +515,8 @@ function Deliver.draw(W, H, state, dispatch)
         local ef = use_wa and work_out or comp_frames
         local est_f = math.max(1, ef - sf)
 
-        preflight.source = string.format("Seamless Loop (%dx%d @ %.2f fps)", nle.width or st.out_w or 1920, nle.height or st.out_h or 1080, comp_fps)
+        preflight.source = string.format("Seamless Loop (%dx%d @ %.2f fps)", loop_src_w, loop_src_h, comp_fps)
+        preflight.output = string.format("%dx%d · %s", out_w, out_h, scale_desc)
         preflight.range = string.format("[%d .. %d) (%.2fs)", sf, ef, est_f / math.max(1, comp_fps))
         preflight.frames = string.format("%d frames", est_f)
         preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.loop_profile] or Deliver.loop_profile
@@ -362,6 +530,10 @@ function Deliver.draw(W, H, state, dispatch)
             dispatch("delivery.enqueue_video", {
                 source_mode = "loop",
                 profile = Deliver.loop_profile,
+                width = out_w,
+                height = out_h,
+                fit_mode = Deliver.fit_mode,
+                sampling = Deliver.sampling,
                 crf = Deliver.crf,
                 start_frame = sf,
                 end_frame = ef,
@@ -381,6 +553,14 @@ function Deliver.draw(W, H, state, dispatch)
             if cch then Deliver.crf = math.floor(cv) end
             ly = ly + chh + 6
         end
+
+        local seq_src_w = nle.width or 1920
+        local seq_src_h = nle.height or 1080
+        local out_w, out_h, scale_desc = seq_src_w, seq_src_h, "Audio Only"
+        if Deliver.vid_profile ~= "audio_wav_only" then
+            ly, out_w, out_h, scale_desc = draw_resolution_controls("del_vid", seq_src_w, seq_src_h, true, lx, ly, lw)
+        end
+
         local ka, kch, khh = UI.toggle("del_ka", "Include Mixed 48 kHz Stereo Audio", Deliver.keep_audio, lx, ly, lw)
         if kch then Deliver.keep_audio = ka end
         ly = ly + khh + 2
@@ -393,7 +573,10 @@ function Deliver.draw(W, H, state, dispatch)
         local ef = (Deliver.use_work_area and nle.work_out) or total_f
         local est_f = math.max(1, ef - sf)
 
-        preflight.source = string.format("Video Sequence (%dx%d @ %.2f fps)", nle.width or 1920, nle.height or 1080, seq_fps)
+        preflight.source = string.format("Video Sequence (%dx%d @ %.2f fps)", seq_src_w, seq_src_h, seq_fps)
+        preflight.output = (Deliver.vid_profile == "audio_wav_only")
+            and "48 kHz Stereo PCM WAV"
+            or string.format("%dx%d · %s", out_w, out_h, scale_desc)
         preflight.range = string.format("[%d .. %d) (%.2fs · %s)", sf, ef, est_f / math.max(1, seq_fps), Deliver.use_work_area and "Work Area" or "Full Sequence")
         preflight.frames = string.format("%d frames", est_f)
         preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.vid_profile] or Deliver.vid_profile
@@ -409,6 +592,10 @@ function Deliver.draw(W, H, state, dispatch)
             dispatch("delivery.enqueue_video", {
                 source_mode = "sequence",
                 profile = Deliver.vid_profile,
+                width = (Deliver.vid_profile ~= "audio_wav_only") and out_w or 0,
+                height = (Deliver.vid_profile ~= "audio_wav_only") and out_h or 0,
+                fit_mode = Deliver.fit_mode,
+                sampling = Deliver.sampling,
                 crf = Deliver.crf,
                 start_frame = sf,
                 end_frame = ef,

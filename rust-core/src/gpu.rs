@@ -568,6 +568,7 @@ struct GpuBuffers {
     buf_aux1: wgpu::Buffer,
     buf_aux2: wgpu::Buffer,
     staging: wgpu::Buffer,
+    bind_groups: HashMap<(u8, u8, u8), wgpu::BindGroup>,
 }
 
 struct GpuDeviceState {
@@ -624,6 +625,7 @@ impl GpuDeviceState {
             buf_aux1: mk_storage("buf_aux1", wgpu::BufferUsages::empty()),
             buf_aux2: mk_storage("buf_aux2", wgpu::BufferUsages::empty()),
             staging,
+            bind_groups: HashMap::with_capacity(16),
         });
     }
 }
@@ -979,24 +981,35 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
         SharpenCombine,
         DitherOrdered,
     }
-    // Bind group wiring variants: (src_id, dst_id, aux_id) where 0=A, 1=B, 2=Aux1, 3=Aux2
-    let mut passes: Vec<(PassKind, u8, u8, u8, u32)> = Vec::with_capacity(ops.len() * 4);
+    // Bind group wiring variants: (kind, src_id, dst_id, aux_id, slot, disp_w, disp_h)
+    let mut passes: Vec<(PassKind, u8, u8, u8, u32, u32, u32)> = Vec::with_capacity(ops.len() * 4);
     let mut cur: u8 = 0; // 0 = buf_a, 1 = buf_b
 
-    let push_pass = |uniforms: &mut Vec<GpuParams>,
-                     passes: &mut Vec<(PassKind, u8, u8, u8, u32)>,
-                     kind: PassKind,
-                     src_id: u8,
-                     dst_id: u8,
-                     aux_id: u8,
-                     p: GpuParams| -> bool {
+    let push_pass_dim = |uniforms: &mut Vec<GpuParams>,
+                         passes: &mut Vec<(PassKind, u8, u8, u8, u32, u32, u32)>,
+                         kind: PassKind,
+                         src_id: u8,
+                         dst_id: u8,
+                         aux_id: u8,
+                         p: GpuParams,
+                         dw: u32,
+                         dh: u32| -> bool {
         if uniforms.len() >= MAX_BATCH_PASSES {
             return false;
         }
         let slot = uniforms.len() as u32;
         uniforms.push(p);
-        passes.push((kind, src_id, dst_id, aux_id, slot));
+        passes.push((kind, src_id, dst_id, aux_id, slot, dw, dh));
         true
+    };
+    let push_pass = |uniforms: &mut Vec<GpuParams>,
+                     passes: &mut Vec<(PassKind, u8, u8, u8, u32, u32, u32)>,
+                     kind: PassKind,
+                     src_id: u8,
+                     dst_id: u8,
+                     aux_id: u8,
+                     p: GpuParams| -> bool {
+        push_pass_dim(uniforms, passes, kind, src_id, dst_id, aux_id, p, w, h)
     };
 
     for op in ops {
@@ -1067,22 +1080,30 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
                 cur = nxt;
                 if has_bloom {
                     let b_nxt = 1 - cur;
+                    // Half-res bloom blur on images >= 512px (8x faster GPU shader with smooth bilinear upsample!)
+                    let half_b = w >= 512 && h >= 512;
+                    let (bw, bh, bsig) = if half_b {
+                        (((w + 1) / 2).max(2), ((h + 1) / 2).max(2), 3.0f32)
+                    } else {
+                        (w, h, 6.0f32)
+                    };
                     let ext_p = GpuParams {
-                        u0: [w, h, 0, 0], // MaxChannel, Preserve
+                        u0: [bw, bh, 0, 0], // MaxChannel, Preserve
+                        u1: [w, h, 0, 0],
                         f0: [1.0, 0.30, 0.25, 0.0],
                         ..Default::default()
                     };
-                    let bh_p = GpuParams { u0: [w, h, 0, 0], f0: [1.0, 6.0, 0.0, 0.0], ..Default::default() };
-                    let bv_p = GpuParams { u0: [w, h, 0, 0], f0: [1.0, 6.0, 0.0, 0.0], ..Default::default() };
+                    let bh_p = GpuParams { u0: [bw, bh, 0, 0], f0: [1.0, bsig, 0.0, 0.0], ..Default::default() };
+                    let bv_p = GpuParams { u0: [bw, bh, 0, 0], f0: [1.0, bsig, 0.0, 0.0], ..Default::default() };
                     let cb_p = GpuParams {
                         u0: [w, h, 0, *blend], // Shoulder tonemap
-                        u1: [0, 0, 0, 0],      // preserve, !glow_only
+                        u1: [0, 0, bw, bh],    // preserve, !glow_only, glow_w, glow_h
                         f0: [*opacity, *bloom, 1.0, 0.0],
                         ..Default::default()
                     };
-                    if !push_pass(&mut uniforms, &mut passes, PassKind::BloomExtract, cur, 2, 3, ext_p)
-                        || !push_pass(&mut uniforms, &mut passes, PassKind::BlurH, 2, 3, 2, bh_p)
-                        || !push_pass(&mut uniforms, &mut passes, PassKind::BlurV, 3, 2, 3, bv_p)
+                    if !push_pass_dim(&mut uniforms, &mut passes, PassKind::BloomExtract, cur, 2, 3, ext_p, bw, bh)
+                        || !push_pass_dim(&mut uniforms, &mut passes, PassKind::BlurH, 2, 3, 2, bh_p, bw, bh)
+                        || !push_pass_dim(&mut uniforms, &mut passes, PassKind::BlurV, 3, 2, 3, bv_p, bw, bh)
                         || !push_pass(&mut uniforms, &mut passes, PassKind::BloomCombine, cur, b_nxt, 2, cb_p)
                     {
                         return None;
@@ -1096,22 +1117,30 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
             } => {
                 // Blend near + wide effective sigma cleanly inside GPU Gaussian passes
                 let eff_sigma = (radius * (0.95 + wide_weight * 1.15)).clamp(0.5, 24.0);
+                // Half-res bloom blur on large images when sigma >= 2.5 (8x fewer GPU taps, visually identical!)
+                let half_b = w >= 512 && h >= 512 && eff_sigma >= 2.5;
+                let (bw, bh, bsig) = if half_b {
+                    (((w + 1) / 2).max(2), ((h + 1) / 2).max(2), eff_sigma * 0.5)
+                } else {
+                    (w, h, eff_sigma)
+                };
                 let ext_p = GpuParams {
-                    u0: [w, h, *threshold_mode, *alpha_policy],
+                    u0: [bw, bh, *threshold_mode, *alpha_policy],
+                    u1: [w, h, 0, 0],
                     f0: [1.0, *threshold, *knee, 0.0],
                     ..Default::default()
                 };
-                let bh_p = GpuParams { u0: [w, h, 0, 0], f0: [1.0, eff_sigma, 0.0, 0.0], ..Default::default() };
-                let bv_p = GpuParams { u0: [w, h, 0, 0], f0: [1.0, eff_sigma, 0.0, 0.0], ..Default::default() };
+                let bh_p = GpuParams { u0: [bw, bh, 0, 0], f0: [1.0, bsig, 0.0, 0.0], ..Default::default() };
+                let bv_p = GpuParams { u0: [bw, bh, 0, 0], f0: [1.0, bsig, 0.0, 0.0], ..Default::default() };
                 let cb_p = GpuParams {
                     u0: [w, h, *tonemap, *blend],
-                    u1: [*alpha_policy, if *glow_only { 1 } else { 0 }, 0, 0],
+                    u1: [*alpha_policy, if *glow_only { 1 } else { 0 }, bw, bh],
                     f0: [*opacity, *intensity, 2.0f32.powf(*exposure_ev), 0.0],
                     ..Default::default()
                 };
-                if !push_pass(&mut uniforms, &mut passes, PassKind::BloomExtract, cur, 2, 3, ext_p)
-                    || !push_pass(&mut uniforms, &mut passes, PassKind::BlurH, 2, 3, 2, bh_p)
-                    || !push_pass(&mut uniforms, &mut passes, PassKind::BlurV, 3, 2, 3, bv_p)
+                if !push_pass_dim(&mut uniforms, &mut passes, PassKind::BloomExtract, cur, 2, 3, ext_p, bw, bh)
+                    || !push_pass_dim(&mut uniforms, &mut passes, PassKind::BlurH, 2, 3, 2, bh_p, bw, bh)
+                    || !push_pass_dim(&mut uniforms, &mut passes, PassKind::BlurV, 3, 2, 3, bv_p, bw, bh)
                     || !push_pass(&mut uniforms, &mut passes, PassKind::BloomCombine, cur, nxt, 2, cb_p)
                 {
                     return None;
@@ -1223,6 +1252,41 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
     // Write all uniform slots in ONE upload!
     st.queue.write_buffer(&st.uniform_buf, 0, bytemuck::cast_slice(&uniforms));
 
+    // Populate any missing cached BindGroups once per (src, dst, aux) key
+    let bufs_mut = st.buffers.as_mut()?;
+    for &(_, src_id, dst_id, aux_id, _, _, _) in &passes {
+        let key = (src_id, dst_id, aux_id);
+        if !bufs_mut.bind_groups.contains_key(&key) {
+            let get_b = |id: u8| -> &wgpu::Buffer {
+                match id {
+                    0 => &bufs_mut.buf_a,
+                    1 => &bufs_mut.buf_b,
+                    2 => &bufs_mut.buf_aux1,
+                    _ => &bufs_mut.buf_aux2,
+                }
+            };
+            let bg = st.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &st.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: get_b(src_id).as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: get_b(dst_id).as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: get_b(aux_id).as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &st.uniform_buf,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(UNIFORM_SLOT_BYTES as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry { binding: 4, resource: st.extra_buf.as_entire_binding() },
+                ],
+            });
+            bufs_mut.bind_groups.insert(key, bg);
+        }
+    }
+    let bufs = st.buffers.as_ref()?;
     let buf_by_id = |id: u8| -> &wgpu::Buffer {
         match id {
             0 => &bufs.buf_a,
@@ -1235,28 +1299,9 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
     let mut encoder = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("undithered_batch_enc"),
     });
-    let wg_x = (w + 15) / 16;
-    let wg_y = (h + 15) / 16;
 
-    for (kind, src_id, dst_id, aux_id, slot) in passes {
-        let bg = st.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &st.bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buf_by_id(src_id).as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: buf_by_id(dst_id).as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: buf_by_id(aux_id).as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &st.uniform_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(UNIFORM_SLOT_BYTES as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry { binding: 4, resource: st.extra_buf.as_entire_binding() },
-            ],
-        });
+    for (kind, src_id, dst_id, aux_id, slot, disp_w, disp_h) in passes {
+        let bg = &bufs.bind_groups[&(src_id, dst_id, aux_id)];
         let pipe = match kind {
             PassKind::ColorGrade => &st.p_color_grade,
             PassKind::Vignette => &st.p_vignette,
@@ -1277,8 +1322,8 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
             timestamp_writes: None,
         });
         cpass.set_pipeline(pipe);
-        cpass.set_bind_group(0, &bg, &[slot * (UNIFORM_SLOT_BYTES as u32)]);
-        cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        cpass.set_bind_group(0, bg, &[slot * (UNIFORM_SLOT_BYTES as u32)]);
+        cpass.dispatch_workgroups((disp_w + 15) / 16, (disp_h + 15) / 16, 1);
     }
 
     encoder.copy_buffer_to_buffer(buf_by_id(cur), 0, &bufs.staging, 0, byte_len);
@@ -1662,31 +1707,47 @@ fn cs_crt(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_buf[idx] = pack_rgba(apply_layer_blend(orig, vec4<f32>(out_rgb, out_a), u.f0.x, u.u0.w));
 }
 
-// 5. Bloom Extract + Separable Blur H/V + Bloom Combine
-@compute @workgroup_size(16, 16)
-fn cs_bloom_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = u.u0.x; let h = u.u0.y;
-    if (gid.x >= w || gid.y >= h) { return; }
-    let idx = gid.y * w + gid.x;
-    let c = unpack_rgba(src_buf[idx]);
-    let tmode = u.u0.z; let apol = u.u0.w;
-    let thresh = u.f0.y; let knee = u.f0.z;
+// 5. Bloom Extract (with optional 2x linear box downsample) + Separable Blur H/V + Bloom Combine
+fn bloom_extract_pixel(c: vec4<f32>, tmode: u32, apol: u32, thresh: f32, knee: f32) -> vec3<f32> {
     var lin = srgb_to_lin3(c.xyz);
     if (apol != 2u) { lin = lin * c.w; }
-    var out_lin = lin;
-    if (tmode != 2u) {
-        let b = select(luma709(lin), max(lin.x, max(lin.y, lin.z)), tmode == 0u);
-        var contrib: f32;
-        if (knee <= 1e-5) {
-            contrib = max(b - thresh, 0.0);
-        } else {
-            let s = clamp(b - thresh + knee, 0.0, 2.0 * knee);
-            contrib = max(max(b - thresh, s * s / (4.0 * knee)), 0.0);
-        }
-        let sc = clamp(contrib / max(b, 1e-6), 0.0, 1.0);
-        out_lin = lin * sc;
+    if (tmode == 2u) { return lin; }
+    let b = select(luma709(lin), max(lin.x, max(lin.y, lin.z)), tmode == 0u);
+    var contrib: f32;
+    if (knee <= 1e-5) {
+        contrib = max(b - thresh, 0.0);
+    } else {
+        let s = clamp(b - thresh + knee, 0.0, 2.0 * knee);
+        contrib = max(max(b - thresh, s * s / (4.0 * knee)), 0.0);
     }
-    dst_buf[idx] = pack_rgba(vec4<f32>(lin_to_srgb3(out_lin), 1.0));
+    let sc = clamp(contrib / max(b, 1e-6), 0.0, 1.0);
+    return lin * sc;
+}
+
+@compute @workgroup_size(16, 16)
+fn cs_bloom_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dw = u.u0.x; let dh = u.u0.y;
+    if (gid.x >= dw || gid.y >= dh) { return; }
+    let sw = select(dw, u.u1.x, u.u1.x > 0u);
+    let sh = select(dh, u.u1.y, u.u1.y > 0u);
+    let tmode = u.u0.z; let apol = u.u0.w;
+    let thresh = u.f0.y; let knee = u.f0.z;
+    var out_lin: vec3<f32>;
+    if (sw == dw && sh == dh) {
+        let c = unpack_rgba(src_buf[gid.y * sw + gid.x]);
+        out_lin = bloom_extract_pixel(c, tmode, apol, thresh, knee);
+    } else {
+        let sx0 = min(gid.x * 2u, sw - 1u);
+        let sx1 = min(sx0 + 1u, sw - 1u);
+        let sy0 = min(gid.y * 2u, sh - 1u);
+        let sy1 = min(sy0 + 1u, sh - 1u);
+        let e00 = bloom_extract_pixel(unpack_rgba(src_buf[sy0 * sw + sx0]), tmode, apol, thresh, knee);
+        let e10 = bloom_extract_pixel(unpack_rgba(src_buf[sy0 * sw + sx1]), tmode, apol, thresh, knee);
+        let e01 = bloom_extract_pixel(unpack_rgba(src_buf[sy1 * sw + sx0]), tmode, apol, thresh, knee);
+        let e11 = bloom_extract_pixel(unpack_rgba(src_buf[sy1 * sw + sx1]), tmode, apol, thresh, knee);
+        out_lin = (e00 + e10 + e01 + e11) * 0.25;
+    }
+    dst_buf[gid.y * dw + gid.x] = pack_rgba(vec4<f32>(lin_to_srgb3(out_lin), 1.0));
 }
 
 @compute @workgroup_size(16, 16)
@@ -1781,7 +1842,27 @@ fn cs_bloom_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= w || gid.y >= h) { return; }
     let idx = gid.y * w + gid.x;
     let orig = unpack_rgba(src_buf[idx]);
-    let glow_srgb = unpack_rgba(aux_buf[idx]).xyz;
+    let gw = select(w, u.u1.z, u.u1.z > 0u);
+    let gh = select(h, u.u1.w, u.u1.w > 0u);
+    var g: vec3<f32>;
+    if (gw == w && gh == h) {
+        g = srgb_to_lin3(unpack_rgba(aux_buf[idx]).xyz);
+    } else {
+        // Bilinear linear-light upsample from half-res glow buffer
+        let fx = (f32(gid.x) + 0.5) * (f32(gw) / f32(w)) - 0.5;
+        let fy = (f32(gid.y) + 0.5) * (f32(gh) / f32(h)) - 0.5;
+        let x0 = i32(floor(fx)); let y0 = i32(floor(fy));
+        let tx = fx - f32(x0); let ty = fy - f32(y0);
+        let cx0 = u32(clamp(x0, 0, i32(gw) - 1));
+        let cx1 = u32(clamp(x0 + 1, 0, i32(gw) - 1));
+        let cy0 = u32(clamp(y0, 0, i32(gh) - 1));
+        let cy1 = u32(clamp(y0 + 1, 0, i32(gh) - 1));
+        let c00 = srgb_to_lin3(unpack_rgba(aux_buf[cy0 * gw + cx0]).xyz);
+        let c10 = srgb_to_lin3(unpack_rgba(aux_buf[cy0 * gw + cx1]).xyz);
+        let c01 = srgb_to_lin3(unpack_rgba(aux_buf[cy1 * gw + cx0]).xyz);
+        let c11 = srgb_to_lin3(unpack_rgba(aux_buf[cy1 * gw + cx1]).xyz);
+        g = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+    }
     let tmap = u.u0.z; let apol = u.u1.x; let glow_only = u.u1.y != 0u;
     let intensity = u.f0.y; let gain = u.f0.z;
     if (apol == 0u && orig.w <= 1e-4) {
@@ -1789,7 +1870,6 @@ fn cs_bloom_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let e = srgb_to_lin3(orig.xyz);
-    let g = srgb_to_lin3(glow_srgb);
     let lin = select(e + g * intensity, g * intensity, glow_only);
     let mapped = tonemap_vec(lin, gain, tmap);
     var out_a = orig.w;
