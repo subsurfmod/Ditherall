@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Undithered Studio
+GenericName=Dithering and Signal FX Studio
+Comment=GPU-accelerated dithering, spectral phosphor, and video FX studio
+Exec=undithered %F
+Icon=io.github.subsurfmod.Undithered
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+Keywords=dither;dithering;halftone;crt;pixelart;shader;phosphor;video;nle;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;video/mp4;video/x-matroska;video/webm;
+StartupNotify=true
+StartupWMClass=undithered

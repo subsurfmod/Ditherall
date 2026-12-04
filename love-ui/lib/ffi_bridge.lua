@@ -135,6 +135,8 @@ local function load_lib()
             source_dir .. "/../rust-core/target/debug/libdither_core.so",
             source_dir .. "/libdither_core.so",
             "./rust-core/target/release/libdither_core.so",
+            "/app/lib/undithered/libdither_core.so",
+            "/app/lib/libdither_core.so",
             "/usr/lib64/undithered/libdither_core.so",
             "/usr/lib/undithered/libdither_core.so",
             "libdither_core.so",

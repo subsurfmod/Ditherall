@@ -1,9 +1,12 @@
 #!/bin/sh
 set -e
-for lib in /usr/lib64/undithered/libdither_core.so /usr/lib/undithered/libdither_core.so; do
+for lib in /app/lib/undithered/libdither_core.so /usr/lib64/undithered/libdither_core.so /usr/lib/undithered/libdither_core.so; do
     if [ -f "$lib" ]; then
         export UNDITHERED_LIB_PATH="$lib"
         break
     fi
 done
+if [ -d /app/share/undithered/love-ui ]; then
+    exec love /app/share/undithered/love-ui "$@"
+fi
 exec love /usr/share/undithered/love-ui "$@"

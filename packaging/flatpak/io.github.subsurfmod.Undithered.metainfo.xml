@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.subsurfmod.Undithered</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>Undithered Studio</name>
+  <summary>GPU-accelerated dithering, spectral phosphor, and video FX studio</summary>
+
+  <developer id="io.github.subsurfmod">
+    <name>subsurfmod</name>
+  </developer>
+
+  <launchable type="desktop-id">io.github.subsurfmod.Undithered.desktop</launchable>
+
+  <description>
+    <p>
+      Undithered Studio is a non-destructive creative workstation for ordered dithering,
+      error diffusion, halftone print screens, spectral phosphor synthesis, retro CRT/VHS
+      signal processing, multi-track video editing, and seamless loop animation.
+    </p>
+    <p>
+      Powered by a Rust compute engine with Vulkan GPU acceleration and automatic
+      multi-threaded CPU fallback, Undithered lets you stack and keyframe individual
+      effects cleanly across still images, multi-layer compositions, and video timelines.
+    </p>
+    <ul>
+      <li>53 dithering, halftone, stipple, engraving, and spectral phosphor algorithms</li>
+      <li>31 stackable, keyframeable, and audio-reactive FX layers with 13 linear-light blend modes</li>
+      <li>27 built-in presets that unpack into editable individual FX stages</li>
+      <li>Live GPU compute acceleration (Vulkan) with instant Software (CPU) switching and GPU device selection</li>
+      <li>Multi-track NLE video workspace with seamless loop certification and PNG, WebP, GIF, H.264, and FFV1 export</li>
+    </ul>
+  </description>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#d8e6e2</color>
+    <color type="primary" scheme_preference="dark">#143330</color>
+  </branding>
+
+  <screenshots>
+    <screenshot type="default">
+      <image width="1440" height="860">https://raw.githubusercontent.com/subsurfmod/Undithered/v1.1.2/docs/screenshots/studio_cyber_crt.png</image>
+      <caption>Non-destructive Image Workspace with unpacked Cyber Phosphor CRT 6-stage FX stack</caption>
+    </screenshot>
+    <screenshot>
+      <image width="1440" height="860">https://raw.githubusercontent.com/subsurfmod/Undithered/v1.1.2/docs/screenshots/preset_lab.png</image>
+      <caption>Preset Library with 27 unpacked multi-stage recipes and live current-frame previews</caption>
+    </screenshot>
+    <screenshot>
+      <image width="1440" height="860">https://raw.githubusercontent.com/subsurfmod/Undithered/v1.1.2/docs/screenshots/preferences_gpu.png</image>
+      <caption>Preferences panel with live Vulkan GPU selection and Software CPU fallback</caption>
+    </screenshot>
+  </screenshots>
+
+  <url type="homepage">https://github.com/subsurfmod/Undithered</url>
+  <url type="bugtracker">https://github.com/subsurfmod/Undithered/issues</url>
+  <url type="vcs-browser">https://github.com/subsurfmod/Undithered</url>
+
+  <categories>
+    <category>Graphics</category>
+    <category>2DGraphics</category>
+    <category>RasterGraphics</category>
+  </categories>
+
+  <keywords>
+    <keyword>dither</keyword>
+    <keyword>dithering</keyword>
+    <keyword>halftone</keyword>
+    <keyword>crt</keyword>
+    <keyword>pixelart</keyword>
+    <keyword>phosphor</keyword>
+    <keyword>video</keyword>
+    <keyword>shader</keyword>
+  </keywords>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <recommends>
+    <display_length compare="ge">1024</display_length>
+  </recommends>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="1.1.2" date="2026-12-04">
+      <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v1.1.2</url>
+      <description>
+        <p>Added Vulkan GPU compute acceleration, live GPU/Software switching in Preferences, and high-resolution 4K editing optimizations.</p>
+      </description>
+    </release>
+    <release version="1.1.1" date="2026-12-04">
+      <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v1.1.1</url>
+      <description>
+        <p>Unpacked all 27 built-in presets into individual editable FX stack layers.</p>
+      </description>
+    </release>
+    <release version="1.1.0" date="2026-12-04">
+      <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v1.1.0</url>
+      <description>
+        <p>Unified Home, Image, Video NLE, Animation Dock, Preset Lab, and Deliver workflows.</p>
+      </description>
+    </release>
+  </releases>
+</component>
