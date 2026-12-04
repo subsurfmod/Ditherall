@@ -59,6 +59,7 @@ local state = {
     last_autosave_rev = 0,
     queue_poll_timer  = 0.0,
     drag_undo_pushed  = false,
+    drag_proxy_active = false,
     toast_msg         = nil,
     toast_err         = false,
     toast_timer       = 0.0,
@@ -170,6 +171,9 @@ local function apply_prefs_live(prefs)
         state.preview_max_width = cap
         if state.bridge and state.bridge.set_preview_cap then
             state.bridge:set_preview_cap(cap)
+        end
+        if state.bridge and state.bridge.get_gpu_info then
+            state.gpu_info = state.bridge:get_gpu_info()
         end
     end
 end
@@ -345,6 +349,7 @@ end
 
 local function commit_nle_live(label)
     if not state.bridge or not state.nle then return end
+    local is_live_drag = (label == nil and UI.down == true)
     if label then
         state.bridge:push_undo(label)
     elseif UI.down and not state.drag_undo_pushed then
@@ -359,10 +364,27 @@ local function commit_nle_live(label)
         notify(err or "State sync failed", true)
         return
     end
-    state.bridge:render()
-    state.last_edit_time = love.timer.getTime()
-    state.loop_validation = nil
-    refresh_state(false)
+    if is_live_drag then
+        if not state.drag_proxy_active then
+            state.drag_proxy_active = true
+            state.bridge:set_interactive_drag(true)
+        end
+        state.bridge:render()
+        state.last_edit_time = love.timer.getTime()
+        state.loop_validation = nil
+        -- Skip heavy get_nle / missing_media / export_queue JSON roundtrips mid-drag!
+        state.status = state.bridge:get_status() or state.status
+        state.nle_state_rev = (state.nle_state_rev or 0) + 1
+    else
+        if state.drag_proxy_active then
+            state.drag_proxy_active = false
+            state.bridge:set_interactive_drag(false)
+        end
+        state.bridge:render()
+        state.last_edit_time = love.timer.getTime()
+        state.loop_validation = nil
+        refresh_state(false)
+    end
 end
 
 local function switch_workspace(ws)
@@ -1787,6 +1809,9 @@ dispatch = function(action, payload)
 
     -- Preferences (PREF-01: never mutates open project!)
     elseif action == "prefs.open" then
+        if state.bridge and state.bridge.get_gpu_info then
+            state.gpu_info = state.bridge:get_gpu_info()
+        end
         PrefsDialog.show(state.prefs)
     elseif action == "prefs.save" and payload then
         local res = state.bridge:set_preferences(payload)
@@ -2150,6 +2175,12 @@ end
 function love.mousereleased(x, y, button)
     if button == 1 then
         state.drag_undo_pushed = false
+        if state.drag_proxy_active and state.bridge then
+            state.drag_proxy_active = false
+            state.bridge:set_interactive_drag(false)
+            state.bridge:render()
+            refresh_state(false)
+        end
     end
     if button == 1 or button == 2 then
         UI.on_mousereleased(x, y, button)

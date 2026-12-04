@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Undithered Studio
+GenericName=Dithering & Signal Art Studio
+Comment=Non-destructive dithering, spectral phosphor synthesis, multi-track video NLE, and seamless loop studio
+Exec=undithered %F
+Icon=undithered
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;AudioVideo;Video;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;video/mp4;video/x-matroska;video/webm;
+StartupNotify=true

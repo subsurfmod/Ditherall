@@ -74,6 +74,13 @@ pub struct DitherEngine {
     pub src_h: u32,
     pub out_rgba: Vec<u8>,
     pub orig_matched_rgba: Vec<u8>,
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub orig_rev: u64,
+    pub orig_matched_key: (u64, u32, u32),
+    pub interactive_drag: bool,
+    pub last_render_proxy: bool,
+    pub preview_src_cache: Option<(u64, u32, u32, Vec<u8>)>,
     pub out_w: u32,
     pub out_h: u32,
     pub last_render_ms: f32,
@@ -132,6 +139,9 @@ impl DitherEngine {
         let config_dir = xdg_config_dir();
         let state_dir = xdg_state_dir();
         let (prefs, _pw) = load_preferences_from(&config_dir);
+        crate::gpu::configure_gpu(&prefs.playback.render_backend, &prefs.playback.gpu_adapter);
+        let mut export_queue = ExportQueue::default();
+        export_queue.set_hardware_encoder(&prefs.export.hardware_encoder);
         let mut nle = NleProject::default();
         if nle.project_id.is_empty() {
             nle.project_id = crate::project_io::generate_project_id();
@@ -147,6 +157,13 @@ impl DitherEngine {
             src_h: h,
             out_rgba: Vec::new(),
             orig_matched_rgba: Vec::new(),
+            orig_w: w,
+            orig_h: h,
+            orig_rev: 0,
+            orig_matched_key: (0, 0, 0),
+            interactive_drag: false,
+            last_render_proxy: false,
+            preview_src_cache: None,
             out_w: w,
             out_h: h,
             last_render_ms: 0.0,
@@ -170,7 +187,7 @@ impl DitherEngine {
             custom_pattern_path: String::new(),
             render_job: None,
             undo_history: UndoHistory::default(),
-            export_queue: ExportQueue::default(),
+            export_queue,
             audio_cache: HashMap::new(),
             audio_tracks_rev: 1,
             cached_audio_analysis: None,
@@ -300,8 +317,49 @@ impl DitherEngine {
         (self.nle.total_frames().max(1), self.nle.project_rate().to_f64())
     }
 
+    fn quick_buf_fingerprint(buf: &[u8]) -> u64 {
+        let len = buf.len();
+        let mut h = (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if len == 0 {
+            return h;
+        }
+        let step = (len / 32).max(1);
+        let mut i = 0usize;
+        while i < len {
+            let v = buf[i] as u64;
+            h = h.rotate_left(7) ^ v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            i += step;
+        }
+        h ^ (buf[len - 1] as u64)
+    }
+
+    fn update_orig_matched_if_changed(&mut self, cw: u32, ch: u32) {
+        let fp = Self::quick_buf_fingerprint(&self.src_rgba);
+        let key = (fp, cw, ch);
+        if self.orig_matched_key == key && self.orig_matched_rgba.len() == (cw as usize) * (ch as usize) * 4 {
+            return;
+        }
+        self.orig_matched_rgba = if cw == self.src_w && ch == self.src_h {
+            self.src_rgba.clone()
+        } else {
+            crate::compositor::transform_rgba_to_canvas(
+                &self.src_rgba,
+                self.src_w,
+                self.src_h,
+                cw,
+                ch,
+                &crate::compositor::Transform2D::default(),
+            )
+        };
+        self.orig_w = cw;
+        self.orig_h = ch;
+        self.orig_matched_key = key;
+        self.orig_rev = self.orig_rev.wrapping_add(1);
+    }
+
     fn render_now(&mut self) {
         let t0 = Instant::now();
+        self.last_render_proxy = false;
         if self.workspace_mode == 1 {
             // Video Mode: composite multi-track NLE (Clip FX -> Transforms -> Transitions -> Track FX -> Adjustment Clips)
             // then run Master FX layers with Procedural/Audio Drivers!
@@ -419,12 +477,16 @@ impl DitherEngine {
                 &marker_times,
             );
             self.orig_matched_rgba = raw;
+            self.orig_w = cw;
+            self.orig_h = ch;
+            self.orig_matched_key = (0, 0, 0);
+            self.orig_rev = self.orig_rev.wrapping_add(1);
             self.out_rgba = final_rgba;
             self.out_w = cw;
             self.out_h = ch;
         } else if self.nle.image_doc_enabled && self.nle.image_doc.is_some() {
             // Non-destructive Multi-Layer Image & Motion Composition (ST-05/ST-09/ST-19, P14, QA-015/016!)
-            let img_doc = self.nle.image_doc.as_ref().unwrap().clone();
+            let mut img_doc = self.nle.image_doc.as_ref().unwrap().clone();
             let comp_lookup: HashMap<String, &ImageDocument> = self
                 .nle
                 .compositions
@@ -435,45 +497,90 @@ impl DitherEngine {
                 Some(ref t) => (true, t.fps()),
                 None => (false, self.nle.project_rate().to_f64()),
             };
-            let cw_hint = if img_doc.canvas_width > 0 { img_doc.canvas_width } else { self.src_w.max(1) };
-            let ch_hint = if img_doc.canvas_height > 0 { img_doc.canvas_height } else { self.src_h.max(1) };
+            let full_cw = if img_doc.canvas_width > 0 { img_doc.canvas_width } else { self.src_w.max(1) };
+            let full_ch = if img_doc.canvas_height > 0 { img_doc.canvas_height } else { self.src_h.max(1) };
             let work_in = self.nle.work_in.unwrap_or(0);
             let work_period = self.nle.work_out.and_then(|o| o.checked_sub(work_in)).filter(|&d| d > 0);
-            let ctx = RenderContext::for_frame(self.current_frame, comp_fps, cw_hint, ch_hint).with_domains(
-                self.current_frame as f64,
-                Some(self.current_frame as f64),
-                Some(self.current_frame as f64),
-                Some(self.current_frame as f64),
-                work_in,
-                work_period,
-            );
-            let (final_rgba, cw, ch) = render_image_document_ex(
-                &img_doc,
-                &self.src_rgba,
-                self.src_w,
-                self.src_h,
-                &self.config,
-                &ctx,
-                is_timed,
-                false,
-                &comp_lookup,
-                self.custom_pattern.as_ref(),
-                &mut self.nle_image_cache,
-                if is_timed { Some(&mut self.temporal_history) } else { None },
-                0,
-            );
-            // QA-016: Before/After compare MUST compare against true unprocessed primary media fitted to canvas!
-            self.orig_matched_rgba = if cw == self.src_w && ch == self.src_h {
-                self.src_rgba.clone()
+
+            // Fast interactive drag proxy on high-res images (> preview_max_width), auto-refined to full-res on release!
+            let proxy_cap = self.preview_max_width.clamp(480, 1920);
+            let use_proxy = self.interactive_drag && full_cw > proxy_cap && full_ch >= 64;
+            let (final_rgba, cw, ch) = if use_proxy {
+                let scale = proxy_cap as f32 / full_cw as f32;
+                let pw = proxy_cap.max(2);
+                let ph = ((full_ch as f32 * scale).round() as u32).max(2);
+                img_doc.canvas_width = pw;
+                img_doc.canvas_height = ph;
+                // Cache downsampled primary RGBA once per loaded source image
+                let src_fp = Self::quick_buf_fingerprint(&self.src_rgba);
+                let need_rebuild = match self.preview_src_cache {
+                    Some((cfp, cpw, cph, _)) => cfp != src_fp || cpw != pw || cph != ph,
+                    None => true,
+                };
+                if need_rebuild {
+                    let proxy_src = crate::compositor::transform_rgba_to_canvas(
+                        &self.src_rgba,
+                        self.src_w,
+                        self.src_h,
+                        pw,
+                        ph,
+                        &crate::compositor::Transform2D::default(),
+                    );
+                    self.preview_src_cache = Some((src_fp, pw, ph, proxy_src));
+                }
+                let proxy_slice = &self.preview_src_cache.as_ref().unwrap().3;
+                let mut ctx = RenderContext::for_frame(self.current_frame, comp_fps, pw, ph).with_domains(
+                    self.current_frame as f64,
+                    Some(self.current_frame as f64),
+                    Some(self.current_frame as f64),
+                    Some(self.current_frame as f64),
+                    work_in,
+                    work_period,
+                );
+                ctx.preview_scale = scale;
+                self.last_render_proxy = true;
+                render_image_document_ex(
+                    &img_doc,
+                    proxy_slice,
+                    pw,
+                    ph,
+                    &self.config,
+                    &ctx,
+                    is_timed,
+                    false,
+                    &comp_lookup,
+                    self.custom_pattern.as_ref(),
+                    &mut self.nle_image_cache,
+                    if is_timed { Some(&mut self.temporal_history) } else { None },
+                    0,
+                )
             } else {
-                crate::compositor::transform_rgba_to_canvas(
+                let ctx = RenderContext::for_frame(self.current_frame, comp_fps, full_cw, full_ch).with_domains(
+                    self.current_frame as f64,
+                    Some(self.current_frame as f64),
+                    Some(self.current_frame as f64),
+                    Some(self.current_frame as f64),
+                    work_in,
+                    work_period,
+                );
+                let out = render_image_document_ex(
+                    &img_doc,
                     &self.src_rgba,
                     self.src_w,
                     self.src_h,
-                    cw,
-                    ch,
-                    &crate::compositor::Transform2D::default(),
-                )
+                    &self.config,
+                    &ctx,
+                    is_timed,
+                    false,
+                    &comp_lookup,
+                    self.custom_pattern.as_ref(),
+                    &mut self.nle_image_cache,
+                    if is_timed { Some(&mut self.temporal_history) } else { None },
+                    0,
+                );
+                // QA-016: Update original compare buffer ONLY when source image or canvas size changed (avoids 33-96 MB clone per slider tick!)
+                self.update_orig_matched_if_changed(out.1, out.2);
+                out
             };
             self.out_rgba = final_rgba;
             self.out_w = cw;
@@ -497,7 +604,7 @@ impl DitherEngine {
                     None,
                 )
             };
-            self.orig_matched_rgba = self.src_rgba.clone();
+            self.update_orig_matched_if_changed(self.src_w, self.src_h);
             self.out_rgba = final_rgba;
             self.out_w = self.src_w;
             self.out_h = self.src_h;
@@ -515,7 +622,7 @@ impl DitherEngine {
                 self.custom_pattern.as_ref(),
                 None,
             );
-            self.orig_matched_rgba = self.src_rgba.clone();
+            self.update_orig_matched_if_changed(self.src_w, self.src_h);
             self.out_rgba = final_rgba;
             self.out_w = self.src_w;
             self.out_h = self.src_h;
@@ -532,6 +639,10 @@ impl DitherEngine {
                 None,
             );
             self.orig_matched_rgba = pf.original_rgba;
+            self.orig_w = pf.width;
+            self.orig_h = pf.height;
+            self.orig_matched_key = (0, 0, 0);
+            self.orig_rev = self.orig_rev.wrapping_add(1);
             self.out_rgba = pf.rgba;
             self.out_w = pf.width;
             self.out_h = pf.height;
@@ -1159,13 +1270,16 @@ pub extern "C" fn ds_nle_start_export(
 ) -> c_int {
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     let Some(j) = cstr_to_str(opts_json) else { return 0; };
-    let opts: VideoExportOptions = match serde_json::from_str(j) {
+    let mut opts: VideoExportOptions = match serde_json::from_str(j) {
         Ok(o) => o,
         Err(err) => {
             e.last_error = format!("Export options error: {}", err);
             return 0;
         }
     };
+    if e.prefs.export.hardware_encoder == "cpu" && opts.format == "mp4_nvenc" {
+        opts.format = "mp4_x264".into();
+    }
     if !e.nle.has_clips() {
         e.last_error = "No clips on video timeline".into();
         return 0;
@@ -1258,6 +1372,35 @@ pub extern "C" fn ds_get_output_width(engine: *mut DitherEngine) -> u32 {
 #[no_mangle]
 pub extern "C" fn ds_get_output_height(engine: *mut DitherEngine) -> u32 {
     unsafe { engine.as_ref() }.map(|e| e.out_h).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_orig_width(engine: *mut DitherEngine) -> u32 {
+    unsafe { engine.as_ref() }.map(|e| e.orig_w).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_orig_height(engine: *mut DitherEngine) -> u32 {
+    unsafe { engine.as_ref() }.map(|e| e.orig_h).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_orig_rev(engine: *mut DitherEngine) -> u64 {
+    unsafe { engine.as_ref() }.map(|e| e.orig_rev).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn ds_set_preview_cap(engine: *mut DitherEngine, max_w: u32) {
+    if let Some(e) = unsafe { engine.as_mut() } {
+        e.preview_max_width = if max_w == 0 { 960 } else { max_w.clamp(240, 1920) };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_set_interactive_drag(engine: *mut DitherEngine, dragging: c_int) {
+    if let Some(e) = unsafe { engine.as_mut() } {
+        e.interactive_drag = dragging != 0;
+    }
 }
 
 #[no_mangle]
@@ -1373,6 +1516,10 @@ pub extern "C" fn ds_export_palette_gpl(
 pub extern "C" fn ds_save_image(engine: *mut DitherEngine, path: *const c_char) -> c_int {
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     let Some(p) = cstr_to_str(path) else { return 0; };
+    if e.last_render_proxy {
+        e.interactive_drag = false;
+        e.render_now();
+    }
     if let Some(img) = image::RgbaImage::from_raw(e.out_w, e.out_h, e.out_rgba.clone()) {
         let lower = p.to_lowercase();
         let res = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -1410,13 +1557,16 @@ pub extern "C" fn ds_start_video_export(
         return 0;
     };
     let Some(j) = cstr_to_str(opts_json) else { return 0; };
-    let opts: VideoExportOptions = match serde_json::from_str(j) {
+    let mut opts: VideoExportOptions = match serde_json::from_str(j) {
         Ok(o) => o,
         Err(err) => {
             e.last_error = format!("Export options JSON error: {}", err);
             return 0;
         }
     };
+    if e.prefs.export.hardware_encoder == "cpu" && opts.format == "mp4_nvenc" {
+        opts.format = "mp4_x264".into();
+    }
     if let Some(ref old) = e.render_job {
         old.cancel_flag.store(true, Ordering::Relaxed);
     }
@@ -2880,6 +3030,8 @@ pub extern "C" fn ds_set_preferences_json(
             match save_preferences_atomic(&e.config_dir, &prefs) {
                 Ok(_) => {
                     // PREF-01: Updating app preferences MUST NEVER dirty or mutate open project!
+                    crate::gpu::configure_gpu(&prefs.playback.render_backend, &prefs.playback.gpu_adapter);
+                    e.export_queue.set_hardware_encoder(&prefs.export.hardware_encoder);
                     e.prefs = prefs.clone();
                     string_to_c(serde_json::json!({"ok": true, "prefs": prefs}).to_string())
                 }
@@ -2900,8 +3052,16 @@ pub extern "C" fn ds_reset_preferences_category(
     };
     let cat = cstr_to_str(cat_ptr).unwrap_or("all");
     e.prefs.reset_category(cat);
+    crate::gpu::configure_gpu(&e.prefs.playback.render_backend, &e.prefs.playback.gpu_adapter);
+    e.export_queue.set_hardware_encoder(&e.prefs.export.hardware_encoder);
     let _ = save_preferences_atomic(&e.config_dir, &e.prefs);
     string_to_c(serde_json::json!({"ok": true, "prefs": e.prefs}).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_gpu_info_json(_engine: *mut DitherEngine) -> *mut c_char {
+    let info = crate::gpu::get_gpu_status();
+    string_to_c(serde_json::to_string(&info).unwrap_or_else(|_| "{}".into()))
 }
 
 #[no_mangle]

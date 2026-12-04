@@ -8,6 +8,7 @@ pub mod dither;
 pub mod effects;
 pub mod export_queue;
 pub mod ffi;
+pub mod gpu;
 pub mod keyframes;
 pub mod krita;
 pub mod layer_fx_v2;

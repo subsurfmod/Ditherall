@@ -761,6 +761,11 @@ pub fn default_user_preset_dir() -> PathBuf {
             return PathBuf::from(xdg).join("undithered").join("presets");
         }
     }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("Undithered").join("presets");
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         return PathBuf::from(home)
             .join(".local")

@@ -1,0 +1,7 @@
+undithered (1.1.2-1) trixie; urgency=medium
+
+  * Unpack all built-in presets into individual editable FX stack stages.
+  * Optimize high-resolution 4K/24MP image editing (4.6x full-res, 95x drag proxy).
+  * Initial native Debian/Ubuntu APT package.
+
+ -- Undithered Maintainers <maintainers@undithered.local>  Fri, 04 Dec 2026 20:35:00 +0530

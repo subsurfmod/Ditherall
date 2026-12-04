@@ -1,0 +1,34 @@
+# Maintainer: Undithered Maintainers <maintainers@undithered.local>
+pkgname=undithered
+pkgver=1.1.2
+pkgrel=1
+pkgdesc="Non-destructive dithering, spectral phosphor, video NLE & seamless loop studio"
+arch=('x86_64')
+url="https://github.com/subsurfmod/Undithered"
+license=('MIT')
+depends=('love' 'glibc' 'gcc-libs')
+optdepends=(
+  'ffmpeg: video & audio timeline decoding and export'
+  'vulkan-icd-loader: GPU compute acceleration (Vulkan)'
+)
+makedepends=('cargo')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "Undithered-$pkgver/rust-core"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked
+}
+
+package() {
+  cd "Undithered-$pkgver"
+  install -Dm755 rust-core/target/release/dither-cli "$pkgdir/usr/bin/dither-cli"
+  install -Dm755 rust-core/target/release/libdither_core.so "$pkgdir/usr/lib/undithered/libdither_core.so"
+  install -Dm755 packaging/undithered "$pkgdir/usr/bin/undithered"
+  install -Dm644 packaging/undithered.desktop "$pkgdir/usr/share/applications/undithered.desktop"
+  install -Dm644 love-ui/assets/icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/undithered.png"
+  install -dm755 "$pkgdir/usr/share/undithered/love-ui"
+  cp -a love-ui/. "$pkgdir/usr/share/undithered/love-ui/"
+}

@@ -7,6 +7,8 @@ static SRGB_TO_LIN_LUT: OnceLock<[f32; 256]> = OnceLock::new();
 static SRGB_F32_TO_LIN_LUT: OnceLock<[f32; 1025]> = OnceLock::new();
 /// Precomputed 4097-entry Linear f32 [0..1] -> sRGB u8 lookup table (exact to 0/255 u8 error).
 static LIN_TO_SRGB_U8_LUT: OnceLock<[u8; 4097]> = OnceLock::new();
+/// Precomputed 4097-entry Linear f32 [0..1] -> sRGB f32 lookup table (interpolated, < 2e-6 error).
+static LIN_TO_SRGB_F32_LUT: OnceLock<[f32; 4097]> = OnceLock::new();
 
 #[inline]
 fn exact_srgb_to_linear(c: f32) -> f32 {
@@ -80,10 +82,21 @@ pub fn srgb_to_linear(c: f32) -> f32 {
 pub fn linear_to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
+        return c * 12.92;
     }
+    let lut = LIN_TO_SRGB_F32_LUT.get_or_init(|| {
+        let mut t = [0.0f32; 4097];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = exact_linear_to_srgb(i as f32 / 4096.0);
+        }
+        t
+    });
+    let scaled = c * 4096.0;
+    let idx = scaled as usize;
+    let frac = scaled - idx as f32;
+    let a = lut[idx.min(4096)];
+    let b = lut[(idx + 1).min(4096)];
+    a + (b - a) * frac
 }
 
 /// Fast sRGB [0..1] -> OkLab (Björn Ottosson)

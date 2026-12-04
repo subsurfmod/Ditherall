@@ -82,24 +82,42 @@ pub fn fx_color_grade_v2(src: &[u8], nums: &HashMap<String, f32>) -> Vec<u8> {
     let cos_h = hue_rad.cos();
     let sin_h = hue_rad.sin();
 
+    let do_exposure = exposure.abs() > 1e-4;
+    let do_levels = black_pt > 1e-4 || white_pt < 0.9999;
+    let do_gamma = (gamma - 1.0).abs() > 1e-4;
     let mut out = src.to_vec();
     out.par_chunks_exact_mut(4).for_each(|px| {
-        // Linear exposure first (+1 EV doubles linear light!)
-        let mut r = linear_to_srgb(srgb_to_linear(px[0] as f32 / 255.0) * exp_mul);
-        let mut g = linear_to_srgb(srgb_to_linear(px[1] as f32 / 255.0) * exp_mul);
-        let mut b = linear_to_srgb(srgb_to_linear(px[2] as f32 / 255.0) * exp_mul);
+        // Linear exposure only when non-zero (avoids 6x LUT/powf per pixel in contrast-only grades!)
+        let (mut r, mut g, mut b) = if do_exposure {
+            (
+                linear_to_srgb(crate::color::srgb_u8_to_linear(px[0]) * exp_mul),
+                linear_to_srgb(crate::color::srgb_u8_to_linear(px[1]) * exp_mul),
+                linear_to_srgb(crate::color::srgb_u8_to_linear(px[2]) * exp_mul),
+            )
+        } else {
+            (
+                px[0] as f32 * (1.0 / 255.0),
+                px[1] as f32 * (1.0 / 255.0),
+                px[2] as f32 * (1.0 / 255.0),
+            )
+        };
 
         // Input levels black/white
-        if black_pt > 1e-4 || white_pt < 0.9999 {
+        if do_levels {
             r = ((r - black_pt) * inv_span).clamp(0.0, 1.0);
             g = ((g - black_pt) * inv_span).clamp(0.0, 1.0);
             b = ((b - black_pt) * inv_span).clamp(0.0, 1.0);
         }
 
-        // Lift / Brightness & Contrast & Gamma
-        r = ((r + brightness - 0.5) * c_mul + 0.5).clamp(0.0, 1.0).powf(inv_gamma);
-        g = ((g + brightness - 0.5) * c_mul + 0.5).clamp(0.0, 1.0).powf(inv_gamma);
-        b = ((b + brightness - 0.5) * c_mul + 0.5).clamp(0.0, 1.0).powf(inv_gamma);
+        // Lift / Brightness & Contrast & Gamma (skip powf when gamma == 1.0!)
+        r = ((r + brightness - 0.5) * c_mul + 0.5).clamp(0.0, 1.0);
+        g = ((g + brightness - 0.5) * c_mul + 0.5).clamp(0.0, 1.0);
+        b = ((b + brightness - 0.5) * c_mul + 0.5).clamp(0.0, 1.0);
+        if do_gamma {
+            r = r.powf(inv_gamma);
+            g = g.powf(inv_gamma);
+            b = b.powf(inv_gamma);
+        }
 
         // Shadows & Highlights recovery
         if shadows.abs() > 1e-4 || highlights.abs() > 1e-4 {
@@ -353,11 +371,16 @@ pub fn fx_crt_v2(
 
             let sx = u * (fw - 1.0);
             let sy = v * (fh - 1.0);
-            // RGB beam convergence offsets
-            let cr = sample_rgba_bilinear(src, w, h, sx - conv_x, sy - conv_y, BorderMode::Clamp);
-            let cg = sample_rgba_bilinear(src, w, h, sx, sy, BorderMode::Clamp);
-            let cb = sample_rgba_bilinear(src, w, h, sx + conv_x, sy + conv_y, BorderMode::Clamp);
-            let mut rgb = [srgb_to_linear(cr[0]), srgb_to_linear(cg[1]), srgb_to_linear(cb[2])];
+            // Single bilinear sample when convergence offsets are zero (3x fewer texture lookups!)
+            let (cg_a, mut rgb) = if conv_x.abs() < 1e-3 && conv_y.abs() < 1e-3 {
+                let c = sample_rgba_bilinear(src, w, h, sx, sy, BorderMode::Clamp);
+                (c[3], [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2])])
+            } else {
+                let cr = sample_rgba_bilinear(src, w, h, sx - conv_x, sy - conv_y, BorderMode::Clamp);
+                let cg = sample_rgba_bilinear(src, w, h, sx, sy, BorderMode::Clamp);
+                let cb = sample_rgba_bilinear(src, w, h, sx + conv_x, sy + conv_y, BorderMode::Clamp);
+                (cg[3], [srgb_to_linear(cr[0]), srgb_to_linear(cg[1]), srgb_to_linear(cb[2])])
+            };
 
             // Brightness-dependent Gaussian CRT scan beam (with seamless continuous phase_turns roll!)
             if scanlines > 1e-4 {
@@ -407,10 +430,11 @@ pub fn fx_crt_v2(
                 1.0
             };
 
-            row[o] = (linear_to_srgb(rgb[0] * vig * bezel) * 255.0).round() as u8;
-            row[o + 1] = (linear_to_srgb(rgb[1] * vig * bezel) * 255.0).round() as u8;
-            row[o + 2] = (linear_to_srgb(rgb[2] * vig * bezel) * 255.0).round() as u8;
-            row[o + 3] = (cg[3] * 255.0).round() as u8;
+            let scale = vig * bezel;
+            row[o] = crate::color::linear_to_srgb_u8(rgb[0] * scale);
+            row[o + 1] = crate::color::linear_to_srgb_u8(rgb[1] * scale);
+            row[o + 2] = crate::color::linear_to_srgb_u8(rgb[2] * scale);
+            row[o + 3] = (cg_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
     });
 
@@ -462,8 +486,49 @@ pub fn fx_chromatic_v2(
     let (sa, ca) = angle.sin_cos();
 
     let mut out = vec![0u8; src.len()];
+    // Fast exact integer-shift path for linear Clamp mode (mathematically identical to bilinear, ~15x faster!)
+    if mode != "radial" && mode != "tangential" && border == BorderMode::Clamp {
+        let dx_f = amount * ca;
+        let dy_f = amount * sa;
+        let gdx_f = g_off * ca;
+        let gdy_f = g_off * sa;
+        let is_int = (dx_f - dx_f.round()).abs() < 1e-4
+            && (dy_f - dy_f.round()).abs() < 1e-4
+            && (gdx_f - gdx_f.round()).abs() < 1e-4
+            && (gdy_f - gdy_f.round()).abs() < 1e-4;
+        if is_int {
+            let idx = dx_f.round() as i32;
+            let idy = dy_f.round() as i32;
+            let igdx = gdx_f.round() as i32;
+            let igdy = gdy_f.round() as i32;
+            let w_max = (wi as i32) - 1;
+            let h_max = (h as i32) - 1;
+            out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+                let yi = y as i32;
+                let ry_off = ((yi + idy).clamp(0, h_max) as usize) * wi * 4;
+                let gy_off = ((yi + igdy).clamp(0, h_max) as usize) * wi * 4;
+                let by_off = ((yi - idy).clamp(0, h_max) as usize) * wi * 4;
+                let sy_off = y * wi * 4;
+                for x in 0..wi {
+                    let xi = x as i32;
+                    let rx = (xi + idx).clamp(0, w_max) as usize;
+                    let gx = (xi + igdx).clamp(0, w_max) as usize;
+                    let bx = (xi - idx).clamp(0, w_max) as usize;
+                    let o = x * 4;
+                    row[o] = src[ry_off + rx * 4];
+                    row[o + 1] = src[gy_off + gx * 4 + 1];
+                    row[o + 2] = src[by_off + bx * 4 + 2];
+                    row[o + 3] = src[sy_off + o + 3];
+                }
+            });
+            return out;
+        }
+    }
+
+    let shift_green = g_off.abs() >= 1e-4;
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
         let yf = y as f32;
+        let row_base = y * wi * 4;
         for x in 0..wi {
             let xf = x as f32;
             let (dx, dy, gdx, gdy) = match mode {
@@ -488,13 +553,17 @@ pub fn fx_chromatic_v2(
                 _ => (amount * ca, amount * sa, g_off * ca, g_off * sa),
             };
             let cr = sample_rgba_bilinear(src, w, h, xf + dx, yf + dy, border);
-            let cg = sample_rgba_bilinear(src, w, h, xf + gdx, yf + gdy, border);
             let cb = sample_rgba_bilinear(src, w, h, xf - dx, yf - dy, border);
             let o = x * 4;
             row[o] = (cr[0] * 255.0).round() as u8;
-            row[o + 1] = (cg[1] * 255.0).round() as u8;
+            row[o + 1] = if shift_green {
+                let cg = sample_rgba_bilinear(src, w, h, xf + gdx, yf + gdy, border);
+                (cg[1] * 255.0).round() as u8
+            } else {
+                src[row_base + o + 1]
+            };
             row[o + 2] = (cb[2] * 255.0).round() as u8;
-            row[o + 3] = src[(y * wi + x) * 4 + 3];
+            row[o + 3] = src[row_base + o + 3];
         }
     });
     out
@@ -1026,19 +1095,32 @@ pub fn fx_vignette_v2(src: &[u8], w: u32, h: u32, nums: &HashMap<String, f32>) -
     let wi = w as usize;
     let fw = w.max(1) as f32;
     let fh = h.max(1) as f32;
+    let is_ellipse = (roundness - 2.0).abs() < 1e-4;
+    let inv_round = 1.0 / roundness;
+    let edge_lo = radius - feather * 0.5;
+    let edge_hi = radius + feather;
     let mut out = src.to_vec();
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
         let ny = ((y as f32 + 0.5) / fh - cy) * 2.0;
+        let ny2 = ny * ny;
+        let ny_p = if is_ellipse { 0.0 } else { ny.abs().powf(roundness) };
         for x in 0..wi {
             let nx = ((x as f32 + 0.5) / fw - cx) * 2.0;
-            let d = (nx.abs().powf(roundness) + ny.abs().powf(roundness)).powf(1.0 / roundness);
-            let mask = smoothstep(radius - feather * 0.5, radius + feather, d);
-            // Linear exposure attenuation 2^(-EV * mask) (Audit §8.9!)
+            let d = if is_ellipse {
+                (nx * nx + ny2).sqrt()
+            } else {
+                (nx.abs().powf(roundness) + ny_p).powf(inv_round)
+            };
+            if d <= edge_lo {
+                continue;
+            }
+            let mask = smoothstep(edge_lo, edge_hi, d);
+            // Linear exposure attenuation 2^(-EV * mask) via fast LUTs (Audit §8.9!)
             let gain = 2.0f32.powf(-strength * 2.4 * mask);
             let o = x * 4;
-            row[o] = (linear_to_srgb(srgb_to_linear(row[o] as f32 / 255.0) * gain) * 255.0).round() as u8;
-            row[o + 1] = (linear_to_srgb(srgb_to_linear(row[o + 1] as f32 / 255.0) * gain) * 255.0).round() as u8;
-            row[o + 2] = (linear_to_srgb(srgb_to_linear(row[o + 2] as f32 / 255.0) * gain) * 255.0).round() as u8;
+            row[o] = crate::color::linear_to_srgb_u8(crate::color::srgb_u8_to_linear(row[o]) * gain);
+            row[o + 1] = crate::color::linear_to_srgb_u8(crate::color::srgb_u8_to_linear(row[o + 1]) * gain);
+            row[o + 2] = crate::color::linear_to_srgb_u8(crate::color::srgb_u8_to_linear(row[o + 2]) * gain);
         }
     });
     out

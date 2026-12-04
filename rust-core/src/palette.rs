@@ -100,7 +100,7 @@ pub struct CompiledPalette {
     pub ink_f32: [f32; 3],
     pub paper_f32: [f32; 3],
     pub use_duotone: bool,
-    lut: Option<Arc<[u8; 32768]>>,
+    pub(crate) lut: Option<Arc<[u8; 32768]>>,
 }
 
 impl CompiledPalette {

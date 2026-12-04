@@ -1055,3 +1055,51 @@ fn qa_033_temporal_same_frame_idempotency_and_frame_hold_trail() {
     let t_high = run_trail(0.95);
     assert_ne!(t_low, t_high, "QA-033: FrameHold.trail_decay did not respond in hold_mode='trail'!");
 }
+
+#[test]
+fn qa_034_highres_interactive_drag_proxy_and_orig_rev_stability() {
+    use dither_core::ffi::{
+        ds_get_orig_height, ds_get_orig_rev, ds_get_orig_width, ds_get_output_height,
+        ds_get_output_width, ds_load_test_pattern, ds_render, ds_set_interactive_drag,
+        ds_set_preview_cap,
+    };
+
+    let eng = ds_engine_new();
+    assert_eq!(ds_load_test_pattern(eng, 2400, 1600), 1);
+    assert_eq!(ds_get_output_width(eng), 2400);
+    assert_eq!(ds_get_output_height(eng), 1600);
+    let rev0 = ds_get_orig_rev(eng);
+    assert!(rev0 > 0);
+    assert_eq!(ds_get_orig_width(eng), 2400);
+    assert_eq!(ds_get_orig_height(eng), 1600);
+
+    // Repeated full-res render on identical source must NOT churn orig_rev
+    assert_eq!(ds_render(eng), 1);
+    assert_eq!(ds_get_orig_rev(eng), rev0);
+
+    // During interactive drag on high-res image, output renders at capped proxy width while orig stays full-res
+    ds_set_preview_cap(eng, 960);
+    ds_set_interactive_drag(eng, 1);
+    assert_eq!(ds_render(eng), 1);
+    assert_eq!(ds_get_output_width(eng), 960);
+    assert_eq!(ds_get_output_height(eng), 640);
+    assert_eq!(ds_get_orig_width(eng), 2400);
+    assert_eq!(ds_get_orig_rev(eng), rev0);
+
+    // Releasing drag restores full 2400x1600 native output cleanly
+    ds_set_interactive_drag(eng, 0);
+    assert_eq!(ds_render(eng), 1);
+    assert_eq!(ds_get_output_width(eng), 2400);
+    assert_eq!(ds_get_output_height(eng), 1600);
+    assert_eq!(ds_get_orig_rev(eng), rev0);
+
+    // LUT linear_to_srgb accuracy check across [0..1]
+    for i in 0..=1000 {
+        let x = i as f32 / 1000.0;
+        let exact = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+        let lut = dither_core::color::linear_to_srgb(x);
+        assert!((lut - exact).abs() < 2e-4, "linear_to_srgb LUT drift at {x}: {lut} vs {exact}");
+    }
+
+    ds_engine_free(eng);
+}

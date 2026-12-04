@@ -1747,6 +1747,162 @@ pub fn apply_effect_layers_v2(
     )
 }
 
+struct EvalEffectStage<'a> {
+    layer: std::borrow::Cow<'a, EffectLayer>,
+    op: f32,
+    eval_nums: HashMap<String, f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_single_effect_layer_cpu(
+    buf: &mut Vec<u8>,
+    w: u32,
+    h: u32,
+    ctx: &RenderContext,
+    eval_base: &RenderConfig,
+    layer: &EffectLayer,
+    op: f32,
+    eval_nums: &HashMap<String, f32>,
+    custom_pattern: Option<&CustomThresholdPattern>,
+    history: &mut Option<&mut LayerHistoryStore>,
+) {
+    let frame_idx = ctx.frame_idx;
+    let strs = &layer.string_params;
+
+    let processed: Vec<u8> = match layer.kind {
+        EffectKind::Dither => {
+            let layer_cfg = match layer.dither_config {
+                Some(ref lc) => evaluate_config_at_frame(lc, frame_idx),
+                None => eval_base.clone(),
+            };
+            let mut d_cfg = layer_cfg.dither.clone();
+            // QA-023: read from `eval_nums` so ProceduralDrivers & keyframes both apply!
+            d_cfg.spread *= eval_nums.get("spread_mul").copied().unwrap_or(1.0);
+            d_cfg.threshold_bias += eval_nums.get("bias_add").copied().unwrap_or(0.0);
+            let pal = CompiledPalette::from_settings(&layer_cfg.palette, d_cfg.color_space);
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            let dith = if is_adjust_identity(&layer_cfg.adjust) {
+                apply_dithering_with_ctx(buf, w, h, &d_cfg, &pal, ctx, custom_pattern, lstate)
+            } else {
+                let (pre_rgba, pw, ph) = preprocess_image_only(buf, w, h, &layer_cfg.adjust);
+                let mut pctx = *ctx;
+                pctx.output_width = pw;
+                pctx.output_height = ph;
+                let d_out = apply_dithering_with_ctx(&pre_rgba, pw, ph, &d_cfg, &pal, &pctx, custom_pattern, lstate);
+                if pw != w || ph != h {
+                    upscale_nearest(&d_out, pw, ph, w, h)
+                } else {
+                    d_out
+                }
+            };
+            // QA-011: honor embedded post-effects on single-stage migrated Dither presets!
+            if layer_cfg.effects.is_identity() {
+                dith
+            } else {
+                apply_post_effects(
+                    &dith,
+                    buf,
+                    w,
+                    h,
+                    layer_cfg.adjust.pixel_scale.max(1),
+                    &layer_cfg.effects,
+                    frame_idx,
+                )
+            }
+        }
+        EffectKind::SpectralPhosphor => {
+            let mut spec = layer.spectral_config.clone().unwrap_or_else(SpectralSettings::preset_floral_spectral);
+            if !layer.gradient.is_empty() {
+                spec.gradient = layer.gradient.clone();
+            }
+            spec.apply_layer_overrides(eval_nums, strs);
+            render_spectral(buf, w, h, &spec, ctx)
+        }
+        EffectKind::ColorGrade => fx_color_grade_v2(buf, eval_nums),
+        EffectKind::Pixelate => fx_pixelate_v2(buf, w, h, eval_nums, strs),
+        EffectKind::CrtScanlines => fx_crt_v2(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::ChromaticAberration => fx_chromatic_v2(buf, w, h, eval_nums, strs),
+        EffectKind::GlitchSlice => fx_glitch_slice_v2(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::VhsWarp => fx_vhs_warp_v2(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::SobelEdge => fx_sobel_edge_v2(buf, w, h, eval_nums, strs),
+        EffectKind::Blur => fx_blur_v2(buf, w, h, eval_nums, strs),
+        EffectKind::Sharpen => fx_sharpen_v2(buf, w, h, eval_nums),
+        EffectKind::Vignette => fx_vignette_v2(buf, w, h, eval_nums),
+        EffectKind::FilmGrain => fx_film_grain_v2(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::DuotoneMap => fx_duotone_gradient_v2(buf, w, h, layer.color_a, layer.color_b, &layer.gradient, eval_nums, strs),
+        EffectKind::Transform => fx_transform_v2(buf, w, h, eval_nums, strs),
+        EffectKind::Bloom => fx_bloom_v2(buf, w, h, eval_nums, strs, ctx),
+        // Legacy ModulationWave preserved bit-identically, with manual & animatable `phase_turns` (A05!)
+        EffectKind::ModulationWave => {
+            let pt = eval_nums.get("phase_turns").copied();
+            let has_phase_anim = layer
+                .animated_channels
+                .iter()
+                .any(|c| c.enabled && (c.path == "phase_turns" || c.path == "params.phase_turns"));
+            let phase_opt = match pt {
+                Some(v) if has_phase_anim || v.abs() > 1e-7 => Some(v),
+                _ => None,
+            };
+            crate::signal_fx::fx_modulation_wave_ex(
+                buf,
+                w,
+                h,
+                eval_nums.get("frequency").copied().unwrap_or(0.45),
+                eval_nums.get("amplitude").copied().unwrap_or(9.0),
+                eval_nums.get("threshold").copied().unwrap_or(0.50),
+                eval_nums.get("warp").copied().unwrap_or(0.0),
+                frame_idx,
+                phase_opt,
+                None,
+            )
+        }
+        EffectKind::RuttEtra => fx_rutt_etra_v2(buf, w, h, eval_nums, strs, &layer.gradient, ctx),
+        EffectKind::ChromaDelay => fx_chroma_delay_v2(buf, w, h, eval_nums, strs),
+        EffectKind::FmAmWave => fx_fm_am_wave_v2(buf, w, h, eval_nums, strs, &layer.gradient, None, ctx),
+        EffectKind::Engraving => fx_line_engraving_v2(buf, w, h, eval_nums, &layer.gradient, None),
+        EffectKind::VoronoiStipple => fx_voronoi_stipple_v2(buf, w, h, eval_nums, strs, None),
+        EffectKind::PixelSort => fx_pixel_sort_v2(buf, w, h, eval_nums, strs),
+        EffectKind::JpegDct => fx_jpeg_dct_v2(buf, w, h, eval_nums, strs),
+        EffectKind::BitPlaneXor => fx_bitplane_xor_v2(buf, w, h, eval_nums, strs, ctx),
+        EffectKind::ReactionDiffusion => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            fx_reaction_diffusion_v2(buf, w, h, eval_nums, strs, &layer.gradient, None, ctx, lstate)
+        }
+        EffectKind::Datamosh => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            fx_datamosh_v2(buf, w, h, eval_nums, strs, ctx, lstate)
+        }
+        EffectKind::SlitScan => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            fx_slit_scan_v2(buf, w, h, eval_nums, strs, ctx, lstate)
+        }
+        EffectKind::VideoFeedback => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            fx_video_feedback_v2(buf, w, h, eval_nums, strs, ctx, lstate)
+        }
+        EffectKind::RgbTimeSplit => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            fx_rgb_time_split_v2(buf, w, h, eval_nums, ctx, lstate)
+        }
+        EffectKind::FrameHold => {
+            let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
+            fx_frame_hold_v2(buf, w, h, eval_nums, strs, ctx, lstate)
+        }
+        EffectKind::Unknown => buf.clone(),
+    };
+
+    let mask_plane = if layer.mask.is_active() {
+        Some(layer.mask.compute_plane(buf, w, h))
+    } else {
+        None
+    };
+    if op >= 0.9999 && layer.blend_mode == BlendMode::Normal && mask_plane.is_none() && processed.len() == buf.len() {
+        *buf = processed;
+    } else {
+        blend_buffers_masked(buf, &processed, op, layer.blend_mode, mask_plane.as_deref());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_effect_layers_v2_driven(
     src_rgba: &[u8],
@@ -1768,12 +1924,47 @@ pub fn apply_effect_layers_v2_driven(
     let eval_base = evaluate_config_at_frame(base_cfg, frame_idx);
     let mut prior_resolved: HashMap<String, f64> = HashMap::new();
 
+    let gpu_enabled = crate::gpu::is_gpu_active();
+    let mut pending_gpu_ops: Vec<crate::gpu::GpuOp> = Vec::new();
+    let mut pending_gpu_stages: Vec<EvalEffectStage<'_>> = Vec::new();
+    let mut pending_has_dither = false;
+
+    let flush_gpu = |buf: &mut Vec<u8>,
+                     ops: &mut Vec<crate::gpu::GpuOp>,
+                     stages: &mut Vec<EvalEffectStage<'_>>,
+                     has_dither: &mut bool,
+                     history: &mut Option<&mut LayerHistoryStore>| {
+        if ops.is_empty() {
+            return;
+        }
+        if let Some(out) = crate::gpu::run_gpu_batch(buf, w, h, ops) {
+            *buf = out;
+        } else {
+            for st in stages.iter() {
+                apply_single_effect_layer_cpu(
+                    buf,
+                    w,
+                    h,
+                    ctx,
+                    &eval_base,
+                    st.layer.as_ref(),
+                    st.op,
+                    &st.eval_nums,
+                    custom_pattern,
+                    history,
+                );
+            }
+        }
+        ops.clear();
+        stages.clear();
+        *has_dither = false;
+    };
+
     for raw_layer in layers {
         if !raw_layer.is_active_at(frame_idx, is_video) {
             continue;
         }
-        let anim_owned: EffectLayer;
-        let layer: &EffectLayer = if !raw_layer.animated_channels.is_empty() {
+        let layer_cow: std::borrow::Cow<'_, EffectLayer> = if !raw_layer.animated_channels.is_empty() {
             let anim_ctx = crate::animation::AnimationEvalContext {
                 sequence_frame: ctx.sequence_frame,
                 clip_local_frame: ctx.clip_local_frame,
@@ -1794,11 +1985,11 @@ pub fn apply_effect_layers_v2_driven(
                 Some(&mut layer_resolved),
             );
             prior_resolved.extend(layer_resolved);
-            anim_owned = cl;
-            &anim_owned
+            std::borrow::Cow::Owned(cl)
         } else {
-            raw_layer
+            std::borrow::Cow::Borrowed(raw_layer)
         };
+        let layer: &EffectLayer = layer_cow.as_ref();
         let mut op = if crate::animation::layer_has_active_channel(layer, "opacity") {
             layer.opacity
         } else {
@@ -1824,137 +2015,68 @@ pub fn apply_effect_layers_v2_driven(
             // Opacity = 0 is guaranteed bit-identical bypass (Modulation Spec §6.3!)
             continue;
         }
-        let strs = &layer.string_params;
 
-        let processed: Vec<u8> = match layer.kind {
-            EffectKind::Dither => {
-                let layer_cfg = match layer.dither_config {
-                    Some(ref lc) => evaluate_config_at_frame(lc, frame_idx),
-                    None => eval_base.clone(),
-                };
-                let mut d_cfg = layer_cfg.dither.clone();
-                // QA-023: read from `eval_nums` so ProceduralDrivers & keyframes both apply!
-                d_cfg.spread *= eval_nums.get("spread_mul").copied().unwrap_or(1.0);
-                d_cfg.threshold_bias += eval_nums.get("bias_add").copied().unwrap_or(0.0);
-                let pal = CompiledPalette::from_settings(&layer_cfg.palette, d_cfg.color_space);
-                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
-                let dith = if is_adjust_identity(&layer_cfg.adjust) {
-                    apply_dithering_with_ctx(&buf, w, h, &d_cfg, &pal, ctx, custom_pattern, lstate)
-                } else {
-                    let (pre_rgba, pw, ph) = preprocess_image_only(&buf, w, h, &layer_cfg.adjust);
-                    let mut pctx = *ctx;
-                    pctx.output_width = pw;
-                    pctx.output_height = ph;
-                    let d_out = apply_dithering_with_ctx(&pre_rgba, pw, ph, &d_cfg, &pal, &pctx, custom_pattern, lstate);
-                    if pw != w || ph != h {
-                        upscale_nearest(&d_out, pw, ph, w, h)
-                    } else {
-                        d_out
-                    }
-                };
-                // QA-011: honor embedded post-effects on single-stage migrated Dither presets!
-                if layer_cfg.effects.is_identity() {
-                    dith
-                } else {
-                    apply_post_effects(
-                        &dith,
-                        &buf,
-                        w,
-                        h,
-                        layer_cfg.adjust.pixel_scale.max(1),
-                        &layer_cfg.effects,
-                        frame_idx,
-                    )
+        if gpu_enabled {
+            if let Some(gpu_op) = crate::gpu::try_build_gpu_op(
+                layer,
+                &eval_nums,
+                &layer.string_params,
+                op,
+                ctx,
+                &eval_base,
+            ) {
+                let is_dither = matches!(gpu_op, crate::gpu::GpuOp::DitherOrdered { .. });
+                if is_dither && pending_has_dither {
+                    flush_gpu(
+                        &mut buf,
+                        &mut pending_gpu_ops,
+                        &mut pending_gpu_stages,
+                        &mut pending_has_dither,
+                        &mut history,
+                    );
                 }
-            }
-            EffectKind::SpectralPhosphor => {
-                let mut spec = layer.spectral_config.clone().unwrap_or_else(SpectralSettings::preset_floral_spectral);
-                if !layer.gradient.is_empty() {
-                    spec.gradient = layer.gradient.clone();
+                if is_dither {
+                    pending_has_dither = true;
                 }
-                spec.apply_layer_overrides(&eval_nums, strs);
-                render_spectral(&buf, w, h, &spec, ctx)
+                pending_gpu_ops.push(gpu_op);
+                pending_gpu_stages.push(EvalEffectStage {
+                    layer: layer_cow,
+                    op,
+                    eval_nums,
+                });
+                continue;
             }
-            EffectKind::ColorGrade => fx_color_grade_v2(&buf, &eval_nums),
-            EffectKind::Pixelate => fx_pixelate_v2(&buf, w, h, &eval_nums, strs),
-            EffectKind::CrtScanlines => fx_crt_v2(&buf, w, h, &eval_nums, strs, ctx),
-            EffectKind::ChromaticAberration => fx_chromatic_v2(&buf, w, h, &eval_nums, strs),
-            EffectKind::GlitchSlice => fx_glitch_slice_v2(&buf, w, h, &eval_nums, strs, ctx),
-            EffectKind::VhsWarp => fx_vhs_warp_v2(&buf, w, h, &eval_nums, strs, ctx),
-            EffectKind::SobelEdge => fx_sobel_edge_v2(&buf, w, h, &eval_nums, strs),
-            EffectKind::Blur => fx_blur_v2(&buf, w, h, &eval_nums, strs),
-            EffectKind::Sharpen => fx_sharpen_v2(&buf, w, h, &eval_nums),
-            EffectKind::Vignette => fx_vignette_v2(&buf, w, h, &eval_nums),
-            EffectKind::FilmGrain => fx_film_grain_v2(&buf, w, h, &eval_nums, strs, ctx),
-            EffectKind::DuotoneMap => fx_duotone_gradient_v2(&buf, w, h, layer.color_a, layer.color_b, &layer.gradient, &eval_nums, strs),
-            EffectKind::Transform => fx_transform_v2(&buf, w, h, &eval_nums, strs),
-            EffectKind::Bloom => fx_bloom_v2(&buf, w, h, &eval_nums, strs, ctx),
-            // Legacy ModulationWave preserved bit-identically, with manual & animatable `phase_turns` (A05!)
-            EffectKind::ModulationWave => {
-                let pt = eval_nums.get("phase_turns").copied();
-                let has_phase_anim = layer
-                    .animated_channels
-                    .iter()
-                    .any(|c| c.enabled && (c.path == "phase_turns" || c.path == "params.phase_turns"));
-                let phase_opt = match pt {
-                    Some(v) if has_phase_anim || v.abs() > 1e-7 => Some(v),
-                    _ => None,
-                };
-                crate::signal_fx::fx_modulation_wave_ex(
-                    &buf,
-                    w,
-                    h,
-                    eval_nums.get("frequency").copied().unwrap_or(0.45),
-                    eval_nums.get("amplitude").copied().unwrap_or(9.0),
-                    eval_nums.get("threshold").copied().unwrap_or(0.50),
-                    eval_nums.get("warp").copied().unwrap_or(0.0),
-                    frame_idx,
-                    phase_opt,
-                    None,
-                )
-            }
-            EffectKind::RuttEtra => fx_rutt_etra_v2(&buf, w, h, &eval_nums, strs, &layer.gradient, ctx),
-            EffectKind::ChromaDelay => fx_chroma_delay_v2(&buf, w, h, &eval_nums, strs),
-            EffectKind::FmAmWave => fx_fm_am_wave_v2(&buf, w, h, &eval_nums, strs, &layer.gradient, None, ctx),
-            EffectKind::Engraving => fx_line_engraving_v2(&buf, w, h, &eval_nums, &layer.gradient, None),
-            EffectKind::VoronoiStipple => fx_voronoi_stipple_v2(&buf, w, h, &eval_nums, strs, None),
-            EffectKind::PixelSort => fx_pixel_sort_v2(&buf, w, h, &eval_nums, strs),
-            EffectKind::JpegDct => fx_jpeg_dct_v2(&buf, w, h, &eval_nums, strs),
-            EffectKind::BitPlaneXor => fx_bitplane_xor_v2(&buf, w, h, &eval_nums, strs, ctx),
-            EffectKind::ReactionDiffusion => {
-                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
-                fx_reaction_diffusion_v2(&buf, w, h, &eval_nums, strs, &layer.gradient, None, ctx, lstate)
-            }
-            EffectKind::Datamosh => {
-                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
-                fx_datamosh_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
-            }
-            EffectKind::SlitScan => {
-                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
-                fx_slit_scan_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
-            }
-            EffectKind::VideoFeedback => {
-                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
-                fx_video_feedback_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
-            }
-            EffectKind::RgbTimeSplit => {
-                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
-                fx_rgb_time_split_v2(&buf, w, h, &eval_nums, ctx, lstate)
-            }
-            EffectKind::FrameHold => {
-                let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
-                fx_frame_hold_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
-            }
-            EffectKind::Unknown => buf.clone(),
-        };
+        }
 
-        let mask_plane = if layer.mask.is_active() {
-            Some(layer.mask.compute_plane(&buf, w, h))
-        } else {
-            None
-        };
-        blend_buffers_masked(&mut buf, &processed, op, layer.blend_mode, mask_plane.as_deref());
+        // Flush any queued GPU ops before running a CPU-only or masked layer
+        flush_gpu(
+            &mut buf,
+            &mut pending_gpu_ops,
+            &mut pending_gpu_stages,
+            &mut pending_has_dither,
+            &mut history,
+        );
+        apply_single_effect_layer_cpu(
+            &mut buf,
+            w,
+            h,
+            ctx,
+            &eval_base,
+            layer_cow.as_ref(),
+            op,
+            &eval_nums,
+            custom_pattern,
+            &mut history,
+        );
     }
+
+    flush_gpu(
+        &mut buf,
+        &mut pending_gpu_ops,
+        &mut pending_gpu_stages,
+        &mut pending_has_dither,
+        &mut history,
+    );
 
     if let Some(h) = history {
         h.enforce_budget();

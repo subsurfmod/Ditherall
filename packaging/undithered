@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+for lib in /usr/lib64/undithered/libdither_core.so /usr/lib/undithered/libdither_core.so; do
+    if [ -f "$lib" ]; then
+        export UNDITHERED_LIB_PATH="$lib"
+        break
+    fi
+done
+exec love /usr/share/undithered/love-ui "$@"

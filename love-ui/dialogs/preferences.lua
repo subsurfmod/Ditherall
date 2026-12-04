@@ -334,17 +334,86 @@ function PrefsDialog.draw(W, H, state, dispatch)
         py = py + ahh + 4
 
     elseif cat == "playback" then
-        local v, ch, hh = UI.switcher("ppb_q", "Preview Proxy Resolution", {
-            { value = "auto", label = "Auto" },
-            { value = "full", label = "Full" },
-            { value = "half", label = "Half (1/2)" },
-            { value = "quarter", label = "Quarter (1/4)" },
-        }, d.playback.preview_quality or "auto", px, py, pw)
-        if ch then d.playback.preview_quality = v end
-        py = py + hh + 6
-        local hv, hch, hhh = UI.toggle("ppb_hud", "Show Render Performance HUD", d.playback.show_perf_hud == true, px, py, pw)
-        if hch then d.playback.show_perf_hud = hv end
-        py = py + hhh + 4
+        local ginfo = state.gpu_info or {}
+        if matches_q(q, "gpu hardware acceleration render engine software cpu vulkan adapter") then
+            local active_is_gpu = (ginfo.active_backend == "gpu")
+            local badge_text = active_is_gpu
+                and ("ACTIVE: GPU  ·  " .. tostring(ginfo.active_adapter or "GPU") .. " (" .. tostring(ginfo.active_api or "Vulkan") .. ")")
+                or ("ACTIVE: SOFTWARE  ·  " .. tostring(ginfo.active_adapter or "CPU (Rayon)"))
+            UI.set_color(active_is_gpu and UI.theme.accent_bg or UI.theme.surface_hi)
+            love.graphics.rectangle("fill", px, py, pw, 26)
+            UI.set_color(active_is_gpu and UI.theme.accent or UI.theme.text_muted)
+            love.graphics.rectangle("fill", px, py, 3, 26)
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(active_is_gpu and UI.theme.accent or UI.theme.text)
+            love.graphics.print(UI.truncate(UI.fonts.xs, badge_text, pw - 16), px + 10, py + 6)
+            py = py + 34
+
+            local rv, rch, rhh = UI.switcher("ppb_backend", "Render Engine (Live Compute Acceleration)", {
+                { value = "auto",     label = "Auto (GPU)" },
+                { value = "gpu",      label = "GPU Accelerated" },
+                { value = "software", label = "Software (CPU)" },
+            }, d.playback.render_backend or "auto", px, py, pw)
+            if rch then d.playback.render_backend = rv end
+            py = py + rhh + 8
+
+            if (d.playback.render_backend or "auto") ~= "software" then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print("GPU Device (Switch GPU or Auto-Select Best Discrete GPU)", px, py)
+                py = py + 17
+                local cur_ad = d.playback.gpu_adapter or "auto"
+                local ad_opts = {
+                    { value = "auto", label = "Auto (Prefer Dedicated GPU)" },
+                }
+                local seen_names = {}
+                if type(ginfo.adapters) == "table" then
+                    for _, a in ipairs(ginfo.adapters) do
+                        if a.is_hardware and a.name and not seen_names[a.name] then
+                            seen_names[a.name] = true
+                            local kind_tag = tostring(a.device_type or "GPU")
+                            ad_opts[#ad_opts + 1] = {
+                                value = a.name,
+                                label = a.name .. "  [" .. kind_tag .. " · " .. tostring(a.backend or "") .. "]",
+                            }
+                        end
+                    end
+                end
+                for idx, opt in ipairs(ad_opts) do
+                    local is_sel = (cur_ad == opt.value)
+                    if UI.button("ppb_gpu_" .. idx, UI.truncate(UI.fonts.xs, (is_sel and "[*] " or "[ ] ") .. opt.label, pw - 16), px, py, pw, 24, {
+                        active = is_sel,
+                        font = UI.fonts.xs,
+                        align = "left",
+                    }) then
+                        d.playback.gpu_adapter = opt.value
+                    end
+                    py = py + 28
+                end
+                py = py + 4
+            else
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.printf("Software mode runs all dithering and FX on multi-threaded CPU (Rayon) without GPU compute.", px, py, pw, "left")
+                py = py + 28
+            end
+        end
+
+        if matches_q(q, "preview proxy resolution quality half quarter") then
+            local v, ch, hh = UI.switcher("ppb_q", "Preview Proxy Resolution", {
+                { value = "auto", label = "Auto" },
+                { value = "full", label = "Full" },
+                { value = "half", label = "Half (1/2)" },
+                { value = "quarter", label = "Quarter (1/4)" },
+            }, d.playback.preview_quality or "auto", px, py, pw)
+            if ch then d.playback.preview_quality = v end
+            py = py + hh + 6
+        end
+        if matches_q(q, "hud performance fps timing") then
+            local hv, hch, hhh = UI.toggle("ppb_hud", "Show Render Performance HUD", d.playback.show_perf_hud == true, px, py, pw)
+            if hch then d.playback.show_perf_hud = hv end
+            py = py + hhh + 4
+        end
 
     elseif cat == "recovery" then
         local av, ach, ahh = UI.toggle("pr_en", "Enable Automatic Crash Recovery Snapshots", d.recovery.autosave_enabled ~= false, px, py, pw)
@@ -377,9 +446,9 @@ function PrefsDialog.draw(W, H, state, dispatch)
         }, d.export.default_video_profile or "web_h264", px, py, pw)
         if vch then d.export.default_video_profile = vv end
         py = py + vhh + 8
-        local hw, hch, hhh = UI.switcher("pex_hw", "Hardware Encoder Policy", {
-            { value = "auto", label = "Auto (NVENC -> x264)" },
-            { value = "cpu",  label = "Force CPU x264" },
+        local hw, hch, hhh = UI.switcher("pex_hw", "Video Hardware / Software Encoder", {
+            { value = "auto", label = "Auto (GPU NVENC -> x264)" },
+            { value = "cpu",  label = "Software Encoding (CPU x264)" },
         }, d.export.hardware_encoder or "auto", px, py, pw)
         if hch then d.export.hardware_encoder = hw end
         py = py + hhh + 8

@@ -88,6 +88,7 @@ ffi.cdef[[
     char* ds_get_preferences_json(DitherEngine* engine);
     char* ds_set_preferences_json(DitherEngine* engine, const char* prefs_json);
     char* ds_reset_preferences_category(DitherEngine* engine, const char* cat);
+    char* ds_get_gpu_info_json(DitherEngine* engine);
     char* ds_composition_command_json(DitherEngine* engine, const char* cmd_json);
     char* ds_get_motion_presets_json(uint32_t period_frames, int32_t cycles);
     char* ds_validate_loop_json(DitherEngine* engine, uint32_t period_frames, double fps);
@@ -97,23 +98,49 @@ ffi.cdef[[
     char* ds_extract_palette_scoped_json(DitherEngine* engine, uint32_t count, int use_kmeans);
     char* ds_export_image_spec_json(DitherEngine* engine, const char* spec_json);
     int ds_render_source_preview(DitherEngine* engine, const char* source_id_or_path, uint32_t frame_idx, uint32_t w, uint32_t h, uint8_t* dst_ptr, size_t dst_len);
+    uint32_t ds_get_orig_width(DitherEngine* engine);
+    uint32_t ds_get_orig_height(DitherEngine* engine);
+    uint64_t ds_get_orig_rev(DitherEngine* engine);
+    void ds_set_preview_cap(DitherEngine* engine, uint32_t max_w);
+    void ds_set_interactive_drag(DitherEngine* engine, int dragging);
 ]]
 
 local function load_lib()
     local source_dir = love.filesystem.getSource()
+    local base_dir = love.filesystem.getSourceBaseDirectory and love.filesystem.getSourceBaseDirectory() or ""
+    local is_win = (ffi.os == "Windows")
+    local lib_name = is_win and "dither_core.dll" or "libdither_core.so"
     local candidates = {}
     local env_lib = os.getenv("UNDITHERED_LIB_PATH")
     if env_lib and env_lib ~= "" then candidates[#candidates + 1] = env_lib end
-    local appdir = os.getenv("APPDIR")
-    if appdir and appdir ~= "" then candidates[#candidates + 1] = appdir .. "/usr/lib/libdither_core.so" end
-    for _, p in ipairs({
-        source_dir .. "/../rust-core/target/release/libdither_core.so",
-        source_dir .. "/../rust-core/target/debug/libdither_core.so",
-        source_dir .. "/libdither_core.so",
-        "./rust-core/target/release/libdither_core.so",
-        "libdither_core.so",
-    }) do
-        candidates[#candidates + 1] = p
+    if is_win then
+        if base_dir ~= "" then
+            candidates[#candidates + 1] = base_dir .. "\\dither_core.dll"
+            candidates[#candidates + 1] = base_dir .. "/dither_core.dll"
+        end
+        for _, p in ipairs({
+            source_dir .. "/dither_core.dll",
+            source_dir .. "/../rust-core/target/x86_64-pc-windows-gnu/release/dither_core.dll",
+            source_dir .. "/../rust-core/target/release/dither_core.dll",
+            "./dither_core.dll",
+            "dither_core.dll",
+        }) do
+            candidates[#candidates + 1] = p
+        end
+    else
+        local appdir = os.getenv("APPDIR")
+        if appdir and appdir ~= "" then candidates[#candidates + 1] = appdir .. "/usr/lib/libdither_core.so" end
+        for _, p in ipairs({
+            source_dir .. "/../rust-core/target/release/libdither_core.so",
+            source_dir .. "/../rust-core/target/debug/libdither_core.so",
+            source_dir .. "/libdither_core.so",
+            "./rust-core/target/release/libdither_core.so",
+            "/usr/lib64/undithered/libdither_core.so",
+            "/usr/lib/undithered/libdither_core.so",
+            "libdither_core.so",
+        }) do
+            candidates[#candidates + 1] = p
+        end
     end
     local errs = {}
     for _, path in ipairs(candidates) do
@@ -121,7 +148,7 @@ local function load_lib()
         if ok and lib then return lib, path
         else errs[#errs + 1] = path .. ": " .. tostring(lib) end
     end
-    error("Could not load Rust libdither_core.so!\nTried:\n" .. table.concat(errs, "\n"))
+    error("Could not load Rust " .. lib_name .. "!\nTried:\n" .. table.concat(errs, "\n"))
 end
 
 local C, lib_path = load_lib()
@@ -145,8 +172,12 @@ function Bridge.new()
     assert(self.ptr ~= nil, "Failed to allocate Rust DitherEngine")
     self.out_data = nil
     self.out_img = nil
+    self._out_pool = {}
     self.orig_data = nil
     self.orig_img = nil
+    self.orig_w = 0
+    self.orig_h = 0
+    self.orig_rev = -1
     self.w = 0
     self.h = 0
     self.preview_max_width = 960
@@ -156,7 +187,16 @@ end
 
 function Bridge:set_preview_cap(max_w)
     self.preview_max_width = math.max(240, math.min(1920, math.floor(tonumber(max_w) or 960)))
+    if self.ptr ~= nil then
+        C.ds_set_preview_cap(self.ptr, self.preview_max_width)
+    end
     return self.preview_max_width
+end
+
+function Bridge:set_interactive_drag(dragging)
+    if self.ptr ~= nil then
+        C.ds_set_interactive_drag(self.ptr, dragging and 1 or 0)
+    end
 end
 
 function Bridge:destroy()
@@ -343,23 +383,51 @@ function Bridge:sync_textures()
     local h = tonumber(C.ds_get_output_height(self.ptr))
     if w <= 0 or h <= 0 then return end
 
+    -- Reuse up to 2 cached (ImageData, Image) pairs (e.g. full-res + drag proxy) to avoid reallocating 33+ MB textures!
     local byte_len = w * h * 4
-    if w ~= self.w or h ~= self.h or not self.out_data then
-        self.w = w
-        self.h = h
-        self.out_data = love.image.newImageData(w, h)
-        self.orig_data = love.image.newImageData(w, h)
-        C.ds_copy_output_rgba(self.ptr, ffi.cast("uint8_t*", self.out_data:getFFIPointer()), byte_len)
-        C.ds_copy_original_rgba(self.ptr, ffi.cast("uint8_t*", self.orig_data:getFFIPointer()), byte_len)
-        self.out_img = love.graphics.newImage(self.out_data)
-        self.out_img:setFilter("nearest", "nearest")
-        self.orig_img = love.graphics.newImage(self.orig_data)
-        self.orig_img:setFilter("linear", "nearest")
+    local key = tostring(w) .. "x" .. tostring(h)
+    local slot = self._out_pool and self._out_pool[key]
+    if not slot then
+        if self._out_pool then
+            local n = 0
+            for _ in pairs(self._out_pool) do n = n + 1 end
+            if n >= 2 then self._out_pool = {} end
+        else
+            self._out_pool = {}
+        end
+        local data = love.image.newImageData(w, h)
+        C.ds_copy_output_rgba(self.ptr, ffi.cast("uint8_t*", data:getFFIPointer()), byte_len)
+        local img = love.graphics.newImage(data)
+        img:setFilter("nearest", "nearest")
+        slot = { data = data, img = img }
+        self._out_pool[key] = slot
     else
-        C.ds_copy_output_rgba(self.ptr, ffi.cast("uint8_t*", self.out_data:getFFIPointer()), byte_len)
-        C.ds_copy_original_rgba(self.ptr, ffi.cast("uint8_t*", self.orig_data:getFFIPointer()), byte_len)
-        self.out_img:replacePixels(self.out_data)
-        self.orig_img:replacePixels(self.orig_data)
+        C.ds_copy_output_rgba(self.ptr, ffi.cast("uint8_t*", slot.data:getFFIPointer()), byte_len)
+        slot.img:replacePixels(slot.data)
+    end
+    self.w = w
+    self.h = h
+    self.out_data = slot.data
+    self.out_img = slot.img
+
+    -- Only copy & upload orig_img when orig_rev actually changed (saves 50% FFI/GPU upload on every edit!)
+    local orev = tonumber(C.ds_get_orig_rev(self.ptr)) or 0
+    local ow = tonumber(C.ds_get_orig_width(self.ptr)) or 0
+    local oh = tonumber(C.ds_get_orig_height(self.ptr)) or 0
+    if ow > 0 and oh > 0 and (orev ~= self.orig_rev or ow ~= self.orig_w or oh ~= self.orig_h or not self.orig_img) then
+        local obytes = ow * oh * 4
+        if ow ~= self.orig_w or oh ~= self.orig_h or not self.orig_data then
+            self.orig_w = ow
+            self.orig_h = oh
+            self.orig_data = love.image.newImageData(ow, oh)
+            C.ds_copy_original_rgba(self.ptr, ffi.cast("uint8_t*", self.orig_data:getFFIPointer()), obytes)
+            self.orig_img = love.graphics.newImage(self.orig_data)
+            self.orig_img:setFilter("linear", "nearest")
+        else
+            C.ds_copy_original_rgba(self.ptr, ffi.cast("uint8_t*", self.orig_data:getFFIPointer()), obytes)
+            self.orig_img:replacePixels(self.orig_data)
+        end
+        self.orig_rev = orev
     end
 end
 
@@ -627,6 +695,10 @@ end
 
 function Bridge:reset_preferences_category(cat)
     return take_json(C.ds_reset_preferences_category(self.ptr, cat or "all"))
+end
+
+function Bridge:get_gpu_info()
+    return take_json(C.ds_get_gpu_info_json(self.ptr)) or {}
 end
 
 function Bridge:composition_command(cmd_tbl)

@@ -2,11 +2,57 @@
   <img src="love-ui/assets/icon.png" alt="Undithered" width="220" />
 </p>
 
-<h1 align="center">Undithered Studio v1.1.1</h1>
+<h1 align="center">Undithered Studio v1.1.2</h1>
 
 <p align="center">
-  <strong>Non-destructive Rust + LÖVE2D dithering, spectral phosphor synthesis, signal-processing, multi-track video editing, and seamless loop animation studio.</strong>
+  <strong>Non-destructive Rust + LÖVE2D dithering, spectral phosphor synthesis, signal-processing, multi-track video editing, and seamless loop animation studio — with Vulkan/DX12 GPU compute acceleration.</strong>
 </p>
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/studio_cyber_crt.png" alt="Undithered Studio — Cyber Phosphor CRT unpacked 6-stage FX stack" width="100%" />
+</p>
+
+| Preset Library (27 Unpacked Multi-Stage Recipes) | Preferences — Live GPU Compute & Software Fallback |
+|---|---|
+| ![Preset Library](docs/screenshots/preset_lab.png) | ![GPU Preferences](docs/screenshots/preferences_gpu.png) |
+
+---
+
+## Install (Linux & Windows 10+)
+
+Download finalised release packages from **[GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest)**:
+
+- **Debian / Ubuntu (APT — `.deb`):**
+  ```bash
+  sudo apt install ./undithered_1.1.2-1_amd64.deb
+  ```
+- **Fedora / RHEL (DNF — `.rpm`):**
+  ```bash
+  sudo dnf install ./undithered-1.1.2-1.x86_64.rpm
+  ```
+- **Arch Linux (Pacman — `.pkg.tar.zst` / AUR `PKGBUILD`):**
+  ```bash
+  sudo pacman -U ./undithered-1.1.2-1-x86_64.pkg.tar.zst
+  ```
+- **Windows 10 / 11 (x64):**
+  - **Installer:** `Undithered-1.1.2-win64-Setup.exe`
+  - **Portable (no install / no admin):** `Undithered-1.1.2-win64-Portable.exe` (or `Undithered-1.1.2-win64-Portable.zip`)
+
+---
+
+## GPU Compute Acceleration (`wgpu` Vulkan / DX12)
+
+Undithered Studio accelerates multi-stage FX stacks directly on your GPU (`Color Grade`, ordered/blue-noise/halftone `Dither`, `Chromatic Aberration`, `Bloom`, `CRT & Scanlines`, `Vignette`, `Blur`, `Sharpen`, `Sobel`, `Film Grain`, `Pixelate`) in a single VRAM command submission, with transparent multi-threaded CPU (`Rayon`) fallback for serial error-diffusion or masked layers.
+
+Switch live between **Auto (GPU)**, **GPU Accelerated**, **Software (CPU)**, any detected GPU adapter (e.g. discrete NVIDIA vs integrated AMD/Intel), and **GPU NVENC vs Software CPU x264** video encoding under **`Preferences (Ctrl+,) -> Playback / Export Defaults`**.
+
+| 4K (`3840×2160`) Full-Res Render | Software (CPU) | Integrated GPU | Discrete GPU (RTX 3050) |
+|---|---:|---:|---:|
+| **Cyber Phosphor CRT (6 FX)** | 515.0 ms | 118.7 ms | **59.0 ms** (8.7× vs CPU) |
+| **GameBoy DMG LCD (4 FX)** | 91.8 ms | 44.1 ms | **27.3 ms** (3.4× vs CPU) |
+| **ASCII Amber Terminal (5 FX)** | 491.0 ms | 159.0 ms | **103.6 ms** (4.7× vs CPU) |
 
 ---
 

@@ -1,8 +1,14 @@
 # Build artifacts
 rust-core/target/
+dist/
 *.so
 *.dylib
 *.dll
+*.rpm
+*.deb
+*.pkg.tar.zst
+*.exe
+*.AppImage
 
 # Local reference downloads (credited in README)
 reference/

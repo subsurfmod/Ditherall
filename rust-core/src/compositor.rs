@@ -1263,7 +1263,11 @@ pub fn render_image_document_ex(
             }
         };
 
-        let on_canvas = transform_rgba_to_canvas(&src_buf, sw, sh, cw, ch, &world_tf);
+        let on_canvas = if sw == cw && sh == ch && world_tf.is_identity() {
+            src_buf
+        } else {
+            transform_rgba_to_canvas(&src_buf, sw, sh, cw, ch, &world_tf)
+        };
         let processed = if layer.effects.is_empty() {
             on_canvas
         } else {

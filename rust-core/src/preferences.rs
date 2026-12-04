@@ -13,6 +13,11 @@ pub fn xdg_config_dir() -> PathBuf {
             return PathBuf::from(p).join("undithered");
         }
     }
+    if let Ok(p) = std::env::var("APPDATA") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p).join("Undithered").join("config");
+        }
+    }
     if let Ok(h) = std::env::var("HOME") {
         return PathBuf::from(h).join(".config").join("undithered");
     }
@@ -25,6 +30,11 @@ pub fn xdg_state_dir() -> PathBuf {
             return PathBuf::from(p).join("undithered");
         }
     }
+    if let Ok(p) = std::env::var("LOCALAPPDATA") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p).join("Undithered").join("state");
+        }
+    }
     if let Ok(h) = std::env::var("HOME") {
         return PathBuf::from(h).join(".local").join("state").join("undithered");
     }
@@ -35,6 +45,11 @@ pub fn xdg_cache_dir() -> PathBuf {
     if let Ok(p) = std::env::var("XDG_CACHE_HOME") {
         if !p.trim().is_empty() {
             return PathBuf::from(p).join("undithered");
+        }
+    }
+    if let Ok(p) = std::env::var("LOCALAPPDATA") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p).join("Undithered").join("cache");
         }
     }
     if let Ok(h) = std::env::var("HOME") {
@@ -147,6 +162,10 @@ pub struct PlaybackPrefs {
     pub preview_quality: String,
     pub show_perf_hud: bool,
     pub thread_limit: usize,
+    /// "auto" | "gpu" | "software"
+    pub render_backend: String,
+    /// "auto" or exact GPU adapter name (e.g. "NVIDIA GeForce RTX 3050 Laptop GPU")
+    pub gpu_adapter: String,
 }
 
 impl Default for PlaybackPrefs {
@@ -155,6 +174,8 @@ impl Default for PlaybackPrefs {
             preview_quality: "auto".into(),
             show_perf_hud: false,
             thread_limit: 0,
+            render_backend: "auto".into(),
+            gpu_adapter: "auto".into(),
         }
     }
 }
@@ -369,6 +390,15 @@ impl AppPreferences {
         }
         self.editor.snap_tolerance_px = self.editor.snap_tolerance_px.clamp(0, 40);
         self.animation.default_loop_seconds = self.animation.default_loop_seconds.clamp(0.25, 300.0);
+        if !matches!(self.playback.render_backend.as_str(), "auto" | "gpu" | "software") {
+            self.playback.render_backend = "auto".into();
+        }
+        if self.playback.gpu_adapter.trim().is_empty() {
+            self.playback.gpu_adapter = "auto".into();
+        }
+        if !matches!(self.export.hardware_encoder.as_str(), "auto" | "cpu") {
+            self.export.hardware_encoder = "auto".into();
+        }
         self.recovery.interval_seconds = self.recovery.interval_seconds.clamp(15, 3600);
         self.recovery.idle_checkpoint_seconds = self.recovery.idle_checkpoint_seconds.clamp(2, 600);
         self.recovery.retention_count = self.recovery.retention_count.clamp(1, 100);

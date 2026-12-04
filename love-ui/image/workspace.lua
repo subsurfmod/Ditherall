@@ -1074,13 +1074,25 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
         local out_img = state.bridge and state.bridge.out_img
         local orig_img = state.bridge and state.bridge.orig_img
         if out_img then
-            local iw, ih = out_img:getWidth(), out_img:getHeight()
+            local doc_ref = state.nle and state.nle.image_doc
+            local out_w, out_h = out_img:getWidth(), out_img:getHeight()
+            -- Keep logical canvas geometry stable during fast interactive proxy drags on high-res images
+            local iw = (doc_ref and doc_ref.canvas_width and doc_ref.canvas_width > 0 and doc_ref.canvas_width)
+                or (state.status and state.status.src_w and state.status.src_w > 0 and state.status.src_w)
+                or out_w
+            local ih = (doc_ref and doc_ref.canvas_height and doc_ref.canvas_height > 0 and doc_ref.canvas_height)
+                or (state.status and state.status.src_h and state.status.src_h > 0 and state.status.src_h)
+                or out_h
             ImageWS._img_w, ImageWS._img_h = iw, ih
             if ImageWS.fit_mode then
                 ImageWS.zoom = math.max(0.05, math.min((vw - 24) / math.max(1, iw), (vh - 24) / math.max(1, ih)))
             end
             local dw = iw * ImageWS.zoom
             local dh = ih * ImageWS.zoom
+            local out_sx = dw / math.max(1, out_w)
+            local out_sy = dh / math.max(1, out_h)
+            local orig_sx = orig_img and (dw / math.max(1, orig_img:getWidth())) or out_sx
+            local orig_sy = orig_img and (dh / math.max(1, orig_img:getHeight())) or out_sy
             local dx = math.floor(vx + (vw - dw) * 0.5 + ImageWS.pan_x)
             local dy = math.floor(vy + (vh - dh) * 0.5 + ImageWS.pan_y)
 
@@ -1095,20 +1107,20 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
             if ImageWS.compare_variant == "split" and orig_img then
                 local sx = math.floor(dx + dw * ImageWS.compare_split)
                 UI.push_clip(vx, vy, math.max(0, sx - vx), vh)
-                love.graphics.draw(orig_img, dx, dy, 0, ImageWS.zoom, ImageWS.zoom)
+                love.graphics.draw(orig_img, dx, dy, 0, orig_sx, orig_sy)
                 UI.pop_clip()
                 UI.push_clip(sx, vy, math.max(0, (vx + vw) - sx), vh)
-                love.graphics.draw(out_img, dx, dy, 0, ImageWS.zoom, ImageWS.zoom)
+                love.graphics.draw(out_img, dx, dy, 0, out_sx, out_sy)
                 UI.pop_clip()
                 UI.set_color(UI.theme.accent or UI.theme.border_solid)
                 love.graphics.rectangle("fill", sx - 1, dy, 2, dh)
                 UI.pill("ORIG", dx + 8, dy + 8, UI.theme.bg, UI.theme.text)
                 UI.pill("PROC", sx + 8, dy + 8, UI.theme.bg, UI.theme.accent or UI.theme.text)
             elseif ImageWS.compare_variant == "bypass" and orig_img then
-                love.graphics.draw(orig_img, dx, dy, 0, ImageWS.zoom, ImageWS.zoom)
+                love.graphics.draw(orig_img, dx, dy, 0, orig_sx, orig_sy)
                 UI.pill("BYPASS FX (ORIGINAL)", dx + 8, dy + 8, UI.theme.warn_bg, UI.theme.warn)
             else
-                love.graphics.draw(out_img, dx, dy, 0, ImageWS.zoom, ImageWS.zoom)
+                love.graphics.draw(out_img, dx, dy, 0, out_sx, out_sy)
             end
             UI.dotted_rect(dx, dy, dw, dh)
 

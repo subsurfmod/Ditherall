@@ -740,6 +740,8 @@ pub struct ExportQueue {
     next_job_id: u64,
     jobs: Vec<QueuedJob>,
     audio_cache: Arc<Mutex<HashMap<String, AudioBuffer>>>,
+    /// "auto" (NVENC -> x264 fallback) | "cpu" (force software x264)
+    pub hardware_encoder: String,
 }
 
 impl Default for ExportQueue {
@@ -748,6 +750,7 @@ impl Default for ExportQueue {
             next_job_id: 1,
             jobs: Vec::new(),
             audio_cache: Arc::new(Mutex::new(HashMap::new())),
+            hardware_encoder: "auto".into(),
         }
     }
 }
@@ -776,6 +779,13 @@ impl Drop for ExportQueue {
 }
 
 impl ExportQueue {
+    pub fn set_hardware_encoder(&mut self, policy: &str) {
+        self.hardware_encoder = match policy.to_ascii_lowercase().as_str() {
+            "cpu" | "software" => "cpu".into(),
+            _ => "auto".into(),
+        };
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue(
         &mut self,
@@ -1125,7 +1135,13 @@ impl ExportQueue {
                 ExportProfileId::WebpLoop => "webp",
                 ExportProfileId::High444H264 => "mp4_x264_444",
                 ExportProfileId::PixelPerfectMasterFfv1 => "mkv_ffv1",
-                _ => "mp4_nvenc",
+                _ => {
+                    if self.hardware_encoder == "cpu" {
+                        "mp4_x264"
+                    } else {
+                        "mp4_nvenc"
+                    }
+                }
             };
             let opts = VideoExportOptions {
                 output_path: encode_dest,

@@ -2,6 +2,35 @@
 -- QA-027: NEVER silently swallow missing executables or distinguish user cancel from missing tools!
 local Dialogs = {}
 
+local function is_windows()
+    if love and love.system and love.system.getOS then
+        return love.system.getOS() == "Windows"
+    end
+    return package.config:sub(1, 1) == "\\"
+end
+
+local function ps_quote(s)
+    return "'" .. tostring(s or ""):gsub("'", "''") .. "'"
+end
+
+local function build_win_filter(filter_label, patterns)
+    if not filter_label or not patterns then return "All files (*.*)|*.*" end
+    local semis = tostring(patterns):gsub("%s+", ";")
+    return tostring(filter_label) .. " (" .. semis .. ")|" .. semis .. "|All files (*.*)|*.*"
+end
+
+local function run_powershell_dialog(ps_script)
+    local cmd = 'powershell -NoProfile -NonInteractive -WindowStyle Hidden -Sta -Command "' .. ps_script:gsub('"', '\\"') .. '"'
+    local f = io.popen(cmd, "r")
+    if not f then
+        return nil, "Failed to launch Windows file dialog (drag-and-drop files onto window instead)"
+    end
+    local raw = (f:read("*a") or ""):gsub("[\r\n]+$", "")
+    f:close()
+    if raw == "" then return nil, nil end
+    return raw, nil
+end
+
 local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
@@ -75,6 +104,15 @@ local function build_kdialog_filter(filter_label, patterns)
 end
 
 function Dialogs.open_file(title, filter_label, patterns)
+    if is_windows() then
+        local flt = build_win_filter(filter_label, patterns)
+        local script = "Add-Type -AssemblyName System.Windows.Forms; "
+            .. "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            .. "$d.Title = " .. ps_quote(title or "Open File") .. "; "
+            .. "$d.Filter = " .. ps_quote(flt) .. "; "
+            .. "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        return run_powershell_dialog(script)
+    end
     local backend = Dialogs.detect_backend()
     if not backend then return nil, MISSING_MSG end
 
@@ -93,6 +131,16 @@ function Dialogs.open_file(title, filter_label, patterns)
 end
 
 function Dialogs.save_file(title, default_name, filter_label, patterns)
+    if is_windows() then
+        local flt = build_win_filter(filter_label, patterns)
+        local script = "Add-Type -AssemblyName System.Windows.Forms; "
+            .. "$d = New-Object System.Windows.Forms.SaveFileDialog; "
+            .. "$d.Title = " .. ps_quote(title or "Save File") .. "; "
+            .. "$d.Filter = " .. ps_quote(flt) .. "; "
+            .. (default_name and ("$d.FileName = " .. ps_quote(default_name) .. "; ") or "")
+            .. "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        return run_powershell_dialog(script)
+    end
     local backend = Dialogs.detect_backend()
     if not backend then return nil, MISSING_MSG end
 
@@ -113,6 +161,13 @@ function Dialogs.save_file(title, default_name, filter_label, patterns)
 end
 
 function Dialogs.select_directory(title)
+    if is_windows() then
+        local script = "Add-Type -AssemblyName System.Windows.Forms; "
+            .. "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            .. "$d.Description = " .. ps_quote(title or "Select Folder") .. "; "
+            .. "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+        return run_powershell_dialog(script)
+    end
     local backend = Dialogs.detect_backend()
     if not backend then return nil, MISSING_MSG end
 

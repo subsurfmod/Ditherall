@@ -8,22 +8,12 @@ use serde::{Deserialize, Serialize};
 
 #[inline]
 pub fn srgb_to_linear(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    crate::color::srgb_to_linear(c)
 }
 
 #[inline]
 pub fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.max(0.0);
-    if c <= 0.0031308 {
-        (12.92 * c).clamp(0.0, 1.0)
-    } else {
-        (1.055 * c.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
-    }
+    crate::color::linear_to_srgb(c)
 }
 
 #[inline]
@@ -467,8 +457,8 @@ pub fn separable_gaussian_rgb(src: &[[f32; 3]], w: u32, h: u32, sigma: f32) -> V
     if sigma < 0.2 || w == 0 || h == 0 || src.len() != (w as usize) * (h as usize) {
         return src.to_vec();
     }
-    // For large sigmas (> 8 px), downsample 2x, blur with sigma/2, and bilinearly upsample (fast pyramid!)
-    if sigma > 8.5 && w >= 16 && h >= 16 {
+    // For larger sigmas (> 4 px), downsample 2x, blur with sigma/2, and bilinearly upsample (fast pyramid!)
+    if sigma > 4.0 && w >= 16 && h >= 16 {
         let hw = (w / 2).max(1);
         let hh = (h / 2).max(1);
         let mut small = vec![[0.0f32; 3]; (hw as usize) * (hh as usize)];
@@ -907,8 +897,7 @@ pub fn compute_multiscale_glow(
 }
 
 #[inline]
-pub fn tonemap_linear(e: [f32; 3], ev: f32, mode: ToneMapMode) -> [f32; 3] {
-    let gain = 2.0f32.powf(ev);
+fn tonemap_linear_gain(e: [f32; 3], gain: f32, mode: ToneMapMode) -> [f32; 3] {
     let r = (e[0] * gain).max(0.0);
     let g = (e[1] * gain).max(0.0);
     let b = (e[2] * gain).max(0.0);
@@ -941,6 +930,11 @@ pub fn tonemap_linear(e: [f32; 3], ev: f32, mode: ToneMapMode) -> [f32; 3] {
     }
 }
 
+#[inline]
+pub fn tonemap_linear(e: [f32; 3], ev: f32, mode: ToneMapMode) -> [f32; 3] {
+    tonemap_linear_gain(e, 2.0f32.powf(ev), mode)
+}
+
 /// Encode linear HDR buffer + alpha policy into RGBA8 output (single sRGB transfer at boundary).
 pub fn encode_linear_rgba(
     bg_lin: [f32; 3],
@@ -955,6 +949,7 @@ pub fn encode_linear_rgba(
 ) -> Vec<u8> {
     let n = emission_lin.len();
     let mut out = vec![0u8; n * 4];
+    let gain = 2.0f32.powf(ev);
     const PIXELS_PER_CHUNK: usize = 4096;
     out.par_chunks_mut(PIXELS_PER_CHUNK * 4)
         .enumerate()
@@ -1001,7 +996,7 @@ pub fn encode_linear_rgba(
                     }
                 };
 
-                let mapped = tonemap_linear(lin, ev, tonemap);
+                let mapped = tonemap_linear_gain(lin, gain, tonemap);
                 chunk[o] = crate::color::linear_to_srgb_u8(mapped[0]);
                 chunk[o + 1] = crate::color::linear_to_srgb_u8(mapped[1]);
                 chunk[o + 2] = crate::color::linear_to_srgb_u8(mapped[2]);
@@ -1027,23 +1022,37 @@ pub fn render_standalone_bloom(
     }
     let n = (w as usize) * (h as usize);
     let mut lin_straight = vec![[0.0f32; 3]; n];
-    let mut lin_premul = vec![[0.0f32; 3]; n];
     let mut alpha = vec![255u8; n];
-    for i in 0..n {
-        let o = i * 4;
-        let a = src_rgba[o + 3];
-        alpha[i] = a;
-        let af = a as f32 / 255.0;
-        let r = srgb_to_linear(src_rgba[o] as f32 / 255.0);
-        let g = srgb_to_linear(src_rgba[o + 1] as f32 / 255.0);
-        let b = srgb_to_linear(src_rgba[o + 2] as f32 / 255.0);
-        lin_straight[i] = [r, g, b];
-        // Premultiply for highlight extraction when Preserve/ExpandedGlow so transparent RGB never leaks
-        let scale = if alpha_policy == AlphaPolicy::OpaqueCanvas { 1.0 } else { af };
-        lin_premul[i] = [r * scale, g * scale, b * scale];
-    }
+    let opaque_policy = alpha_policy == AlphaPolicy::OpaqueCanvas;
 
-    let glow = compute_multiscale_glow(&lin_premul, w, h, &cfg, length_scale);
+    lin_straight
+        .par_iter_mut()
+        .zip(alpha.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, (dst, a_dst))| {
+            let o = i * 4;
+            *a_dst = src_rgba[o + 3];
+            *dst = [
+                crate::color::srgb_u8_to_linear(src_rgba[o]),
+                crate::color::srgb_u8_to_linear(src_rgba[o + 1]),
+                crate::color::srgb_u8_to_linear(src_rgba[o + 2]),
+            ];
+        });
+
+    let has_transparency = !opaque_policy && alpha.par_iter().any(|&a| a < 255);
+    let glow = if has_transparency {
+        let lin_premul: Vec<[f32; 3]> = lin_straight
+            .par_iter()
+            .zip(alpha.par_iter())
+            .map(|(&rgb, &a)| {
+                let af = a as f32 * (1.0 / 255.0);
+                [rgb[0] * af, rgb[1] * af, rgb[2] * af]
+            })
+            .collect();
+        compute_multiscale_glow(&lin_premul, w, h, &cfg, length_scale)
+    } else {
+        compute_multiscale_glow(&lin_straight, w, h, &cfg, length_scale)
+    };
     encode_linear_rgba(
         [0.0; 3],
         &lin_straight,
@@ -1075,14 +1084,19 @@ pub fn separable_gaussian_rgba_premul(
     let mut g_p = vec![0.0f32; n];
     let mut b_p = vec![0.0f32; n];
     let mut a_p = vec![0.0f32; n];
-    for i in 0..n {
-        let o = i * 4;
-        let a = src_rgba[o + 3] as f32 / 255.0;
-        a_p[i] = a;
-        r_p[i] = srgb_to_linear(src_rgba[o] as f32 / 255.0) * a;
-        g_p[i] = srgb_to_linear(src_rgba[o + 1] as f32 / 255.0) * a;
-        b_p[i] = srgb_to_linear(src_rgba[o + 2] as f32 / 255.0) * a;
-    }
+    r_p.par_iter_mut()
+        .zip(g_p.par_iter_mut())
+        .zip(b_p.par_iter_mut())
+        .zip(a_p.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, (((rp, gp), bp), ap))| {
+            let o = i * 4;
+            let a = src_rgba[o + 3] as f32 * (1.0 / 255.0);
+            *ap = a;
+            *rp = crate::color::srgb_u8_to_linear(src_rgba[o]) * a;
+            *gp = crate::color::srgb_u8_to_linear(src_rgba[o + 1]) * a;
+            *bp = crate::color::srgb_u8_to_linear(src_rgba[o + 2]) * a;
+        });
 
     let blur_axis = |plane: &[f32], kx: &[f32], ky: &[f32]| -> Vec<f32> {
         let wi = w as usize;
@@ -1112,14 +1126,20 @@ pub fn separable_gaussian_rgba_premul(
         let mut out = vec![0.0f32; n];
         out.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
             let yi = y as i32;
+            let k0 = ky[0];
+            let crow = &tmp[y * wi..(y + 1) * wi];
             for x in 0..wi {
-                let mut acc = tmp[y * wi + x] * ky[0];
-                for d in 1..=ry {
-                    let yu = (yi - d).clamp(0, hi as i32 - 1) as usize;
-                    let yd = (yi + d).clamp(0, hi as i32 - 1) as usize;
-                    acc += (tmp[yu * wi + x] + tmp[yd * wi + x]) * ky[d as usize];
+                dst[x] = crow[x] * k0;
+            }
+            for d in 1..=ry {
+                let yu = (yi - d).clamp(0, hi as i32 - 1) as usize;
+                let yd = (yi + d).clamp(0, hi as i32 - 1) as usize;
+                let wgt = ky[d as usize];
+                let ru = &tmp[yu * wi..(yu + 1) * wi];
+                let rd = &tmp[yd * wi..(yd + 1) * wi];
+                for x in 0..wi {
+                    dst[x] += (ru[x] + rd[x]) * wgt;
                 }
-                dst[x] = acc;
             }
         });
         out
@@ -1142,10 +1162,10 @@ pub fn separable_gaussian_rgba_premul(
             px[3] = 0;
         } else {
             let inv = 1.0 / a;
-            px[0] = (linear_to_srgb(r_b[i] * inv) * 255.0).round() as u8;
-            px[1] = (linear_to_srgb(g_b[i] * inv) * 255.0).round() as u8;
-            px[2] = (linear_to_srgb(b_b[i] * inv) * 255.0).round() as u8;
-            px[3] = (a * 255.0).round() as u8;
+            px[0] = crate::color::linear_to_srgb_u8(r_b[i] * inv);
+            px[1] = crate::color::linear_to_srgb_u8(g_b[i] * inv);
+            px[2] = crate::color::linear_to_srgb_u8(b_b[i] * inv);
+            px[3] = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
     });
     out
