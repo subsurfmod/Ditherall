@@ -32,7 +32,7 @@ install -Dm755 rust-core/target/release/dither-cli %{buildroot}%{_bindir}/dither
 install -Dm755 rust-core/target/release/libdither_core.so %{buildroot}%{_libdir}/undithered/libdither_core.so
 install -Dm755 packaging/undithered %{buildroot}%{_bindir}/undithered
 install -Dm644 packaging/undithered.desktop %{buildroot}%{_datadir}/applications/undithered.desktop
-install -Dm644 love-ui/assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/undithered.png
+install -Dm644 love-ui/assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/undithered.png
 mkdir -p %{buildroot}%{_datadir}/undithered/love-ui
 cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 
@@ -43,7 +43,7 @@ cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 %{_libdir}/undithered/libdither_core.so
 %{_datadir}/undithered/
 %{_datadir}/applications/undithered.desktop
-%{_datadir}/icons/hicolor/256x256/apps/undithered.png
+%{_datadir}/icons/hicolor/512x512/apps/undithered.png
 
 %changelog
 * Fri Dec 04 2026 Undithered Maintainers <maintainers@undithered.local> - 1.1.2-1

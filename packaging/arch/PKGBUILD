@@ -28,7 +28,7 @@ package() {
   install -Dm755 rust-core/target/release/libdither_core.so "$pkgdir/usr/lib/undithered/libdither_core.so"
   install -Dm755 packaging/undithered "$pkgdir/usr/bin/undithered"
   install -Dm644 packaging/undithered.desktop "$pkgdir/usr/share/applications/undithered.desktop"
-  install -Dm644 love-ui/assets/icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/undithered.png"
+  install -Dm644 love-ui/assets/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/undithered.png"
   install -dm755 "$pkgdir/usr/share/undithered/love-ui"
   cp -a love-ui/. "$pkgdir/usr/share/undithered/love-ui/"
 }
