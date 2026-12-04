@@ -1,0 +1,83 @@
+id: io.github.subsurfmod.Undithered
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: undithered
+
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-pictures
+  - --filesystem=xdg-videos
+  - --filesystem=xdg-documents
+  - --filesystem=xdg-download
+  - --env=SDL_APP_ID=io.github.subsurfmod.Undithered
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/man
+  - '*.la'
+  - '*.a'
+
+modules:
+  - name: luajit
+    no-autogen: true
+    make-args:
+      - BUILDMODE=dynamic
+      - PREFIX=/app
+    make-install-args:
+      - PREFIX=/app
+    cleanup:
+      - /bin
+    sources:
+      - type: git
+        url: https://github.com/openresty/luajit2.git
+        tag: v2.1-20261117
+        commit: 2769af8852a4b32687dfdfc55040c4cb4e6a8417
+
+  - name: libmodplug
+    buildsystem: autotools
+    sources:
+      - type: archive
+        url: https://downloads.sourceforge.net/modplug-xmms/libmodplug-0.8.9.2.tar.gz
+        sha256: e4d9cb46da78a639d6eadb4ff3ab955f68c3099579b5310af64b37091e28957e
+
+  - name: love2d
+    buildsystem: autotools
+    cleanup:
+      - /share/applications
+      - /share/icons
+      - /share/mime
+      - /share/pixmaps
+    sources:
+      - type: archive
+        url: https://github.com/love2d/love/releases/download/11.5/love-11.5-linux-src.tar.gz
+        sha256: 066e0843f71aa9fd28b8eaf27d41abb74bfaef7556153ac2e3cf08eafc874c39
+
+  - name: undithered
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/undithered/cargo
+    build-commands:
+      - cargo --offline build --manifest-path rust-core/Cargo.toml --release
+      - install -Dm755 rust-core/target/release/dither-cli /app/bin/dither-cli
+      - install -Dm755 rust-core/target/release/libdither_core.so /app/lib/undithered/libdither_core.so
+      - install -Dm755 packaging/undithered /app/bin/undithered
+      - install -dm755 /app/share/undithered/love-ui
+      - cp -a love-ui/. /app/share/undithered/love-ui/
+      - install -Dm644 packaging/flatpak/io.github.subsurfmod.Undithered.desktop /app/share/applications/io.github.subsurfmod.Undithered.desktop
+      - install -Dm644 packaging/flatpak/io.github.subsurfmod.Undithered.png /app/share/icons/hicolor/512x512/apps/io.github.subsurfmod.Undithered.png
+      - install -Dm644 packaging/flatpak/io.github.subsurfmod.Undithered.metainfo.xml /app/share/metainfo/io.github.subsurfmod.Undithered.metainfo.xml
+    sources:
+      - type: git
+        url: https://github.com/subsurfmod/Undithered.git
+        commit: d05e830d063857d126067ffc5c9ef65ab0cb54a0
+      - cargo-sources.json
