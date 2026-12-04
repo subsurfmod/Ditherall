@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// WGSL Bayer bit-interleave math and 64x64 blue-noise lookup derived from Krita's
+// `libs/pigment/KisDitherMaths.h` (MIT + GPL-2.0-or-later; see `src/krita.rs` for full
+// Pixman and Krita copyright notices):
+//   SPDX-FileCopyrightText: 2021 L. E. Segovia <amy@amyspark.me>
+//
 //! Cross-platform GPU compute acceleration via `wgpu` (Vulkan on Linux/Windows, DX12 on Windows 10+).
 //! - Enumerates all real GPU adapters (e.g. NVIDIA RTX 3050, AMD Radeon) with live switching & Software CPU fallback.
 //! - Chains consecutive GPU-capable effects inside ONE command submission in VRAM (1 upload -> N compute passes -> 1 readback).

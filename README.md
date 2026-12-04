@@ -125,7 +125,14 @@ Rebuild the Rust core after code changes:
 
 ---
 
-## Credits
+## License & Third-Party Attributions
 
-- **[Krita](https://github.com/kde/krita)** — Reference inspiration for ordered dithering math, 64×64 void-and-cluster blue noise mask, bit-interleaved Bayer matrices, non-destructive filter layers/masks, and gradient/palette mapping.
-- **[Shotcut](https://www.shotcut.org/)** — Architectural inspiration for the multi-track NLE timeline, filter scopes, attached effect-layer stack, and keyframe workflow.
+Undithered Studio is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
+
+- **Portions derived from [Krita](https://invent.kde.org/graphics/krita)** (`GPL-2.0-or-later`; `KisDitherMaths.h` also incorporates work from [Pixman](https://gitlab.freedesktop.org/pixman/pixman) under `MIT`, and `indexcolors.cpp` is under `ISC` — all compatible with `GPL-3.0-or-later`, with no `GPL-2.0-only` files):
+  - Rust and WGSL ports of `KisDitherMaths.h` (64×64 void-and-cluster blue-noise mask, bit-interleaved Bayer matrices, unbiased `apply_dither`), `KisDitherUtil.cpp` (spread mapping and pattern heuristics), and `palettize.cpp` (nearest-two ordered dithering and alpha modes) in `rust-core/src/krita.rs`, `rust-core/src/palette.rs`, `rust-core/src/dither.rs`, and `rust-core/src/gpu.rs`, preserving the original Pixman and Krita copyright headers.
+  - Verbatim upstream reference files with intact SPDX/copyright headers are kept in `reference/krita/`.
+- **Portions derived from and informed by [Shotcut](https://github.com/mltframework/shotcut)** (`GPL-3.0-or-later`, Copyright © 2013–2026 Meltytech, LLC):
+  - Multi-track NLE timeline, attached filter stack, and keyframe model architecture (`rust-core/src/nle.rs`), with verbatim upstream reference files and original copyright headers preserved in `reference/shotcut/`.
+- **[Blender](https://www.blender.org/)** (`GPL-2.0-or-later` / `GPL-3.0-or-later`):
+  - No Blender source files are included or ported in this repository; the F-Curve modifier stack (`Generator`, `Function`, `Cycles`, `Noise`, `Envelope`, `Limits`, `Stepped`) in `rust-core/src/animation.rs` is a clean-room Rust implementation conceptually modeled after Blender's F-Curve modifier workflow.

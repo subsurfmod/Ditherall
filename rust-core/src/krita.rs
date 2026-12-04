@@ -1,4 +1,32 @@
-//! Exact Rust port of Krita's dithering module:
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Portions derived from Krita (https://invent.kde.org/graphics/krita) and
+// Pixman (https://gitlab.freedesktop.org/pixman/pixman):
+//
+// From `libs/pigment/KisDitherMaths.h` (MIT + GPL-2.0-or-later):
+//   SPDX-FileCopyrightText: 1987, 1988, 1989, 1998 The Open Group
+//   SPDX-FileCopyrightText: 1987, 1988, 1989 Digital Equipment Corporation
+//   SPDX-FileCopyrightText: 1999, 2004, 2008 Keith Packard
+//   SPDX-FileCopyrightText: 2000 SuSE, Inc.
+//   SPDX-FileCopyrightText: 2000 Keith Packard, member of The XFree86 Project, Inc.
+//   SPDX-FileCopyrightText: 2004, 2005, 2007, 2008, 2009, 2010 Red Hat, Inc.
+//   SPDX-FileCopyrightText: 2004 Nicholas Miell
+//   SPDX-FileCopyrightText: 2005 Lars Knoll & Zack Rusin, Trolltech
+//   SPDX-FileCopyrightText: 2005 Trolltech AS
+//   SPDX-FileCopyrightText: 2007 Luca Barbato
+//   SPDX-FileCopyrightText: 2008 Aaron Plattner, NVIDIA Corporation
+//   SPDX-FileCopyrightText: 2008 Rodrigo Kumpera
+//   SPDX-FileCopyrightText: 2008 André Tupinambá
+//   SPDX-FileCopyrightText: 2008 Mozilla Corporation
+//   SPDX-FileCopyrightText: 2008 Frederic Plourde
+//   SPDX-FileCopyrightText: 2009, Oracle and/or its affiliates. All rights reserved.
+//   SPDX-FileCopyrightText: 2009, 2010 Nokia Corporation
+//   SPDX-FileCopyrightText: 2021 L. E. Segovia <amy@amyspark.me>
+//
+// From `libs/ui/utils/KisDitherUtil.cpp` and `plugins/filters/palettize/palettize.cpp` (GPL-2.0-or-later):
+//   SPDX-FileCopyrightText: 2019 Carl Olsson <carl.olsson@gmail.com>
+//
+//! Rust port of Krita's dithering module:
 //! - `libs/pigment/KisDitherMaths.h` (64x64 blue-noise mask, Bayer bit-interleave, unbiased `apply_dither`)
 //! - `libs/ui/utils/KisDitherUtil.cpp` (spread, seeded 2D noise, custom pattern lightness/alpha auto-detection)
 //! - `plugins/filters/palettize/palettize.cpp` (PerChannelOffset, NearestColors, AlphaMode)

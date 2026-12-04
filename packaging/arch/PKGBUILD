@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Non-destructive dithering, spectral phosphor, video NLE & seamless loop studio"
 arch=('x86_64')
 url="https://github.com/subsurfmod/Undithered"
-license=('MIT')
+license=('GPL-3.0-or-later')
 depends=('love' 'glibc' 'gcc-libs')
 optdepends=(
   'ffmpeg: video & audio timeline decoding and export'

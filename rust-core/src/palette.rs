@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Nearest-two ordered-dither palette search (`nearest_two_krita`) derived from
+// Krita's `plugins/filters/palettize/palettize.cpp` (GPL-2.0-or-later):
+//   SPDX-FileCopyrightText: 2019 Carl Olsson <carl.olsson@gmail.com>
+
 use crate::color::{distance_sq, oklab_to_srgb, srgb_to_oklab, to_work_space};
 use crate::config::{ColorSpace, PaletteSettings, PaletteSource, QuantizeMethod};
 use rayon::prelude::*;

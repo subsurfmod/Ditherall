@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ordered dithering color modes (`KritaColorMode::PerChannelOffset`, `NearestTwo`,
+// `UnbiasedDepth`) derived from Krita (`plugins/filters/palettize/palettize.cpp`,
+// `libs/pigment/KisDitherMaths.h`, `libs/ui/utils/KisDitherUtil.cpp`, GPL-2.0-or-later):
+//   SPDX-FileCopyrightText: 2019 Carl Olsson <carl.olsson@gmail.com>
+//   SPDX-FileCopyrightText: 2021 L. E. Segovia <amy@amyspark.me>
+
 use crate::color::luma_rec709;
 use crate::config::{
     Algorithm, AlphaMode, AsciiCharset, AsciiColorMode, CmykPlatePreview, DiffusionBorderPolicy,

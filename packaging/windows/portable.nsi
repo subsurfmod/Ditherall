@@ -23,6 +23,7 @@ VIAddVersionKey "CompanyName" "Undithered"
 VIAddVersionKey "FileDescription" "${APP_NAME} Portable (Windows 10+ x64)"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 
 Function .onInit
   ${IfNot} ${RunningX64}

@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// NLE timeline, attached filter stack, and keyframe model architecture informed by
+// Shotcut (https://github.com/mltframework/shotcut, GPL-3.0-or-later; reference
+// files preserved in `reference/shotcut/` with original copyright headers):
+//   Copyright (c) 2013-2026 Meltytech, LLC
+//
 //! Multi-Track Non-Linear Video Editor (NLE) & Layered Effects Stack
 //! Modeled after Shotcut's `MultitrackModel`, `AttachedFiltersModel`, and `KeyframesModel`.
 //! Supports multi-layer video/image compositing, clip splitting/trimming/cuts/speed/crop,

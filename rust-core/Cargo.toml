@@ -2,7 +2,8 @@
 name = "dither_core"
 version = "1.1.2"
 edition = "2021"
-description = "High-performance Rust dithering, image editing, and video effects engine (with Krita KisDitherMaths port) for Love2D Studio & CLI"
+license = "GPL-3.0-or-later"
+description = "High-performance Rust dithering, image editing, and video effects engine (with portions derived from Krita KisDitherMaths/KisDitherUtil/palettize) for Love2D Studio & CLI"
 
 [lib]
 name = "dither_core"

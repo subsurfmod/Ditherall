@@ -2,7 +2,7 @@ Name:           undithered
 Version:        1.1.2
 Release:        1%{?dist}
 Summary:        Non-destructive dithering, spectral phosphor, video NLE & loop studio
-License:        MIT
+License:        GPL-3.0-or-later
 URL:            https://github.com/subsurfmod/Undithered
 Source0:        https://github.com/subsurfmod/Undithered/archive/refs/tags/v%{version}.tar.gz
 
@@ -37,7 +37,7 @@ mkdir -p %{buildroot}%{_datadir}/undithered/love-ui
 cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 
 %files
-%license README.md
+%license LICENSE
 %{_bindir}/undithered
 %{_bindir}/dither-cli
 %{_libdir}/undithered/libdither_core.so
