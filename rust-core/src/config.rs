@@ -83,6 +83,9 @@ pub struct AlgorithmInfo {
     pub supports_ascii: bool,
     pub supports_exact_quant: bool,
     pub supports_alpha_mode: bool,
+    /// Color consumer classification (UX-007/UX08):
+    /// "discrete_palette" | "emission_gradient" | "foreground_background" | "none"
+    pub color_consumer: &'static str,
 }
 
 impl Algorithm {
@@ -225,6 +228,14 @@ impl Algorithm {
             supports_ascii: matches!(self, AsciiMosaic),
             supports_exact_quant: matches!(self, None) || err_s,
             supports_alpha_mode: !matches!(self, Bypass | SpectralPhosphor | CmykHalftone),
+            color_consumer: match self {
+                SpectralPhosphor => "emission_gradient",
+                ModulationWave | RuttEtraScanline | FmAmWaveform | LineEngraving
+                | VoronoiStipple | ReactionDiffusion => "foreground_background",
+                Bypass | CmykHalftone | ChromaLumaDelay | PixelSort | JpegDctBlocks
+                | BitPlaneXor | DatamoshSmear | SlitScanTime => "none",
+                _ => "discrete_palette",
+            },
         }
     }
 }
@@ -439,6 +450,8 @@ pub struct DitherSettings {
     pub riemersma_queue: u32,
     /// Riemersma decay ratio (0.01..0.99)
     pub riemersma_ratio: f32,
+    /// Manual & animatable phase offset in turns for carrier/scanline/engraving Dither Engine algorithms (A04/A05)
+    pub phase_turns: f32,
     /// Typed Spectral Phosphor Modulation settings (Modulation Spec §7.1)
     pub spectral: Option<SpectralSettings>,
 }
@@ -485,6 +498,7 @@ impl Default for DitherSettings {
             threshold_bias: 0.0,
             riemersma_queue: 16,
             riemersma_ratio: 0.125,
+            phase_turns: 0.0,
             spectral: None,
         }
     }

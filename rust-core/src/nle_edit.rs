@@ -135,6 +135,57 @@ fn check_sync_locks(project: &NleProject, sync_group: Option<u64>) -> Result<(),
     Ok(())
 }
 
+/// Mirror a video clip's timing/trim/speed/reverse fields onto all linked `AudioClip`s in its
+/// `sync_group` atomically so A/V synchronization NEVER drifts (QA-028).
+pub fn sync_linked_audio_from_video(project: &mut NleProject, vc: &VideoClip) {
+    let Some(sg) = vc.sync_group else { return; };
+    for atr in &mut project.audio_tracks {
+        if atr.locked {
+            continue;
+        }
+        let mut touched = false;
+        for ac in &mut atr.clips {
+            if ac.sync_group == Some(sg) {
+                ac.timeline_start = vc.timeline_start;
+                ac.in_frame = vc.in_frame.min(ac.source_frames.saturating_sub(1));
+                ac.out_frame = vc.out_frame.clamp(ac.in_frame + 1, ac.source_frames.max(ac.in_frame + 1));
+                ac.speed = vc.speed;
+                ac.reverse = vc.reverse;
+                touched = true;
+            }
+        }
+        if touched {
+            atr.clips.sort_by_key(|c| c.timeline_start);
+        }
+    }
+}
+
+/// Non-ripple delete: removes `clip_id` and its linked `AudioClip`(s) atomically without shifting downstream clips (QA-028).
+pub fn delete_clip_lift(project: &mut NleProject, track_id: u64, clip_id: u64) -> EditOutcome {
+    let Some(t_idx) = project.tracks.iter().position(|t| t.id == track_id) else {
+        return EditOutcome::err("Video track not found");
+    };
+    if project.tracks[t_idx].locked {
+        return EditOutcome::err("Track is locked");
+    }
+    let Some(c_idx) = project.tracks[t_idx].clips.iter().position(|c| c.id == clip_id) else {
+        return EditOutcome::err("Clip not found");
+    };
+    let target = project.tracks[t_idx].clips[c_idx].clone();
+    if let Err(e) = check_sync_locks(project, target.sync_group) {
+        return EditOutcome::err(e);
+    }
+    project.tracks[t_idx].clips.remove(c_idx);
+    if let Some(sg) = target.sync_group {
+        for atr in &mut project.audio_tracks {
+            if !atr.locked {
+                atr.clips.retain(|ac| ac.sync_group != Some(sg));
+            }
+        }
+    }
+    EditOutcome::success("Deleted clip", Vec::new())
+}
+
 /// Split a video clip at project timeline frame `split_frame` (half-open `[start, end)` invariant, V03/V12).
 /// - Preserves exact source mapping for forward, reverse, and speed-scaled clips.
 /// - Splits & rebases clip-local FX keyframes with exact interpolated boundary values.
@@ -362,6 +413,14 @@ pub fn roll_edit(
     };
     let left = &project.tracks[t_idx].clips[li];
     let right = &project.tracks[t_idx].clips[ri];
+    let left_sg = left.sync_group;
+    let right_sg = right.sync_group;
+    if let Err(e) = check_sync_locks(project, left_sg) {
+        return EditOutcome::err(e);
+    }
+    if let Err(e) = check_sync_locks(project, right_sg) {
+        return EditOutcome::err(e);
+    }
     let left_dur = left.timeline_duration_at(proj_rate) as i32;
     let right_dur = right.timeline_duration_at(proj_rate) as i32;
     if left.timeline_start + left_dur as u32 != right.timeline_start {
@@ -412,6 +471,12 @@ pub fn roll_edit(
         r_mut.in_frame = (r_mut.in_frame as i32 + r_src_d).clamp(0, r_mut.out_frame as i32 - 1) as u32;
     }
 
+    // QA-028: keep linked audio clips synchronized across roll edits!
+    let l_snap = project.tracks[t_idx].clips[li].clone();
+    let r_snap = project.tracks[t_idx].clips[ri].clone();
+    sync_linked_audio_from_video(project, &l_snap);
+    sync_linked_audio_from_video(project, &r_snap);
+
     let mut out = EditOutcome::success("Roll edit applied", Vec::new());
     if clamped != delta_frames {
         out.warnings.push(format!("Clamped roll delta from {delta_frames} to {clamped} frames due to source handle limit"));
@@ -433,9 +498,14 @@ pub fn slip_clip(
     if project.tracks[t_idx].locked {
         return EditOutcome::err("Track is locked");
     }
-    let Some(c) = project.tracks[t_idx].clips.iter_mut().find(|c| c.id == clip_id) else {
+    let Some(c_idx) = project.tracks[t_idx].clips.iter().position(|c| c.id == clip_id) else {
         return EditOutcome::err("Clip not found");
     };
+    let sg = project.tracks[t_idx].clips[c_idx].sync_group;
+    if let Err(e) = check_sync_locks(project, sg) {
+        return EditOutcome::err(e);
+    }
+    let c = &mut project.tracks[t_idx].clips[c_idx];
     if c.is_image {
         return EditOutcome::err("Cannot slip still image clip");
     }
@@ -444,6 +514,8 @@ pub fn slip_clip(
     let clamped = delta_source_frames.clamp(min_d, max_d);
     c.in_frame = (c.in_frame as i32 + clamped) as u32;
     c.out_frame = (c.out_frame as i32 + clamped) as u32;
+    let snap = c.clone();
+    sync_linked_audio_from_video(project, &snap);
     let mut out = EditOutcome::success("Slip edit applied", Vec::new());
     if clamped != delta_source_frames {
         out.warnings.push(format!("Slip clamped from {delta_source_frames} to {clamped} frames at source boundary"));
@@ -480,6 +552,14 @@ pub fn slide_clip(
     let has_left = ci > 0 && project.tracks[t_idx].clips[ci - 1].timeline_end_at(proj_rate) as i32 == cur_start;
     let has_right = ci + 1 < project.tracks[t_idx].clips.len()
         && project.tracks[t_idx].clips[ci + 1].timeline_start as i32 == cur_end;
+
+    // QA-028: validate linked audio locks for cur, left, and right before mutating!
+    let cur_sg = cur.sync_group;
+    let left_sg = if has_left { project.tracks[t_idx].clips[ci - 1].sync_group } else { None };
+    let right_sg = if has_right { project.tracks[t_idx].clips[ci + 1].sync_group } else { None };
+    if let Err(e) = check_sync_locks(project, cur_sg) { return EditOutcome::err(e); }
+    if let Err(e) = check_sync_locks(project, left_sg) { return EditOutcome::err(e); }
+    if let Err(e) = check_sync_locks(project, right_sg) { return EditOutcome::err(e); }
 
     if has_left {
         let l = &project.tracks[t_idx].clips[ci - 1];
@@ -533,6 +613,13 @@ pub fn slide_clip(
             r.in_frame = (r.in_frame as i32 + rd).clamp(0, r.out_frame as i32 - 1) as u32;
         }
     }
+    // QA-028: mirror slide edits onto linked audio clips!
+    let cur_snap = project.tracks[t_idx].clips[ci].clone();
+    let left_snap = if has_left { Some(project.tracks[t_idx].clips[ci - 1].clone()) } else { None };
+    let right_snap = if has_right { Some(project.tracks[t_idx].clips[ci + 1].clone()) } else { None };
+    sync_linked_audio_from_video(project, &cur_snap);
+    if let Some(ls) = left_snap { sync_linked_audio_from_video(project, &ls); }
+    if let Some(rs) = right_snap { sync_linked_audio_from_video(project, &rs); }
     EditOutcome::success("Slide edit applied", Vec::new())
 }
 
@@ -556,11 +643,26 @@ pub fn insert_clip(project: &mut NleProject, track_id: u64, mut new_clip: VideoC
     if let Some(cid) = spanning {
         let _ = split_video_clip(project, track_id, cid, at_frame);
     }
-    // Ripple downstream clips on this track
+    // Ripple downstream clips on this track (and their linked audio clips — QA-028!)
+    let mut moved_sgs: Vec<u64> = Vec::new();
     for c in &mut project.tracks[t_idx].clips {
         if c.timeline_start >= at_frame {
             c.timeline_start = c.timeline_start.saturating_add(dur);
+            if let Some(sg) = c.sync_group {
+                moved_sgs.push(sg);
+            }
         }
+    }
+    for atr in &mut project.audio_tracks {
+        if atr.locked { continue; }
+        for ac in &mut atr.clips {
+            if ac.sync_group.map(|sg| moved_sgs.contains(&sg)).unwrap_or(false)
+                || (atr.targeted && ac.timeline_start >= at_frame)
+            {
+                ac.timeline_start = ac.timeline_start.saturating_add(dur);
+            }
+        }
+        atr.clips.sort_by_key(|c| c.timeline_start);
     }
     let id = project.alloc_id();
     new_clip.id = id;
@@ -601,10 +703,24 @@ pub fn overwrite_clip(project: &mut NleProject, track_id: u64, mut new_clip: Vid
         let _ = split_video_clip(project, track_id, cid, end);
     }
 
-    // Remove all fragments lying inside [at_frame, end)
-    project.tracks[t_idx]
-        .clips
-        .retain(|c| c.timeline_end_at(proj_rate) <= at_frame || c.timeline_start >= end);
+    // Remove all fragments lying inside [at_frame, end) (and their linked audio fragments — QA-028!)
+    let mut removed_sgs: Vec<u64> = Vec::new();
+    project.tracks[t_idx].clips.retain(|c| {
+        let keep = c.timeline_end_at(proj_rate) <= at_frame || c.timeline_start >= end;
+        if !keep {
+            if let Some(sg) = c.sync_group {
+                removed_sgs.push(sg);
+            }
+        }
+        keep
+    });
+    if !removed_sgs.is_empty() {
+        for atr in &mut project.audio_tracks {
+            if !atr.locked {
+                atr.clips.retain(|ac| !ac.sync_group.map(|sg| removed_sgs.contains(&sg)).unwrap_or(false));
+            }
+        }
+    }
 
     let id = project.alloc_id();
     new_clip.id = id;
@@ -638,7 +754,10 @@ pub fn lift_or_extract_range(
         .find(|c| c.timeline_start < range_start && c.timeline_end_at(proj_rate) > range_start)
         .map(|c| c.id);
     if let Some(cid) = cross_s {
-        let _ = split_video_clip(project, track_id, cid, range_start);
+        let res = split_video_clip(project, track_id, cid, range_start);
+        if !res.ok {
+            return res;
+        }
     }
     let cross_e = project.tracks[t_idx]
         .clips
@@ -646,17 +765,76 @@ pub fn lift_or_extract_range(
         .find(|c| c.timeline_start < range_end && c.timeline_end_at(proj_rate) > range_end)
         .map(|c| c.id);
     if let Some(cid) = cross_e {
-        let _ = split_video_clip(project, track_id, cid, range_end);
+        let res = split_video_clip(project, track_id, cid, range_end);
+        if !res.ok {
+            return res;
+        }
     }
+
+    // QA-028: Validate locks on linked audio clips inside [range_start, range_end) or downstream
+    let mut removed_sgs: Vec<u64> = Vec::new();
+    for c in &project.tracks[t_idx].clips {
+        let in_range = !(c.timeline_end_at(proj_rate) <= range_start || c.timeline_start >= range_end);
+        if in_range {
+            if let Err(e) = check_sync_locks(project, c.sync_group) {
+                return EditOutcome::err(e);
+            }
+            if let Some(sg) = c.sync_group {
+                removed_sgs.push(sg);
+            }
+        } else if extract_ripple && c.timeline_start >= range_end {
+            if let Err(e) = check_sync_locks(project, c.sync_group) {
+                return EditOutcome::err(e);
+            }
+        }
+    }
+
+    // Remove video fragments in [range_start, range_end)
     project.tracks[t_idx]
         .clips
         .retain(|c| c.timeline_end_at(proj_rate) <= range_start || c.timeline_start >= range_end);
+
+    // Split/remove matching linked audio fragments in [range_start, range_end)
+    for atr in &mut project.audio_tracks {
+        if atr.locked {
+            continue;
+        }
+        // Any audio clip belonging to removed_sgs or fully inside [range_start, range_end) on targeted audio track
+        atr.clips.retain(|ac| {
+            let linked_removed = ac.sync_group.map(|sg| removed_sgs.contains(&sg)).unwrap_or(false);
+            if linked_removed {
+                return false;
+            }
+            if atr.targeted && ac.timeline_start >= range_start && ac.timeline_end(proj_rate) <= range_end {
+                return false;
+            }
+            true
+        });
+    }
+
     if extract_ripple {
         let gap = range_end - range_start;
+        let mut shifted_sgs: Vec<u64> = Vec::new();
         for c in &mut project.tracks[t_idx].clips {
             if c.timeline_start >= range_end {
                 c.timeline_start = c.timeline_start.saturating_sub(gap);
+                if let Some(sg) = c.sync_group {
+                    shifted_sgs.push(sg);
+                }
             }
+        }
+        // Ripple linked & targeted downstream audio clips atomically by exact `gap`!
+        for atr in &mut project.audio_tracks {
+            if atr.locked {
+                continue;
+            }
+            for ac in &mut atr.clips {
+                let is_linked_shifted = ac.sync_group.map(|sg| shifted_sgs.contains(&sg)).unwrap_or(false);
+                if is_linked_shifted || (atr.targeted && ac.timeline_start >= range_end) {
+                    ac.timeline_start = ac.timeline_start.saturating_sub(gap);
+                }
+            }
+            atr.clips.sort_by_key(|c| c.timeline_start);
         }
     }
     EditOutcome::success(if extract_ripple { "Extracted range" } else { "Lifted range" }, Vec::new())
@@ -679,9 +857,14 @@ pub fn rate_stretch_clip(
     if project.tracks[t_idx].locked {
         return EditOutcome::err("Track is locked");
     }
-    let Some(c) = project.tracks[t_idx].clips.iter_mut().find(|c| c.id == clip_id) else {
+    let Some(c_idx) = project.tracks[t_idx].clips.iter().position(|c| c.id == clip_id) else {
         return EditOutcome::err("Clip not found");
     };
+    let sg = project.tracks[t_idx].clips[c_idx].sync_group;
+    if let Err(e) = check_sync_locks(project, sg) {
+        return EditOutcome::err(e);
+    }
+    let c = &mut project.tracks[t_idx].clips[c_idx];
     let old_dur = c.timeline_duration_at(proj_rate);
     let base_1x = crate::timecode::clip_timeline_duration_rational(
         c.in_frame,
@@ -698,7 +881,105 @@ pub fn rate_stretch_clip(
             kf.rescale_duration(old_dur, new_dur);
         }
     }
+    let snap = c.clone();
+    sync_linked_audio_from_video(project, &snap);
     EditOutcome::success("Rate stretched clip", Vec::new())
+}
+
+/// Move a video clip (and its linked audio clip(s) atomically) to `new_start` (QA-028).
+pub fn move_clip(
+    project: &mut NleProject,
+    track_id: u64,
+    clip_id: u64,
+    new_start: u32,
+    target_track_id: Option<u64>,
+) -> EditOutcome {
+    let Some(src_ti) = project.tracks.iter().position(|t| t.id == track_id) else {
+        return EditOutcome::err("Track not found");
+    };
+    if project.tracks[src_ti].locked {
+        return EditOutcome::err("Track is locked");
+    }
+    let dst_ti = match target_track_id {
+        Some(tid) => match project.tracks.iter().position(|t| t.id == tid) {
+            Some(i) => i,
+            None => return EditOutcome::err("Target track not found"),
+        },
+        None => src_ti,
+    };
+    if project.tracks[dst_ti].locked {
+        return EditOutcome::err("Target track is locked");
+    }
+    let Some(c_idx) = project.tracks[src_ti].clips.iter().position(|c| c.id == clip_id) else {
+        return EditOutcome::err("Clip not found");
+    };
+    let sg = project.tracks[src_ti].clips[c_idx].sync_group;
+    if let Err(e) = check_sync_locks(project, sg) {
+        return EditOutcome::err(e);
+    }
+    let mut moved = project.tracks[src_ti].clips.remove(c_idx);
+    moved.timeline_start = new_start;
+    let snap = moved.clone();
+    project.tracks[dst_ti].clips.push(moved);
+    project.tracks[dst_ti].clips.sort_by_key(|c| c.timeline_start);
+    sync_linked_audio_from_video(project, &snap);
+    EditOutcome::success(format!("Moved clip to frame {new_start}"), Vec::new())
+}
+
+/// Trim a video clip's timeline start / source in / source out (and its linked audio atomically — QA-028).
+pub fn trim_clip(
+    project: &mut NleProject,
+    track_id: u64,
+    clip_id: u64,
+    new_start: u32,
+    new_in: u32,
+    new_out: u32,
+) -> EditOutcome {
+    let Some(t_idx) = project.tracks.iter().position(|t| t.id == track_id) else {
+        return EditOutcome::err("Track not found");
+    };
+    if project.tracks[t_idx].locked {
+        return EditOutcome::err("Track is locked");
+    }
+    let Some(c_idx) = project.tracks[t_idx].clips.iter().position(|c| c.id == clip_id) else {
+        return EditOutcome::err("Clip not found");
+    };
+    let sg = project.tracks[t_idx].clips[c_idx].sync_group;
+    if let Err(e) = check_sync_locks(project, sg) {
+        return EditOutcome::err(e);
+    }
+    let c = &mut project.tracks[t_idx].clips[c_idx];
+    let max_out = if c.is_image { 10_000_000 } else { c.source_frames.max(2) };
+    let clamped_in = new_in.min(max_out.saturating_sub(2));
+    let clamped_out = new_out.clamp(clamped_in + 1, max_out);
+    c.timeline_start = new_start;
+    c.in_frame = clamped_in;
+    c.out_frame = clamped_out;
+    let snap = c.clone();
+    project.tracks[t_idx].clips.sort_by_key(|x| x.timeline_start);
+    sync_linked_audio_from_video(project, &snap);
+    EditOutcome::success("Trimmed clip", Vec::new())
+}
+
+/// Explicitly unlink a video clip from its linked audio clip(s) so A/V can be edited independently (QA-028).
+pub fn unlink_clip(project: &mut NleProject, track_id: u64, clip_id: u64) -> EditOutcome {
+    let Some(t_idx) = project.tracks.iter().position(|t| t.id == track_id) else {
+        return EditOutcome::err("Track not found");
+    };
+    let Some(c) = project.tracks[t_idx].clips.iter_mut().find(|c| c.id == clip_id) else {
+        return EditOutcome::err("Clip not found");
+    };
+    let Some(sg) = c.sync_group.take() else {
+        return EditOutcome::err("Clip is not linked to audio");
+    };
+    for atr in &mut project.audio_tracks {
+        for ac in &mut atr.clips {
+            if ac.sync_group == Some(sg) {
+                ac.sync_group = None;
+            }
+        }
+    }
+    EditOutcome::success("Unlinked audio from clip", Vec::new())
 }
 
 /// Freeze-frame hold on a clip at `timeline_frame` for `hold_frames` (V07).

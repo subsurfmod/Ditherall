@@ -323,39 +323,54 @@ pub fn builtin_preset_records() -> Vec<PresetRecord> {
                 });
             }
 
-            // Provide helpful artist-facing Macro controls automatically on multi-pass recipes!
+            // Provide helpful artist-facing Macro controls calibrated strictly to the original stage
+            // defaults so macro evaluation at default reproduces the exact curated recipe (QA-030)!
             let mut macros = Vec::new();
             if let Some(bloom_st) = stages.iter().find(|s| s.layer.kind == EffectKind::Bloom) {
+                let out_min = 0.0f32;
+                let out_max = 3.5f32;
+                let orig_int = bloom_st.layer.params.get("intensity").copied().unwrap_or(1.2);
+                let cal_norm = ((orig_int - out_min) / (out_max - out_min)).clamp(0.0, 1.0);
                 macros.push(PresetMacro {
                     id: "glow_intensity".into(),
                     label: "Glow Intensity".into(),
                     min: 0.0,
                     max: 1.0,
-                    default: 0.45,
-                    value: 0.45,
+                    default: cal_norm,
+                    value: cal_norm,
                     bindings: vec![MacroBinding {
                         effect_local_id: bloom_st.local_id.clone(),
                         parameter: "intensity".into(),
                         curve: MacroCurve::Linear,
-                        out_min: 0.0,
-                        out_max: 3.5,
+                        out_min,
+                        out_max,
                     }],
                 });
             }
             if let Some(sp_st) = stages.iter().find(|s| s.layer.kind == EffectKind::SpectralPhosphor) {
+                let out_min = 0.0f32;
+                let out_max = 4.0f32;
+                let orig_glow = sp_st
+                    .layer
+                    .params
+                    .get("glow_strength")
+                    .copied()
+                    .or_else(|| sp_st.layer.spectral_config.as_ref().map(|s| s.glow.strength))
+                    .unwrap_or(1.2);
+                let cal_norm = ((orig_glow - out_min) / (out_max - out_min)).clamp(0.0, 1.0);
                 macros.push(PresetMacro {
                     id: "phosphor_glow".into(),
                     label: "Phosphor Glow".into(),
                     min: 0.0,
                     max: 1.0,
-                    default: 0.35,
-                    value: 0.35,
+                    default: cal_norm,
+                    value: cal_norm,
                     bindings: vec![MacroBinding {
                         effect_local_id: sp_st.local_id.clone(),
                         parameter: "glow_strength".into(),
                         curve: MacroCurve::Linear,
-                        out_min: 0.0,
-                        out_max: 4.0,
+                        out_min,
+                        out_max,
                     }],
                 });
             }
@@ -470,7 +485,26 @@ pub fn parse_preset_json(raw: &str) -> Result<(PresetRecord, Vec<String>), Strin
     // Check for v2 `undithered.preset` format
     if obj.get("format").and_then(|v| v.as_str()) == Some(PRESET_FORMAT_TAG) {
         // Parse stages leniently so unknown EffectKind values become disabled placeholders (P09!)
-        if let Ok(rec) = serde_json::from_value::<PresetRecord>(val.clone()) {
+        if let Ok(mut rec) = serde_json::from_value::<PresetRecord>(val.clone()) {
+            let raw_stages = obj.get("stages").and_then(|v| v.as_array());
+            for (i, st) in rec.stages.iter_mut().enumerate() {
+                if st.layer.kind == EffectKind::Unknown {
+                    st.layer.enabled = false;
+                    let uk = raw_stages
+                        .and_then(|arr| arr.get(i))
+                        .and_then(|sv| sv.get("layer"))
+                        .and_then(|lv| lv.get("kind"))
+                        .and_then(|kv| kv.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| st.layer.unknown_kind.clone())
+                        .unwrap_or_else(|| "UnknownEffect".into());
+                    st.layer.unknown_kind = Some(uk.clone());
+                    st.unknown_kind_raw = Some(uk);
+                    if let Some(sv) = raw_stages.and_then(|arr| arr.get(i)) {
+                        st.unknown_raw_json = Some(sv.clone());
+                    }
+                }
+            }
             let warns = rec.validate()?;
             return Ok((rec, warns));
         }

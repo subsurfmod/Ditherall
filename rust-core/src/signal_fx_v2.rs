@@ -143,6 +143,7 @@ pub fn fx_rutt_etra_v2(
     let luma_cutoff = p_f32(nums, "luma_cutoff", 0.04).clamp(0.0, 0.50);
     let gap_break = p_f32(nums, "gap_break", 0.0).clamp(0.0, 0.8);
     let transparent_bg = p_f32(nums, "transparent_bg", 0.0) >= 0.5;
+    let phase_turns = p_f32(nums, "phase_turns", 0.0).rem_euclid(1.0);
 
     let default_stops = floral_spectral_stops();
     let grad_lut = CompiledGradient::compile(
@@ -256,12 +257,18 @@ pub fn fx_rutt_etra_v2(
 
     let elev_px = elevation * (hi as f32 * 0.11).clamp(16.0, 140.0);
 
-    // Render horizontal scanlines front-to-back (bottom to top) for exact horizon occlusion
+    // Render horizontal scanlines front-to-back with continuous subpixel phase travel (MOT02!)
+    // At phase_turns=0 (or any integer cycle), rem_euclid(1.0)==0 so frame 0 == virtual frame N!
     let row_count = ((hi as f32) / spacing).ceil() as usize;
     let x_step = if use_3d || cross_grid { 2usize } else { 1usize };
+    let y_shift = phase_turns * spacing;
 
-    for r_inv in 0..=row_count {
-        let fy = (hi as f32 - 1.0 - r_inv as f32 * spacing).clamp(0.0, hi as f32 - 1.0);
+    for r_inv in 0..=(row_count + 1) {
+        let fy_raw = (hi as f32 - 1.0) - (r_inv as f32 * spacing) + y_shift;
+        if fy_raw > hi as f32 - 0.5 || fy_raw < -spacing {
+            continue;
+        }
+        let fy = fy_raw.clamp(0.0, hi as f32 - 1.0);
         let mut prev_pt: Option<(f32, f32, f32, f32)> = None;
         let mut x = 0usize;
         while x < wi {
@@ -649,7 +656,8 @@ pub fn fx_fm_am_wave_v2(
     let ny = rad.sin();
     let ox = wi as f32 * 0.5;
     let oy = hi as f32 * 0.5;
-    let t_phase = (phase_speed as f64 * ctx.time_seconds).rem_euclid(std::f64::consts::TAU) as f32;
+    let phase_turns = p_f32(nums, "phase_turns", 0.0);
+    let t_phase = ((phase_speed as f64 * ctx.time_seconds) + (phase_turns as f64 * std::f64::consts::TAU)).rem_euclid(std::f64::consts::TAU) as f32;
 
     // Extract luma plane
     let luma: Vec<f32> = (0..wi * hi)
@@ -737,6 +745,7 @@ pub fn fx_line_engraving_v2(
     let crosshatch = p_f32(nums, "crosshatch", 0.0) >= 0.5;
     let cross_thresh = p_f32(nums, "cross_thresh", 0.45).clamp(0.05, 0.95);
     let invert = p_f32(nums, "invert", 0.0) >= 0.5;
+    let phase_turns = p_f32(nums, "phase_turns", 0.0);
 
     let (mut dark, mut light) = palette_endpoints(palette);
     if invert {
@@ -776,8 +785,8 @@ pub fn fx_line_engraving_v2(
             } else {
                 -dx * sa + dy * ca
             };
-            // Exact rem_euclid(1.0) so negative rotated coordinates remain 100% symmetric! (Audit §6.8)
-            let phase = (coord_px / period_px + wobble).rem_euclid(1.0);
+            // Exact rem_euclid(1.0) with continuous phase_turns sweep (Audit §6.8 + MOT02!)
+            let phase = (coord_px / period_px + wobble - phase_turns).rem_euclid(1.0);
             let dist = (phase - 0.5).abs() * 2.0; // 0 at stroke center, 1 at gap
             let stroke_w = min_w + (max_w - min_w) * (1.0 - l).clamp(0.0, 1.0);
             let mut ink = 1.0 - smoothstep((stroke_w - soft).max(0.0), (stroke_w + soft).min(1.0), dist);
@@ -1839,34 +1848,36 @@ pub fn fx_datamosh_v2(
         st.check_frame_reset(ctx.frame_idx, w, h);
         is_same_frame = st.last_frame_idx == Some(ctx.frame_idx);
         if !is_same_frame && cut_thresh > 0.01 {
-            if let Some((_, ref prev_in)) = st.prev_input {
-                if prev_in.len() == src.len() {
-                    let step = (wi * hi / 2048).max(1);
-                    let mut diff_sum = 0.0f64;
-                    let mut cnt = 0usize;
-                    let mut i = 0usize;
-                    while i < wi * hi {
-                        let o = i * 4;
-                        let l0 = luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0);
-                        let l1 = luma_rec709(prev_in[o] as f32 / 255.0, prev_in[o + 1] as f32 / 255.0, prev_in[o + 2] as f32 / 255.0);
-                        diff_sum += (l0 - l1).abs() as f64;
-                        cnt += 1;
-                        i += step;
-                    }
-                    if (diff_sum / cnt.max(1) as f64) as f32 > cut_thresh {
-                        // Scene cut detected -> cleanly reset previous output!
-                        st.prev_output = None;
-                        st.prev_input = None;
-                    }
+            if let Some(prev_in) = st.prev_input_before(ctx.frame_idx, src.len()) {
+                let step = (wi * hi / 2048).max(1);
+                let mut diff_sum = 0.0f64;
+                let mut cnt = 0usize;
+                let mut i = 0usize;
+                while i < wi * hi {
+                    let o = i * 4;
+                    let l0 = luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0);
+                    let l1 = luma_rec709(prev_in[o] as f32 / 255.0, prev_in[o + 1] as f32 / 255.0, prev_in[o + 2] as f32 / 255.0);
+                    diff_sum += (l0 - l1).abs() as f64;
+                    cnt += 1;
+                    i += step;
+                }
+                if (diff_sum / cnt.max(1) as f64) as f32 > cut_thresh {
+                    // Scene cut detected -> cleanly reset previous output!
+                    st.prev_output = None;
+                    st.prev_input = None;
+                    st.prev_prev_output = None;
+                    st.prev_prev_input = None;
                 }
             }
         }
     }
 
+    // QA-033: Always read strictly from prior frame (`< ctx.frame_idx`) so repeated same-frame
+    // renders are 100% byte-identical and never double-advance feedback history!
     let (prev_in_opt, prev_out_opt): (Option<&[u8]>, Option<&[u8]>) = match state {
         Some(ref st) => (
-            st.prev_input.as_ref().filter(|(_, b)| b.len() == src.len()).map(|(_, b)| b.as_slice()),
-            st.prev_output.as_ref().filter(|(_, b)| b.len() == src.len()).map(|(_, b)| b.as_slice()),
+            st.prev_input_before(ctx.frame_idx, src.len()),
+            st.prev_output_before(ctx.frame_idx, src.len()),
         ),
         None => (None, None),
     };
@@ -2024,17 +2035,15 @@ pub fn fx_datamosh_v2(
         }
     });
 
-    // Only commit state when frame advances (NEVER accumulate on same-frame slider tweaks!)
+    // Commit state cleanly without double-advancing on same-frame re-renders (QA-033!)
     if let Some(st) = state {
-        if !is_same_frame || st.prev_input.is_none() {
-            st.prev_input = Some((ctx.frame_idx, src.to_vec()));
-            if !show_vectors {
-                st.prev_output = Some((ctx.frame_idx, out.clone()));
-            }
-            st.last_frame_idx = Some(ctx.frame_idx);
-            if ctx.frame_idx % 15 == 0 {
-                st.save_checkpoint(ctx.frame_idx, 8);
-            }
+        st.commit_io(
+            ctx.frame_idx,
+            Some(src.to_vec()),
+            if show_vectors { None } else { Some(out.clone()) },
+        );
+        if !is_same_frame && ctx.frame_idx % 15 == 0 {
+            st.save_checkpoint(ctx.frame_idx, 8);
         }
     }
     out
@@ -2208,14 +2217,12 @@ pub fn fx_video_feedback_v2(
 
     let prev_opt: Option<&[u8]> = state
         .as_deref()
-        .and_then(|st| st.prev_output.as_ref().map(|(_, b)| b.as_slice()))
-        .filter(|b| b.len() == src.len());
+        .and_then(|st| st.prev_output_before(ctx.frame_idx, src.len()));
 
     let Some(prev) = prev_opt else {
         if let Some(st) = state {
-            st.prev_output = Some((ctx.frame_idx, src.to_vec()));
-            st.last_frame_idx = Some(ctx.frame_idx);
-            if ctx.frame_idx % 15 == 0 {
+            st.commit_io(ctx.frame_idx, None, Some(src.to_vec()));
+            if !is_same_frame && ctx.frame_idx % 15 == 0 {
                 st.save_checkpoint(ctx.frame_idx, 8);
             }
         }
@@ -2267,12 +2274,9 @@ pub fn fx_video_feedback_v2(
     });
 
     if let Some(st) = state {
-        if !is_same_frame {
-            st.prev_output = Some((ctx.frame_idx, out.clone()));
-            st.last_frame_idx = Some(ctx.frame_idx);
-            if ctx.frame_idx % 15 == 0 {
-                st.save_checkpoint(ctx.frame_idx, 8);
-            }
+        st.commit_io(ctx.frame_idx, None, Some(out.clone()));
+        if !is_same_frame && ctx.frame_idx % 15 == 0 {
+            st.save_checkpoint(ctx.frame_idx, 8);
         }
     }
     out
@@ -2364,29 +2368,22 @@ pub fn fx_frame_hold_v2(
             out
         }
         "trail" => {
-            let out = if let Some((_, ref prev)) = st.prev_output {
-                if prev.len() == src.len() {
-                    let mut buf = vec![0u8; src.len()];
-                    for i in 0..src.len() {
-                        if i % 4 == 3 {
-                            buf[i] = src[i];
-                        } else {
-                            let s = src[i] as f32;
-                            let p = prev[i] as f32 * trail_decay;
-                            buf[i] = s.max(p).round().clamp(0.0, 255.0) as u8;
-                        }
+            let out = if let Some(prev) = st.prev_output_before(ctx.frame_idx, src.len()) {
+                let mut buf = vec![0u8; src.len()];
+                for i in 0..src.len() {
+                    if i % 4 == 3 {
+                        buf[i] = src[i];
+                    } else {
+                        let s = src[i] as f32;
+                        let p = prev[i] as f32 * trail_decay;
+                        buf[i] = s.max(p).round().clamp(0.0, 255.0) as u8;
                     }
-                    buf
-                } else {
-                    src.to_vec()
                 }
+                buf
             } else {
                 src.to_vec()
             };
-            if st.last_frame_idx != Some(ctx.frame_idx) {
-                st.prev_output = Some((ctx.frame_idx, out.clone()));
-                st.last_frame_idx = Some(ctx.frame_idx);
-            }
+            st.commit_io(ctx.frame_idx, None, Some(out.clone()));
             out
         }
         "strobe" => {

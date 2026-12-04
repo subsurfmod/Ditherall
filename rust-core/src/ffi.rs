@@ -1,11 +1,18 @@
 //! C ABI FFI layer for Love2D (LuaJIT `ffi.load("dither_core")`).
 //! Unifies Image Mode & Shotcut-inspired Multi-Track Video NLE Mode + Layered Effects Stack.
 
+use crate::animation::{
+    builtin_motion_presets, eval_sandboxed_expression, validate_seamless_loop, ExprEnv,
+    LoopCertification, LoopValidationReport,
+};
 use crate::audio::{
     analyze_audio_timeline, decode_audio_pcm_48k, mix_audio_block, probe_audio_info,
     AudioAnalysisFrame, AudioBuffer, PROJECT_SAMPLE_RATE,
 };
-use crate::compositor::{render_image_document, ImageStackMode};
+use crate::compositor::{
+    render_image_document_ex, CompositionTiming, GeneratorKind, ImageDocument, ImageLayer,
+    ImageLayerContent, ImageStackMode, ShapeKind,
+};
 use crate::config::{builtin_style_presets, Algorithm, QuantizeMethod, RenderConfig};
 use crate::effects::{compute_histogram_64, generate_test_image};
 use crate::export_queue::{builtin_export_profiles, ExportProfileId, ExportProfileSpec, ExportQueue};
@@ -13,17 +20,28 @@ use crate::krita::CustomThresholdPattern;
 use crate::modulation::SpectralSettings;
 use crate::nle::{
     apply_effect_layers_v2, apply_effect_layers_v2_driven, collect_stack_warnings,
-    composite_nle_frame_full, NleProject,
+    composite_nle_frame_full, EffectKind, EffectLayer, NleProject,
 };
 use crate::nle_edit::{
-    freeze_clip_at, insert_clip, lift_or_extract_range, overwrite_clip, rate_stretch_clip,
-    ripple_delete_clip, roll_edit, sanitize_project_unique_ids, slide_clip, slip_clip,
-    split_video_clip, EditOutcome, UndoHistory,
+    delete_clip_lift, freeze_clip_at, insert_clip, lift_or_extract_range, move_clip, overwrite_clip,
+    rate_stretch_clip, ripple_delete_clip, roll_edit, sanitize_project_unique_ids, slide_clip,
+    slip_clip, split_video_clip, trim_clip, unlink_clip, EditOutcome, UndoHistory,
 };
 use crate::palette::{builtin_palettes, extract_palette, format_gpl, parse_palette_file};
+use crate::preferences::{
+    load_preferences_from, save_preferences_atomic, xdg_config_dir, xdg_state_dir, AppPreferences,
+};
 use crate::preset_store::{
     default_user_preset_dir, delete_user_preset_from_dir, load_all_presets, parse_preset_json,
     save_user_preset_to_dir, PresetRecord,
+};
+use crate::project_io::{
+    collect_project_to_dir, generate_project_id, load_project_staged, relink_project_media,
+    resolve_project_media, save_dith_atomic, DithProjectFile, DithViewState, MissingMediaItem,
+};
+use crate::recovery::{
+    dismiss_recovery_session, load_recent_projects, load_recovery_snapshot, record_recent_project,
+    remove_recent_project, scan_recoverable_sessions, toggle_pin_recent_project, RecoverySession,
 };
 use crate::registry::{build_effect_schemas, EffectSchema, CATALOG_SCHEMA_VERSION};
 use crate::render_core::RenderContext;
@@ -64,6 +82,9 @@ pub struct DitherEngine {
     pub nle_image_cache: HashMap<String, (Vec<u8>, u32, u32)>,
     pub nle_streams: HashMap<u64, PreviewStream>,
     pub nle_tracks_rev: u64,
+    pub nle_state_rev: u64,
+    pub rendered_state_rev: u64,
+    pub rendered_frame: u32,
     pub cached_nle_raw: Option<(u32, u64, Vec<u8>, u32, u32)>,
     pub temporal_history: LayerHistoryStore,
     pub current_frame: u32,
@@ -78,18 +99,46 @@ pub struct DitherEngine {
     pub audio_tracks_rev: u64,
     pub cached_audio_analysis: Option<(u64, Vec<AudioAnalysisFrame>)>,
     pub user_preset_dir: PathBuf,
+    // Studio v3 services (Redesign: unified .dith, autosave/recovery, preferences, shared comps)
+    pub project_path: String,
+    pub saved_state_rev: u64,
+    pub has_user_media: bool,
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub prefs: AppPreferences,
+    pub recovery: RecoverySession,
+    pub missing_media: Vec<MissingMediaItem>,
+}
+
+fn blank_canvas_rgba(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> {
+    let n = (w as usize) * (h as usize);
+    let mut buf = Vec::with_capacity(n * 4);
+    for _ in 0..n {
+        buf.extend_from_slice(&color);
+    }
+    buf
 }
 
 impl DitherEngine {
     fn new() -> Self {
         let w = 960;
         let h = 640;
-        let test_img = generate_test_image(w, h);
+        // Cold start: neutral dark canvas with zero hidden demo sphere (Part I §4.1 HOME-01)!
+        let blank_img = blank_canvas_rgba(w, h, [18, 20, 26, 255]);
+        let config_dir = xdg_config_dir();
+        let state_dir = xdg_state_dir();
+        let (prefs, _pw) = load_preferences_from(&config_dir);
+        let mut nle = NleProject::default();
+        if nle.project_id.is_empty() {
+            nle.project_id = crate::project_io::generate_project_id();
+        }
+        nle.image_stack_mode = ImageStackMode::ExplicitStack;
+        let recovery = RecoverySession::new(&state_dir, &nle.project_id, &nle.title, "");
         let mut engine = Self {
             workspace_mode: 0,
             config: RenderConfig::default(),
-            nle: NleProject::default(),
-            src_rgba: test_img,
+            nle,
+            src_rgba: blank_img,
             src_w: w,
             src_h: h,
             out_rgba: Vec::new(),
@@ -98,7 +147,7 @@ impl DitherEngine {
             out_h: h,
             last_render_ms: 0.0,
             last_error: String::new(),
-            source_path: "<Procedural Studio Test Pattern>".to_string(),
+            source_path: String::new(),
             is_video: false,
             video_info: None,
             preview_stream: None,
@@ -106,6 +155,9 @@ impl DitherEngine {
             nle_image_cache: HashMap::new(),
             nle_streams: HashMap::new(),
             nle_tracks_rev: 1,
+            nle_state_rev: 1,
+            rendered_state_rev: 0,
+            rendered_frame: u32::MAX,
             cached_nle_raw: None,
             temporal_history: LayerHistoryStore::default(),
             current_frame: 0,
@@ -119,9 +171,95 @@ impl DitherEngine {
             audio_tracks_rev: 1,
             cached_audio_analysis: None,
             user_preset_dir: default_user_preset_dir(),
+            project_path: String::new(),
+            saved_state_rev: 1,
+            has_user_media: false,
+            config_dir,
+            state_dir,
+            prefs,
+            recovery,
+            missing_media: Vec::new(),
         };
         engine.render_now();
         engine
+    }
+
+    /// Keep active `image_doc` synchronized into `nle.compositions` so Video `ClipKind::Composition`
+    /// clips reflect live Image/Motion edits immediately (ST-09 / ASSET-02)!
+    fn sync_active_comp_to_registry(&mut self) {
+        if let Some(ref doc) = self.nle.image_doc {
+            let cid = if doc.comp_id.is_empty() {
+                self.nle
+                    .active_comp_id
+                    .clone()
+                    .unwrap_or_else(|| "comp-main".into())
+            } else {
+                doc.comp_id.clone()
+            };
+            let mut copy = doc.clone();
+            copy.comp_id = cid.clone();
+            if let Some(slot) = self.nle.compositions.iter_mut().find(|c| c.comp_id == cid) {
+                *slot = copy;
+            } else {
+                self.nle.compositions.push(copy);
+            }
+            self.nle.active_comp_id = Some(cid);
+        }
+    }
+
+    fn build_dith_manifest(&mut self, workspace_tab: &str) -> DithProjectFile {
+        self.sync_active_comp_to_registry();
+        DithProjectFile {
+            format: crate::project_io::DITH_FORMAT_ID.into(),
+            schema_version: crate::project_io::DITH_SCHEMA_VERSION,
+            created_with: env!("CARGO_PKG_VERSION").into(),
+            project_id: self.nle.project_id.clone(),
+            revision: self.nle_state_rev.to_string(),
+            title: self.nle.title.clone(),
+            workspace_tab: workspace_tab.to_string(),
+            image_source_path: self.source_path.clone(),
+            image_config: self.config.clone(),
+            nle: self.nle.clone(),
+            view_state: DithViewState {
+                workspace: workspace_tab.to_string(),
+                active_composition: self.nle.active_comp_id.clone(),
+                current_frame: self.current_frame,
+            },
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Evict decoded media caches cleanly when memory exceeds budget (protects 7.1 GiB hosts!).
+    fn enforce_cache_budgets(&mut self) {
+        const MAX_IMG_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+        let img_bytes: usize = self.nle_image_cache.values().map(|(b, _, _)| b.len()).sum();
+        if img_bytes > MAX_IMG_BYTES {
+            self.nle_image_cache.clear();
+        }
+        let aud_bytes: usize = self.audio_cache.values().map(|b| b.samples.len() * 4).sum();
+        if aud_bytes > MAX_AUDIO_BYTES {
+            self.audio_cache.clear();
+        }
+    }
+
+    fn clear_session_media_caches(&mut self) {
+        self.nle_image_cache.clear();
+        self.nle_video_cache.clear();
+        self.audio_cache.clear();
+        self.nle_streams.clear();
+        self.cached_nle_raw = None;
+        self.cached_audio_analysis = None;
+        self.temporal_history.clear();
+    }
+
+    fn active_comp_timing(&self) -> (u32, f64) {
+        if let Some(ref doc) = self.nle.image_doc {
+            if let Some(ref t) = doc.timing {
+                return (t.duration_frames.max(1), t.fps());
+            }
+        }
+        (self.nle.total_frames().max(1), self.nle.project_rate().to_f64())
     }
 
     fn render_now(&mut self) {
@@ -185,7 +323,11 @@ impl DitherEngine {
 
             let has_clip_or_track_fx = self.nle.tracks.iter().any(|t| {
                 !t.effects.is_empty()
-                    || t.clips.iter().any(|c| !c.effects.is_empty() || c.transition_in.is_some())
+                    || t.clips.iter().any(|c| {
+                        !c.effects.is_empty()
+                            || c.transition_in.is_some()
+                            || c.clip_kind == crate::nle::ClipKind::Composition
+                    })
             });
 
             let (raw, cw, ch) = match self.cached_nle_raw {
@@ -234,17 +376,35 @@ impl DitherEngine {
             self.out_w = cw;
             self.out_h = ch;
         } else if self.nle.image_doc_enabled && self.nle.image_doc.is_some() {
-            // Non-destructive Multi-Layer Image Composition (Doc 3 §§5.1–5.3, P14, QA-015/016!)
-            let img_doc = self.nle.image_doc.as_ref().unwrap();
-            let (final_rgba, cw, ch) = render_image_document(
-                img_doc,
+            // Non-destructive Multi-Layer Image & Motion Composition (ST-05/ST-09/ST-19, P14, QA-015/016!)
+            let img_doc = self.nle.image_doc.as_ref().unwrap().clone();
+            let comp_lookup: HashMap<String, &ImageDocument> = self
+                .nle
+                .compositions
+                .iter()
+                .map(|c| (c.comp_id.clone(), c))
+                .collect();
+            let (is_timed, comp_fps) = match img_doc.timing {
+                Some(ref t) => (true, t.fps()),
+                None => (false, self.nle.project_rate().to_f64()),
+            };
+            let cw_hint = if img_doc.canvas_width > 0 { img_doc.canvas_width } else { self.src_w.max(1) };
+            let ch_hint = if img_doc.canvas_height > 0 { img_doc.canvas_height } else { self.src_h.max(1) };
+            let ctx = RenderContext::for_frame(self.current_frame, comp_fps, cw_hint, ch_hint);
+            let (final_rgba, cw, ch) = render_image_document_ex(
+                &img_doc,
                 &self.src_rgba,
                 self.src_w,
                 self.src_h,
                 &self.config,
+                &ctx,
+                is_timed,
+                false,
+                &comp_lookup,
                 self.custom_pattern.as_ref(),
                 &mut self.nle_image_cache,
-                None,
+                if is_timed { Some(&mut self.temporal_history) } else { None },
+                0,
             );
             // QA-016: Before/After compare MUST compare against true unprocessed primary media fitted to canvas!
             self.orig_matched_rgba = if cw == self.src_w && ch == self.src_h {
@@ -264,7 +424,8 @@ impl DitherEngine {
             self.out_h = ch;
         } else if self.nle.image_stack_mode == ImageStackMode::ExplicitStack {
             // Explicit Image Stack: empty stack == exact identity (NO hidden automatic dithering! Doc 3 §3.2, P11!)
-            let ctx = RenderContext::for_frame(0, 30.0, self.src_w, self.src_h);
+            let fps = self.nle.project_rate().to_f64();
+            let ctx = RenderContext::for_frame(self.current_frame, fps, self.src_w, self.src_h);
             let final_rgba = if self.nle.image_effect_layers.is_empty() {
                 self.src_rgba.clone()
             } else {
@@ -273,7 +434,7 @@ impl DitherEngine {
                     self.src_w,
                     self.src_h,
                     &ctx,
-                    false,
+                    self.current_frame > 0,
                     &self.config,
                     &self.nle.image_effect_layers,
                     self.custom_pattern.as_ref(),
@@ -319,6 +480,8 @@ impl DitherEngine {
             self.out_w = pf.width;
             self.out_h = pf.height;
         }
+        self.rendered_state_rev = self.nle_state_rev;
+        self.rendered_frame = self.current_frame;
         self.last_render_ms = t0.elapsed().as_secs_f32() * 1000.0;
     }
 }
@@ -368,6 +531,7 @@ pub extern "C" fn ds_engine_free(engine: *mut DitherEngine) {
 pub extern "C" fn ds_set_workspace_mode(engine: *mut DitherEngine, mode: u32) -> c_int {
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     e.workspace_mode = if mode != 0 { 1 } else { 0 };
+    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
     e.render_now();
     1
 }
@@ -385,6 +549,10 @@ pub extern "C" fn ds_load_test_pattern(engine: *mut DitherEngine, w: u32, h: u32
     e.preview_stream = None;
     e.current_frame = 0;
     e.source_path = format!("<Studio Test Pattern {}x{}>", w, h);
+    e.has_user_media = true;
+    e.nle.ensure_primary_composition("Studio Sample", w, h, "");
+    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+    e.temporal_history.clear();
     e.last_error.clear();
     e.render_now();
     1
@@ -400,14 +568,94 @@ pub extern "C" fn ds_load_image(engine: *mut DitherEngine, path: *const c_char) 
     match image::open(p) {
         Ok(img) => {
             let rgba = img.to_rgba8();
-            e.src_w = rgba.width();
-            e.src_h = rgba.height();
+            let w = rgba.width();
+            let h = rgba.height();
+            e.src_w = w;
+            e.src_h = h;
             e.src_rgba = rgba.into_raw();
             e.is_video = false;
             e.video_info = None;
             e.preview_stream = None;
             e.current_frame = 0;
             e.source_path = p.to_string();
+            e.has_user_media = true;
+            // S04-002: Ensure stable non-empty project_id & live recovery session BEFORE import!
+            if e.nle.project_id.is_empty() {
+                e.nle.project_id = crate::project_io::generate_project_id();
+            }
+            if e.recovery.project_id.is_empty() || e.recovery.project_id != e.nle.project_id {
+                e.recovery = RecoverySession::new(&e.state_dir, &e.nle.project_id, &e.nle.title, &e.project_path);
+            }
+            // ST-05 / ST-09 / S04-001: Register image once in shared Project Bin and NEVER overwrite
+            // an existing composition (especially one linked into the Video timeline)!
+            let stem = std::path::Path::new(p)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Artwork")
+                .to_string();
+            if e.nle.title == "Untitled" || e.nle.title.is_empty() {
+                e.nle.title = stem.clone();
+            }
+            let existing_is_empty = e.nle.image_doc.as_ref().map(|d| {
+                d.layers.is_empty()
+                    || (d.layers.len() == 1
+                        && matches!(d.layers[0].content, ImageLayerContent::Solid { .. })
+                        && d.layers[0].effects.is_empty()
+                        && d.master_fx.is_empty())
+            }).unwrap_or(true);
+            let existing_is_referenced = e.nle.image_doc.as_ref().map(|d| {
+                e.nle.tracks.iter().any(|t| {
+                    t.clips.iter().any(|c| c.source_comp_id.as_deref() == Some(d.comp_id.as_str()))
+                })
+            }).unwrap_or(false);
+
+            if e.nle.image_doc.is_none() {
+                e.nle.ensure_primary_composition(&stem, w, h, p);
+            } else if existing_is_empty && !existing_is_referenced {
+                // Fresh blank canvas not referenced anywhere -> place image cleanly onto it
+                let dur = (e.nle.fps.round() as u32).max(1) * 5;
+                e.nle.register_asset_path(p, "image", w, h, e.nle.fps, dur, false);
+                if let Some(ref mut doc) = e.nle.image_doc {
+                    doc.canvas_width = w;
+                    doc.canvas_height = h;
+                    doc.name = stem.clone();
+                    if let Some(first) = doc.layers.first_mut() {
+                        first.content = ImageLayerContent::Media { path: p.to_string() };
+                        first.name = stem;
+                    }
+                }
+                e.sync_active_comp_to_registry();
+            } else {
+                // S04-001: Preserve existing composition intact and create a NEW independent composition!
+                e.sync_active_comp_to_registry();
+                let dur = (e.nle.fps.round() as u32).max(1) * 5;
+                e.nle.register_asset_path(p, "image", w, h, e.nle.fps, dur, false);
+                let cid = format!("comp-{}", e.nle.alloc_id());
+                let lid = e.nle.alloc_id();
+                let new_doc = ImageDocument {
+                    comp_id: cid.clone(),
+                    name: stem.clone(),
+                    canvas_width: w,
+                    canvas_height: h,
+                    layers: vec![ImageLayer {
+                        id: lid,
+                        name: stem,
+                        content: ImageLayerContent::Media { path: p.to_string() },
+                        ..ImageLayer::default()
+                    }],
+                    ..ImageDocument::default()
+                };
+                e.nle.compositions.push(new_doc.clone());
+                e.nle.active_comp_id = Some(cid);
+                e.nle.image_doc = Some(new_doc);
+                e.nle.image_doc_enabled = true;
+            }
+            e.enforce_cache_budgets();
+            e.nle_image_cache.insert(p.to_string(), (e.src_rgba.clone(), w, h));
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.cached_nle_raw = None;
+            e.temporal_history.clear();
             e.last_error.clear();
             e.render_now();
             1
@@ -442,6 +690,19 @@ pub extern "C" fn ds_load_video(
                 e.preview_stream = None;
                 e.current_frame = 0;
                 e.source_path = p.to_string();
+                e.has_user_media = true;
+                // S04-002: Ensure valid project_id & recovery session on direct video import!
+                if e.nle.project_id.is_empty() {
+                    e.nle.project_id = crate::project_io::generate_project_id();
+                }
+                if e.recovery.project_id.is_empty() || e.recovery.project_id != e.nle.project_id {
+                    e.recovery = RecoverySession::new(&e.state_dir, &e.nle.project_id, &e.nle.title, &e.project_path);
+                }
+                if e.nle.title == "Untitled" || e.nle.title.is_empty() {
+                    if let Some(stem) = std::path::Path::new(p).file_stem().and_then(|s| s.to_str()) {
+                        e.nle.title = stem.to_string();
+                    }
+                }
                 // Automatically switch to Video NLE mode and populate V1 if empty!
                 e.workspace_mode = 1;
                 if !e.nle.has_clips() {
@@ -453,8 +714,12 @@ pub extern "C" fn ds_load_video(
                         &mut e.nle_image_cache,
                     );
                 }
+                e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
                 e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
                 e.cached_nle_raw = None;
+                e.cached_audio_analysis = None;
+                e.temporal_history.clear();
                 e.last_error.clear();
                 e.render_now();
                 1
@@ -477,7 +742,12 @@ pub extern "C" fn ds_seek_video_frame(engine: *mut DitherEngine, frame_idx: u32)
     if e.workspace_mode == 1 {
         let total = if e.nle.has_clips() { e.nle.total_frames().max(1) } else { 150 };
         let clamped = frame_idx.min(total.saturating_sub(1));
-        if clamped == e.current_frame && e.cached_nle_raw.is_some() {
+        // QA-029: NEVER skip render when committed state/config/FX revision changed since last render!
+        if clamped == e.current_frame
+            && e.rendered_frame == clamped
+            && e.rendered_state_rev == e.nle_state_rev
+            && e.cached_nle_raw.is_some()
+        {
             return 1;
         }
         e.current_frame = clamped;
@@ -485,7 +755,28 @@ pub extern "C" fn ds_seek_video_frame(engine: *mut DitherEngine, frame_idx: u32)
         e.render_now();
         return 1;
     }
-    let Some(ref info) = e.video_info else { return 0; };
+    let Some(ref info) = e.video_info else {
+        // Timed Image/Motion Composition or Animated Stack scrubbing in workspace_mode == 0 (ST-18/ST-19)!
+        let total = if let Some(ref doc) = e.nle.image_doc {
+            doc.timing
+                .as_ref()
+                .map(|t| t.duration_frames.max(1))
+                .unwrap_or_else(|| e.nle.work_out.unwrap_or(150).max(1))
+        } else {
+            e.nle.work_out.unwrap_or(150).max(1)
+        };
+        let clamped = frame_idx.min(total.saturating_sub(1));
+        if clamped == e.current_frame
+            && e.rendered_frame == clamped
+            && e.rendered_state_rev == e.nle_state_rev
+        {
+            return 1;
+        }
+        e.current_frame = clamped;
+        e.last_error.clear();
+        e.render_now();
+        return 1;
+    };
     let clamped = frame_idx.min(info.total_frames.saturating_sub(1));
 
     let is_sequential = clamped == e.current_frame.saturating_add(1) && clamped > 0;
@@ -563,10 +854,10 @@ pub extern "C" fn ds_reset_project(
         lock_canvas: true,
         ..NleProject::default()
     };
-    e.nle_streams.clear();
-    e.cached_nle_raw = None;
-    e.temporal_history.clear();
+    e.clear_session_media_caches();
+    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
     e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+    e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
     e.current_frame = 0;
     e.workspace_mode = if workspace_mode != 0 { 1 } else { 0 };
     if e.workspace_mode == 0 {
@@ -601,15 +892,25 @@ pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_
             let tracks_changed = canvas_changed
                 || serde_json::to_string(&e.nle.tracks).ok()
                     != serde_json::to_string(&proj.tracks).ok();
-            let fx_changed = serde_json::to_string(&e.nle.effect_layers).ok()
-                != serde_json::to_string(&proj.effect_layers).ok()
+            let image_doc_changed = serde_json::to_string(&e.nle.image_doc).ok()
+                != serde_json::to_string(&proj.image_doc).ok();
+            let fx_changed = image_doc_changed
+                || serde_json::to_string(&e.nle.effect_layers).ok()
+                    != serde_json::to_string(&proj.effect_layers).ok()
                 || serde_json::to_string(&e.nle.image_effect_layers).ok()
                     != serde_json::to_string(&proj.image_effect_layers).ok();
             let audio_changed = canvas_changed
                 || serde_json::to_string(&e.nle.audio_tracks).ok()
                     != serde_json::to_string(&proj.audio_tracks).ok();
+            let has_comp_clips = proj
+                .tracks
+                .iter()
+                .any(|t| t.clips.iter().any(|c| c.clip_kind == crate::nle::ClipKind::Composition));
             e.nle = proj;
-            if tracks_changed {
+            e.sync_active_comp_to_registry();
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            // Keep cached raw video composite intact when ONLY Master FX changed (fast Master FX slider drag!)
+            if tracks_changed || (image_doc_changed && has_comp_clips) {
                 e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
                 e.cached_nle_raw = None;
             }
@@ -633,6 +934,7 @@ pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_
 #[no_mangle]
 pub extern "C" fn ds_nle_add_track(engine: *mut DitherEngine) -> u64 {
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
+    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
     e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
     e.nle.add_video_track()
 }
@@ -642,6 +944,9 @@ pub extern "C" fn ds_nle_delete_track(engine: *mut DitherEngine, track_idx: u32)
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     if e.nle.delete_track(track_idx as usize) {
         e.nle_streams.clear();
+        e.cached_nle_raw = None;
+        e.temporal_history.clear();
+        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
         e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
         e.render_now();
         1
@@ -672,8 +977,14 @@ pub extern "C" fn ds_nle_add_clip(
         Ok(id) => {
             e.workspace_mode = 1;
             e.is_video = true;
+            e.has_user_media = true;
             e.source_path = p.to_string();
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
+            e.cached_nle_raw = None;
+            e.cached_audio_analysis = None;
+            e.temporal_history.clear();
             e.last_error.clear();
             e.render_now();
             id
@@ -695,7 +1006,12 @@ pub extern "C" fn ds_nle_split_clip(
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     if let Some(new_id) = e.nle.split_clip_at(track_idx as usize, clip_id, playhead) {
         e.nle_streams.clear();
+        e.cached_nle_raw = None;
+        e.cached_audio_analysis = None;
+        e.temporal_history.clear();
+        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
         e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
         e.render_now();
         new_id
     } else {
@@ -713,7 +1029,12 @@ pub extern "C" fn ds_nle_delete_clip(
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     if e.nle.delete_clip(track_idx as usize, clip_id, ripple != 0) {
         e.nle_streams.clear();
+        e.cached_nle_raw = None;
+        e.cached_audio_analysis = None;
+        e.temporal_history.clear();
+        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
         e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
         e.render_now();
         1
     } else {
@@ -769,6 +1090,7 @@ pub extern "C" fn ds_load_custom_pattern(engine: *mut DitherEngine, path: *const
                 rgba.as_raw(),
             ));
             e.custom_pattern_path = p.to_string();
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.last_error.clear();
             e.render_now();
             1
@@ -800,6 +1122,7 @@ pub extern "C" fn ds_set_config_json(engine: *mut DitherEngine, json: *const c_c
     match serde_json::from_str::<RenderConfig>(j) {
         Ok(cfg) => {
             e.config = cfg;
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.last_error.clear();
             1
         }
@@ -883,6 +1206,7 @@ pub extern "C" fn ds_extract_palette(
     let colors = extract_palette(sample_buf, count.clamp(2, 256) as usize, method);
     e.config.palette.source = crate::config::PaletteSource::Custom;
     e.config.palette.custom_colors = colors;
+    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
     e.render_now();
     1
 }
@@ -900,6 +1224,7 @@ pub extern "C" fn ds_import_palette_file(engine: *mut DitherEngine, path: *const
             }
             e.config.palette.source = crate::config::PaletteSource::Custom;
             e.config.palette.custom_colors = colors;
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.last_error.clear();
             e.render_now();
             1
@@ -1034,12 +1359,26 @@ struct EngineStatus {
     custom_pattern_path: String,
     warnings: Vec<String>,
     history_bytes: usize,
+    history_frames: HashMap<u64, usize>,
     revision: u64,
+    rendered_revision: u64,
+    state_revision: u64,
     can_undo: bool,
     can_redo: bool,
     undo_label: String,
     redo_label: String,
     smpte_tc: String,
+    // Studio v3 status fields
+    dirty: bool,
+    saved_revision: u64,
+    project_path: String,
+    project_id: String,
+    title: String,
+    has_user_media: bool,
+    active_comp_id: String,
+    active_comp_frames: u32,
+    active_comp_fps: f64,
+    missing_media_count: usize,
 }
 
 #[no_mangle]
@@ -1053,6 +1392,7 @@ pub extern "C" fn ds_get_status_json(engine: *mut DitherEngine) -> *mut c_char {
     let warnings = collect_stack_warnings(active_layers, &e.config, e.custom_pattern.is_some());
     let rate = e.nle.project_rate();
     let smpte_tc = format_smpte_timecode(e.current_frame as u64, rate, e.nle.drop_frame_tc);
+    let (comp_frames, comp_fps) = e.active_comp_timing();
     let st = EngineStatus {
         workspace_mode: e.workspace_mode,
         source_path: e.source_path.clone(),
@@ -1064,18 +1404,31 @@ pub extern "C" fn ds_get_status_json(engine: *mut DitherEngine) -> *mut c_char {
         last_error: e.last_error.clone(),
         is_video: e.is_video || e.nle.has_clips(),
         current_frame: e.current_frame,
-        nle_total_frames: if e.nle.has_clips() { e.nle.total_frames().max(1) } else { 150 },
+        nle_total_frames: if e.nle.has_clips() { e.nle.total_frames().max(1) } else { comp_frames },
         nle_fps: e.nle.fps,
         video_info: e.video_info.clone(),
         custom_pattern_path: e.custom_pattern_path.clone(),
         warnings,
         history_bytes: e.temporal_history.total_bytes(),
+        history_frames: e.temporal_history.layer_frame_counts(),
         revision: e.undo_history.revision,
+        rendered_revision: e.rendered_state_rev,
+        state_revision: e.nle_state_rev,
         can_undo: e.undo_history.can_undo(),
         can_redo: e.undo_history.can_redo(),
         undo_label: e.undo_history.undo_label().unwrap_or("").to_string(),
         redo_label: e.undo_history.redo_label().unwrap_or("").to_string(),
         smpte_tc,
+        dirty: e.nle_state_rev != e.saved_state_rev,
+        saved_revision: e.saved_state_rev,
+        project_path: e.project_path.clone(),
+        project_id: e.nle.project_id.clone(),
+        title: e.nle.title.clone(),
+        has_user_media: e.has_user_media,
+        active_comp_id: e.nle.active_comp_id.clone().unwrap_or_default(),
+        active_comp_frames: comp_frames,
+        active_comp_fps: comp_fps,
+        missing_media_count: e.missing_media.len(),
     };
     string_to_c(serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()))
 }
@@ -1222,8 +1575,11 @@ pub extern "C" fn ds_push_undo(engine: *mut DitherEngine, label_ptr: *const c_ch
 pub extern "C" fn ds_undo(engine: *mut DitherEngine) -> *mut c_char {
     let Some(e) = (unsafe { engine.as_mut() }) else { return string_to_c("".into()); };
     if let Some(lbl) = e.undo_history.undo(&mut e.config, &mut e.nle) {
+        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
         e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
         e.cached_nle_raw = None;
+        e.cached_audio_analysis = None;
         e.temporal_history.clear();
         e.render_now();
         return string_to_c(lbl);
@@ -1235,8 +1591,11 @@ pub extern "C" fn ds_undo(engine: *mut DitherEngine) -> *mut c_char {
 pub extern "C" fn ds_redo(engine: *mut DitherEngine) -> *mut c_char {
     let Some(e) = (unsafe { engine.as_mut() }) else { return string_to_c("".into()); };
     if let Some(lbl) = e.undo_history.redo(&mut e.config, &mut e.nle) {
+        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
         e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
         e.cached_nle_raw = None;
+        e.cached_audio_analysis = None;
         e.temporal_history.clear();
         e.render_now();
         return string_to_c(lbl);
@@ -1265,7 +1624,21 @@ pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *cons
     let mut candidate = e.nle.clone();
     let mut outcome = match op {
         "split" => split_video_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("frame")),
+        "delete" => delete_clip_lift(&mut candidate, u64_f("track_id"), u64_f("clip_id")),
         "ripple_delete" => ripple_delete_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id")),
+        "move" => {
+            let target_tid = val.get("target_track_id").and_then(|v| v.as_u64());
+            move_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("new_start"), target_tid)
+        }
+        "trim" => trim_clip(
+            &mut candidate,
+            u64_f("track_id"),
+            u64_f("clip_id"),
+            u32_f("new_start"),
+            u32_f("in_frame"),
+            u32_f("out_frame"),
+        ),
+        "unlink" => unlink_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id")),
         "roll" => roll_edit(&mut candidate, u64_f("track_id"), u64_f("left_clip_id"), u64_f("right_clip_id"), i32_f("delta")),
         "slip" => slip_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), i32_f("delta")),
         "slide" => slide_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), i32_f("delta")),
@@ -1297,6 +1670,7 @@ pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *cons
     if outcome.ok {
         e.undo_history.push_before_edit(op, &e.config, &e.nle);
         e.nle = candidate;
+        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
         e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
         e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
         e.cached_nle_raw = None;
@@ -1435,21 +1809,51 @@ pub extern "C" fn ds_render_preset_draft(
     let need = (pw as usize) * (ph as usize) * 4;
     if dst_len < need { return 0; }
 
-    let src = if use_current_image != 0 && !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
-        crate::compositor::transform_rgba_to_canvas(
-            &e.src_rgba,
-            e.src_w,
-            e.src_h,
-            pw,
-            ph,
-            &crate::compositor::Transform2D::default(),
-        )
+    // QA-031: In Video workspace, preview the ACTUAL current video timeline frame (`orig_matched_rgba`
+    // at `e.current_frame` & project FPS) instead of the Image workspace's studio sphere chart!
+    let use_video_frame = use_current_image != 0
+        && e.workspace_mode == 1
+        && !e.orig_matched_rgba.is_empty()
+        && e.out_w > 0
+        && e.out_h > 0;
+
+    let src = if use_video_frame {
+        if e.out_w == pw && e.out_h == ph {
+            e.orig_matched_rgba.clone()
+        } else {
+            crate::compositor::transform_rgba_to_canvas(
+                &e.orig_matched_rgba,
+                e.out_w,
+                e.out_h,
+                pw,
+                ph,
+                &crate::compositor::Transform2D::default(),
+            )
+        }
+    } else if use_current_image != 0 && !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+        if e.src_w == pw && e.src_h == ph {
+            e.src_rgba.clone()
+        } else {
+            crate::compositor::transform_rgba_to_canvas(
+                &e.src_rgba,
+                e.src_w,
+                e.src_h,
+                pw,
+                ph,
+                &crate::compositor::Transform2D::default(),
+            )
+        }
     } else {
         generate_test_image(pw, ph)
     };
 
     let layers = preset.evaluate_stages_with_macros();
-    let ctx = RenderContext::for_frame(0, 30.0, pw, ph);
+    let (frame_i, fps_v, is_vid) = if use_video_frame {
+        (e.current_frame, e.nle.project_rate().to_f64(), true)
+    } else {
+        (0, 30.0, false)
+    };
+    let ctx = RenderContext::for_frame(frame_i, fps_v, pw, ph);
     let rendered = if layers.is_empty() {
         src
     } else {
@@ -1458,7 +1862,7 @@ pub extern "C" fn ds_render_preset_draft(
             pw,
             ph,
             &ctx,
-            false,
+            is_vid,
             &RenderConfig::default(),
             &layers,
             e.custom_pattern.as_ref(),
@@ -1552,6 +1956,9 @@ struct EnqueueExportReq {
     keep_audio: bool,
     #[serde(default = "default_crf_ffi")]
     crf: u32,
+    /// "sequence" | "composition" | "loop" (ST-11 unified Deliver queue)
+    #[serde(default)]
+    source_mode: String,
 }
 fn default_true_ffi() -> bool { true }
 fn default_crf_ffi() -> u32 { 18 }
@@ -1561,13 +1968,56 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     let Some(raw) = cstr_to_str(req_ptr) else { return 0; };
     let Ok(req) = serde_json::from_str::<EnqueueExportReq>(raw) else { return 0; };
-    let w = if req.width >= 16 { req.width } else { e.nle.width };
-    let h = if req.height >= 16 { req.height } else { e.nle.height };
-    let fps = if req.fps >= 1.0 { req.fps } else { e.nle.fps };
+    e.sync_active_comp_to_registry();
+
+    let use_comp_snapshot = req.source_mode == "composition"
+        || req.source_mode == "loop"
+        || (!e.nle.has_clips() && e.nle.image_doc.is_some());
+
+    let (snapshot_nle, def_w, def_h, def_fps, def_end) = if use_comp_snapshot {
+        let mut temp = e.nle.clone();
+        let comp_id = temp
+            .active_comp_id
+            .clone()
+            .or_else(|| temp.image_doc.as_ref().map(|d| d.comp_id.clone()))
+            .unwrap_or_else(|| "comp-main".into());
+        let (cw, ch, cfps, cdur) = temp
+            .image_doc
+            .as_ref()
+            .map(|d| {
+                let (fps, dur) = d
+                    .timing
+                    .as_ref()
+                    .map(|t| (t.fps(), t.duration_frames.max(2)))
+                    .unwrap_or((temp.fps, 150));
+                (d.canvas_width.max(e.out_w).max(16), d.canvas_height.max(e.out_h).max(16), fps, dur)
+            })
+            .unwrap_or((e.out_w.max(16), e.out_h.max(16), temp.fps, 150));
+        temp.width = (cw / 2).max(1) * 2;
+        temp.height = (ch / 2).max(1) * 2;
+        temp.fps = cfps;
+        temp.tracks.clear();
+        temp.add_video_track();
+        temp.effect_layers.clear();
+        let _ = temp.add_composition_clip(0, &comp_id, 0, cdur, "editable", &e.source_path, None);
+        (temp, cw, ch, cfps, cdur)
+    } else {
+        (
+            e.nle.clone(),
+            e.nle.width,
+            e.nle.height,
+            e.nle.fps,
+            e.nle.total_frames().max(1),
+        )
+    };
+
+    let w = if req.width >= 16 { req.width } else { def_w };
+    let h = if req.height >= 16 { req.height } else { def_h };
+    let fps = if req.fps >= 1.0 { req.fps } else { def_fps };
     let end_f = if req.end_frame > req.start_frame {
         req.end_frame
     } else {
-        e.nle.total_frames()
+        def_end
     };
     let lbl = req.label.unwrap_or_else(|| {
         std::path::Path::new(&req.output_path)
@@ -1580,7 +2030,7 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
         lbl,
         req.output_path,
         req.profile,
-        &e.nle,
+        &snapshot_nle,
         &e.config,
         e.custom_pattern.as_ref(),
         w,
@@ -1588,7 +2038,7 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
         fps,
         req.start_frame,
         end_f,
-        req.keep_audio,
+        req.keep_audio && !use_comp_snapshot,
         req.crf,
         e.undo_history.revision,
     )
@@ -1611,4 +2061,1915 @@ pub extern "C" fn ds_cancel_export_job(engine: *mut DitherEngine, job_id: u64) -
 pub extern "C" fn ds_clear_finished_exports(engine: *mut DitherEngine) {
     let Some(e) = (unsafe { engine.as_mut() }) else { return; };
     e.export_queue.clear_finished();
+}
+
+// ===========================================================================
+// Studio v3 FFI Services: Unified `.dith` Persistence, Autosave & Crash Recovery,
+// Recent Projects, Preferences, Shared Compositions, Motion & Loop Validation,
+// Scoped Palette Extraction, Source Monitor Preview & Image Deliver Export
+// ===========================================================================
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct NewProjectTemplateReq {
+    template: String,
+    title: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps_num: Option<u32>,
+    fps_den: Option<u32>,
+    duration_frames: Option<u32>,
+    workspace: String,
+    transparent_bg: bool,
+    load_sample: bool,
+}
+
+impl Default for NewProjectTemplateReq {
+    fn default() -> Self {
+        Self {
+            template: "blank".into(),
+            title: "Untitled".into(),
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            duration_frames: None,
+            workspace: "image".into(),
+            transparent_bg: false,
+            load_sample: false,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_new_project_from_template(
+    engine: *mut DitherEngine,
+    req_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let req: NewProjectTemplateReq = cstr_to_str(req_ptr)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    let (dw, dh, dfn, dfd, ddur, target_ws, tpl_title) = match req.template.as_str() {
+        "retro_pixel" => (1080, 1080, 30, 1, 150, "image", "Retro Pixel Art"),
+        "riso_poster" => (1200, 1600, 30, 1, 150, "image", "Risograph Poster"),
+        "spectral_art" => (1600, 1000, 30, 1, 150, "image", "Spectral Line Art"),
+        "phosphor_loop" => (1080, 1080, 30, 1, 150, "motion", "Traveling Phosphor Loop"),
+        "vertical_short" => (1080, 1920, 30, 1, 150, "video", "Vertical Short"),
+        "wide_video" => (1920, 1080, 30, 1, 300, "video", "Widescreen Video"),
+        "analog_title" => (1920, 1080, 30, 1, 150, "motion", "Analog Title Card"),
+        _ => (
+            1920,
+            1080,
+            30,
+            1,
+            150,
+            if req.workspace.is_empty() { "image" } else { req.workspace.as_str() },
+            if req.title.is_empty() { "Untitled" } else { req.title.as_str() },
+        ),
+    };
+    let w = (req.width.unwrap_or(dw).clamp(64, 4096) / 2).max(1) * 2;
+    let h = (req.height.unwrap_or(dh).clamp(64, 4096) / 2).max(1) * 2;
+    let fps_num = req.fps_num.unwrap_or(dfn).max(1);
+    let fps_den = req.fps_den.unwrap_or(dfd).max(1);
+    let dur = req.duration_frames.unwrap_or(ddur).max(2);
+    let fps = (fps_num as f64) / (fps_den as f64);
+
+    let mut nle = NleProject::default();
+    nle.project_id = generate_project_id();
+    nle.title = if !req.title.is_empty() && req.title != "Untitled" {
+        req.title.clone()
+    } else {
+        tpl_title.to_string()
+    };
+    nle.width = w;
+    nle.height = h;
+    nle.fps = fps;
+    nle.fps_rational = format!("{fps_num}/{fps_den}");
+    nle.lock_canvas = true;
+    nle.image_stack_mode = ImageStackMode::ExplicitStack;
+
+    // Prepare starter buffer (sample only if requested or generative template, otherwise clean canvas)
+    let bg_color = if req.transparent_bg { [0, 0, 0, 0] } else { [18, 20, 26, 255] };
+    if req.load_sample {
+        e.src_rgba = generate_test_image(w.min(1280), h.min(1280));
+        e.src_w = w.min(1280);
+        e.src_h = h.min(1280);
+        e.source_path = format!("<Studio Sample {}x{}>", e.src_w, e.src_h);
+    } else {
+        e.src_rgba = blank_canvas_rgba(w.min(1280), h.min(1280), bg_color);
+        e.src_w = w.min(1280);
+        e.src_h = h.min(1280);
+        e.source_path.clear();
+    }
+
+    let mut doc = ImageDocument {
+        id: nle.alloc_id(),
+        comp_id: "comp-main".into(),
+        name: nle.title.clone(),
+        canvas_width: w,
+        canvas_height: h,
+        background_rgba: bg_color,
+        stack_mode: ImageStackMode::ExplicitStack,
+        timing: if target_ws == "motion" || req.template == "phosphor_loop" || req.template == "analog_title" {
+            Some(CompositionTiming {
+                fps_num,
+                fps_den,
+                duration_frames: dur,
+            })
+        } else {
+            None
+        },
+        layers: Vec::new(),
+        master_fx: Vec::new(),
+        next_id: 20,
+    };
+
+    // Starter template curated non-destructive layers (real editable layers, zero magic hidden state!)
+    match req.template.as_str() {
+        "retro_pixel" => {
+            let mut l = ImageLayer {
+                id: doc.alloc_id(),
+                name: "Artwork".into(),
+                content: ImageLayerContent::Gradient {
+                    angle_deg: 135.0,
+                    stops: crate::render_core::floral_spectral_stops(),
+                    radial: false,
+                },
+                ..ImageLayer::default()
+            };
+            let mut d = EffectLayer::new(nle.alloc_id(), EffectKind::Dither);
+            let mut dc = RenderConfig::default();
+            dc.dither.algorithm = Algorithm::Bayer4;
+            dc.adjust.pixel_scale = 3;
+            dc.palette.preset_id = "pico8".into();
+            d.dither_config = Some(dc);
+            l.effects.push(d);
+            doc.layers.push(l);
+        }
+        "riso_poster" => {
+            let mut l = ImageLayer {
+                id: doc.alloc_id(),
+                name: "Paper Base".into(),
+                content: ImageLayerContent::Solid { color: [244, 238, 224, 255] },
+                ..ImageLayer::default()
+            };
+            let mut g = EffectLayer::new(nle.alloc_id(), EffectKind::FilmGrain);
+            g.params.insert("amount".into(), 0.24);
+            l.effects.push(g);
+            let txt = ImageLayer {
+                id: doc.alloc_id(),
+                name: "Title".into(),
+                content: ImageLayerContent::Text {
+                    text: "UNDITHERED".into(),
+                    color: [220, 48, 72, 255],
+                    size_px: 88.0,
+                    align: "center".into(),
+                    tracking_px: 2.0,
+                    line_spacing: 1.2,
+                    outline_px: 0.0,
+                    outline_color: [0, 0, 0, 255],
+                    shadow_px: 0.0,
+                    bg_color: [0, 0, 0, 0],
+                },
+                ..ImageLayer::default()
+            };
+            doc.layers.push(l);
+            doc.layers.push(txt);
+        }
+        "spectral_art" | "phosphor_loop" => {
+            let mut l = ImageLayer {
+                id: doc.alloc_id(),
+                name: "Spectral Field".into(),
+                content: ImageLayerContent::Generator {
+                    kind: GeneratorKind::RadialEdge,
+                    seed: 42,
+                    scale: 16.0,
+                },
+                ..ImageLayer::default()
+            };
+            let mut d = EffectLayer::new(nle.alloc_id(), EffectKind::Dither);
+            let mut dc = RenderConfig::default();
+            dc.dither.algorithm = Algorithm::SpectralPhosphor;
+            dc.dither.spectral = Some(SpectralSettings::preset_floral_spectral());
+            d.dither_config = Some(dc);
+            if req.template == "phosphor_loop" {
+                if let Some(mp) = builtin_motion_presets(dur, 1)
+                    .into_iter()
+                    .find(|p| p.id == "traveling_phosphor")
+                {
+                    d.animated_channels = crate::animation::filter_preset_channels_for_layer(&mp, &d);
+                }
+            }
+            l.effects.push(d);
+            doc.layers.push(l);
+        }
+        "analog_title" => {
+            let bg = ImageLayer {
+                id: doc.alloc_id(),
+                name: "Backdrop".into(),
+                content: ImageLayerContent::Solid { color: [10, 14, 18, 255] },
+                ..ImageLayer::default()
+            };
+            let title = ImageLayer {
+                id: doc.alloc_id(),
+                name: "Title Card".into(),
+                content: ImageLayerContent::Text {
+                    text: "SIGNAL ONLINE".into(),
+                    color: [160, 255, 226, 255],
+                    size_px: 72.0,
+                    align: "center".into(),
+                    tracking_px: 4.0,
+                    line_spacing: 1.2,
+                    outline_px: 0.0,
+                    outline_color: [0, 0, 0, 255],
+                    shadow_px: 2.0,
+                    bg_color: [0, 0, 0, 0],
+                },
+                ..ImageLayer::default()
+            };
+            let mut crt = EffectLayer::new(nle.alloc_id(), EffectKind::CrtScanlines);
+            crt.params.insert("intensity".into(), 0.55);
+            if let Some(mp) = builtin_motion_presets(dur, 1)
+                .into_iter()
+                .find(|p| p.id == "crt_roll")
+            {
+                crt.animated_channels = crate::animation::filter_preset_channels_for_layer(&mp, &crt);
+            }
+            doc.layers.push(bg);
+            doc.layers.push(title);
+            doc.master_fx.push(crt);
+        }
+        _ => {
+            // Blank composition with one clean layer (no automatic dithering)
+            let bg_id = doc.alloc_id();
+            doc.layers.push(ImageLayer {
+                id: bg_id,
+                name: "Background".into(),
+                content: if req.load_sample {
+                    ImageLayerContent::PrimaryMedia
+                } else {
+                    ImageLayerContent::Solid { color: bg_color }
+                },
+                ..ImageLayer::default()
+            });
+        }
+    }
+
+    nle.image_doc = Some(doc.clone());
+    nle.image_doc_enabled = true;
+    nle.compositions = vec![doc];
+    nle.active_comp_id = Some("comp-main".into());
+    let mut created_clip_id: Option<u64> = None;
+    if target_ws == "motion" {
+        nle.work_in = Some(0);
+        nle.work_out = Some(dur);
+        nle.loop_work_area = true;
+        if let Ok(cid) = nle.add_composition_clip(0, "comp-main", 0, dur, "editable", "", None) {
+            created_clip_id = Some(cid);
+        }
+    }
+
+    let is_video_ws = target_ws == "video" || target_ws == "motion";
+    e.nle = nle;
+    e.config = RenderConfig::default();
+    e.workspace_mode = if is_video_ws { 1 } else { 0 };
+    e.is_video = is_video_ws;
+    e.video_info = None;
+    e.preview_stream = None;
+    e.clear_session_media_caches();
+    e.undo_history = UndoHistory::default();
+    e.current_frame = 0;
+    e.project_path.clear();
+    e.missing_media.clear();
+    e.has_user_media = true;
+    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+    e.saved_state_rev = e.nle_state_rev;
+    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+    e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
+    e.recovery = RecoverySession::new(&e.state_dir, &e.nle.project_id, &e.nle.title, "");
+    e.last_error.clear();
+    e.render_now();
+
+    string_to_c(
+        serde_json::json!({
+            "ok": true,
+            "workspace": target_ws,
+            "comp_id": "comp-main",
+            "clip_id": created_clip_id,
+            "title": e.nle.title,
+            "width": w,
+            "height": h,
+            "fps": fps,
+            "duration_frames": dur,
+        })
+        .to_string(),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn ds_save_project_dith(
+    engine: *mut DitherEngine,
+    path_ptr: *const c_char,
+    workspace_tab_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw_path) = cstr_to_str(path_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null path\"}".into());
+    };
+    let ws = cstr_to_str(workspace_tab_ptr).unwrap_or("image");
+    let path_str = if raw_path.ends_with(".dith") || raw_path.ends_with(".undither") {
+        raw_path.to_string()
+    } else {
+        format!("{raw_path}.dith")
+    };
+    let candidate_title = std::path::Path::new(&path_str)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| e.nle.title.clone());
+    // S04-012: Build candidate manifest locally — NEVER mutate live title/path/recents before atomic write succeeds!
+    let mut manifest = e.build_dith_manifest(ws);
+    manifest.title = candidate_title.clone();
+    manifest.nle.title = candidate_title.clone();
+    match save_dith_atomic(std::path::Path::new(&path_str), &manifest) {
+        Ok(receipt) => {
+            e.nle.title = candidate_title;
+            e.project_path = path_str.clone();
+            e.saved_state_rev = e.nle_state_rev;
+            e.recovery.index.original_path = path_str.clone();
+            e.recovery.index.title = e.nle.title.clone();
+            let _ = record_recent_project(
+                &e.config_dir,
+                &path_str,
+                &e.nle.title,
+                ws,
+                e.prefs.general.recent_limit,
+            );
+            e.last_error.clear();
+            string_to_c(
+                serde_json::json!({
+                    "ok": true,
+                    "path": receipt.path,
+                    "revision": receipt.revision,
+                    "bytes": receipt.bytes,
+                    "title": e.nle.title,
+                })
+                .to_string(),
+            )
+        }
+        Err(err) => {
+            e.last_error = err.clone();
+            string_to_c(serde_json::json!({"ok": false, "error": err}).to_string())
+        }
+    }
+}
+
+fn install_loaded_project(
+    e: &mut DitherEngine,
+    loaded: crate::project_io::LoadedProject,
+    opened_path: &str,
+    mark_dirty: bool,
+) -> String {
+    let proj = loaded.project;
+    e.config = proj.image_config;
+    e.nle = proj.nle;
+    if e.nle.title.is_empty() {
+        e.nle.title = proj.title.clone();
+    }
+    if e.nle.project_id.is_empty() {
+        e.nle.project_id = proj.project_id.clone();
+    }
+    e.source_path = proj.image_source_path.clone();
+    e.missing_media = loaded.missing_media.clone();
+
+    // Load primary source image if valid on disk; NEVER inject procedural demo sphere on missing media!
+    if !e.source_path.is_empty()
+        && !e.source_path.starts_with('<')
+        && std::path::Path::new(&e.source_path).exists()
+    {
+        if let Ok(im) = image::open(&e.source_path) {
+            let rgba = im.to_rgba8();
+            e.src_w = rgba.width();
+            e.src_h = rgba.height();
+            e.src_rgba = rgba.into_raw();
+            e.nle_image_cache.insert(e.source_path.clone(), (e.src_rgba.clone(), e.src_w, e.src_h));
+        }
+    } else if !e.nle.has_clips() {
+        let cw = e.nle.image_doc.as_ref().map(|d| d.canvas_width).unwrap_or(e.nle.width).clamp(64, 1920);
+        let ch = e.nle.image_doc.as_ref().map(|d| d.canvas_height).unwrap_or(e.nle.height).clamp(64, 1920);
+        e.src_w = cw;
+        e.src_h = ch;
+        e.src_rgba = blank_canvas_rgba(cw, ch, [22, 18, 28, 255]);
+    }
+
+    let ws = if !proj.view_state.workspace.is_empty() {
+        proj.view_state.workspace.clone()
+    } else if !proj.workspace_tab.is_empty() {
+        proj.workspace_tab.clone()
+    } else if e.nle.has_clips() {
+        "video".into()
+    } else {
+        "image".into()
+    };
+    e.workspace_mode = if ws == "video" { 1 } else { 0 };
+    e.is_video = e.workspace_mode == 1 || e.nle.has_clips();
+    e.current_frame = proj.view_state.current_frame;
+    e.video_info = None;
+    e.preview_stream = None;
+    e.clear_session_media_caches();
+    e.undo_history = UndoHistory::default();
+    e.has_user_media = true;
+
+    e.project_path = if opened_path.ends_with(".dith") {
+        opened_path.to_string()
+    } else {
+        String::new()
+    };
+    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+    e.saved_state_rev = if mark_dirty {
+        e.nle_state_rev.wrapping_sub(1)
+    } else {
+        e.nle_state_rev
+    };
+    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+    e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
+    e.recovery = RecoverySession::new(&e.state_dir, &e.nle.project_id, &e.nle.title, &e.project_path);
+
+    if !opened_path.is_empty() && !mark_dirty {
+        let _ = record_recent_project(
+            &e.config_dir,
+            opened_path,
+            &e.nle.title,
+            &ws,
+            e.prefs.general.recent_limit,
+        );
+    }
+    e.last_error.clear();
+    e.render_now();
+
+    serde_json::json!({
+        "ok": true,
+        "source_format": loaded.source_format,
+        "migrated_from_version": loaded.migrated_from_version,
+        "workspace_tab": ws,
+        "title": e.nle.title,
+        "project_path": e.project_path,
+        "warnings": loaded.warnings,
+        "missing_media": loaded.missing_media,
+    })
+    .to_string()
+}
+
+#[no_mangle]
+pub extern "C" fn ds_load_project_dith(
+    engine: *mut DitherEngine,
+    path_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(path) = cstr_to_str(path_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null path\"}".into());
+    };
+    match load_project_staged(std::path::Path::new(path)) {
+        Ok(loaded) => string_to_c(install_loaded_project(e, loaded, path, false)),
+        Err(err) => {
+            // Staged load failure MUST leave existing live project completely untouched (SAVE-02)!
+            e.last_error = err.clone();
+            string_to_c(serde_json::json!({"ok": false, "error": err}).to_string())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_collect_project_json(
+    engine: *mut DitherEngine,
+    dest_dir_ptr: *const c_char,
+    workspace_tab_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(dest) = cstr_to_str(dest_dir_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null dir\"}".into());
+    };
+    let ws = cstr_to_str(workspace_tab_ptr).unwrap_or("image");
+    let manifest = e.build_dith_manifest(ws);
+    match collect_project_to_dir(&manifest, std::path::Path::new(dest)) {
+        Ok(rep) => string_to_c(serde_json::to_string(&rep).unwrap_or_else(|_| "{\"ok\":true}".into())),
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_relink_media_json(
+    engine: *mut DitherEngine,
+    mapping_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(mapping_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let mapping: HashMap<String, String> = match serde_json::from_str(raw) {
+        Ok(m) => m,
+        Err(err) => {
+            return string_to_c(serde_json::json!({"ok": false, "error": format!("parse mapping: {err}")}).to_string());
+        }
+    };
+    let mut manifest = e.build_dith_manifest(if e.workspace_mode == 1 { "video" } else { "image" });
+    let updated = relink_project_media(&mut manifest, &mapping);
+    let base_dir = std::path::Path::new(&e.project_path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let missing = resolve_project_media(&mut manifest, base_dir);
+    e.nle = manifest.nle;
+    e.source_path = manifest.image_source_path;
+    e.missing_media = missing.clone();
+    if !e.source_path.is_empty() && std::path::Path::new(&e.source_path).exists() {
+        if let Ok(im) = image::open(&e.source_path) {
+            let rgba = im.to_rgba8();
+            e.src_w = rgba.width();
+            e.src_h = rgba.height();
+            e.src_rgba = rgba.into_raw();
+        }
+    }
+    e.nle_image_cache.clear();
+    e.nle_video_cache.clear();
+    e.nle_streams.clear();
+    e.cached_nle_raw = None;
+    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+    e.render_now();
+    string_to_c(
+        serde_json::json!({
+            "ok": true,
+            "updated": updated,
+            "missing_media": missing,
+        })
+        .to_string(),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_missing_media_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return string_to_c("[]".into());
+    };
+    string_to_c(serde_json::to_string(&e.missing_media).unwrap_or_else(|_| "[]".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_write_autosave_snapshot(
+    engine: *mut DitherEngine,
+    workspace_tab_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    if !e.prefs.recovery.autosave_enabled || !e.has_user_media {
+        return string_to_c("{\"ok\":false,\"skipped\":true}".into());
+    }
+    let ws = cstr_to_str(workspace_tab_ptr).unwrap_or("image");
+    let manifest = e.build_dith_manifest(ws);
+    let rev = e.nle_state_rev;
+    let saved_rev = e.saved_state_rev;
+    let orig_path = e.project_path.clone();
+    let keep = e.prefs.recovery.retention_count.max(1);
+    match e.recovery.write_snapshot(&manifest, rev, saved_rev, &orig_path, keep) {
+        Ok(p) => string_to_c(
+            serde_json::json!({
+                "ok": true,
+                "path": p.display().to_string(),
+                "generation": e.recovery.generation,
+            })
+            .to_string(),
+        ),
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_scan_recovery_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return string_to_c("[]".into());
+    };
+    let mut found = scan_recoverable_sessions(&e.state_dir);
+    // Exclude the live currently running session itself
+    found.retain(|s| s.session_id != e.recovery.session_id);
+    string_to_c(serde_json::to_string(&found).unwrap_or_else(|_| "[]".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_recover_session_json(
+    engine: *mut DitherEngine,
+    snapshot_path_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(p) = cstr_to_str(snapshot_path_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null path\"}".into());
+    };
+    match load_recovery_snapshot(std::path::Path::new(p)) {
+        Ok(loaded) => string_to_c(install_loaded_project(e, loaded, "", true)),
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_dismiss_recovery(
+    engine: *mut DitherEngine,
+    project_id_ptr: *const c_char,
+    session_id_ptr: *const c_char,
+) -> c_int {
+    let Some(e) = (unsafe { engine.as_ref() }) else { return 0; };
+    let Some(pid) = cstr_to_str(project_id_ptr) else { return 0; };
+    let Some(sid) = cstr_to_str(session_id_ptr) else { return 0; };
+    if dismiss_recovery_session(&e.state_dir, pid, sid) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_mark_clean_exit(engine: *mut DitherEngine) {
+    if let Some(e) = unsafe { engine.as_mut() } {
+        e.recovery.mark_clean_exit();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_recent_projects_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return string_to_c("[]".into());
+    };
+    let list = load_recent_projects(&e.config_dir, e.prefs.general.recent_limit);
+    string_to_c(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_recent_project_action(
+    engine: *mut DitherEngine,
+    action_ptr: *const c_char,
+    path_ptr: *const c_char,
+) -> c_int {
+    let Some(e) = (unsafe { engine.as_ref() }) else { return 0; };
+    let Some(action) = cstr_to_str(action_ptr) else { return 0; };
+    let Some(path) = cstr_to_str(path_ptr) else { return 0; };
+    match action {
+        "pin" => if toggle_pin_recent_project(&e.config_dir, path).is_ok() { 1 } else { 0 },
+        "remove" => if remove_recent_project(&e.config_dir, path).is_ok() { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_preferences_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return string_to_c("{}".into());
+    };
+    string_to_c(serde_json::to_string(&e.prefs).unwrap_or_else(|_| "{}".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_set_preferences_json(
+    engine: *mut DitherEngine,
+    prefs_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(prefs_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    match serde_json::from_str::<AppPreferences>(raw) {
+        Ok(mut prefs) => {
+            if let Err(err) = prefs.validate_and_normalize() {
+                return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
+            }
+            match save_preferences_atomic(&e.config_dir, &prefs) {
+                Ok(_) => {
+                    // PREF-01: Updating app preferences MUST NEVER dirty or mutate open project!
+                    e.prefs = prefs.clone();
+                    string_to_c(serde_json::json!({"ok": true, "prefs": prefs}).to_string())
+                }
+                Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            }
+        }
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": format!("parse prefs: {err}")}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_reset_preferences_category(
+    engine: *mut DitherEngine,
+    cat_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let cat = cstr_to_str(cat_ptr).unwrap_or("all");
+    e.prefs.reset_category(cat);
+    let _ = save_preferences_atomic(&e.config_dir, &e.prefs);
+    string_to_c(serde_json::json!({"ok": true, "prefs": e.prefs}).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn ds_composition_command_json(
+    engine: *mut DitherEngine,
+    cmd_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(cmd_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return string_to_c("{\"ok\":false,\"error\":\"invalid json\"}".into());
+    };
+    let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let str_f = |k: &str| val.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let u64_f = |k: &str| val.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    let u32_f = |k: &str| val.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+
+    e.sync_active_comp_to_registry();
+
+    match op {
+        "ensure_primary" => {
+            let nm = if !str_f("name").is_empty() { str_f("name").to_string() } else { e.nle.title.clone() };
+            let cid = e.nle.ensure_primary_composition(&nm, e.src_w.max(64), e.src_h.max(64), &e.source_path);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "comp_id": cid}).to_string())
+        }
+        "select_comp" => {
+            let cid = str_f("comp_id");
+            if let Some(found) = e.nle.compositions.iter().find(|c| c.comp_id == cid).cloned() {
+                e.nle.image_doc = Some(found);
+                e.nle.image_doc_enabled = true;
+                e.nle.active_comp_id = Some(cid.to_string());
+                e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                e.render_now();
+                string_to_c(serde_json::json!({"ok": true, "comp_id": cid}).to_string())
+            } else {
+                string_to_c(serde_json::json!({"ok": false, "error": format!("Composition '{cid}' not found")}).to_string())
+            }
+        }
+        "add_to_sequence" => {
+            let comp_id = if !str_f("comp_id").is_empty() {
+                str_f("comp_id").to_string()
+            } else {
+                e.nle.ensure_primary_composition(&e.nle.title.clone(), e.src_w.max(64), e.src_h.max(64), &e.source_path)
+            };
+            let track_idx = u32_f("track_idx") as usize;
+            let start = u32_f("timeline_start");
+            let dur = u32_f("duration_frames").max((e.nle.fps.round() as u32).max(1) * 5);
+            let mode = if str_f("source_mode").is_empty() { "editable" } else { str_f("source_mode") };
+
+            let snap_path_owned = if mode == "snapshot" {
+                let snap_dir = e.state_dir.join("snapshots");
+                let _ = std::fs::create_dir_all(&snap_dir);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let sp = snap_dir.join(format!("{comp_id}_{ts}.png"));
+                if let Some(img) = image::RgbaImage::from_raw(e.out_w, e.out_h, e.out_rgba.clone()) {
+                    let _ = img.save(&sp);
+                }
+                Some(sp.display().to_string())
+            } else {
+                None
+            };
+
+            e.undo_history.push_before_edit("Add Artwork to Sequence", &e.config, &e.nle);
+            match e.nle.add_composition_clip(
+                track_idx,
+                &comp_id,
+                start,
+                dur,
+                mode,
+                &e.source_path,
+                snap_path_owned.as_deref(),
+            ) {
+                Ok(clip_id) => {
+                    e.has_user_media = true;
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                    e.cached_nle_raw = None;
+                    e.render_now();
+                    string_to_c(serde_json::json!({"ok": true, "clip_id": clip_id, "comp_id": comp_id, "mode": mode}).to_string())
+                }
+                Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            }
+        }
+        "make_unique" => {
+            let track_idx = u32_f("track_idx") as usize;
+            let clip_id = u64_f("clip_id");
+            e.undo_history.push_before_edit("Make Composition Unique", &e.config, &e.nle);
+            match e.nle.make_clip_composition_unique(track_idx, clip_id) {
+                Ok(new_cid) => {
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                    e.cached_nle_raw = None;
+                    e.render_now();
+                    string_to_c(serde_json::json!({"ok": true, "comp_id": new_cid}).to_string())
+                }
+                Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            }
+        }
+        "animate_artwork" => {
+            let comp_id = if !str_f("comp_id").is_empty() {
+                str_f("comp_id").to_string()
+            } else {
+                e.nle.ensure_primary_composition(&e.nle.title.clone(), e.src_w.max(64), e.src_h.max(64), &e.source_path)
+            };
+            let fps_num = u32_f("fps_num").max(1);
+            let fps_den = u32_f("fps_den").max(1);
+            let dur = u32_f("duration_frames").max(2);
+            let add_seq = val.get("add_to_sequence").and_then(|v| v.as_bool()).unwrap_or(false);
+            e.undo_history.push_before_edit("Animate Artwork", &e.config, &e.nle);
+            match e.nle.animate_composition(&comp_id, fps_num, fps_den, dur, add_seq, &e.source_path) {
+                Ok((cid, clip_opt)) => {
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                    e.cached_nle_raw = None;
+                    e.render_now();
+                    string_to_c(serde_json::json!({"ok": true, "comp_id": cid, "clip_id": clip_opt}).to_string())
+                }
+                Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            }
+        }
+        "precompose" => {
+            let comp_id = if !str_f("comp_id").is_empty() {
+                str_f("comp_id").to_string()
+            } else {
+                e.nle.active_comp_id.clone().unwrap_or_else(|| "comp-main".into())
+            };
+            let ids: Vec<u64> = val
+                .get("layer_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default();
+            let name = if str_f("name").is_empty() { "Pre-Comp" } else { str_f("name") };
+            e.undo_history.push_before_edit("Precompose Layers", &e.config, &e.nle);
+            match e.nle.precompose_layers(&comp_id, &ids, name) {
+                Ok(new_cid) => {
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                    e.cached_nle_raw = None;
+                    e.render_now();
+                    string_to_c(serde_json::json!({"ok": true, "comp_id": new_cid}).to_string())
+                }
+                Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            }
+        }
+        "remove_effect" => {
+            // UX-008: Strict owner-scoped removal (clip | track | master | image_layer | image_master | image_legacy)
+            let scope = str_f("scope");
+            let owner_id = u64_f("owner_id");
+            let effect_id = u64_f("effect_id");
+            let mut candidate = e.nle.clone();
+            let removed = match scope {
+                "master" => {
+                    let before = candidate.effect_layers.len();
+                    candidate.effect_layers.retain(|fx| fx.id != effect_id);
+                    candidate.effect_layers.len() < before
+                }
+                "image_legacy" => {
+                    let before = candidate.image_effect_layers.len();
+                    candidate.image_effect_layers.retain(|fx| fx.id != effect_id);
+                    candidate.image_effect_layers.len() < before
+                }
+                "image_master" => {
+                    if let Some(ref mut doc) = candidate.image_doc {
+                        let before = doc.master_fx.len();
+                        doc.master_fx.retain(|fx| fx.id != effect_id);
+                        doc.master_fx.len() < before
+                    } else {
+                        false
+                    }
+                }
+                "image_layer" => {
+                    if let Some(ref mut doc) = candidate.image_doc {
+                        if let Some(l) = doc.layers.iter_mut().find(|l| l.id == owner_id) {
+                            let before = l.effects.len();
+                            l.effects.retain(|fx| fx.id != effect_id);
+                            l.effects.len() < before
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                "track" => {
+                    if let Some(tr) = candidate.tracks.iter_mut().find(|t| t.id == owner_id) {
+                        let before = tr.effects.len();
+                        tr.effects.retain(|fx| fx.id != effect_id);
+                        tr.effects.len() < before
+                    } else {
+                        false
+                    }
+                }
+                "clip" => {
+                    let mut hit = false;
+                    for tr in &mut candidate.tracks {
+                        if let Some(cl) = tr.clips.iter_mut().find(|c| c.id == owner_id) {
+                            let before = cl.effects.len();
+                            cl.effects.retain(|fx| fx.id != effect_id);
+                            hit = cl.effects.len() < before;
+                            break;
+                        }
+                    }
+                    hit
+                }
+                _ => false,
+            };
+            if removed {
+                e.undo_history.push_before_edit("Remove Effect", &e.config, &e.nle);
+                e.nle = candidate;
+                e.sync_active_comp_to_registry();
+                e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                e.cached_nle_raw = None;
+                e.temporal_history.clear();
+                e.render_now();
+                string_to_c(serde_json::json!({"ok": true, "removed": true}).to_string())
+            } else {
+                string_to_c(serde_json::json!({"ok": false, "error": "Effect not found on specified owner"}).to_string())
+            }
+        }
+        "add_image_layer" => {
+            let kind = str_f("layer_kind");
+            if e.nle.image_doc.is_none() {
+                e.nle.ensure_primary_composition(&e.nle.title.clone(), e.src_w.max(64), e.src_h.max(64), &e.source_path);
+            }
+            e.undo_history.push_before_edit("Add Layer", &e.config, &e.nle);
+            let new_id = if let Some(ref mut doc) = e.nle.image_doc {
+                let lid = doc.alloc_id();
+                let (name, content) = match kind {
+                    "null" => ("Null Control".into(), ImageLayerContent::Null),
+                    "shape" => {
+                        let sk = match str_f("shape") {
+                            "ellipse" => ShapeKind::Ellipse,
+                            "rounded_rect" => ShapeKind::RoundedRect,
+                            _ => ShapeKind::Rect,
+                        };
+                        ("Shape Layer".into(), ImageLayerContent::Shape {
+                            shape: sk,
+                            fill: [240, 240, 250, 255],
+                            stroke: [40, 230, 200, 255],
+                            stroke_px: 0.0,
+                            corner_radius: 0.08,
+                            width_frac: 0.45,
+                            height_frac: 0.45,
+                        })
+                    }
+                    "text" => {
+                        let t = if str_f("text").is_empty() { "TITLE" } else { str_f("text") };
+                        ("Text Layer".into(), ImageLayerContent::Text {
+                            text: t.into(),
+                            color: [245, 245, 250, 255],
+                            size_px: u32_f("size_px").max(48) as f32,
+                            align: "center".into(),
+                            tracking_px: 1.0,
+                            line_spacing: 1.25,
+                            outline_px: 0.0,
+                            outline_color: [0, 0, 0, 255],
+                            shadow_px: 0.0,
+                            bg_color: [0, 0, 0, 0],
+                        })
+                    }
+                    "solid" => ("Solid Fill".into(), ImageLayerContent::Solid { color: [36, 44, 62, 255] }),
+                    "gradient" => ("Gradient".into(), ImageLayerContent::Gradient {
+                        angle_deg: 135.0,
+                        stops: crate::render_core::floral_spectral_stops(),
+                        radial: false,
+                    }),
+                    "generator" => ("Generator".into(), ImageLayerContent::Generator {
+                        kind: GeneratorKind::RadialEdge,
+                        seed: 42,
+                        scale: 16.0,
+                    }),
+                    "adjustment" => ("Adjustment Layer".into(), ImageLayerContent::Adjustment),
+                    "media" => {
+                        let p = str_f("path").to_string();
+                        let nm = std::path::Path::new(&p)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Image Layer")
+                            .to_string();
+                        (nm, ImageLayerContent::Media { path: p })
+                    }
+                    _ => ("Solid Layer".into(), ImageLayerContent::Solid { color: [24, 28, 36, 255] }),
+                };
+                doc.layers.push(ImageLayer {
+                    id: lid,
+                    name,
+                    content,
+                    ..ImageLayer::default()
+                });
+                lid
+            } else {
+                0
+            };
+            e.sync_active_comp_to_registry();
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.cached_nle_raw = None;
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": new_id > 0, "layer_id": new_id}).to_string())
+        }
+        "delete_image_layer" => {
+            let lid = u64_f("layer_id");
+            let mut removed = false;
+            e.undo_history.push_before_edit("Delete Layer", &e.config, &e.nle);
+            if let Some(ref mut doc) = e.nle.image_doc {
+                let before = doc.layers.len();
+                doc.layers.retain(|l| l.id != lid);
+                removed = doc.layers.len() < before;
+                for l in &mut doc.layers {
+                    if l.parent_id == Some(lid) {
+                        l.parent_id = None;
+                    }
+                    if l.track_matte.as_ref().map(|m| m.source_layer_id) == Some(lid) {
+                        l.track_matte = None;
+                    }
+                }
+            }
+            if removed {
+                e.sync_active_comp_to_registry();
+                e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                e.cached_nle_raw = None;
+                e.render_now();
+            }
+            string_to_c(serde_json::json!({"ok": removed}).to_string())
+        }
+        "import_bin_asset" => {
+            let path = str_f("path");
+            if path.is_empty() || !std::path::Path::new(path).exists() {
+                return string_to_c("{\"ok\":false,\"error\":\"Asset file does not exist\"}".into());
+            }
+            let lower = path.to_lowercase();
+            let is_img = lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp")
+                || lower.ends_with(".bmp");
+            let is_aud = lower.ends_with(".wav")
+                || lower.ends_with(".mp3")
+                || lower.ends_with(".flac")
+                || lower.ends_with(".ogg")
+                || lower.ends_with(".m4a");
+            let (kind, w, h, fps, dur, has_audio) = if is_img {
+                match image::open(path) {
+                    Ok(im) => ("image", im.width(), im.height(), e.nle.fps, (e.nle.fps.round() as u32).max(1) * 5, false),
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": format!("{err}")}).to_string()),
+                }
+            } else if is_aud {
+                let info = probe_audio_info(path);
+                let dur_f = ((info.duration_sec * e.nle.fps).round() as u32).max(1);
+                ("audio", 0, 0, e.nle.fps, dur_f, true)
+            } else {
+                match probe_video(path) {
+                    Ok(info) => {
+                        e.nle_video_cache.insert(path.to_string(), info.clone());
+                        ("video", info.width, info.height, info.fps, info.total_frames, info.has_audio)
+                    }
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                }
+            };
+            let aid = e.nle.register_asset_path(path, kind, w, h, fps, dur, has_audio);
+            e.has_user_media = true;
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            string_to_c(serde_json::json!({"ok": true, "asset_id": aid, "kind": kind, "width": w, "height": h, "duration_frames": dur}).to_string())
+        }
+        _ => string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown composition op '{op}'")}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_motion_presets_json(period_frames: u32, cycles: i32) -> *mut c_char {
+    let list = builtin_motion_presets(period_frames.max(2), if cycles == 0 { 1 } else { cycles });
+    string_to_c(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_validate_loop_json(
+    engine: *mut DitherEngine,
+    period_frames: u32,
+    fps: f64,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"certification\":\"not_certified\"}".into());
+    };
+    let n = period_frames.max(2);
+    let eff_fps = if fps >= 1.0 { fps } else { e.active_comp_timing().1 };
+
+    // Shared loop-safety inspector for stateful layers & non-periodic drivers/modifiers
+    let check_fx_list = |list: &[EffectLayer], st_out: &mut Vec<String>, np_out: &mut Vec<String>| {
+        for l in list {
+            if !l.enabled { continue; }
+            if matches!(
+                l.kind,
+                EffectKind::Datamosh
+                    | EffectKind::VideoFeedback
+                    | EffectKind::SlitScan
+                    | EffectKind::RgbTimeSplit
+                    | EffectKind::FrameHold
+                    | EffectKind::ReactionDiffusion
+            ) {
+                st_out.push(format!("{} ({:?})", l.name, l.kind));
+            }
+            for ch in &l.animated_channels {
+                if !ch.enabled { continue; }
+                if matches!(ch.driver, Some(crate::animation::MotionDriver::LinearDrift { .. } | crate::animation::MotionDriver::AudioEnvelope { .. })) {
+                    np_out.push(format!("{}.{}", l.name, ch.path));
+                }
+                for m in &ch.modifiers {
+                    if !m.enabled || m.influence <= 0.0 { continue; }
+                    match &m.kind {
+                        crate::animation::FCurveModifierKind::Noise { periodic: false, .. } => {
+                            np_out.push(format!("{}.{} (non-periodic noise)", l.name, ch.path));
+                        }
+                        crate::animation::FCurveModifierKind::Noise { periodic: true, period_frames: pf, .. }
+                            if *pf == 0 || n % (*pf) != 0 =>
+                        {
+                            np_out.push(format!("{}.{} (noise period {} does not divide {})", l.name, ch.path, pf, n));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+    let build_report = |f0: &[u8], f1: &[u8], flast: &[u8], fvirt: &[u8], stateful_layers: Vec<String>, nonperiodic: Vec<String>| -> LoopValidationReport {
+        let cmp = |a: &[u8], b: &[u8]| -> (u8, f64) {
+            if a.len() != b.len() || a.is_empty() { return (255, 255.0); }
+            let mut max_d = 0u8;
+            let mut sum = 0u64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let d = x.abs_diff(y);
+                if d > max_d { max_d = d; }
+                sum += d as u64;
+            }
+            (max_d, sum as f64 / a.len().max(1) as f64)
+        };
+        let (ep_max, ep_mae) = cmp(f0, fvirt);
+        let (_, step_0_1) = cmp(f0, f1);
+        let (_, step_last_0) = cmp(flast, f0);
+        let has_motion = step_0_1 > 0.05 || step_last_0 > 0.05;
+        let mut notes = Vec::new();
+        let certification = if !stateful_layers.is_empty() {
+            notes.push(format!("Stateful temporal layers present: {}", stateful_layers.join(", ")));
+            LoopCertification::NotCertified
+        } else if !nonperiodic.is_empty() {
+            notes.push(format!("Non-periodic driver/modifier prevents exact loop certification: {}", nonperiodic.join(", ")));
+            LoopCertification::NotCertified
+        } else if ep_max <= 1 && ep_mae < 0.02 {
+            if has_motion {
+                notes.push(format!("Exact seamless loop verified: frame 0 == virtual frame {n}; export 0..{}", n - 1));
+            } else {
+                notes.push("Endpoints match identically; add an animated parameter or Motion Preset for visible motion".into());
+            }
+            LoopCertification::ExactSeamless
+        } else {
+            notes.push(format!("Seam mismatch: frame 0 vs virtual frame {n} max diff {ep_max}/255 (MAE {ep_mae:.2})"));
+            LoopCertification::NotCertified
+        };
+        LoopValidationReport {
+            certification,
+            period_frames: n,
+            fps: eff_fps,
+            actual_duration_sec: n as f64 / eff_fps.max(1.0),
+            endpoint_max_diff: ep_max,
+            endpoint_mae: ep_mae,
+            step_0_to_1_mae: step_0_1,
+            step_last_to_0_mae: step_last_0,
+            has_motion,
+            stateful_layers,
+            notes,
+        }
+    };
+
+    // Validate full composition when image_doc is active, full Video composite when Video clips exist, otherwise active effect stack
+    let report: LoopValidationReport = if e.workspace_mode == 0 && e.nle.image_doc_enabled && e.nle.image_doc.is_some() {
+        let doc = e.nle.image_doc.as_ref().unwrap().clone();
+        let comp_lookup: HashMap<String, &ImageDocument> = e
+            .nle
+            .compositions
+            .iter()
+            .map(|c| (c.comp_id.clone(), c))
+            .collect();
+        let mut stateful_layers = Vec::new();
+        let mut nonperiodic = Vec::new();
+        for il in &doc.layers {
+            if il.visible { check_fx_list(&il.effects, &mut stateful_layers, &mut nonperiodic); }
+        }
+        check_fx_list(&doc.master_fx, &mut stateful_layers, &mut nonperiodic);
+
+        // Downscale validation preview if huge so Validate Loop returns in <150ms
+        let mut small_doc = doc.clone();
+        if small_doc.canvas_width > 384 {
+            let s = 384.0 / small_doc.canvas_width as f32;
+            small_doc.canvas_width = 384;
+            small_doc.canvas_height = ((small_doc.canvas_height as f32 * s).round() as u32).max(16);
+        }
+        let mut render_f = |f: u32| -> Vec<u8> {
+            let ctx = RenderContext::for_frame(f, eff_fps, small_doc.canvas_width, small_doc.canvas_height);
+            let (buf, _, _) = render_image_document_ex(
+                &small_doc,
+                &e.src_rgba,
+                e.src_w,
+                e.src_h,
+                &e.config,
+                &ctx,
+                true,
+                true,
+                &comp_lookup,
+                e.custom_pattern.as_ref(),
+                &mut e.nle_image_cache,
+                None,
+                0,
+            );
+            buf
+        };
+        let f0 = render_f(0);
+        let f1 = render_f(1);
+        let flast = render_f(n - 1);
+        let fvirt = render_f(n);
+        build_report(&f0, &f1, &flast, &fvirt, stateful_layers, nonperiodic)
+    } else if e.workspace_mode == 1 && e.nle.has_clips() {
+        let mut stateful_layers = Vec::new();
+        let mut nonperiodic = Vec::new();
+        check_fx_list(&e.nle.effect_layers, &mut stateful_layers, &mut nonperiodic);
+        for tr in &e.nle.tracks {
+            if tr.muted { continue; }
+            check_fx_list(&tr.effects, &mut stateful_layers, &mut nonperiodic);
+            for cl in &tr.clips {
+                if cl.opacity <= 0.0 { continue; }
+                check_fx_list(&cl.effects, &mut stateful_layers, &mut nonperiodic);
+                if cl.clip_kind == crate::nle::ClipKind::Composition {
+                    if let Some(ref cid) = cl.source_comp_id {
+                        if let Some(doc) = e.nle.compositions.iter().find(|c| &c.comp_id == cid) {
+                            for il in &doc.layers {
+                                if il.visible { check_fx_list(&il.effects, &mut stateful_layers, &mut nonperiodic); }
+                            }
+                            check_fx_list(&doc.master_fx, &mut stateful_layers, &mut nonperiodic);
+                        }
+                    }
+                }
+            }
+        }
+        // Clone NLE, cap composition preview dimensions to 384px, and extend clips ending at `n` by +1 frame so virtual seam frame `n` evaluates cleanly
+        let mut val_nle = e.nle.clone();
+        for c in &mut val_nle.compositions {
+            if c.canvas_width > 384 {
+                let s = 384.0 / c.canvas_width as f32;
+                c.canvas_width = 384;
+                c.canvas_height = ((c.canvas_height as f32 * s).round() as u32).max(16);
+            }
+        }
+        if let Some(ref mut d) = val_nle.image_doc {
+            if d.canvas_width > 384 {
+                let s = 384.0 / d.canvas_width as f32;
+                d.canvas_width = 384;
+                d.canvas_height = ((d.canvas_height as f32 * s).round() as u32).max(16);
+            }
+        }
+        for tr in &mut val_nle.tracks {
+            for cl in &mut tr.clips {
+                let dur = cl.out_frame.saturating_sub(cl.in_frame);
+                if cl.timeline_start.saturating_add(dur) == n {
+                    cl.out_frame = cl.out_frame.saturating_add(1);
+                }
+            }
+        }
+        let marker_times: Vec<f64> = val_nle.markers.iter().map(|m| m.frame as f64 / eff_fps.max(1.0)).collect();
+        let mut render_vid_f = |f: u32| -> Vec<u8> {
+            let (raw, cw, ch) = composite_nle_frame_full(
+                &val_nle,
+                f,
+                384,
+                &e.config,
+                e.custom_pattern.as_ref(),
+                &mut e.nle_video_cache,
+                &mut e.nle_image_cache,
+                &mut e.nle_streams,
+                None,
+                None,
+            );
+            let ctx = RenderContext::for_frame(f, eff_fps, cw, ch);
+            apply_effect_layers_v2_driven(
+                &raw,
+                cw,
+                ch,
+                &ctx,
+                true,
+                &e.config,
+                &val_nle.effect_layers,
+                e.custom_pattern.as_ref(),
+                None,
+                &val_nle.procedural_drivers,
+                val_nle.project_seed,
+                None,
+                &marker_times,
+            )
+        };
+        let f0 = render_vid_f(0);
+        let f1 = render_vid_f(1);
+        let flast = render_vid_f(n - 1);
+        let fvirt = render_vid_f(n);
+        build_report(&f0, &f1, &flast, &fvirt, stateful_layers, nonperiodic)
+    } else {
+        let layers = if e.workspace_mode == 1 {
+            &e.nle.effect_layers
+        } else {
+            &e.nle.image_effect_layers
+        };
+        let src = if !e.orig_matched_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
+            (&e.orig_matched_rgba, e.out_w, e.out_h)
+        } else {
+            (&e.src_rgba, e.src_w, e.src_h)
+        };
+        validate_seamless_loop(src.0, src.1, src.2, eff_fps, n, &e.config, layers, e.custom_pattern.as_ref())
+    };
+    string_to_c(serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_eval_expression_json(
+    expr_ptr: *const c_char,
+    ctx_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(expr) = cstr_to_str(expr_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null expr\"}".into());
+    };
+    let ctx: ExprEnv = cstr_to_str(ctx_ptr)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    match eval_sandboxed_expression(expr, ctx) {
+        Ok(v) => string_to_c(serde_json::json!({"ok": true, "value": v}).to_string()),
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+    }
+}
+
+/// Resolve an explicit `(scope, owner_id, effect_id)` to a mutable `EffectLayer` without ANY silent fallback (ANI-02 / A14 / A15!).
+fn resolve_effect_mut<'a>(
+    nle: &'a mut NleProject,
+    scope: &str,
+    owner_id: u64,
+    effect_id: u64,
+) -> Result<&'a mut EffectLayer, String> {
+    match scope {
+        "image_layer" => {
+            let in_doc = nle
+                .image_doc
+                .as_ref()
+                .and_then(|d| d.layers.iter().find(|l| l.id == owner_id))
+                .map(|l| l.effects.iter().any(|fx| fx.id == effect_id))
+                .unwrap_or(false);
+            if in_doc {
+                if let Some(fx) = nle
+                    .image_doc
+                    .as_mut()
+                    .and_then(|d| d.layers.iter_mut().find(|l| l.id == owner_id))
+                    .and_then(|l| l.effects.iter_mut().find(|fx| fx.id == effect_id))
+                {
+                    return Ok(fx);
+                }
+            }
+            for comp in &mut nle.compositions {
+                if let Some(layer) = comp.layers.iter_mut().find(|l| l.id == owner_id) {
+                    if let Some(fx) = layer.effects.iter_mut().find(|fx| fx.id == effect_id) {
+                        return Ok(fx);
+                    }
+                }
+            }
+            Err(format!("Effect id={} not found in scope='image_layer' owner_id={}", effect_id, owner_id))
+        }
+        "image_master" => {
+            let in_doc = nle
+                .image_doc
+                .as_ref()
+                .map(|d| d.master_fx.iter().any(|fx| fx.id == effect_id))
+                .unwrap_or(false);
+            if in_doc {
+                if let Some(fx) = nle
+                    .image_doc
+                    .as_mut()
+                    .and_then(|d| d.master_fx.iter_mut().find(|fx| fx.id == effect_id))
+                {
+                    return Ok(fx);
+                }
+            }
+            for comp in &mut nle.compositions {
+                if let Some(fx) = comp.master_fx.iter_mut().find(|fx| fx.id == effect_id) {
+                    return Ok(fx);
+                }
+            }
+            Err(format!("Effect id={} not found in scope='image_master'", effect_id))
+        }
+        "image_legacy" => nle
+            .image_effect_layers
+            .iter_mut()
+            .find(|fx| fx.id == effect_id)
+            .ok_or_else(|| format!("Effect id={} not found in scope='image_legacy'", effect_id)),
+        "clip" | "video_clip" => nle
+            .tracks
+            .iter_mut()
+            .flat_map(|t| t.clips.iter_mut())
+            .find(|c| c.id == owner_id)
+            .ok_or_else(|| format!("Animation target scope='{}' owner_id={} not found", scope, owner_id))?
+            .effects
+            .iter_mut()
+            .find(|fx| fx.id == effect_id)
+            .ok_or_else(|| format!("Effect id={} not found in scope='{}' owner_id={}", effect_id, scope, owner_id)),
+        "track" | "video_track" => nle
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == owner_id)
+            .ok_or_else(|| format!("Animation target scope='{}' owner_id={} not found", scope, owner_id))?
+            .effects
+            .iter_mut()
+            .find(|fx| fx.id == effect_id)
+            .ok_or_else(|| format!("Effect id={} not found in scope='{}' owner_id={}", effect_id, scope, owner_id)),
+        "master" | "video_master" => nle
+            .effect_layers
+            .iter_mut()
+            .find(|fx| fx.id == effect_id)
+            .ok_or_else(|| format!("Effect id={} not found in scope='{}'", effect_id, scope)),
+        other => Err(format!("Unknown animation target scope '{}'", other)),
+    }
+}
+
+/// Validate any expressions embedded inside a channel or its F-Curve modifiers BEFORE mutating project state (A13).
+fn validate_channel_expressions(ch: &crate::animation::AnimatedChannel, base: f64, fps: f64, seed: u64) -> Result<(), String> {
+    let check_expr = |src: &str, pf: u32| -> Result<(), String> {
+        let env = ExprEnv {
+            time: 0.0,
+            local_time: 0.0,
+            frame: 0.0,
+            period: (pf.max(1) as f64) / fps.max(1.0),
+            loop_t: 0.0,
+            base,
+            seed,
+        };
+        eval_sandboxed_expression(src, env).map(|_| ())
+    };
+    if let Some(crate::animation::MotionDriver::Expression { ref source, period_frames }) = ch.driver {
+        check_expr(source, period_frames)?;
+    }
+    for m in &ch.modifiers {
+        if let crate::animation::FCurveModifierKind::Expression { ref source, period_frames, .. } = m.kind {
+            check_expr(source, period_frames)?;
+        }
+    }
+    Ok(())
+}
+
+/// Authoritative transactional animation command API (ANI-02..10, A06..A17):
+/// `set_channel`, `remove_channel`, `apply_recipe`, `bake_channel`, `eval_effect_channels`.
+/// Strictly validates explicit target + path + expressions before mutating live state (zero silent fallback!).
+#[no_mangle]
+pub extern "C" fn ds_animation_command_json(
+    engine: *mut DitherEngine,
+    cmd_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(cmd_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return string_to_c("{\"ok\":false,\"error\":\"invalid json\"}".into());
+    };
+    let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let scope = val.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+    let owner_id = val.get("owner_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let effect_id = val.get("effect_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let fps = if e.workspace_mode == 1 {
+        e.nle.project_rate().to_f64()
+    } else {
+        e.active_comp_timing().1
+    };
+
+    match op {
+        "set_channel" => {
+            let Some(ch_val) = val.get("channel") else {
+                return string_to_c("{\"ok\":false,\"error\":\"missing channel\"}".into());
+            };
+            let ch: crate::animation::AnimatedChannel = match serde_json::from_value(ch_val.clone()) {
+                Ok(c) => c,
+                Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": format!("parse channel: {err}")}).to_string()),
+            };
+            // Pre-validate target, path, and expressions BEFORE pushing undo or mutating state!
+            let base = {
+                let fx = match resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id) {
+                    Ok(f) => f,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                };
+                match crate::animation::validate_channel_path_for_layer(fx, &ch.path) {
+                    Ok((b, _, _)) => b,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                }
+            };
+            if let Err(err) = validate_channel_expressions(&ch, base, fps, e.nle.project_seed ^ effect_id) {
+                return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
+            }
+            e.undo_history.push_before_edit(&format!("Animate {}", ch.path), &e.config, &e.nle);
+            let fx = resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).unwrap();
+            // Deduplicate strictly by property path (A16!)
+            if let Some(slot) = fx.animated_channels.iter_mut().find(|c| c.path == ch.path) {
+                *slot = ch.clone();
+            } else {
+                fx.animated_channels.push(ch.clone());
+            }
+            e.sync_active_comp_to_registry();
+            e.cached_nle_raw = None;
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "path": ch.path}).to_string())
+        }
+        "remove_channel" => {
+            let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).is_err() {
+                return string_to_c("{\"ok\":false,\"error\":\"target effect not found\"}".into());
+            }
+            e.undo_history.push_before_edit(&format!("Clear Animation {}", path), &e.config, &e.nle);
+            let removed = {
+                let fx = resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).unwrap();
+                let before = fx.animated_channels.len();
+                fx.animated_channels.retain(|c| c.path != path);
+                before.saturating_sub(fx.animated_channels.len())
+            };
+            e.sync_active_comp_to_registry();
+            e.cached_nle_raw = None;
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "removed": removed}).to_string())
+        }
+        "apply_recipe" => {
+            let recipe_id = val.get("recipe_id").and_then(|v| v.as_str()).unwrap_or("");
+            let period_frames = val.get("period_frames").and_then(|v| v.as_u64()).unwrap_or(150).max(2) as u32;
+            let cycles = val.get("cycles").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+            let presets = builtin_motion_presets(period_frames, cycles);
+            let Some(preset) = presets.into_iter().find(|p| p.id == recipe_id) else {
+                return string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown motion recipe '{}'", recipe_id)}).to_string());
+            };
+            let matched = {
+                let fx = match resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id) {
+                    Ok(f) => f,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                };
+                crate::animation::filter_preset_channels_for_layer(&preset, fx)
+            };
+            if matched.is_empty() {
+                return string_to_c(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Recipe '{}' has no compatible parameters on the selected effect", preset.name)
+                }).to_string());
+            }
+            e.undo_history.push_before_edit(&format!("Apply Recipe: {}", preset.name), &e.config, &e.nle);
+            let fx = resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).unwrap();
+            let mut applied_paths = Vec::new();
+            for ch in matched {
+                applied_paths.push(ch.path.clone());
+                if let Some(slot) = fx.animated_channels.iter_mut().find(|c| c.path == ch.path) {
+                    *slot = ch;
+                } else {
+                    fx.animated_channels.push(ch);
+                }
+            }
+            e.sync_active_comp_to_registry();
+            e.cached_nle_raw = None;
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "applied_paths": applied_paths}).to_string())
+        }
+        "bake_channel" => {
+            let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let start_f = val.get("start_frame").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let end_f = val.get("end_frame").and_then(|v| v.as_u64()).unwrap_or(150).max(start_f as u64 + 1) as u32;
+            let step = val.get("step").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+            let proj_seed = e.nle.project_seed;
+            let baked = {
+                let fx = match resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id) {
+                    Ok(f) => f,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                };
+                let Some(ch) = fx.animated_channels.iter().find(|c| c.path == path).cloned() else {
+                    return string_to_c(serde_json::json!({"ok": false, "error": format!("No animation channel '{}' to bake", path)}).to_string());
+                };
+                let base = crate::animation::read_layer_param_path(fx, path).unwrap_or(0.0);
+                let mut keys = Vec::new();
+                let empty_map = HashMap::new();
+                let mut f = start_f;
+                while f <= end_f {
+                    let v = crate::animation::eval_channel(&ch, base, f, fps, proj_seed ^ fx.id, None, &empty_map);
+                    keys.push(crate::animation::CurveKey {
+                        frame: f as f64,
+                        value: v,
+                        interp: crate::animation::KeyInterp::Linear,
+                        ..crate::animation::CurveKey::default()
+                    });
+                    if f == end_f { break; }
+                    f = (f + step).min(end_f);
+                }
+                keys
+            };
+            e.undo_history.push_before_edit(&format!("Bake Animation {}", path), &e.config, &e.nle);
+            let fx = resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).unwrap();
+            if let Some(ch) = fx.animated_channels.iter_mut().find(|c| c.path == path) {
+                ch.keys = baked;
+                ch.driver = None;
+                ch.modifiers.clear();
+            }
+            e.sync_active_comp_to_registry();
+            e.cached_nle_raw = None;
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "path": path}).to_string())
+        }
+        "eval_effect_channels" => {
+            let frame = val.get("frame").and_then(|v| v.as_u64()).map(|u| u as u32).unwrap_or(e.current_frame);
+            let fx = match resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id) {
+                Ok(f) => f.clone(),
+                Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            };
+            let mut evaluated = serde_json::Map::new();
+            let mut bases = serde_json::Map::new();
+            let empty_map = HashMap::new();
+            for ch in &fx.animated_channels {
+                let b = crate::animation::read_layer_param_path(&fx, &ch.path).unwrap_or(0.0);
+                let ev = crate::animation::eval_channel(ch, b, frame, fps, e.nle.project_seed ^ fx.id, None, &empty_map);
+                bases.insert(ch.path.clone(), serde_json::json!(b));
+                evaluated.insert(ch.path.clone(), serde_json::json!(ev));
+            }
+            string_to_c(serde_json::json!({"ok": true, "frame": frame, "values": evaluated, "base_values": bases}).to_string())
+        }
+        _ => string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown animation op '{}'", op)}).to_string()),
+    }
+}
+
+/// UX-007: Extract a discrete palette from the current frame WITHOUT mutating `e.config`!
+#[no_mangle]
+pub extern "C" fn ds_extract_palette_scoped_json(
+    engine: *mut DitherEngine,
+    count: u32,
+    use_kmeans: c_int,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return string_to_c("{\"ok\":false,\"colors\":[]}".into());
+    };
+    let method = if use_kmeans != 0 {
+        QuantizeMethod::KMeansOkLab
+    } else {
+        QuantizeMethod::MedianCut
+    };
+    let sample_buf = if !e.orig_matched_rgba.is_empty() {
+        &e.orig_matched_rgba
+    } else {
+        &e.src_rgba
+    };
+    let colors = extract_palette(sample_buf, count.clamp(2, 64) as usize, method);
+    string_to_c(serde_json::json!({"ok": true, "colors": colors}).to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct ImageExportSpec {
+    output_path: String,
+    format: String, // "png" | "jpeg" | "webp"
+    quality: u8,
+    flatten_alpha: bool,
+    flatten_bg: [u8; 3],
+}
+
+impl Default for ImageExportSpec {
+    fn default() -> Self {
+        Self {
+            output_path: String::new(),
+            format: "png".into(),
+            quality: 92,
+            flatten_alpha: false,
+            flatten_bg: [0, 0, 0],
+        }
+    }
+}
+
+/// Unified Deliver Still Image export (PNG / JPEG with flatten background / WebP) excluding guide layers!
+#[no_mangle]
+pub extern "C" fn ds_export_image_spec_json(
+    engine: *mut DitherEngine,
+    spec_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(raw) = cstr_to_str(spec_ptr) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null spec\"}".into());
+    };
+    let spec: ImageExportSpec = match serde_json::from_str(raw) {
+        Ok(s) => s,
+        Err(err) => {
+            return string_to_c(serde_json::json!({"ok": false, "error": format!("parse spec: {err}")}).to_string());
+        }
+    };
+    if spec.output_path.is_empty() {
+        return string_to_c("{\"ok\":false,\"error\":\"Output path is empty\"}".into());
+    }
+
+    // Re-render with `is_export = true` when image_doc is active so Guide Layers are excluded!
+    let (mut rgba, w, h) = if e.workspace_mode == 0 && e.nle.image_doc_enabled && e.nle.image_doc.is_some() {
+        let doc = e.nle.image_doc.as_ref().unwrap().clone();
+        let comp_lookup: HashMap<String, &ImageDocument> = e
+            .nle
+            .compositions
+            .iter()
+            .map(|c| (c.comp_id.clone(), c))
+            .collect();
+        let (is_timed, comp_fps) = match doc.timing {
+            Some(ref t) => (true, t.fps()),
+            None => (false, e.nle.project_rate().to_f64()),
+        };
+        let cw = doc.canvas_width.max(e.src_w).max(1);
+        let ch = doc.canvas_height.max(e.src_h).max(1);
+        let ctx = RenderContext::for_frame(e.current_frame, comp_fps, cw, ch);
+        render_image_document_ex(
+            &doc,
+            &e.src_rgba,
+            e.src_w,
+            e.src_h,
+            &e.config,
+            &ctx,
+            is_timed,
+            true,
+            &comp_lookup,
+            e.custom_pattern.as_ref(),
+            &mut e.nle_image_cache,
+            None,
+            0,
+        )
+    } else {
+        (e.out_rgba.clone(), e.out_w, e.out_h)
+    };
+
+    let fmt = spec.format.to_lowercase();
+    let needs_flatten = spec.flatten_alpha || fmt == "jpeg" || fmt == "jpg";
+    if needs_flatten {
+        let [br, bg, bb] = spec.flatten_bg;
+        for px in rgba.chunks_exact_mut(4) {
+            let a = px[3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            px[0] = (px[0] as f32 * a + br as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            px[1] = (px[1] as f32 * a + bg as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            px[2] = (px[2] as f32 * a + bb as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            px[3] = 255;
+        }
+    }
+
+    let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
+        return string_to_c("{\"ok\":false,\"error\":\"Invalid output buffer\"}".into());
+    };
+    let save_res: Result<(), String> = if fmt == "jpeg" || fmt == "jpg" {
+        let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+        let mut out_bytes = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out_bytes, spec.quality.clamp(1, 100));
+        enc.encode_image(&rgb)
+            .map_err(|err| format!("JPEG encode failed: {err}"))
+            .and_then(|_| {
+                crate::project_io::atomic_write_verified(std::path::Path::new(&spec.output_path), &out_bytes)
+                    .map(|_| ())
+            })
+    } else if fmt == "webp" {
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&spec.output_path, image::ImageFormat::WebP)
+            .map_err(|err| format!("WebP save failed: {err}"))
+    } else {
+        img.save_with_format(&spec.output_path, image::ImageFormat::Png)
+            .map_err(|err| format!("PNG save failed: {err}"))
+    };
+
+    match save_res {
+        Ok(()) => {
+            let bytes = std::fs::metadata(&spec.output_path).map(|m| m.len()).unwrap_or(0);
+            string_to_c(
+                serde_json::json!({
+                    "ok": true,
+                    "path": spec.output_path,
+                    "width": w,
+                    "height": h,
+                    "format": fmt,
+                    "bytes": bytes,
+                })
+                .to_string(),
+            )
+        }
+        Err(err) => {
+            e.last_error = err.clone();
+            string_to_c(serde_json::json!({"ok": false, "error": err}).to_string())
+        }
+    }
+}
+
+/// Source Monitor preview renderer for Project Bin assets & editable compositions (ST-15)!
+#[no_mangle]
+pub extern "C" fn ds_render_source_preview(
+    engine: *mut DitherEngine,
+    source_id_or_path: *const c_char,
+    frame_idx: u32,
+    w: u32,
+    h: u32,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+) -> c_int {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
+    let Some(key) = cstr_to_str(source_id_or_path) else { return 0; };
+    if dst_ptr.is_null() { return 0; }
+    let pw = w.clamp(64, 960);
+    let ph = h.clamp(48, 720);
+    let need = (pw as usize) * (ph as usize) * 4;
+    if dst_len < need { return 0; }
+
+    // 1. Check if `key` matches an editable composition ID (`comp:...` or exact `comp_id`)
+    let comp_key = key.strip_prefix("comp:").unwrap_or(key);
+    if let Some(doc) = e.nle.compositions.iter().find(|c| c.comp_id == comp_key).cloned() {
+        let comp_lookup: HashMap<String, &ImageDocument> = e
+            .nle
+            .compositions
+            .iter()
+            .map(|c| (c.comp_id.clone(), c))
+            .collect();
+        let fps = doc.timing.as_ref().map(|t| t.fps()).unwrap_or(e.nle.fps);
+        let ctx = RenderContext::for_frame(frame_idx, fps, doc.canvas_width.max(64), doc.canvas_height.max(64));
+        let (buf, cw, ch) = render_image_document_ex(
+            &doc,
+            &e.src_rgba,
+            e.src_w,
+            e.src_h,
+            &e.config,
+            &ctx,
+            doc.timing.is_some(),
+            false,
+            &comp_lookup,
+            e.custom_pattern.as_ref(),
+            &mut e.nle_image_cache,
+            None,
+            0,
+        );
+        let fitted = crate::compositor::transform_rgba_to_canvas(
+            &buf, cw, ch, pw, ph, &crate::compositor::Transform2D::default(),
+        );
+        if fitted.len() != need { return 0; }
+        unsafe { std::ptr::copy_nonoverlapping(fitted.as_ptr(), dst_ptr, need); }
+        return 1;
+    }
+
+    // 2. Otherwise inspect file path (image or video)
+    let lower = key.to_lowercase();
+    let is_img = lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".bmp");
+    let raw_opt = if is_img {
+        if let Some(cached) = e.nle_image_cache.get(key) {
+            Some(cached.clone())
+        } else if let Ok(im) = image::open(key) {
+            let rgba = im.to_rgba8();
+            let tup = (rgba.as_raw().clone(), rgba.width(), rgba.height());
+            e.nle_image_cache.insert(key.to_string(), tup.clone());
+            Some(tup)
+        } else {
+            None
+        }
+    } else {
+        let info_opt = if let Some(cached) = e.nle_video_cache.get(key) {
+            Some(cached.clone())
+        } else if let Ok(probed) = probe_video(key) {
+            e.nle_video_cache.insert(key.to_string(), probed.clone());
+            Some(probed)
+        } else {
+            None
+        };
+        info_opt.and_then(|info| decode_video_frame(&info, frame_idx, pw).ok())
+    };
+    let Some((buf, sw, sh)) = raw_opt else { return 0; };
+    let fitted = crate::compositor::transform_rgba_to_canvas(
+        &buf, sw, sh, pw, ph, &crate::compositor::Transform2D::default(),
+    );
+    if fitted.len() != need { return 0; }
+    unsafe { std::ptr::copy_nonoverlapping(fitted.as_ptr(), dst_ptr, need); }
+    1
 }

@@ -28,7 +28,16 @@ end
 --   * Exit 1 or 5 (user cancelled/closed dialog) -> (nil, nil)
 --   * Missing binary (127) or unexpected error -> (nil, actionable error string)
 local function run_dialog_cmd(cmd)
-    local wrapped = cmd .. " 2>/dev/null; printf '\\n__UNDITHERED_EXIT:%d' \"$?\""
+    local env_prefix = ""
+    if os.getenv("APPDIR") then
+        local orig_ld = os.getenv("UNDITHERED_ORIG_LD_LIBRARY_PATH") or ""
+        if orig_ld == "" then
+            env_prefix = "env -u LD_LIBRARY_PATH "
+        else
+            env_prefix = "LD_LIBRARY_PATH=" .. shell_quote(orig_ld) .. " "
+        end
+    end
+    local wrapped = env_prefix .. cmd .. " 2>/dev/null; printf '\\n__UNDITHERED_EXIT:%d' \"$?\""
     local f = io.popen(wrapped, "r")
     if not f then
         return nil, "Failed to spawn file dialog process"
@@ -134,7 +143,17 @@ end
 
 function Dialogs.is_project_path(path)
     local ext = (path:match("%.([^%.]+)$") or ""):lower()
-    return ext == "undither"
+    return ext == "dith" or ext == "undither"
+end
+
+function Dialogs.is_image_path(path)
+    local ext = (path:match("%.([^%.]+)$") or ""):lower()
+    return ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "webp" or ext == "bmp" or ext == "tga"
+end
+
+function Dialogs.is_audio_path(path)
+    local ext = (path:match("%.([^%.]+)$") or ""):lower()
+    return ext == "wav" or ext == "mp3" or ext == "flac" or ext == "ogg" or ext == "m4a"
 end
 
 return Dialogs

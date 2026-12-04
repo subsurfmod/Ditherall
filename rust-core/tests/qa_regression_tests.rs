@@ -607,3 +607,453 @@ fn qa_024_025_cli_strict_validation_and_list_effects() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn qa_028_linked_audio_atomic_across_all_edits_and_wav_export() {
+    let dir = std::env::temp_dir().join(format!("undithered_qa028_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let c1 = dir.join("clip_440.mp4");
+    let c2 = dir.join("clip_660.mp4");
+    let out_wav = dir.join("moved_mix.wav");
+
+    let s1 = Command::new("ffmpeg")
+        .args([
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=160x120:r=24:d=1.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            c1.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg required");
+    assert!(s1.success());
+
+    let s2 = Command::new("ffmpeg")
+        .args([
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=160x120:r=30:d=1.0",
+            "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=1.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            c2.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg required");
+    assert!(s2.success());
+
+    let eng = ds_engine_new();
+    let p1 = CString::new(c1.to_str().unwrap()).unwrap();
+    let p2 = CString::new(c2.to_str().unwrap()).unwrap();
+    let id1 = ds_nle_add_clip(eng, 0, p1.as_ptr(), 0);
+    let id2 = ds_nle_add_clip(eng, 0, p2.as_ptr(), 30);
+    assert!(id1 > 0 && id2 > 0);
+
+    let run_cmd = |eng: *mut DitherEngine, json_val: serde_json::Value| -> serde_json::Value {
+        let cs = CString::new(json_val.to_string()).unwrap();
+        serde_json::from_str(&take_cstr(ds_nle_command_json(eng, cs.as_ptr()))).unwrap()
+    };
+
+    let nle0: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    let v_tid = nle0.tracks[0].id;
+    assert_eq!(nle0.audio_tracks[0].clips.len(), 2);
+
+    // 1. Move clip 2 to frame 40 and clip 1 to frame 10 -> BOTH linked audio clips MUST move identically!
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"move","track_id":v_tid,"clip_id":id2,"new_start":40}))["ok"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"move","track_id":v_tid,"clip_id":id1,"new_start":10}))["ok"].as_bool(),
+        Some(true)
+    );
+    let nle_moved: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    assert_eq!(nle_moved.tracks[0].clips[0].timeline_start, 10);
+    assert_eq!(nle_moved.audio_tracks[0].clips[0].timeline_start, 10, "QA-028: linked audio 1 failed to follow move!");
+    assert_eq!(nle_moved.tracks[0].clips[1].timeline_start, 40);
+    assert_eq!(nle_moved.audio_tracks[0].clips[1].timeline_start, 40, "QA-028: linked audio 2 failed to follow move!");
+
+    // Signal-level WAV check: frames 0..10 MUST be silent, frames 10..34 MUST carry 440Hz audio!
+    let mut q = ExportQueue::default();
+    let total = nle_moved.total_frames();
+    q.enqueue(
+        "moved_wav".into(),
+        out_wav.to_str().unwrap().into(),
+        ExportProfileId::AudioWavOnly,
+        &nle_moved,
+        &RenderConfig::default(),
+        None,
+        160,
+        120,
+        nle_moved.fps,
+        0,
+        total,
+        true,
+        20,
+        1,
+    );
+    for _ in 0..200 {
+        q.poll_and_advance();
+        if q.summaries().iter().all(|s| matches!(s.status, ExportJobStatus::Done | ExportJobStatus::Failed)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert_eq!(q.summaries()[0].status, ExportJobStatus::Done);
+    let wav = dither_core::audio::decode_audio_pcm_48k(out_wav.to_str().unwrap()).unwrap();
+    let fps = nle_moved.fps.max(1.0);
+    // Samples in frames 0..8 (strictly inside the 10-frame silent gap)
+    let gap_end = ((8.0 / fps) * 48000.0) as usize * 2;
+    let body_start = ((13.0 / fps) * 48000.0) as usize * 2;
+    let body_end = ((26.0 / fps) * 48000.0) as usize * 2;
+    let rms_gap = (wav.samples[..gap_end].iter().map(|v| v * v).sum::<f32>() / gap_end.max(1) as f32).sqrt();
+    let rms_body = (wav.samples[body_start..body_end].iter().map(|v| v * v).sum::<f32>() / (body_end - body_start).max(1) as f32).sqrt();
+    assert!(rms_gap < 0.002, "QA-028: leading 10-frame gap still has leaked audio (rms={rms_gap})!");
+    assert!(rms_body > 0.05, "QA-028: moved clip audio missing after frame 10 (rms={rms_body})!");
+
+    // 2. Slide clip 2 by +5 -> linked audio 2 slides to 45!
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"slide","track_id":v_tid,"clip_id":id2,"delta":5}))["ok"].as_bool(),
+        Some(true)
+    );
+    let nle_slid: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    assert_eq!(nle_slid.tracks[0].clips[1].timeline_start, 45);
+    assert_eq!(nle_slid.audio_tracks[0].clips[1].timeline_start, 45, "QA-028: linked audio failed to follow slide!");
+
+    // 3. Rate stretch clip 1 to half duration -> linked audio 1 speed MUST match video speed!
+    let orig_dur = nle_slid.tracks[0].clips[0].timeline_duration_at(nle_slid.project_rate());
+    let half_dur = (orig_dur / 2).max(2);
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"rate_stretch","track_id":v_tid,"clip_id":id1,"target_duration":half_dur}))["ok"].as_bool(),
+        Some(true)
+    );
+    let nle_rs: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    assert!(
+        (nle_rs.tracks[0].clips[0].speed - nle_rs.audio_tracks[0].clips[0].speed).abs() < 1e-4,
+        "QA-028: rate_stretch diverged video speed ({}) vs audio speed ({})",
+        nle_rs.tracks[0].clips[0].speed,
+        nle_rs.audio_tracks[0].clips[0].speed
+    );
+    assert!(nle_rs.audio_tracks[0].clips[0].speed > 1.5);
+
+    // 4. Trim clip 2 in/out -> linked audio 2 matches!
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"trim","track_id":v_tid,"clip_id":id2,"new_start":48,"in_frame":3,"out_frame":20}))["ok"].as_bool(),
+        Some(true)
+    );
+    let nle_tr: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    assert_eq!(nle_tr.audio_tracks[0].clips[1].timeline_start, 48);
+    assert_eq!(nle_tr.audio_tracks[0].clips[1].in_frame, 3);
+    assert_eq!(nle_tr.audio_tracks[0].clips[1].out_frame, 20);
+
+    // 5. Slip clip 2 by +2 -> linked audio 2 slips in/out!
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"slip","track_id":v_tid,"clip_id":id2,"delta":2}))["ok"].as_bool(),
+        Some(true)
+    );
+    let nle_sp: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    assert_eq!(nle_sp.audio_tracks[0].clips[1].in_frame, 5);
+    assert_eq!(nle_sp.audio_tracks[0].clips[1].out_frame, 22);
+
+    // 6. Lock audio track A1 -> moving linked video clip MUST be rejected atomically!
+    let mut locked_proj = nle_sp.clone();
+    locked_proj.audio_tracks[0].locked = true;
+    let jl = CString::new(serde_json::to_string(&locked_proj).unwrap()).unwrap();
+    assert_eq!(ds_set_nle_json(eng, jl.as_ptr()), 1);
+    let res_lk = run_cmd(eng, serde_json::json!({"op":"move","track_id":v_tid,"clip_id":id1,"new_start":0}));
+    assert_eq!(res_lk["ok"].as_bool(), Some(false), "QA-028: locked audio track must block linked video move!");
+    // Unlock again
+    locked_proj.audio_tracks[0].locked = false;
+    let jul = CString::new(serde_json::to_string(&locked_proj).unwrap()).unwrap();
+    assert_eq!(ds_set_nle_json(eng, jul.as_ptr()), 1);
+
+    // 7. Extract range [12, 16) -> removes middle of clip 1 + ripples clip 2 & its linked audio left by 4!
+    let c2_start_before = locked_proj.tracks[0].clips[1].timeline_start;
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"extract","track_id":v_tid,"start":12,"end":16}))["ok"].as_bool(),
+        Some(true)
+    );
+    let nle_ex: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    let v_c2 = nle_ex.tracks[0].clips.iter().find(|c| c.id == id2).unwrap();
+    let a_c2 = nle_ex.audio_tracks[0].clips.iter().find(|c| c.sync_group == v_c2.sync_group).unwrap();
+    assert_eq!(v_c2.timeline_start, c2_start_before - 4);
+    assert_eq!(a_c2.timeline_start, c2_start_before - 4, "QA-028: extract failed to ripple linked downstream audio!");
+
+    // 8. Unlink clip 2 -> subsequent move moves ONLY video, NOT audio!
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"unlink","track_id":v_tid,"clip_id":id2}))["ok"].as_bool(),
+        Some(true)
+    );
+    let a_c2_id = a_c2.id;
+    let a_start_unlinked = a_c2.timeline_start;
+    assert_eq!(
+        run_cmd(eng, serde_json::json!({"op":"move","track_id":v_tid,"clip_id":id2,"new_start":60}))["ok"].as_bool(),
+        Some(true)
+    );
+    let nle_un: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    let v_un = nle_un.tracks[0].clips.iter().find(|c| c.id == id2).unwrap();
+    let a_un = nle_un.audio_tracks[0].clips.iter().find(|c| c.id == a_c2_id).unwrap();
+    assert_eq!(v_un.sync_group, None);
+    assert_eq!(a_un.sync_group, None);
+    assert_eq!(v_un.timeline_start, 60);
+    assert_eq!(a_un.timeline_start, a_start_unlinked, "Unlinked audio should remain independent!");
+
+    ds_engine_free(eng);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qa_029_same_frame_seek_invalidates_after_mutation() {
+    let dir = std::env::temp_dir().join(format!("undithered_qa029_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let clip_path = dir.join("moving.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=160x120:rate=24:duration=1.2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            clip_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg required");
+    assert!(st.success());
+
+    let eng = ds_engine_new();
+    let cp = CString::new(clip_path.to_str().unwrap()).unwrap();
+    assert!(ds_nle_add_clip(eng, 0, cp.as_ptr(), 0) > 0);
+
+    for target_frame in [0u32, 7, 20] {
+        // Reset master FX to empty and seek to target frame -> capture raw frame
+        let mut nle: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+        nle.effect_layers.clear();
+        let j0 = CString::new(serde_json::to_string(&nle).unwrap()).unwrap();
+        assert_eq!(ds_set_nle_json(eng, j0.as_ptr()), 1);
+        assert_eq!(ds_seek_video_frame(eng, target_frame), 1);
+
+        let w = ds_get_output_width(eng);
+        let h = ds_get_output_height(eng);
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        assert_eq!(ds_copy_output_rgba(eng, raw.as_mut_ptr(), raw.len()), 1);
+
+        // Mutate Master FX via ds_set_nle_json (add FilmGrain amount=0.65)
+        let mut grain = EffectLayer::new(500 + target_frame as u64, EffectKind::FilmGrain);
+        grain.params.insert("amount".into(), 0.65);
+        nle.effect_layers.push(grain);
+        let j1 = CString::new(serde_json::to_string(&nle).unwrap()).unwrap();
+        assert_eq!(ds_set_nle_json(eng, j1.as_ptr()), 1);
+
+        let status_pre: serde_json::Value = serde_json::from_str(&take_cstr(ds_get_status_json(eng))).unwrap();
+        assert!(
+            status_pre["state_revision"].as_u64().unwrap() > status_pre["rendered_revision"].as_u64().unwrap(),
+            "QA-029: state_revision must lead rendered_revision before re-render!"
+        );
+
+        // Seek to the EXACT SAME frame -> MUST invalidate stale cache and render FilmGrain!
+        assert_eq!(ds_seek_video_frame(eng, target_frame), 1);
+        let status_post: serde_json::Value = serde_json::from_str(&take_cstr(ds_get_status_json(eng))).unwrap();
+        assert_eq!(
+            status_post["state_revision"].as_u64(),
+            status_post["rendered_revision"].as_u64(),
+            "QA-029: rendered_revision must match state_revision after same-frame seek!"
+        );
+
+        let mut after_seek = vec![0u8; (w * h * 4) as usize];
+        assert_eq!(ds_copy_output_rgba(eng, after_seek.as_mut_ptr(), after_seek.len()), 1);
+
+        // Compare against explicit ds_render() -> MUST be 100% byte-identical!
+        assert_eq!(ds_render(eng), 1);
+        let mut after_explicit = vec![0u8; (w * h * 4) as usize];
+        assert_eq!(ds_copy_output_rgba(eng, after_explicit.as_mut_ptr(), after_explicit.len()), 1);
+
+        assert_eq!(
+            after_seek, after_explicit,
+            "QA-029: same-frame seek at f={target_frame} diverged from explicit ds_render!"
+        );
+        let changed = raw
+            .chunks_exact(4)
+            .zip(after_seek.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        let pct = changed as f64 / (w * h) as f64;
+        assert!(
+            pct > 0.70,
+            "QA-029: same-frame seek at f={target_frame} returned stale raw frame (only {:.2}% changed)!",
+            pct * 100.0
+        );
+    }
+
+    ds_engine_free(eng);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qa_030_curated_vs_v2_preset_macro_parity_all_27() {
+    let legacy_presets = dither_core::config::builtin_style_presets();
+    let v2_presets = dither_core::preset_store::builtin_preset_records();
+    assert_eq!(legacy_presets.len(), v2_presets.len());
+    assert!(legacy_presets.len() >= 27);
+
+    let w = 96u32;
+    let h = 64u32;
+    let src = generate_test_image(w, h);
+    let ctx = RenderContext::for_frame(0, 30.0, w, h);
+
+    for (leg, v2) in legacy_presets.iter().zip(v2_presets.iter()) {
+        assert_eq!(v2.preset_id, format!("builtin:{}", leg.id));
+
+        // Legacy curated stack construction
+        let leg_layers: Vec<EffectLayer> = if !leg.effect_chain.is_empty() {
+            leg.effect_chain.clone()
+        } else {
+            let mut dl = EffectLayer::new(1, EffectKind::Dither);
+            dl.name = format!("Dither: {}", leg.name);
+            dl.dither_config = Some(leg.config.clone());
+            vec![dl]
+        };
+        let v2_layers = v2.evaluate_stages_with_macros();
+        assert_eq!(
+            leg_layers.len(),
+            v2_layers.len(),
+            "QA-030: stage count mismatch for '{}'",
+            leg.id
+        );
+
+        let out_leg = apply_effect_layers_v2(&src, w, h, &ctx, false, &RenderConfig::default(), &leg_layers, None, None);
+        let out_v2 = apply_effect_layers_v2(&src, w, h, &ctx, false, &RenderConfig::default(), &v2_layers, None, None);
+        assert_eq!(
+            out_leg, out_v2,
+            "QA-030: v2 macro defaults diverged from curated preset '{}'!",
+            leg.id
+        );
+    }
+}
+
+#[test]
+fn qa_031_preset_lab_draft_renders_active_video_frame() {
+    let dir = std::env::temp_dir().join(format!("undithered_qa031_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let clip_path = dir.join("bright_green.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=#18e830:s=160x120:r=24:d=1.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            clip_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg required");
+    assert!(st.success());
+
+    let eng = ds_engine_new();
+    let cp = CString::new(clip_path.to_str().unwrap()).unwrap();
+    assert!(ds_nle_add_clip(eng, 0, cp.as_ptr(), 0) > 0);
+    assert_eq!(ds_seek_video_frame(eng, 10), 1);
+
+    // Empty-stage identity PresetRecord so we directly inspect the source buffer selected by ds_render_preset_draft!
+    let empty_preset = serde_json::json!({
+        "format": "undithered.preset",
+        "schema_version": 2,
+        "preset_id": "usr:test_identity",
+        "revision": 1,
+        "name": "Identity",
+        "stages": [],
+        "macros": []
+    });
+    let pj = CString::new(empty_preset.to_string()).unwrap();
+
+    let (pw, ph) = (160u32, 120u32);
+    let mut from_current = vec![0u8; (pw * ph * 4) as usize];
+    let mut from_chart = vec![0u8; (pw * ph * 4) as usize];
+    assert_eq!(ds_render_preset_draft(eng, pj.as_ptr(), 1, pw, ph, from_current.as_mut_ptr(), from_current.len()), 1);
+    assert_eq!(ds_render_preset_draft(eng, pj.as_ptr(), 0, pw, ph, from_chart.as_mut_ptr(), from_chart.len()), 1);
+
+    assert_ne!(
+        from_current, from_chart,
+        "QA-031: Preset Lab Current Image in Video workspace fell back to Studio Test Chart!"
+    );
+    // Center pixel of green video frame must be clearly green (G >> R and G >> B)!
+    let mid = ((ph / 2) * pw + (pw / 2)) as usize * 4;
+    assert!(
+        from_current[mid + 1] > 180 && from_current[mid] < 80 && from_current[mid + 2] < 90,
+        "QA-031: Preset Lab preview did not render the active green video frame (got RGB={},{},{})!",
+        from_current[mid], from_current[mid + 1], from_current[mid + 2]
+    );
+
+    ds_engine_free(eng);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qa_033_temporal_same_frame_idempotency_and_frame_hold_trail() {
+    let w = 64u32;
+    let h = 48u32;
+    let make_moving_frame = |f: u32| -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let bx = ((f * 9) % (w - 12)) as u32;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize * 4;
+                if x >= bx && x < bx + 12 && y >= 14 && y < 34 {
+                    buf[i] = 240;
+                    buf[i + 1] = 210;
+                    buf[i + 2] = 60;
+                } else {
+                    buf[i] = 16;
+                    buf[i + 1] = 18;
+                    buf[i + 2] = 24;
+                }
+                buf[i + 3] = 255;
+            }
+        }
+        buf
+    };
+
+    // 1. Repeated same-frame renders MUST be 100% byte-identical for VideoFeedback, Datamosh & FrameHold(trail)!
+    let mut trail_layer = EffectLayer::new(77, EffectKind::FrameHold);
+    trail_layer.string_params.insert("hold_mode".into(), "trail".into());
+    trail_layer.params.insert("trail_decay".into(), 0.85);
+
+    let test_layers = vec![
+        EffectLayer::new(75, EffectKind::VideoFeedback),
+        EffectLayer::new(76, EffectKind::Datamosh),
+        trail_layer,
+    ];
+    for layer in &test_layers {
+        let mut hist = dither_core::signal_fx::LayerHistoryStore::default();
+        let mut out_f4 = Vec::new();
+        for f in 0..=4u32 {
+            let src = make_moving_frame(f);
+            let ctx = RenderContext::for_frame(f, 30.0, w, h);
+            let out = apply_effect_layers_v2(&src, w, h, &ctx, true, &RenderConfig::default(), &[layer.clone()], None, Some(&mut hist));
+            if f == 4 {
+                out_f4 = out;
+            }
+        }
+        // Re-render frame 4 again: MUST NOT double-advance recursive temporal state!
+        let src4 = make_moving_frame(4);
+        let ctx4 = RenderContext::for_frame(4, 30.0, w, h);
+        let out_f4_repeat = apply_effect_layers_v2(&src4, w, h, &ctx4, true, &RenderConfig::default(), &[layer.clone()], None, Some(&mut hist));
+        assert_eq!(
+            out_f4, out_f4_repeat,
+            "QA-033: {:?} double-advanced temporal state on repeated same-frame render!",
+            layer.kind
+        );
+        assert_ne!(out_f4, src4, "QA-033: {:?} should be non-identity by frame 4!", layer.kind);
+    }
+
+    // 2. FrameHold trail_decay MUST strongly affect output when hold_mode == "trail"!
+    let run_trail = |decay: f32| -> Vec<u8> {
+        let mut l = EffectLayer::new(88, EffectKind::FrameHold);
+        l.string_params.insert("hold_mode".into(), "trail".into());
+        l.params.insert("trail_decay".into(), decay);
+        let mut hist = dither_core::signal_fx::LayerHistoryStore::default();
+        let mut last = Vec::new();
+        for f in 0..=4u32 {
+            let src = make_moving_frame(f);
+            let ctx = RenderContext::for_frame(f, 30.0, w, h);
+            last = apply_effect_layers_v2(&src, w, h, &ctx, true, &RenderConfig::default(), &[l.clone()], None, Some(&mut hist));
+        }
+        last
+    };
+    let t_low = run_trail(0.0);
+    let t_high = run_trail(0.95);
+    assert_ne!(t_low, t_high, "QA-033: FrameHold.trail_decay did not respond in hold_mode='trail'!");
+}

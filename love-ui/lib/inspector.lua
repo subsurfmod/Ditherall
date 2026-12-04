@@ -344,21 +344,33 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
     end
     local kf_state_fn = callbacks.kf_state or function() return nil end
     local toggle_kf_fn = callbacks.toggle_kf or function() end
+    local drv_state_fn = callbacks.drv_state
+    local open_drv_fn = callbacks.open_driver
     local on_param_drag_fn = callbacks.on_param_drag or function() end
 
     layer.params = json.object(layer.params or {})
     layer.string_params = json.object(layer.string_params or {})
 
+    -- Index schema defaults so `show_when` evaluates accurately even before defaults are explicitly stored
+    local default_strs = {}
+    local adv_count = 0
+    for _, p in ipairs(schema.params) do
+        if p.default_str ~= nil then default_strs[p.id] = p.default_str end
+        if p.advanced and not (p.show_when and p.show_when.values and p.show_when.values[1] == "__legacy__") then
+            adv_count = adv_count + 1
+        end
+    end
+
     local adv_key = "layer_" .. tostring(layer.id)
     local show_adv = Inspector.state.advanced_by_key[adv_key] == true
 
-    if schema.has_basic_toggle then
-        local bw = math.floor((w - 6) * 0.5)
+    if adv_count > 0 then
+        local bw = math.floor((w - 6) * 0.44)
         if UI.button(adv_key .. "_bas", "Basic", x, cy, bw, 22, { active = not show_adv, ghost = show_adv, font = UI.fonts.xs, align = "center" }) then
             Inspector.state.advanced_by_key[adv_key] = false
             show_adv = false
         end
-        if UI.button(adv_key .. "_adv", "Advanced", x + bw + 6, cy, w - bw - 6, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
+        if UI.button(adv_key .. "_adv", "Advanced (+" .. tostring(adv_count) .. ")", x + bw + 6, cy, w - bw - 6, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
             Inspector.state.advanced_by_key[adv_key] = true
             show_adv = true
         end
@@ -366,7 +378,11 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
     end
 
     local function get_str(key)
-        return layer.string_params[key]
+        local v = layer.string_params[key]
+        if v ~= nil and v ~= "" then return v end
+        if default_strs[key] ~= nil then return default_strs[key] end
+        if layer.params[key] ~= nil then return tostring(layer.params[key]) end
+        return ""
     end
 
     local cur_group = nil
@@ -376,14 +392,14 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 cur_group = p.group
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print("── " .. cur_group:upper(), x, cy + 2)
+                love.graphics.print("-- " .. cur_group:upper(), x, cy + 2)
                 cy = cy + 16
             end
 
             local uid = "sp_" .. tostring(layer.id) .. "_" .. p.id
             if p.kind == "choice" then
                 local cur_v = layer.string_params[p.id] or p.default_str or (p.choices[1] and p.choices[1].value)
-                local nv, c, h = UI.switcher(uid, p.label:lower(), p.choices or {}, cur_v, x, cy, w)
+                local nv, c, h = UI.switcher(uid, p.label, p.choices or {}, cur_v, x, cy, w)
                 if c then
                     layer.string_params[p.id] = nv
                     changed = true
@@ -393,7 +409,7 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 local raw_v = layer.params[p.id]
                 if raw_v == nil then raw_v = p.default_num or 0 end
                 local cur_v = (raw_v == true) or (type(raw_v) == "number" and raw_v >= 0.5)
-                local nv, c, h = UI.toggle(uid, p.label:lower(), cur_v, x, cy, w)
+                local nv, c, h = UI.toggle(uid, p.label, cur_v, x, cy, w)
                 if c then
                     layer.params[p.id] = nv and 1.0 or 0.0
                     changed = true
@@ -403,7 +419,7 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 local cur_s = layer.string_params[p.id] or p.default_str or "42"
                 love.graphics.setFont(UI.fonts.sm)
                 UI.set_color(UI.theme.text_dim)
-                love.graphics.print(p.label:lower() .. ": " .. tostring(cur_s), x, cy + 4)
+                love.graphics.print(UI.truncate(UI.fonts.sm, p.label .. ": " .. tostring(cur_s), w - 108), x, cy + 4)
                 if UI.button(uid .. "_m", "-1", x + w - 102, cy, 28, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                     local n = math.max(0, (tonumber(cur_s) or 42) - 1)
                     layer.string_params[p.id] = tostring(math.floor(n))
@@ -423,20 +439,28 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 local def = p.default_num or 0.0
                 local shown = eval_param(layer, p.id, def)
                 local kstate = kf_state_fn(layer, p.id)
-                local nv, c, h, kfc = UI.slider(uid, p.label:lower(), shown, p.min, p.max, x, cy, w, {
+                local dstate = drv_state_fn and drv_state_fn(layer, p.id) or nil
+                local nv, c, h, kfc, drvc = UI.slider(uid, p.label, shown, p.min, p.max, x, cy, w, {
                     default = def,
                     int = (p.kind == "int"),
                     log = (p.scale == "log"),
                     suffix = format_unit_suffix(p.unit),
                     kf_state = kstate,
+                    drv_state = dstate,
                     help = p.help,
                 })
-                if kfc then
+                if drvc and open_drv_fn then
+                    open_drv_fn(layer, p.id, p.label, p.min, p.max, def)
+                elseif kfc then
                     toggle_kf_fn(layer, p.id, shown)
                     changed = true
                 elseif c then
-                    layer.params[p.id] = nv
-                    on_param_drag_fn(layer, p.id, nv, kstate)
+                    if callbacks.on_param_edit then
+                        callbacks.on_param_edit(layer, p.id, nv, kstate)
+                    else
+                        layer.params[p.id] = nv
+                        on_param_drag_fn(layer, p.id, nv, kstate)
+                    end
                     changed = true
                 end
                 cy = cy + h
@@ -498,26 +522,42 @@ local function write_spectral_field(spec, id, val)
     end
 end
 
-function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors)
+function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, callbacks)
     local cy = y
     local changed = false
     if not schema then return false, 0 end
+    callbacks = callbacks or {}
+    local id_tag = tostring(callbacks.id_prefix or "dsp")
+    local kf_state_fn = callbacks.kf_state or function() return nil end
+    local toggle_kf_fn = callbacks.toggle_kf or function() end
+    local drv_state_fn = callbacks.drv_state
+    local open_drv_fn = callbacks.open_driver
+    local eval_sp_fn = callbacks.eval_param
 
-    local adv_key = "dither_spectral"
+    local default_strs = {}
+    local adv_count = 0
+    for _, p in ipairs(schema.params) do
+        if p.default_str ~= nil then default_strs[p.id] = p.default_str end
+        if p.advanced then adv_count = adv_count + 1 end
+    end
+
+    local adv_key = "dither_spectral_" .. id_tag
     local show_adv = Inspector.state.advanced_by_key[adv_key] == true
-    local bw = math.floor((w - 6) * 0.5)
-    if UI.button("dsp_bas", "Basic", x, cy, bw, 22, { active = not show_adv, ghost = show_adv, font = UI.fonts.xs, align = "center" }) then
+    local bw = math.floor((w - 6) * 0.44)
+    if UI.button(id_tag .. "_bas", "Basic", x, cy, bw, 22, { active = not show_adv, ghost = show_adv, font = UI.fonts.xs, align = "center" }) then
         Inspector.state.advanced_by_key[adv_key] = false
         show_adv = false
     end
-    if UI.button("dsp_adv", "Advanced", x + bw + 6, cy, w - bw - 6, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
+    if UI.button(id_tag .. "_adv", "Advanced (+" .. tostring(adv_count) .. ")", x + bw + 6, cy, w - bw - 6, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
         Inspector.state.advanced_by_key[adv_key] = true
         show_adv = true
     end
     cy = cy + 28
 
     local function get_str(k)
-        return read_spectral_field(spec, k, nil, "")
+        local v = read_spectral_field(spec, k, nil, default_strs[k] or "")
+        if v == nil or v == "" then return default_strs[k] or "" end
+        return v
     end
 
     local cur_group = nil
@@ -527,27 +567,27 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors)
                 cur_group = p.group
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print("── " .. cur_group:upper(), x, cy + 2)
+                love.graphics.print("-- " .. cur_group:upper(), x, cy + 2)
                 cy = cy + 16
             end
-            local uid = "dsp_" .. p.id
+            local uid = id_tag .. "_" .. p.id
             if p.kind == "choice" then
                 local cur_v = read_spectral_field(spec, p.id, nil, p.default_str)
-                local nv, c, h = UI.switcher(uid, p.label:lower(), p.choices or {}, cur_v, x, cy, w)
+                local nv, c, h = UI.switcher(uid, p.label, p.choices or {}, cur_v, x, cy, w)
                 if c then write_spectral_field(spec, p.id, nv); changed = true end
                 cy = cy + h
             elseif p.kind == "bool" then
                 local raw_v = read_spectral_field(spec, p.id, nil, nil)
                 if raw_v == nil then raw_v = (p.default_num or 0) >= 0.5 end
                 local cur_v = (raw_v == true) or (type(raw_v) == "number" and raw_v >= 0.5)
-                local nv, c, h = UI.toggle(uid, p.label:lower(), cur_v, x, cy, w)
+                local nv, c, h = UI.toggle(uid, p.label, cur_v, x, cy, w)
                 if c then write_spectral_field(spec, p.id, nv); changed = true end
                 cy = cy + h
             elseif p.kind == "seed" then
                 local cur_s = tostring(read_spectral_field(spec, p.id, nil, "42"))
                 love.graphics.setFont(UI.fonts.sm)
                 UI.set_color(UI.theme.text_dim)
-                love.graphics.print(p.label:lower() .. ": " .. cur_s, x, cy + 4)
+                love.graphics.print(UI.truncate(UI.fonts.sm, p.label .. ": " .. cur_s, w - 108), x, cy + 4)
                 if UI.button(uid .. "_m", "-1", x + w - 102, cy, 28, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                     write_spectral_field(spec, p.id, tostring(math.max(0, (tonumber(cur_s) or 42) - 1))); changed = true
                 end
@@ -560,22 +600,40 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors)
                 cy = cy + 28
             else
                 local def = p.default_num or 0.0
-                local cur_v = tonumber(read_spectral_field(spec, p.id, def, nil)) or def
-                local nv, c, h = UI.slider(uid, p.label:lower(), cur_v, p.min, p.max, x, cy, w, {
+                local base_v = tonumber(read_spectral_field(spec, p.id, def, nil)) or def
+                local cur_v = eval_sp_fn and eval_sp_fn(p.id, base_v) or base_v
+                local kstate = kf_state_fn(p.id)
+                local dstate = drv_state_fn and drv_state_fn(p.id) or nil
+                local nv, c, h, kfc, drvc = UI.slider(uid, p.label, cur_v, p.min, p.max, x, cy, w, {
                     default = def,
                     int = (p.kind == "int"),
                     log = (p.scale == "log"),
                     suffix = format_unit_suffix(p.unit),
+                    kf_state = kstate,
+                    drv_state = dstate,
                     help = p.help,
                 })
-                if c then write_spectral_field(spec, p.id, nv); changed = true end
+                if drvc and open_drv_fn then
+                    open_drv_fn(p.id, p.label, p.min, p.max, def)
+                elseif kfc then
+                    toggle_kf_fn(p.id, cur_v)
+                    changed = true
+                elseif c then
+                    if callbacks.on_param_edit then
+                        local handled = callbacks.on_param_edit(p.id, nv, kstate)
+                        if not handled then write_spectral_field(spec, p.id, nv) end
+                    else
+                        write_spectral_field(spec, p.id, nv)
+                    end
+                    changed = true
+                end
                 cy = cy + h
             end
         end
     end
 
     -- Multi-stop emission gradient editor right inside Spectral Phosphor inspector!
-    local new_stops, gchg, gh = Inspector.draw_gradient_editor("dsp_grad", spec.gradient, x, cy + 4, w, palette_colors)
+    local new_stops, gchg, gh = Inspector.draw_gradient_editor(id_tag .. "_grad", spec.gradient, x, cy + 4, w, palette_colors)
     if gchg then
         spec.gradient = new_stops
         changed = true

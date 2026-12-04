@@ -18,6 +18,7 @@ PresetLab.state = {
     draft_img = nil,
     draft_needs_render = true,
     use_current_image = true,
+    last_preview_ctx = nil,
     list_scroll = 0,
     insp_scroll = 0,
     loaded = false,
@@ -220,8 +221,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             end
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(is_sel and UI.theme.kf_active or UI.theme.text)
-            local lbl = (l.name or l.kind or "stage"):lower()
-            if #lbl > 16 then lbl = lbl:sub(1, 14) .. ".." end
+            local lbl = UI.truncate(UI.fonts.xs, (l.name or l.kind or "stage"):lower(), math.max(24, col1_w - 96))
             love.graphics.print(lbl, c1x + 33, cy + 6)
             if UI.button("pl_up_" .. i, "^", c1x + col1_w - 60, cy + 3, 16, 20, { ghost = true, font = UI.fonts.xs, align = "center" }) and i > 1 then
                 stages[i], stages[i - 1] = stages[i - 1], stages[i]
@@ -304,22 +304,37 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             cy = cy + sh
         end
 
-        -- Bottom Apply to Active Workspace buttons
-        local ab_y = body_y + body_h - 68
-        if UI.button("pl_app_append", "Append to Active Stack", c1x + 8, ab_y, col1_w - 16, 26, { primary = true, align = "center", font = UI.fonts.xs }) then
+        -- Bottom Apply to Active Workspace buttons + Explicit Target Breadcrumb (QA-032!)
+        local tgt = (cb.get_fx_target and cb.get_fx_target()) or { ok = true, label = "Active FX Stack" }
+        local ab_y = body_y + body_h - 88
+        UI.dotted_hline(c1x + 8, ab_y - 4, col1_w - 16)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(tgt.ok and UI.theme.text_dim or UI.theme.kf_active)
+        local t_lbl = UI.truncate(UI.fonts.xs, (tgt.ok and "TARGET: " or "NO TARGET: ") .. tostring(tgt.label or ""), math.max(24, col1_w - 20))
+        love.graphics.print(t_lbl, c1x + 10, ab_y)
+        if UI.button("pl_app_append", "Append to Active Stack", c1x + 8, ab_y + 20, col1_w - 16, 26, { primary = tgt.ok, ghost = not tgt.ok, align = "center", font = UI.fonts.xs }) then
             cb.apply_preset_record(st.draft, "append")
         end
-        if UI.button("pl_app_rep", "Replace Active Stack", c1x + 8, ab_y + 32, col1_w - 16, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        if UI.button("pl_app_rep", "Replace Active Stack", c1x + 8, ab_y + 52, col1_w - 16, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
             cb.apply_preset_record(st.draft, "replace")
         end
 
-        -- Column 2: Isolated Live Preview Canvas (never mutates open Image/Video!)
+        -- Column 2: Isolated Live Preview Canvas (Video-aware current frame or Image or Studio Chart — QA-031!)
         UI.dotted_rect(c2x, body_y, col2_w, body_h)
+        local pctx = (cb.get_preview_context and cb.get_preview_context()) or { workspace = "image", frame = 0, source_name = "" }
+        local is_vid_ws = (pctx.workspace == "video")
+        local ctx_sig = tostring(pctx.workspace) .. ":" .. tostring(pctx.frame or 0) .. ":" .. tostring(pctx.source_name or "") .. ":" .. tostring(pctx.state_rev or 0)
+        if st.last_preview_ctx ~= ctx_sig then
+            st.last_preview_ctx = ctx_sig
+            st.draft_needs_render = true
+        end
         local src_t_y = body_y + 8
-        if UI.button("pl_src_cur", "Current Image", c2x + 10, src_t_y, 110, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
+        local cur_src_lbl = is_vid_ws and ("Video Frame #" .. tostring(pctx.frame or 0)) or "Current Image"
+        local cur_btn_w = is_vid_ws and 136 or 110
+        if UI.button("pl_src_cur", cur_src_lbl, c2x + 10, src_t_y, cur_btn_w, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = true; st.draft_needs_render = true
         end
-        if UI.button("pl_src_tst", "Studio Test Chart", c2x + 126, src_t_y, 126, 22, { active = not st.use_current_image, ghost = st.use_current_image, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("pl_src_tst", "Studio Test Chart", c2x + 10 + cur_btn_w + 6, src_t_y, 126, 22, { active = not st.use_current_image, ghost = st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = false; st.draft_needs_render = true
         end
         if UI.button("pl_exp_json", "Export .undither-preset.json", c2x + col2_w - 196, src_t_y, 186, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
@@ -337,7 +352,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         end
         if st.draft_img then
             local pw, ph = st.draft_img:getDimensions()
-            local avail_w, avail_h = col2_w - 24, body_h - 52
+            local avail_w, avail_h = col2_w - 24, body_h - 72
             local sc = math.min(avail_w / pw, avail_h / ph)
             local dw, dh = pw * sc, ph * sc
             local ix = math.floor(c2x + (col2_w - dw) * 0.5)
@@ -346,6 +361,15 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             love.graphics.draw(st.draft_img, ix, iy, 0, sc, sc)
             UI.dotted_rect(ix - 1, iy - 1, dw + 2, dh + 2)
         end
+        -- Source readout footer under preview canvas (QA-031)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_muted)
+        local src_base = (pctx.source_name and pctx.source_name:match("([^/]+)$")) or pctx.source_name or ""
+        local src_note = st.use_current_image
+            and (is_vid_ws and ("PREVIEW SOURCE: Video Frame #" .. tostring(pctx.frame or 0) .. (src_base ~= "" and (" · " .. src_base) or "") .. " (480x320 draft)")
+                 or ("PREVIEW SOURCE: Current Image" .. (src_base ~= "" and (" · " .. src_base) or "") .. " (480x320 draft)"))
+            or "PREVIEW SOURCE: Studio Test Chart (480x320 draft)"
+        love.graphics.printf(src_note, c2x + 12, body_y + body_h - 22, col2_w - 24, "center")
 
         -- Column 3: Schema-Driven Inspector for Selected Stage
         UI.dotted_rect(c3x, body_y, col3_w, body_h)
@@ -467,16 +491,13 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             if is_sel then UI.solid_rect_outline(cx, cy, card_w, card_h, UI.theme.kf_active) else UI.dotted_rect(cx, cy, card_w, card_h) end
             love.graphics.setFont(UI.fonts.sm)
             UI.set_color(is_sel and UI.theme.kf_active or UI.theme.text)
-            local nm = rec.name or rec.preset_id
-            local max_nc = math.max(10, math.floor((card_w - 20) / 8.0))
-            if #nm > max_nc then nm = nm:sub(1, max_nc - 2) .. ".." end
+            local nm = UI.truncate(UI.fonts.sm, rec.name or rec.preset_id, math.max(24, card_w - 20))
             love.graphics.print(nm, cx + 10, cy + 8)
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
             local meta = string.format("%d pass%s · %s · r%d", #(rec.stages or {}), (#(rec.stages or {}) == 1 and "" or "es"), rec.builtin and "factory" or "user", rec.revision or 1)
-            love.graphics.print(meta, cx + 10, cy + 30)
-            local desc = rec.description or ""
-            if #desc > 48 then desc = desc:sub(1, 46) .. ".." end
+            love.graphics.print(UI.truncate(UI.fonts.xs, meta, math.max(24, card_w - 20)), cx + 10, cy + 30)
+            local desc = UI.truncate(UI.fonts.xs, rec.description or "", math.max(40, (card_w - 20) * 1.9))
             love.graphics.printf(desc, cx + 10, cy + 50, card_w - 20)
         end
     end
@@ -513,9 +534,16 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             love.graphics.print(string.format("  %d. %s", idx, (s.layer and (s.layer.name or s.layer.kind)) or "?"), dx + 12, dy)
             dy = dy + 16
         end
-        dy = dy + 12
+        dy = dy + 10
+        local tgt = (cb.get_fx_target and cb.get_fx_target()) or { ok = true, label = "Active FX Stack" }
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(tgt.ok and UI.theme.text_dim or UI.theme.kf_active)
+        local tline = (tgt.ok and "TARGET: " or "NO TARGET: ") .. tostring(tgt.label or "")
+        local _, tl_lines = UI.fonts.xs:getWrap(tline, inner_w)
+        love.graphics.printf(tline, dx + 12, dy, inner_w)
+        dy = dy + math.max(1, #tl_lines) * (UI.fonts.xs:getHeight() + 2) + 8
 
-        if UI.button("pl_act_app", "Append to Active Workspace", dx + 12, dy, detail_w - 24, 28, { primary = true, align = "center", font = UI.fonts.xs }) then
+        if UI.button("pl_act_app", "Append to Active Workspace", dx + 12, dy, detail_w - 24, 28, { primary = tgt.ok, ghost = not tgt.ok, align = "center", font = UI.fonts.xs }) then
             cb.apply_preset_record(sel_rec, "append")
         end; dy = dy + 34
         if UI.button("pl_act_rep", "Replace Active Stack", dx + 12, dy, detail_w - 24, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then

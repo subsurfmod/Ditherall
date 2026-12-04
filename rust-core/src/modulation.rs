@@ -140,6 +140,8 @@ pub struct SpectralSettings {
     pub highlight_spacing_px: f32,
     pub angle_deg: f32,
     pub phase_offset_rad: f32,
+    /// Optional independent fine-carrier phase offset for dual-carrier integer-cycle loops (MOT02).
+    pub fine_phase_offset_rad: f32,
     pub phase_amplitude_rad: f32,
     pub coarse_phase_amplitude_rad: f32,
     pub fine_phase_amplitude_rad: f32,
@@ -205,6 +207,7 @@ impl Default for SpectralSettings {
             highlight_spacing_px: 4.5,
             angle_deg: 0.0,
             phase_offset_rad: 0.0,
+            fine_phase_offset_rad: 0.0,
             phase_amplitude_rad: 8.0,
             coarse_phase_amplitude_rad: 3.0,
             fine_phase_amplitude_rad: 8.0,
@@ -328,7 +331,17 @@ impl SpectralSettings {
         s.background_spacing_px = sanitize_f32(s.background_spacing_px, 64.0, 2.0, 256.0);
         s.highlight_spacing_px = sanitize_f32(s.highlight_spacing_px, 4.5, 2.0, 64.0);
         s.angle_deg = sanitize_f32(s.angle_deg, 0.0, -3600.0, 3600.0).rem_euclid(360.0);
-        s.phase_offset_rad = sanitize_f32(s.phase_offset_rad, 0.0, -PI, PI);
+        // Wrap phase offsets modulo TAU so unwrapped multi-turn animation curves NEVER clip at +/-PI (MOT02!)
+        s.phase_offset_rad = if s.phase_offset_rad.is_finite() {
+            s.phase_offset_rad.rem_euclid(std::f32::consts::TAU)
+        } else {
+            0.0
+        };
+        s.fine_phase_offset_rad = if s.fine_phase_offset_rad.is_finite() {
+            s.fine_phase_offset_rad.rem_euclid(std::f32::consts::TAU)
+        } else {
+            0.0
+        };
         s.phase_amplitude_rad = sanitize_f32(s.phase_amplitude_rad, 8.0, -150.0, 150.0);
         s.coarse_phase_amplitude_rad = sanitize_f32(s.coarse_phase_amplitude_rad, 3.0, -150.0, 150.0);
         s.fine_phase_amplitude_rad = sanitize_f32(s.fine_phase_amplitude_rad, 8.0, -150.0, 150.0);
@@ -383,6 +396,7 @@ impl SpectralSettings {
         if let Some(v) = get_f("highlight_spacing_px") { self.highlight_spacing_px = v; }
         if let Some(v) = get_f("angle_deg") { self.angle_deg = v; }
         if let Some(v) = get_f("phase_offset_rad") { self.phase_offset_rad = v; }
+        if let Some(v) = get_f("fine_phase_offset_rad") { self.fine_phase_offset_rad = v; }
         if let Some(v) = get_f("phase_amplitude_rad") { self.phase_amplitude_rad = v; }
         if let Some(v) = get_f("coarse_phase_amplitude_rad") { self.coarse_phase_amplitude_rad = v; }
         if let Some(v) = get_f("fine_phase_amplitude_rad") { self.fine_phase_amplitude_rad = v; }
@@ -538,6 +552,7 @@ impl SpectralSettings {
         nums.insert("highlight_spacing_px".into(), self.highlight_spacing_px);
         nums.insert("angle_deg".into(), self.angle_deg);
         nums.insert("phase_offset_rad".into(), self.phase_offset_rad);
+        nums.insert("fine_phase_offset_rad".into(), self.fine_phase_offset_rad);
         nums.insert("phase_amplitude_rad".into(), self.phase_amplitude_rad);
         nums.insert("coarse_phase_amplitude_rad".into(), self.coarse_phase_amplitude_rad);
         nums.insert("fine_phase_amplitude_rad".into(), self.fine_phase_amplitude_rad);
@@ -1539,7 +1554,8 @@ fn render_spectral_validated(
     let oy = hi as f64 * 0.5;
     // Bounded time phase in [0, TAU) so long videos never lose f64 precision
     let time_phase = (s.phase_speed_rad_s as f64 * ctx.time_seconds).rem_euclid(std::f64::consts::TAU);
-    let base_phase_offset = s.phase_offset_rad as f64 + time_phase;
+    let base_phase_offset = (s.phase_offset_rad as f64 + time_phase).rem_euclid(std::f64::consts::TAU);
+    let fine_phase_offset = (s.phase_offset_rad as f64 + s.fine_phase_offset_rad as f64 + time_phase).rem_euclid(std::f64::consts::TAU);
 
     // 3. Correlated Noise Streams (wander + jitter + dropout)
     let base_seed = parse_seed_u64(&s.seed, 42);
@@ -1691,7 +1707,7 @@ fn render_spectral_validated(
                             + base_phase_offset;
                         frow[x] = omega_fg * (n_coord + d * 0.75)
                             + s.fine_phase_amplitude_rad as f64 * l
-                            + base_phase_offset;
+                            + fine_phase_offset;
                     }
                 });
 

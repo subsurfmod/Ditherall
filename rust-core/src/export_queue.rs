@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -27,6 +26,7 @@ pub enum ExportProfileId {
     PixelPerfectMasterFfv1,
     PngSequence,
     GifLoop,
+    WebpLoop,
     AudioWavOnly,
 }
 
@@ -83,6 +83,14 @@ pub fn builtin_export_profiles() -> Vec<ExportProfileSpec> {
             lossless: false,
         },
         ExportProfileSpec {
+            id: ExportProfileId::WebpLoop,
+            label: "Animated WebP Loop".into(),
+            description: "High-color lossless/lossy animated WebP loop".into(),
+            extension: "webp".into(),
+            pix_fmt: "yuva420p".into(),
+            lossless: false,
+        },
+        ExportProfileSpec {
             id: ExportProfileId::AudioWavOnly,
             label: "Audio Master (48 kHz WAV)".into(),
             description: "Sample-accurate stereo 48 kHz multi-track audio mixdown".into(),
@@ -102,10 +110,175 @@ pub struct ExportVerification {
     pub height: u32,
     pub duration_sec: f64,
     pub has_audio: bool,
+    #[serde(default)]
+    pub frame_count: u32,
+    #[serde(default)]
+    pub loop_count: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_durations_ms: Vec<u32>,
+    #[serde(default)]
+    pub status: String, // "verified" | "partial" | "verification_unavailable" | "failed"
     pub notes: Vec<String>,
 }
 
-/// Inspect a finished export file with `ffprobe` to verify actual streams, dimensions, pix_fmt, and expected audio (Doc 3 §11.3, V20, QA-018).
+/// Independent pure-Rust WebP RIFF `VP8X`/`ANIM`/`ANMF` parser (S04-016) so animated WebP
+/// verification NEVER reports `verified:true` with `0×0 / 0.0s` when ffprobe lacks WebP timing.
+pub fn verify_webp_riff(path: &str) -> ExportVerification {
+    let fail = |msg: String| ExportVerification {
+        verified: false,
+        codec: "webp".into(),
+        pix_fmt: String::new(),
+        width: 0,
+        height: 0,
+        duration_sec: 0.0,
+        has_audio: false,
+        frame_count: 0,
+        loop_count: 0,
+        frame_durations_ms: Vec::new(),
+        status: "verification_unavailable".into(),
+        notes: vec![msg],
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return fail("Failed to read WebP output file".into());
+    };
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return fail("Not a valid RIFF WEBP container".into());
+    }
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut has_alpha = false;
+    let mut loop_count = 0u16;
+    let mut frame_durations_ms = Vec::new();
+    let mut off = 12usize;
+    while off + 8 <= bytes.len() {
+        let fourcc = &bytes[off..off + 4];
+        let clen = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]) as usize;
+        let payload_start = off + 8;
+        let payload_end = (payload_start + clen).min(bytes.len());
+        let payload = &bytes[payload_start..payload_end];
+        if fourcc == b"VP8X" && payload.len() >= 10 {
+            has_alpha = (payload[0] & 0x10) != 0;
+            width = 1 + (payload[4] as u32 | ((payload[5] as u32) << 8) | ((payload[6] as u32) << 16));
+            height = 1 + (payload[7] as u32 | ((payload[8] as u32) << 8) | ((payload[9] as u32) << 16));
+        } else if fourcc == b"ANIM" && payload.len() >= 6 {
+            loop_count = u16::from_le_bytes([payload[4], payload[5]]);
+        } else if fourcc == b"ANMF" && payload.len() >= 16 {
+            let dur_ms = payload[12] as u32 | ((payload[13] as u32) << 8) | ((payload[14] as u32) << 16);
+            frame_durations_ms.push(dur_ms);
+        }
+        off = payload_start + clen + (clen & 1);
+    }
+    if width == 0 || height == 0 {
+        if let Ok((w, h)) = image::image_dimensions(path) {
+            width = w;
+            height = h;
+        }
+    }
+    let frame_count = frame_durations_ms.len() as u32;
+    let total_ms: u64 = frame_durations_ms.iter().map(|&d| d as u64).sum();
+    let duration_sec = (total_ms as f64) / 1000.0;
+    let pix_fmt = if has_alpha { "yuva420p" } else { "yuv420p" }.to_string();
+    let mut notes = Vec::new();
+    let ok = width > 0 && height > 0 && frame_count > 0 && total_ms > 0;
+    if ok {
+        notes.push(format!(
+            "RIFF WebP verified: {}x{}, {} ANMF frames, {} ms total (loop_count={})",
+            width, height, frame_count, total_ms, loop_count
+        ));
+    } else {
+        notes.push("WebP container lacks verifiable animation metadata (VP8X/ANMF)".into());
+    }
+    ExportVerification {
+        verified: ok,
+        codec: "webp".into(),
+        pix_fmt,
+        width,
+        height,
+        duration_sec,
+        has_audio: false,
+        frame_count,
+        loop_count,
+        frame_durations_ms,
+        status: if ok { "verified" } else { "verification_unavailable" }.into(),
+        notes,
+    }
+}
+
+/// Independent PNG sequence verifier (S04-016): checks count, range, dimensions, alpha, and real decode.
+pub fn verify_png_sequence(dir_path: &str, expected_frames: u32, fps: f64) -> ExportVerification {
+    let dir = Path::new(dir_path);
+    let mut pngs: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("png"))
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    pngs.sort();
+    let count = pngs.len() as u32;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut pix_fmt = "rgba".to_string();
+    let mut notes = Vec::new();
+    let mut decoded_ok = false;
+    if let Some(first) = pngs.first() {
+        match image::open(first) {
+            Ok(im) => {
+                width = im.width();
+                height = im.height();
+                pix_fmt = if im.color().has_alpha() { "rgba" } else { "rgb24" }.into();
+                decoded_ok = width > 0 && height > 0;
+            }
+            Err(e) => notes.push(format!("First PNG frame decode failed: {e}")),
+        }
+    }
+    if decoded_ok {
+        if let Some(last) = pngs.last() {
+            if let Ok(im) = image::open(last) {
+                if im.width() != width || im.height() != height {
+                    decoded_ok = false;
+                    notes.push(format!(
+                        "PNG dimension mismatch: first {}x{}, last {}x{}",
+                        width, height, im.width(), im.height()
+                    ));
+                }
+            } else {
+                decoded_ok = false;
+                notes.push("Last PNG frame decode failed".into());
+            }
+        }
+    }
+    if expected_frames > 0 && count != expected_frames {
+        notes.push(format!("Expected {expected_frames} PNG frames, found {count}"));
+    }
+    let ok = decoded_ok && count > 0 && (expected_frames == 0 || count == expected_frames);
+    if ok {
+        notes.push(format!("Verified {count} PNG frames ({width}x{height} {pix_fmt})"));
+    }
+    ExportVerification {
+        verified: ok,
+        codec: "png".into(),
+        pix_fmt,
+        width,
+        height,
+        duration_sec: count as f64 / fps.max(1.0),
+        has_audio: false,
+        frame_count: count,
+        loop_count: 0,
+        frame_durations_ms: Vec::new(),
+        status: if ok { "verified" } else { "failed" }.into(),
+        notes,
+    }
+}
+
+/// Inspect a finished export file with `ffprobe` to verify actual streams, dimensions, pix_fmt, and expected audio (Doc 3 §11.3, V20, QA-018, S04-016).
 pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> ExportVerification {
     if !Path::new(path).exists() {
         return ExportVerification {
@@ -116,10 +289,17 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
             height: 0,
             duration_sec: 0.0,
             has_audio: false,
+            frame_count: 0,
+            loop_count: 0,
+            frame_durations_ms: Vec::new(),
+            status: "failed".into(),
             notes: vec!["Output file does not exist".into()],
         };
     }
-    let out = Command::new("ffprobe")
+    if path.to_ascii_lowercase().ends_with(".webp") {
+        return verify_webp_riff(path);
+    }
+    let out = crate::video::host_command("ffprobe")
         .args(["-v", "error", "-show_streams", "-show_format", "-of", "json", path])
         .output();
     let Ok(out) = out else {
@@ -131,6 +311,10 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
             height: 0,
             duration_sec: 0.0,
             has_audio: false,
+            frame_count: 0,
+            loop_count: 0,
+            frame_durations_ms: Vec::new(),
+            status: "verification_unavailable".into(),
             notes: vec!["ffprobe unavailable".into()],
         };
     };
@@ -143,6 +327,10 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
             height: 0,
             duration_sec: 0.0,
             has_audio: false,
+            frame_count: 0,
+            loop_count: 0,
+            frame_durations_ms: Vec::new(),
+            status: "failed".into(),
             notes: vec![format!("ffprobe error: {}", String::from_utf8_lossy(&out.stderr).trim())],
         };
     }
@@ -155,6 +343,10 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
             height: 0,
             duration_sec: 0.0,
             has_audio: false,
+            frame_count: 0,
+            loop_count: 0,
+            frame_durations_ms: Vec::new(),
+            status: "failed".into(),
             notes: vec!["Failed to parse ffprobe JSON".into()],
         };
     };
@@ -162,15 +354,23 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
     let mut pix_fmt = String::new();
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut has_video = false;
     let mut has_audio = false;
+    let mut frame_count = 0u32;
     if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
         for s in streams {
             let stype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
             if stype == "video" && codec.is_empty() {
+                has_video = true;
                 codec = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 pix_fmt = s.get("pix_fmt").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                frame_count = s
+                    .get("nb_frames")
+                    .and_then(|v| v.as_str())
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0);
             } else if stype == "audio" {
                 has_audio = true;
                 if codec.is_empty() {
@@ -190,11 +390,22 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
     if pix_fmt == "yuv420p" {
         notes.push("4:2:0 chroma subsampling active (1px saturated lines may soften; use 4:4:4 or FFV1 for pixel-exact archive)".into());
     }
-    let mut verified = !codec.is_empty();
+    let mut verified = !codec.is_empty() && (!has_video || (width > 0 && height > 0));
+    if has_video && (width == 0 || height == 0) {
+        notes.push("Video stream metadata missing width/height (verification unavailable)".into());
+    }
     if expect_audio && !has_audio {
         verified = false;
         notes.push("Expected audio stream is missing in exported output".into());
     }
+    let status = if verified {
+        "verified"
+    } else if has_video && (width == 0 || height == 0) {
+        "verification_unavailable"
+    } else {
+        "failed"
+    }
+    .into();
     ExportVerification {
         verified,
         codec,
@@ -203,6 +414,10 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
         height,
         duration_sec,
         has_audio,
+        frame_count,
+        loop_count: 0,
+        frame_durations_ms: Vec::new(),
+        status,
         notes,
     }
 }
@@ -366,7 +581,15 @@ impl ExportQueue {
                             job.summary.status = ExportJobStatus::Done;
                             job.summary.phase = "verified".into();
                             job.summary.progress = 1.0;
-                            if job.summary.profile != ExportProfileId::PngSequence {
+                            if job.summary.profile == ExportProfileId::PngSequence {
+                                let expected = job.summary.end_frame.saturating_sub(job.summary.start_frame);
+                                let ver = verify_png_sequence(&job.summary.output_path, expected, job.summary.fps);
+                                if !ver.verified {
+                                    job.summary.phase = "verification_failed".into();
+                                    job.summary.error = ver.notes.last().cloned();
+                                }
+                                job.summary.verification = Some(ver);
+                            } else {
                                 let expects_audio = job.keep_audio
                                     && matches!(
                                         job.summary.profile,
@@ -456,6 +679,7 @@ impl ExportQueue {
             let fmt = match job.summary.profile {
                 ExportProfileId::PngSequence => "png_seq",
                 ExportProfileId::GifLoop => "gif",
+                ExportProfileId::WebpLoop => "webp",
                 ExportProfileId::High444H264 => "mp4_x264_444",
                 ExportProfileId::PixelPerfectMasterFfv1 => "mkv_ffv1",
                 _ => "mp4_nvenc",

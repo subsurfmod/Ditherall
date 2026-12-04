@@ -2,7 +2,7 @@
 //! Shares the exact same Rust renderer, v2 Preset recipes, ImageDocument compositor,
 //! and multi-track NLE engine as the Love2D Studio UI.
 
-use dither_core::compositor::{render_image_document, ImageStackMode};
+use dither_core::compositor::{render_image_document_ex, ImageDocument, ImageStackMode};
 use dither_core::config::{builtin_style_presets, Algorithm, PaletteSource, RenderConfig};
 use dither_core::effects::generate_test_image;
 use dither_core::krita::CustomThresholdPattern;
@@ -13,6 +13,7 @@ use dither_core::nle::{
 use dither_core::palette::builtin_palettes;
 use dither_core::pipeline::process_frame;
 use dither_core::preset_store::{builtin_preset_records, parse_preset_json, PresetRecord};
+use dither_core::project_io::{load_project_staged, save_dith_atomic, LoadedProject};
 use dither_core::registry::build_effect_schemas;
 use dither_core::render_core::RenderContext;
 use dither_core::timecode::RationalTime;
@@ -25,21 +26,29 @@ use std::time::Instant;
 
 fn print_help() {
     println!(
-        r#"Undithered CLI v0.3.0 (Rust Core — 53 Algorithms, 31 Layered Effects, 27 v2 Recipes)
+        concat!(
+            "Undithered CLI v",
+            env!("CARGO_PKG_VERSION"),
+            r#" (Rust Core — 53 Algorithms, 31 Layered Effects, 27 v2 Recipes)
 
 USAGE:
+  dither-cli --version
   dither-cli list-algorithms
   dither-cli list-palettes
   dither-cli list-presets
   dither-cli list-effects [--json]
   dither-cli image <input> <output> [--preset <id|file.json>] [--algo <Algorithm>] [--palette <id>] [--scale <1..16>] [--spread <0..4>] [--pattern <img.png>]
   dither-cli render-preset <input> <output> --preset <id|file.json> [--pattern <img.png>]
-  dither-cli validate-project <file.undither>
-  dither-cli render-project <file.undither> <output.png> [--frame <N>] [--input <override.png>]
+  dither-cli project validate <file.dith|file.undither>
+  dither-cli project inspect <file.dith|file.undither>
+  dither-cli project migrate <old.undither> [--out <new.dith>] [--dry-run]
+  dither-cli validate-project <file.dith|file.undither>
+  dither-cli render-project <file.dith|file.undither> <output.png> [--frame <N>] [--input <override.png>]
   dither-cli video <input> <output> [--preset <id|file.json>] [--algo <Algorithm>] [--palette <id>] [--scale <1..16>] [--spread <0..4>] [--format mp4_nvenc|mp4_x264|gif|webp|png_seq] [--crf <0..51>]
   dither-cli test-pattern <output.png> [width] [height] [--preset <id|file.json>] [--algo <Algorithm>] [--palette <id>] [--scale <1..16>] [--spread <0..4>]
   dither-cli benchmark [width] [height]
 "#
+        )
     );
 }
 
@@ -298,26 +307,8 @@ fn render_rgba_with_options(
     }
 }
 
-#[derive(serde::Deserialize)]
-struct ProjectFile {
-    #[serde(default)]
-    app: String,
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    workspace_tab: String,
-    #[serde(default)]
-    image_source_path: String,
-    #[serde(default)]
-    image_config: RenderConfig,
-    nle: NleProject,
-}
-
-fn load_project_file(path: &str) -> Result<ProjectFile, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("Failed to read '{path}': {e}"))?;
-    let pf: ProjectFile =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid project JSON '{path}': {e}"))?;
-    Ok(pf)
+fn load_any_project(path: &str) -> Result<LoadedProject, String> {
+    load_project_staged(Path::new(path))
 }
 
 fn main() {
@@ -329,6 +320,7 @@ fn main() {
 
     match args[1].as_str() {
         "-h" | "--help" | "help" => print_help(),
+        "-V" | "--version" | "version" => println!("dither-cli {}", env!("CARGO_PKG_VERSION")),
         "list-algorithms" => {
             println!("Available Dithering Algorithms ({}):", Algorithm::ALL.len());
             for a in Algorithm::ALL {
@@ -418,27 +410,148 @@ fn main() {
             });
             println!("Rendered '{input}' ({ow}x{oh}) in {dt:.1} ms -> '{output}'");
         }
-        "validate-project" => {
-            if args.len() != 3 {
-                eprintln!("Usage: dither-cli validate-project <file.undither>");
+        "project" => {
+            if args.len() < 4 {
+                eprintln!("Usage: dither-cli project <validate|inspect|migrate> <file> [--out <dest.dith>] [--dry-run]");
                 std::process::exit(2);
             }
-            match load_project_file(&args[2]) {
-                Ok(pf) => {
+            let sub = args[2].as_str();
+            let target = args[3].as_str();
+            match sub {
+                "validate" | "inspect" => match load_any_project(target) {
+                    Ok(loaded) => {
+                        let pf = &loaded.project;
+                        let summary = serde_json::json!({
+                            "ok": true,
+                            "format": pf.format,
+                            "schema_version": pf.schema_version,
+                            "source_format": loaded.source_format,
+                            "migrated_from_version": loaded.migrated_from_version,
+                            "project_id": pf.project_id,
+                            "title": pf.title,
+                            "revision": pf.revision,
+                            "workspace_tab": pf.workspace_tab,
+                            "width": pf.nle.width,
+                            "height": pf.nle.height,
+                            "fps": pf.nle.fps,
+                            "assets": pf.nle.assets.len(),
+                            "compositions": pf.nle.compositions.len(),
+                            "video_tracks": pf.nle.tracks.len(),
+                            "audio_tracks": pf.nle.audio_tracks.len(),
+                            "video_fx_layers": pf.nle.effect_layers.len(),
+                            "image_fx_layers": pf.nle.image_effect_layers.len(),
+                            "has_image_doc": pf.nle.image_doc.is_some(),
+                            "missing_media": loaded.missing_media,
+                            "warnings": loaded.warnings,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+                    }
+                    Err(e) => {
+                        eprintln!("Project {sub} failed: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                "migrate" => {
+                    let mut out_path: Option<String> = None;
+                    let mut dry_run = false;
+                    let mut idx = 4;
+                    while idx < args.len() {
+                        match args[idx].as_str() {
+                            "--out" => {
+                                let v = match require_value(&args, idx, "--out") {
+                                    Ok(s) => s,
+                                    Err(e) => { eprintln!("Error: {e}"); std::process::exit(2); }
+                                };
+                                out_path = Some(v.to_string());
+                                idx += 2;
+                            }
+                            "--dry-run" => {
+                                dry_run = true;
+                                idx += 1;
+                            }
+                            other => {
+                                eprintln!("Unknown flag '{other}'");
+                                std::process::exit(2);
+                            }
+                        }
+                    }
+                    match load_any_project(target) {
+                        Ok(loaded) => {
+                            let dest = out_path.unwrap_or_else(|| {
+                                let p = Path::new(target);
+                                p.with_extension("dith").display().to_string()
+                            });
+                            if dry_run {
+                                let rep = serde_json::json!({
+                                    "ok": true,
+                                    "dry_run": true,
+                                    "source": target,
+                                    "destination": dest,
+                                    "source_format": loaded.source_format,
+                                    "migrated_from_version": loaded.migrated_from_version,
+                                    "warnings": loaded.warnings,
+                                    "missing_media_count": loaded.missing_media.len(),
+                                });
+                                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                            } else {
+                                match save_dith_atomic(Path::new(&dest), &loaded.project) {
+                                    Ok(receipt) => {
+                                        let rep = serde_json::json!({
+                                            "ok": true,
+                                            "source": target,
+                                            "destination": receipt.path,
+                                            "bytes": receipt.bytes,
+                                            "source_format": loaded.source_format,
+                                            "migrated_from_version": loaded.migrated_from_version,
+                                            "warnings": loaded.warnings,
+                                        });
+                                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                                    }
+                                    Err(e) => {
+                                        eprintln!("Migration write failed: {e}");
+                                        std::process::exit(1);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Migration load failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("Unknown project subcommand '{other}'. Expected: validate | inspect | migrate");
+                    std::process::exit(2);
+                }
+            }
+        }
+        "validate-project" => {
+            if args.len() != 3 {
+                eprintln!("Usage: dither-cli validate-project <file.dith|file.undither>");
+                std::process::exit(2);
+            }
+            match load_any_project(&args[2]) {
+                Ok(loaded) => {
+                    let pf = &loaded.project;
                     let summary = serde_json::json!({
                         "ok": true,
-                        "app": pf.app,
-                        "version": pf.version,
+                        "format": pf.format,
+                        "schema_version": pf.schema_version,
+                        "source_format": loaded.source_format,
                         "workspace_tab": pf.workspace_tab,
                         "width": pf.nle.width,
                         "height": pf.nle.height,
                         "fps": pf.nle.fps,
+                        "assets": pf.nle.assets.len(),
+                        "compositions": pf.nle.compositions.len(),
                         "video_tracks": pf.nle.tracks.len(),
                         "audio_tracks": pf.nle.audio_tracks.len(),
                         "video_fx_layers": pf.nle.effect_layers.len(),
                         "image_fx_layers": pf.nle.image_effect_layers.len(),
                         "has_image_doc": pf.nle.image_doc.is_some(),
                         "image_doc_enabled": pf.nle.image_doc_enabled,
+                        "missing_media": loaded.missing_media.len(),
                     });
                     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
                 }
@@ -450,7 +563,7 @@ fn main() {
         }
         "render-project" => {
             if args.len() < 4 {
-                eprintln!("Usage: dither-cli render-project <file.undither> <output.png> [--frame N] [--input img.png]");
+                eprintln!("Usage: dither-cli render-project <file.dith|file.undither> <output.png> [--frame N] [--input img.png]");
                 std::process::exit(2);
             }
             let proj_path = &args[2];
@@ -462,13 +575,14 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            let pf = match load_project_file(proj_path) {
+            let loaded = match load_any_project(proj_path) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("Error: {e}");
                     std::process::exit(1);
                 }
             };
+            let pf = loaded.project;
             let t0 = Instant::now();
             let (rgba, ow, oh) = if pf.workspace_tab == "video" && pf.nle.has_clips() {
                 let mut vcache = HashMap::new();
@@ -538,15 +652,31 @@ fn main() {
                 };
                 if pf.nle.image_doc_enabled && pf.nle.image_doc.is_some() {
                     let mut icache = HashMap::new();
-                    render_image_document(
-                        pf.nle.image_doc.as_ref().unwrap(),
+                    let doc = pf.nle.image_doc.as_ref().unwrap();
+                    let comp_lookup: HashMap<String, &ImageDocument> = pf
+                        .nle
+                        .compositions
+                        .iter()
+                        .map(|c| (c.comp_id.clone(), c))
+                        .collect();
+                    let fps = doc.timing.as_ref().map(|t| t.fps()).unwrap_or(pf.nle.fps);
+                    let cw = if doc.canvas_width > 0 { doc.canvas_width } else { sw };
+                    let ch = if doc.canvas_height > 0 { doc.canvas_height } else { sh };
+                    let ctx = RenderContext::for_frame(opts.frame, fps, cw, ch);
+                    render_image_document_ex(
+                        doc,
                         &src_rgba,
                         sw,
                         sh,
                         &pf.image_config,
+                        &ctx,
+                        doc.timing.is_some() || opts.frame > 0,
+                        true,
+                        &comp_lookup,
                         None,
                         &mut icache,
                         None,
+                        0,
                     )
                 } else if pf.nle.image_stack_mode == ImageStackMode::ExplicitStack {
                     if pf.nle.image_effect_layers.is_empty() {

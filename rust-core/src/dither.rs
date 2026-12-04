@@ -92,7 +92,7 @@ pub fn apply_dithering_with_ctx(
         Patterning3x3 => dither_patterning(src_rgba, w, h, cfg, palette, 3),
         AsciiMosaic => dither_ascii_mosaic(src_rgba, w, h, cfg, palette),
 
-        ModulationWave => crate::signal_fx::fx_modulation_wave(
+        ModulationWave => crate::signal_fx::fx_modulation_wave_ex(
             src_rgba,
             w,
             h,
@@ -101,9 +101,10 @@ pub fn apply_dithering_with_ctx(
             (0.5 + cfg.threshold_bias).clamp(0.1, 0.9),
             if cfg.halftone_angle >= 120.0 { 1.25 } else if cfg.halftone_angle >= 60.0 { 0.85 } else { 0.0 },
             frame_idx,
+            if cfg.phase_turns.abs() > 1e-7 { Some(cfg.phase_turns) } else { Option::None },
             Some(palette),
         ),
-        RuttEtraScanline => crate::signal_fx::fx_rutt_etra(
+        RuttEtraScanline => crate::signal_fx::fx_rutt_etra_ex(
             src_rgba,
             w,
             h,
@@ -111,6 +112,7 @@ pub fn apply_dithering_with_ctx(
             (0.65 + cfg.spread * 1.1).clamp(0.1, 2.0),
             (1.4 + cfg.threshold_bias * 2.5).clamp(0.6, 3.5),
             0.55,
+            cfg.phase_turns,
             Some(palette),
         ),
         ChromaLumaDelay => crate::signal_fx::fx_chroma_delay(
@@ -121,7 +123,7 @@ pub fn apply_dithering_with_ctx(
             (cfg.halftone_cell * 0.9).clamp(2.0, 20.0),
             (1.0 + cfg.spread).clamp(0.4, 2.4),
         ),
-        FmAmWaveform => crate::signal_fx::fx_fm_am_wave(
+        FmAmWaveform => crate::signal_fx::fx_fm_am_wave_ex(
             src_rgba,
             w,
             h,
@@ -130,15 +132,17 @@ pub fn apply_dithering_with_ctx(
             (0.65 + cfg.threshold_bias).clamp(0.0, 1.0),
             cfg.halftone_angle >= 45.0,
             frame_idx,
+            if cfg.phase_turns.abs() > 1e-7 { Some(cfg.phase_turns) } else { Option::None },
             Some(palette),
         ),
-        LineEngraving => crate::signal_fx::fx_line_engraving(
+        LineEngraving => crate::signal_fx::fx_line_engraving_ex(
             src_rgba,
             w,
             h,
             (cfg.halftone_cell * 16.0).clamp(18.0, 260.0),
             cfg.halftone_angle,
             cfg.threshold_bias > 0.12,
+            cfg.phase_turns,
             Some(palette),
         ),
         VoronoiStipple => crate::signal_fx::fx_voronoi_stipple(
@@ -859,7 +863,11 @@ fn dither_error_diffusion(
             out[o] = q_u8[0];
             out[o + 1] = q_u8[1];
             out[o + 2] = q_u8[2];
-            let alpha_t = dither_factor_blue_noise_64(x, y);
+            let alpha_t = if cfg.alpha_mode == AlphaMode::Dither {
+                dither_factor_blue_noise_64(x, y)
+            } else {
+                0.5
+            };
             out[o + 3] = resolve_alpha(src_rgba[o + 3], alpha_t, cfg);
 
             let err = [
@@ -875,6 +883,10 @@ fn dither_error_diffusion(
                     (x + dx * dir, y + dy)
                 }
             };
+
+            let lo_lim = -err_lim;
+            let hi_lim = 1.0 + err_lim;
+            let wu = w as usize;
 
             match cfg.algorithm {
                 Algorithm::Ostromoukhov | Algorithm::ZhouFang => {
@@ -909,13 +921,42 @@ fn dither_error_diffusion(
                     );
                 }
                 _ => {
-                    let mut pts = [(0i32, 0i32, 0.0f32); 16];
-                    let cnt = taps.len().min(16);
-                    for i in 0..cnt {
-                        let p = map_tap(taps[i].dx, taps[i].dy);
-                        pts[i] = (p.0, p.1, taps[i].w);
+                    // Fast interior path: zero temporary array copy & zero per-tap bounds branches on 99% of pixels!
+                    if !renorm_border
+                        && effective_order != ScanOrder::Column
+                        && x >= 3
+                        && x < wi - 3
+                        && y < hi - 3
+                    {
+                        for tap in taps {
+                            let ni = ((y + tap.dy) as usize) * wu + ((x + tap.dx * dir) as usize);
+                            let wt = tap.w;
+                            let p = &mut buf[ni];
+                            p[0] = (p[0] + err[0] * wt).clamp(lo_lim, hi_lim);
+                            p[1] = (p[1] + err[1] * wt).clamp(lo_lim, hi_lim);
+                            p[2] = (p[2] + err[2] * wt).clamp(lo_lim, hi_lim);
+                        }
+                    } else if !renorm_border {
+                        for tap in taps {
+                            let (nx, ny) = map_tap(tap.dx, tap.dy);
+                            if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
+                                let ni = (ny as usize) * wu + (nx as usize);
+                                let wt = tap.w;
+                                let p = &mut buf[ni];
+                                p[0] = (p[0] + err[0] * wt).clamp(lo_lim, hi_lim);
+                                p[1] = (p[1] + err[1] * wt).clamp(lo_lim, hi_lim);
+                                p[2] = (p[2] + err[2] * wt).clamp(lo_lim, hi_lim);
+                            }
+                        }
+                    } else {
+                        let mut pts = [(0i32, 0i32, 0.0f32); 16];
+                        let cnt = taps.len().min(16);
+                        for i in 0..cnt {
+                            let p = map_tap(taps[i].dx, taps[i].dy);
+                            pts[i] = (p.0, p.1, taps[i].w);
+                        }
+                        distribute(&mut buf, &pts[..cnt], err);
                     }
-                    distribute(&mut buf, &pts[..cnt], err);
                 }
             }
         }

@@ -21,6 +21,8 @@ pub struct LayerCheckpoint {
     pub h: u32,
     pub prev_input: Option<(u32, Vec<u8>)>,
     pub prev_output: Option<(u32, Vec<u8>)>,
+    pub prev_prev_input: Option<(u32, Vec<u8>)>,
+    pub prev_prev_output: Option<(u32, Vec<u8>)>,
     pub rd_a: Vec<f32>,
     pub rd_b: Vec<f32>,
     pub rd_gw: usize,
@@ -32,6 +34,8 @@ impl LayerCheckpoint {
     pub fn memory_bytes(&self) -> usize {
         self.prev_input.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
             + self.prev_output.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
+            + self.prev_prev_input.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
+            + self.prev_prev_output.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
             + (self.rd_a.len() + self.rd_b.len()) * std::mem::size_of::<f32>()
     }
 }
@@ -51,6 +55,10 @@ pub struct LayerTemporalState {
     pub prev_input: Option<(u32, Vec<u8>)>,
     /// Separate previous OUTPUT frame (for recursive feedback smear / datamosh / video feedback).
     pub prev_output: Option<(u32, Vec<u8>)>,
+    /// Committed input/output from the frame strictly BEFORE `last_frame_idx`, guaranteeing
+    /// same-frame re-renders NEVER double-advance recursive temporal state (QA-033!).
+    pub prev_prev_input: Option<(u32, Vec<u8>)>,
+    pub prev_prev_output: Option<(u32, Vec<u8>)>,
     /// Persistent Gray-Scott live chemical fields (A, B) for stateful Reaction-Diffusion.
     pub rd_a: Vec<f32>,
     pub rd_b: Vec<f32>,
@@ -68,6 +76,8 @@ impl LayerTemporalState {
         self.ring.clear();
         self.prev_input = None;
         self.prev_output = None;
+        self.prev_prev_input = None;
+        self.prev_prev_output = None;
         self.rd_a.clear();
         self.rd_b.clear();
         self.rd_gw = 0;
@@ -92,6 +102,8 @@ impl LayerTemporalState {
             h: self.h,
             prev_input: self.prev_input.clone(),
             prev_output: self.prev_output.clone(),
+            prev_prev_input: self.prev_prev_input.clone(),
+            prev_prev_output: self.prev_prev_output.clone(),
             rd_a: self.rd_a.clone(),
             rd_b: self.rd_b.clone(),
             rd_gw: self.rd_gw,
@@ -115,6 +127,8 @@ impl LayerTemporalState {
         self.last_frame_idx = Some(cf);
         self.prev_input = best.prev_input;
         self.prev_output = best.prev_output;
+        self.prev_prev_input = best.prev_prev_input;
+        self.prev_prev_output = best.prev_prev_output;
         self.rd_a = best.rd_a;
         self.rd_b = best.rd_b;
         self.rd_gw = best.rd_gw;
@@ -124,14 +138,81 @@ impl LayerTemporalState {
         Some(cf)
     }
 
+    /// Previous input strictly prior to `frame_idx` (safe across repeated same-frame renders!).
+    pub fn prev_input_before(&self, frame_idx: u32, expected_len: usize) -> Option<&[u8]> {
+        if let Some((f, ref b)) = self.prev_input {
+            if f < frame_idx && b.len() == expected_len {
+                return Some(b.as_slice());
+            }
+        }
+        if let Some((f, ref b)) = self.prev_prev_input {
+            if f < frame_idx && b.len() == expected_len {
+                return Some(b.as_slice());
+            }
+        }
+        None
+    }
+
+    /// Previous output strictly prior to `frame_idx` (safe across repeated same-frame renders!).
+    pub fn prev_output_before(&self, frame_idx: u32, expected_len: usize) -> Option<&[u8]> {
+        if let Some((f, ref b)) = self.prev_output {
+            if f < frame_idx && b.len() == expected_len {
+                return Some(b.as_slice());
+            }
+        }
+        if let Some((f, ref b)) = self.prev_prev_output {
+            if f < frame_idx && b.len() == expected_len {
+                return Some(b.as_slice());
+            }
+        }
+        None
+    }
+
+    /// Commit current frame's input/output without double-advancing on repeated same-frame renders.
+    pub fn commit_io(&mut self, frame_idx: u32, input: Option<Vec<u8>>, output: Option<Vec<u8>>) {
+        let same_frame = self.last_frame_idx == Some(frame_idx);
+        if !same_frame {
+            if self.prev_input.is_some() {
+                self.prev_prev_input = self.prev_input.take();
+            }
+            if self.prev_output.is_some() {
+                self.prev_prev_output = self.prev_output.take();
+            }
+        }
+        if let Some(inp) = input {
+            self.prev_input = Some((frame_idx, inp));
+        }
+        if let Some(out) = output {
+            self.prev_output = Some((frame_idx, out));
+        }
+        self.last_frame_idx = Some(frame_idx);
+    }
+
+    /// Number of buffered frames currently held by this layer (for UI temporal status feedback).
+    pub fn buffered_frames(&self) -> usize {
+        if !self.ring.is_empty() {
+            return self.ring.len();
+        }
+        let mut cnt = 0usize;
+        if self.prev_output.is_some() || self.prev_input.is_some() || self.held_frame.is_some() || self.rd_last_frame.is_some() {
+            cnt += 1;
+        }
+        if self.prev_prev_output.is_some() || self.prev_prev_input.is_some() {
+            cnt += 1;
+        }
+        cnt
+    }
+
     pub fn memory_bytes(&self) -> usize {
         let ring_b: usize = self.ring.iter().map(|(_, _, b)| b.len()).sum();
         let pi_b = self.prev_input.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
         let po_b = self.prev_output.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
+        let ppi_b = self.prev_prev_input.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
+        let ppo_b = self.prev_prev_output.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
         let rd_b = (self.rd_a.len() + self.rd_b.len()) * std::mem::size_of::<f32>();
         let cp_b: usize = self.checkpoints.iter().map(|c| c.memory_bytes()).sum();
         let hf_b = self.held_frame.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
-        ring_b + pi_b + po_b + rd_b + cp_b + hf_b
+        ring_b + pi_b + po_b + ppi_b + ppo_b + rd_b + cp_b + hf_b
     }
 
     /// Record pre-layer input frame into this layer's ring buffer.
@@ -222,6 +303,13 @@ impl LayerHistoryStore {
 
     pub fn total_bytes(&self) -> usize {
         self.layers.values().map(|s| s.memory_bytes()).sum()
+    }
+
+    pub fn layer_frame_counts(&self) -> HashMap<u64, usize> {
+        self.layers
+            .iter()
+            .map(|(&id, st)| (id, st.buffered_frames()))
+            .collect()
     }
 
     /// Evict oldest ring frames across layers until total memory fits strictly under `budget_bytes`.
@@ -328,12 +416,30 @@ pub fn fx_modulation_wave(
     frame_idx: u32,
     palette: Option<&CompiledPalette>,
 ) -> Vec<u8> {
+    fx_modulation_wave_ex(src, w, h, freq, amp, threshold, warp, frame_idx, None, palette)
+}
+
+pub fn fx_modulation_wave_ex(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    freq: f32,
+    amp: f32,
+    threshold: f32,
+    warp: f32,
+    frame_idx: u32,
+    phase_turns: Option<f32>,
+    palette: Option<&CompiledPalette>,
+) -> Vec<u8> {
     let mut out = vec![0u8; src.len()];
     let wi = w as i32;
     let hi = h as i32;
     let row_bytes = (w as usize) * 4;
     let (dark, light) = palette_dark_light(palette);
-    let phase = (frame_idx as f32) * 0.14;
+    let phase = match phase_turns {
+        Some(pt) => pt * std::f32::consts::TAU,
+        None => (frame_idx as f32) * 0.14,
+    };
 
     if warp >= 1.05 {
         // Vertical Contour Modulation (luminous phosphor vertical scanlines warped by brightness)
@@ -423,6 +529,20 @@ pub fn fx_rutt_etra(
     glow: f32,
     palette: Option<&CompiledPalette>,
 ) -> Vec<u8> {
+    fx_rutt_etra_ex(src, w, h, line_spacing, elevation, thickness, glow, 0.0, palette)
+}
+
+pub fn fx_rutt_etra_ex(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    line_spacing: f32,
+    elevation: f32,
+    thickness: f32,
+    glow: f32,
+    phase_turns: f32,
+    palette: Option<&CompiledPalette>,
+) -> Vec<u8> {
     let wi = w as usize;
     let hi = h as usize;
     let (dark, light) = palette_dark_light(palette);
@@ -435,12 +555,14 @@ pub fn fx_rutt_etra(
     }
 
     let step = line_spacing.round().clamp(2.0, 20.0) as usize;
+    let step_f = line_spacing.clamp(2.0, 20.0);
+    let phase_px = (phase_turns.rem_euclid(1.0) * step_f).round() as i32;
     let elev_px = elevation.clamp(0.0, 2.0) * (hi as f32) * 0.14;
     let half_t = (thickness.clamp(0.5, 4.0) * 0.5).max(0.5);
     let mut horizon = vec![hi as f32; wi];
 
     // Draw front-to-back (bottom to top) so foreground ridges naturally occlude background scanlines!
-    let mut sy_i = (hi as i32) - 1;
+    let mut sy_i = (hi as i32) - 1 - phase_px;
     while sy_i >= 0 {
         let sy = sy_i as usize;
         let mut prev_y: Option<f32> = None;
@@ -603,10 +725,28 @@ pub fn fx_fm_am_wave(
     frame_idx: u32,
     palette: Option<&CompiledPalette>,
 ) -> Vec<u8> {
+    fx_fm_am_wave_ex(src, w, h, freq, phase_mod, pwm_mix, vertical, frame_idx, None, palette)
+}
+
+pub fn fx_fm_am_wave_ex(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    freq: f32,
+    phase_mod: f32,
+    pwm_mix: f32,
+    vertical: bool,
+    frame_idx: u32,
+    phase_turns: Option<f32>,
+    palette: Option<&CompiledPalette>,
+) -> Vec<u8> {
     let mut out = vec![0u8; src.len()];
     let row_bytes = (w as usize) * 4;
     let (dark, light) = palette_dark_light(palette);
-    let t_phase = (frame_idx as f32) * 0.16;
+    let t_phase = match phase_turns {
+        Some(pt) => pt * std::f32::consts::TAU,
+        None => (frame_idx as f32) * 0.16,
+    };
 
     // Precompute cumulative luminance phase integral along carrier axis for true FM frequency modulation!
     let mut phase_map = vec![0.0f32; (w as usize) * (h as usize)];
@@ -665,6 +805,19 @@ pub fn fx_line_engraving(
     concentric: bool,
     palette: Option<&CompiledPalette>,
 ) -> Vec<u8> {
+    fx_line_engraving_ex(src, w, h, line_count, angle_deg, concentric, 0.0, palette)
+}
+
+pub fn fx_line_engraving_ex(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    line_count: f32,
+    angle_deg: f32,
+    concentric: bool,
+    phase_turns: f32,
+    palette: Option<&CompiledPalette>,
+) -> Vec<u8> {
     let mut out = vec![0u8; src.len()];
     let row_bytes = (w as usize) * 4;
     let (dark, light) = palette_dark_light(palette);
@@ -691,8 +844,8 @@ pub fn fx_line_engraving(
                 } else {
                     ux * sa + uy * ca
                 };
-                // Banknote engraving: subtle organic wobble + exact `abs(fract(coord * lineCount) - 0.5)` vs luma
-                let f = (coord * lc).fract();
+                // Banknote engraving: exact `(coord * lineCount + phase_turns).rem_euclid(1.0)` vs luma
+                let f = (coord * lc + phase_turns).rem_euclid(1.0);
                 let dist = (f - 0.5).abs() * 2.0; // 0 at line center, 1 at gap
                 // Darker luminance -> wider dark ink stroke (dist < 1 - l)
                 let ink_width = (1.0 - l).clamp(0.0, 1.0);

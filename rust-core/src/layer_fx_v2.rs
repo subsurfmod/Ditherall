@@ -314,6 +314,7 @@ pub fn fx_crt_v2(
     let conv_y = p_f32(nums, "convergence_y", 0.0).clamp(-8.0, 8.0);
     let corner_r = p_f32(nums, "corner_radius", 0.04).clamp(0.0, 0.25);
     let vignette = p_f32(nums, "vignette", 0.25).clamp(0.0, 1.0);
+    let phase_turns = p_f32(nums, "phase_turns", 0.0);
 
     if scanlines < 1e-4 && curvature < 1e-4 && bloom < 1e-4 && (mask_type == "none" || mask_str < 1e-4)
         && conv_x.abs() < 1e-3 && conv_y.abs() < 1e-3 && corner_r < 1e-4 && vignette < 1e-4
@@ -359,9 +360,9 @@ pub fn fx_crt_v2(
             let cb = sample_rgba_bilinear(src, w, h, sx + conv_x, sy + conv_y, BorderMode::Clamp);
             let mut rgb = [srgb_to_linear(cr[0]), srgb_to_linear(cg[1]), srgb_to_linear(cb[2])];
 
-            // Brightness-dependent Gaussian CRT scan beam
+            // Brightness-dependent Gaussian CRT scan beam (with seamless continuous phase_turns roll!)
             if scanlines > 1e-4 {
-                let phase = (sy / pitch).rem_euclid(1.0) - 0.5;
+                let phase = (sy / pitch - phase_turns).rem_euclid(1.0) - 0.5;
                 let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
                 let sigma = (0.18 + 0.24 * lum.sqrt()) * beam_w;
                 let beam = (-0.5 * (phase / sigma.max(0.06)).powi(2)).exp();
@@ -929,9 +930,11 @@ pub fn fx_film_grain_v2(
     let chroma_mix = p_f32(nums, "chroma_mix", 0.15).clamp(0.0, 1.0);
     let shadow_guard = p_f32(nums, "shadow_protect", 0.25).clamp(0.0, 1.0);
     let motion = p_str(strs, "motion", "cadence24");
+    let loop_period = p_f32(nums, "loop_period_frames", 150.0).round().clamp(2.0, 36000.0) as u64;
     let base_seed = parse_seed_u64(p_str(strs, "seed", "35"), 35);
     let tick: u64 = match motion {
         "locked" => 0,
+        "periodic" => (ctx.frame_idx as u64) % loop_period,
         "every_frame" => ctx.frame_idx as u64,
         _ => (ctx.time_seconds * 24.0).floor() as i64 as u64, // Authentic 24Hz film gate cadence!
     };

@@ -1,4 +1,5 @@
 pub mod adjust;
+pub mod animation;
 pub mod audio;
 pub mod color;
 pub mod compositor;
@@ -15,7 +16,10 @@ pub mod nle;
 pub mod nle_edit;
 pub mod palette;
 pub mod pipeline;
+pub mod preferences;
 pub mod preset_store;
+pub mod project_io;
+pub mod recovery;
 pub mod registry;
 pub mod render_core;
 pub mod scopes;

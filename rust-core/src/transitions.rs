@@ -310,7 +310,7 @@ pub fn apply_transition(
                 for x in 0..wi {
                     let nx = x as f32 / (wi.max(1) as f32) - 0.5;
                     let sweep = (nx * dx + ny * dy) * 0.7 + 0.5;
-                    let local_p = ((p * 1.4 - sweep * 0.4)).clamp(0.0, 1.0);
+                    let local_p = (p * 1.4 - sweep * 0.4).clamp(0.0, 1.0);
                     let lx = (x as f32 % cell) / cell - 0.5;
                     let ly = (y as f32 % cell) / cell - 0.5;
                     let dist = (lx * lx + ly * ly).sqrt() / 0.7071;

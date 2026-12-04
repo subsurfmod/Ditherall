@@ -5,27 +5,100 @@
 
 local UI = {}
 
-UI.theme = {
-    bg             = { 0.055, 0.055, 0.059, 1.0 }, -- #0E0E0F dark archival canvas
-    surface        = { 0.090, 0.090, 0.096, 1.0 }, -- #171718 secondary button / group fill
-    surface_hi     = { 0.145, 0.145, 0.153, 1.0 }, -- #252527 hover fill
-    surface_active = { 0.196, 0.196, 0.208, 1.0 }, -- #323235 active fill
-    keycap         = { 0.145, 0.145, 0.155, 1.0 }, -- #252527 shortcut hint badge
-    border_dotted  = { 0.340, 0.335, 0.320, 1.0 }, -- #575552 1px dotted line
-    border_solid   = { 0.918, 0.910, 0.882, 1.0 }, -- #EAE8E1 solid hover border
-    text           = { 0.918, 0.910, 0.882, 1.0 }, -- #EAE8E1 warm bone off-white
-    text_dim       = { 0.620, 0.612, 0.588, 1.0 }, -- #9E9C96 muted label
-    text_muted     = { 0.400, 0.395, 0.380, 1.0 }, -- #666561 subtle metadata
-    primary_bg     = { 0.918, 0.910, 0.882, 1.0 }, -- #EAE8E1 inverted CTA
-    primary_hover  = { 1.000, 0.996, 0.980, 1.0 }, -- #FFFDF9
-    primary_text   = { 0.055, 0.055, 0.059, 1.0 }, -- #0E0E0F
-    primary_keycap = { 0.820, 0.810, 0.780, 1.0 }, -- #D1CFC7
-    danger         = { 0.878, 0.345, 0.345, 1.0 }, -- #E05858
-    danger_bg      = { 0.220, 0.080, 0.080, 1.0 },
-    kf_active      = { 0.960, 0.760, 0.280, 1.0 }, -- warm archival gold for active keyframes
-    track_dim      = { 0.918, 0.910, 0.882, 0.42 },
-    track_hi       = { 0.918, 0.910, 0.882, 1.00 },
+UI.themes = {
+    dark = {
+        bg             = { 0.055, 0.055, 0.059, 1.0 },
+        surface        = { 0.090, 0.090, 0.096, 1.0 },
+        surface_hi     = { 0.145, 0.145, 0.153, 1.0 },
+        surface_active = { 0.196, 0.196, 0.208, 1.0 },
+        keycap         = { 0.145, 0.145, 0.155, 1.0 },
+        border_dotted  = { 0.340, 0.335, 0.320, 1.0 },
+        border_solid   = { 0.918, 0.910, 0.882, 1.0 },
+        text           = { 0.918, 0.910, 0.882, 1.0 },
+        text_dim       = { 0.620, 0.612, 0.588, 1.0 },
+        text_muted     = { 0.420, 0.415, 0.400, 1.0 },
+        primary_bg     = { 0.918, 0.910, 0.882, 1.0 },
+        primary_hover  = { 1.000, 0.996, 0.980, 1.0 },
+        primary_text   = { 0.055, 0.055, 0.059, 1.0 },
+        primary_keycap = { 0.820, 0.810, 0.780, 1.0 },
+        danger         = { 0.878, 0.345, 0.345, 1.0 },
+        danger_bg      = { 0.220, 0.080, 0.080, 1.0 },
+        accent         = { 0.360, 0.820, 0.740, 1.0 },
+        accent_bg      = { 0.080, 0.200, 0.190, 1.0 },
+        warn           = { 0.960, 0.720, 0.260, 1.0 },
+        warn_bg        = { 0.220, 0.160, 0.060, 1.0 },
+        kf_active      = { 0.960, 0.760, 0.280, 1.0 },
+        track_dim      = { 0.918, 0.910, 0.882, 0.42 },
+        track_hi       = { 0.918, 0.910, 0.882, 1.00 },
+    },
+    terminal = {
+        bg             = { 0.032, 0.048, 0.042, 1.0 },
+        surface        = { 0.058, 0.088, 0.076, 1.0 },
+        surface_hi     = { 0.095, 0.145, 0.125, 1.0 },
+        surface_active = { 0.130, 0.200, 0.172, 1.0 },
+        keycap         = { 0.080, 0.130, 0.110, 1.0 },
+        border_dotted  = { 0.210, 0.460, 0.360, 1.0 },
+        border_solid   = { 0.560, 0.960, 0.780, 1.0 },
+        text           = { 0.740, 0.980, 0.860, 1.0 },
+        text_dim       = { 0.440, 0.720, 0.590, 1.0 },
+        text_muted     = { 0.280, 0.490, 0.400, 1.0 },
+        primary_bg     = { 0.440, 0.940, 0.720, 1.0 },
+        primary_hover  = { 0.640, 1.000, 0.840, 1.0 },
+        primary_text   = { 0.032, 0.048, 0.042, 1.0 },
+        primary_keycap = { 0.300, 0.740, 0.540, 1.0 },
+        danger         = { 0.960, 0.360, 0.360, 1.0 },
+        danger_bg      = { 0.240, 0.070, 0.070, 1.0 },
+        accent         = { 0.440, 0.940, 0.720, 1.0 },
+        accent_bg      = { 0.080, 0.220, 0.160, 1.0 },
+        warn           = { 0.980, 0.800, 0.300, 1.0 },
+        warn_bg        = { 0.220, 0.180, 0.060, 1.0 },
+        kf_active      = { 0.980, 0.820, 0.320, 1.0 },
+        track_dim      = { 0.440, 0.940, 0.720, 0.40 },
+        track_hi       = { 0.640, 1.000, 0.840, 1.00 },
+    },
+    light = {
+        bg             = { 0.945, 0.940, 0.922, 1.0 },
+        surface        = { 0.895, 0.888, 0.868, 1.0 },
+        surface_hi     = { 0.835, 0.828, 0.805, 1.0 },
+        surface_active = { 0.780, 0.772, 0.748, 1.0 },
+        keycap         = { 0.825, 0.818, 0.795, 1.0 },
+        border_dotted  = { 0.560, 0.550, 0.525, 1.0 },
+        border_solid   = { 0.120, 0.120, 0.130, 1.0 },
+        text           = { 0.095, 0.095, 0.105, 1.0 },
+        text_dim       = { 0.320, 0.315, 0.300, 1.0 },
+        text_muted     = { 0.490, 0.482, 0.465, 1.0 },
+        primary_bg     = { 0.110, 0.115, 0.130, 1.0 },
+        primary_hover  = { 0.200, 0.205, 0.225, 1.0 },
+        primary_text   = { 0.960, 0.955, 0.940, 1.0 },
+        primary_keycap = { 0.240, 0.245, 0.265, 1.0 },
+        danger         = { 0.780, 0.180, 0.180, 1.0 },
+        danger_bg      = { 0.960, 0.840, 0.840, 1.0 },
+        accent         = { 0.080, 0.540, 0.480, 1.0 },
+        accent_bg      = { 0.820, 0.930, 0.910, 1.0 },
+        warn           = { 0.720, 0.460, 0.040, 1.0 },
+        warn_bg        = { 0.960, 0.910, 0.780, 1.0 },
+        kf_active      = { 0.780, 0.480, 0.020, 1.0 },
+        track_dim      = { 0.120, 0.120, 0.130, 0.38 },
+        track_hi       = { 0.095, 0.095, 0.105, 1.00 },
+    },
 }
+
+UI.theme = {}
+UI.current_theme_name = "dark"
+UI.ui_scale = 1.0
+UI.focused_input_id = nil
+
+function UI.apply_theme(name, high_contrast)
+    local src = UI.themes[name] or UI.themes.dark
+    UI.current_theme_name = UI.themes[name] and name or "dark"
+    for k, v in pairs(src) do
+        UI.theme[k] = { v[1], v[2], v[3], v[4] }
+    end
+    if high_contrast then
+        UI.theme.border_dotted = { UI.theme.border_solid[1], UI.theme.border_solid[2], UI.theme.border_solid[3], 0.75 }
+    end
+end
+UI.apply_theme("dark", false)
 
 UI.mx = 0
 UI.my = 0
@@ -46,20 +119,23 @@ local pending_release = false
 
 local dot_h_img, dot_v_img, dot_h_quad, dot_v_quad
 
-function UI.init()
+function UI.init(scale)
+    UI.ui_scale = math.max(0.75, math.min(2.0, scale or UI.ui_scale or 1.0))
+    -- Logical coordinate scaling (`love.graphics.scale(UI.ui_scale, UI.ui_scale)` in love.draw)
+    -- keeps fonts, row heights, docks, and hit-rectangles 100% proportional at 1.0x..2.0x (S04-014)!
     local font_path = "assets/JetBrainsMono.ttf"
     if love.filesystem.getInfo(font_path) then
         UI.fonts.xs    = love.graphics.newFont(font_path, 12)
         UI.fonts.sm    = love.graphics.newFont(font_path, 13)
         UI.fonts.md    = love.graphics.newFont(font_path, 14)
         UI.fonts.lg    = love.graphics.newFont(font_path, 15)
-        UI.fonts.title = love.graphics.newFont(font_path, 16)
+        UI.fonts.title = love.graphics.newFont(font_path, 17)
     else
         UI.fonts.xs    = love.graphics.newFont(12)
         UI.fonts.sm    = love.graphics.newFont(13)
         UI.fonts.md    = love.graphics.newFont(14)
         UI.fonts.lg    = love.graphics.newFont(15)
-        UI.fonts.title = love.graphics.newFont(16)
+        UI.fonts.title = love.graphics.newFont(17)
     end
 
     local hd = love.image.newImageData(3, 1)
@@ -94,8 +170,16 @@ function UI.on_mousereleased(x, y, button)
     end
 end
 
+function UI.logical_dimensions()
+    local pw, ph = love.graphics.getDimensions()
+    local s = UI.ui_scale or 1.0
+    return math.floor(pw / s + 0.5), math.floor(ph / s + 0.5)
+end
+
 function UI.begin_frame()
-    UI.mx, UI.my = love.mouse.getPosition()
+    local rx, ry = love.mouse.getPosition()
+    local s = UI.ui_scale or 1.0
+    UI.mx, UI.my = rx / s, ry / s
     local is_down = love.mouse.isDown(1)
     UI.pressed = pending_press or (is_down and not UI.down)
     UI.released = pending_release or ((not is_down) and UI.down)
@@ -115,8 +199,14 @@ end
 
 function UI.set_clip(x, y, w, h)
     if x then
+        local s = UI.ui_scale or 1.0
         UI.clip_rect = { x = x, y = y, w = w, h = h }
-        love.graphics.setScissor(math.floor(x), math.floor(y), math.max(0, math.floor(w)), math.max(0, math.floor(h)))
+        love.graphics.setScissor(
+            math.floor(x * s),
+            math.floor(y * s),
+            math.max(0, math.floor(w * s + 0.5)),
+            math.max(0, math.floor(h * s + 0.5))
+        )
     else
         UI.clip_rect = nil
         love.graphics.setScissor()
@@ -312,21 +402,46 @@ function UI.toggle(id, label, value, x, y, w)
     return value, changed, h
 end
 
--- Hairline slider with optional clickable Keyframe Diamond (`opts.kf_state`: nil | "none" | "track" | "key")
--- Returns: value, changed, height, kf_clicked
+-- Hairline slider with optional clickable Keyframe Diamond (`opts.kf_state`) & Property Driver `f` (`opts.drv_state`)
+-- Returns: value, changed, height, kf_clicked, drv_clicked
 function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
     opts = opts or {}
     local h = 40
     local track_y = math.floor(y + 26)
     local has_kf = opts.kf_state ~= nil
+    local has_drv = opts.drv_state ~= nil
     local kf_clicked = false
+    local drv_clicked = false
 
-    -- Optional Keyframe Diamond toggle on far right of header row
     local val_right_x = x + w
+    -- Optional Property Driver / F-Curve Modifier trigger (`f`) on far right
+    if has_drv then
+        local fx = x + w - 18
+        local drv_hov = UI.in_rect(fx, y, 18, 18) and UI.active_id == nil
+        if drv_hov then
+            UI.hot_id = id .. "_drv"
+            UI.tooltip = "Edit Driver & F-Curve Modifiers for " .. tostring(label)
+        end
+        if drv_hov and UI.pressed then
+            drv_clicked = true
+        end
+        local d_act = (opts.drv_state == "active")
+        if d_act or drv_hov then
+            UI.set_color(d_act and UI.theme.accent_bg or UI.theme.surface_hi)
+            love.graphics.rectangle("fill", math.floor(fx), math.floor(y + 1), 17, 15)
+            UI.solid_rect_outline(fx, y + 1, 17, 15, d_act and UI.theme.accent or UI.theme.border_dotted)
+        end
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(d_act and (UI.theme.accent or UI.theme.kf_active) or (drv_hov and UI.theme.text or UI.theme.text_muted))
+        love.graphics.print("f", math.floor(fx + 5), math.floor(y + 1))
+        val_right_x = fx - 4
+    end
+
+    -- Optional Keyframe Diamond toggle immediately left of `f` (or far right if no driver button)
     if has_kf then
-        local kx = x + w - 8
+        local kx = val_right_x - 8
         local ky = y + 9
-        local kf_hov = UI.in_rect(x + w - 18, y, 20, 18) and UI.active_id == nil
+        local kf_hov = (not drv_clicked) and UI.in_rect(val_right_x - 18, y, 18, 18) and UI.active_id == nil
         if kf_hov then UI.hot_id = id .. "_kf" end
         if kf_hov and UI.pressed then
             kf_clicked = true
@@ -339,10 +454,11 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
         if opts.kf_state == "track" then
             UI.diamond(kx, ky, 1.8, true, col)
         end
-        val_right_x = x + w - 20
+        val_right_x = val_right_x - 20
     end
 
-    local slider_hov = (not kf_clicked) and UI.in_rect(x, y + 14, w, h - 14) or (not kf_clicked and UI.in_rect(x, y, val_right_x - x, 18))
+    local slider_hov = (not kf_clicked and not drv_clicked)
+        and (UI.in_rect(x, y + 14, w, h - 14) or UI.in_rect(x, y, val_right_x - x, 18))
     local hovered = slider_hov and (UI.active_id == nil or UI.active_id == id)
     if hovered then
         UI.hot_id = id
@@ -413,7 +529,7 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
     UI.set_color((opts.kf_state == "key") and UI.theme.kf_active or (active and UI.theme.track_hi or UI.theme.text_dim))
     love.graphics.rectangle("fill", tx, track_y - 5, active and 2 or 1, 11)
 
-    return value, changed, h, kf_clicked
+    return value, changed, h, kf_clicked, drv_clicked
 end
 
 function UI.switcher(id, label, options, current_val, x, y, w)
@@ -508,6 +624,95 @@ function UI.color_swatch(id, rgb, x, y, w, h, selected)
         UI.dotted_rect(x, y, w, h)
     end
     return clicked
+end
+
+-- UTF-8 safe helpers: NEVER slice inside a multi-byte UTF-8 sequence (prevents LÖVE font:getWidth crash!)
+local function utf8_char_ends(str)
+    local ends = {}
+    local i, len = 1, #str
+    while i <= len do
+        local b = str:byte(i)
+        local step = (b < 0x80) and 1 or ((b < 0xE0) and 2 or ((b < 0xF0) and 3 or 4))
+        local nxt = math.min(len, i + step - 1)
+        ends[#ends + 1] = nxt
+        i = nxt + 1
+    end
+    return ends
+end
+
+function UI.utf8_pop(str)
+    str = tostring(str or "")
+    local i = #str
+    if i == 0 then return "" end
+    -- Walk back past UTF-8 continuation bytes (0x80..0xBF) to remove one full codepoint
+    while i > 1 do
+        local b = str:byte(i)
+        if b < 0x80 or b >= 0xC0 then break end
+        i = i - 1
+    end
+    return str:sub(1, i - 1)
+end
+
+function UI.truncate(font, str, max_w)
+    str = tostring(str or "")
+    if str == "" then return "" end
+    if max_w <= 12 then return "" end
+    if font:getWidth(str) <= max_w then return str end
+    local ell = "…"
+    local ew = font:getWidth(ell)
+    if ew >= max_w then return "" end
+    local ends = utf8_char_ends(str)
+    local lo, hi = 0, #ends
+    while lo < hi do
+        local mid = math.floor((lo + hi + 1) * 0.5)
+        if font:getWidth(str:sub(1, ends[mid])) + ew <= max_w then lo = mid else hi = mid - 1 end
+    end
+    if lo == 0 then return ell end
+    return str:sub(1, ends[lo]) .. ell
+end
+
+function UI.pill(text, x, y, bg, fg, font)
+    local f = font or UI.fonts.xs
+    love.graphics.setFont(f)
+    local tw = f:getWidth(text)
+    local pw = tw + 10
+    local ph = f:getHeight() + 4
+    UI.set_color(bg or UI.theme.surface_hi)
+    love.graphics.rectangle("fill", math.floor(x), math.floor(y), pw, ph)
+    UI.set_color(fg or UI.theme.text)
+    love.graphics.print(text, math.floor(x + 5), math.floor(y + 2))
+    return pw, ph
+end
+
+-- Simple single-line text input box (keyboard handled centrally via `UI.focused_input_id`)
+function UI.text_box(id, value, placeholder, x, y, w, h)
+    x, y, w, h = math.floor(x), math.floor(y), math.floor(w), math.floor(h)
+    local hovered = UI.in_rect(x, y, w, h) and UI.active_id == nil
+    if hovered then UI.hot_id = id end
+    local clicked = false
+    if hovered and UI.pressed then
+        UI.focused_input_id = id
+        clicked = true
+    end
+    local focused = (UI.focused_input_id == id)
+    UI.set_color(focused and UI.theme.surface_hi or UI.theme.surface)
+    love.graphics.rectangle("fill", x, y, w, h)
+    if focused then
+        UI.solid_rect_outline(x, y, w, h, UI.theme.accent or UI.theme.border_solid)
+    elseif hovered then
+        UI.solid_rect_outline(x, y, w, h, UI.theme.border_solid)
+    else
+        UI.dotted_rect(x, y, w, h)
+    end
+    local f = UI.fonts.sm
+    love.graphics.setFont(f)
+    local display = (value and value ~= "") and value or (placeholder or "")
+    local is_ph = (not value or value == "")
+    UI.set_color(is_ph and UI.theme.text_muted or UI.theme.text)
+    local caret = (focused and (math.floor(love.timer.getTime() * 2.4) % 2 == 0)) and "_" or ""
+    local shown = UI.truncate(f, is_ph and display or (display .. caret), w - 14)
+    love.graphics.print(shown, x + 7, math.floor(y + (h - f:getHeight()) * 0.5))
+    return focused, clicked
 end
 
 return UI

@@ -5,10 +5,12 @@
 //! full multi-threaded Rayon frame rendering for live Love2D preview & NVENC export.
 
 use crate::adjust::{is_adjust_identity, preprocess_image_only, upscale_nearest};
+use crate::animation::{apply_channels_to_layer, AnimatedChannel};
 use crate::audio::{evaluate_driver, AudioAnalysisFrame, AudioTrack, ProceduralDriver};
 use crate::compositor::{
-    composite_rgba_premul_linear, render_generator_rgba, render_text_rgba, transform_rgba_to_canvas,
-    GeneratorKind, ImageDocument, ImageStackMode, SamplingKernel, Transform2D,
+    composite_rgba_premul_linear, render_generator_rgba, render_image_document_ex, render_text_rgba,
+    transform_rgba_to_canvas, CompositionTiming, GeneratorKind, ImageDocument, ImageLayer,
+    ImageLayerContent, ImageStackMode, SamplingKernel, Transform2D,
 };
 use crate::config::{Algorithm, RenderConfig};
 use crate::dither::apply_dithering_with_ctx;
@@ -47,6 +49,11 @@ pub enum BlendMode {
     Lighten,
     Darken,
     Difference,
+    Subtract,
+    SoftLight,
+    HardLight,
+    ColorDodge,
+    ColorBurn,
 }
 
 impl Default for BlendMode {
@@ -88,6 +95,9 @@ pub enum EffectKind {
     VideoFeedback,
     RgbTimeSplit,
     FrameHold,
+    /// Forward-compatible placeholder preserving unknown future effects as disabled (SAVE-05)
+    #[serde(other)]
+    Unknown,
 }
 
 impl EffectKind {
@@ -125,6 +135,7 @@ impl EffectKind {
             VideoFeedback => "Video Feedback",
             RgbTimeSplit => "RGB Time Split",
             FrameHold => "Frame Hold / Strobe",
+            Unknown => "Unsupported Effect (Disabled)",
         }
     }
 }
@@ -189,6 +200,9 @@ pub struct EffectLayer {
     pub string_params: HashMap<String, String>,
     /// Per-layer keyframe tracks (keyed by param name, plus "opacity")
     pub keyframes: Vec<KeyframeTrack>,
+    /// Unified typed animation channels (keyframes + cubic Bezier + PhaseLoop / Oscillator / PeriodicNoise / Expression — ST-17/18!)
+    #[serde(default)]
+    pub animated_channels: Vec<AnimatedChannel>,
     /// Optional 2-color endpoints for DuotoneMap
     pub color_a: [u8; 3],
     pub color_b: [u8; 3],
@@ -200,6 +214,9 @@ pub struct EffectLayer {
     pub spectral_config: Option<SpectralSettings>,
     /// Independent dither/palette/adjust config owned by this Dither layer (decoupled from Image mode)
     pub dither_config: Option<RenderConfig>,
+    /// Original unknown effect kind string preserved across load/save cycles when `kind == EffectKind::Unknown`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_kind: Option<String>,
 }
 
 impl Default for EffectLayer {
@@ -263,6 +280,7 @@ impl EffectLayer {
             params,
             string_params,
             keyframes: Vec::new(),
+            animated_channels: Vec::new(),
             color_a: [14, 24, 96],
             color_b: [236, 36, 56],
             gradient,
@@ -273,6 +291,7 @@ impl EffectLayer {
             } else {
                 None
             },
+            unknown_kind: None,
         }
     }
 
@@ -362,6 +381,44 @@ pub enum ClipKind {
     Text,
     Solid,
     Generator,
+    /// Live reference to an editable shared ImageComposition (Studio Redesign §3.4, ST-09!)
+    Composition,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharedPaletteAsset {
+    pub id: String,
+    pub name: String,
+    pub colors: Vec<[u8; 3]>,
+}
+
+impl Default for SharedPaletteAsset {
+    fn default() -> Self {
+        Self {
+            id: "pal-1".into(),
+            name: "Custom Palette".into(),
+            colors: vec![[0, 0, 0], [255, 255, 255]],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SharedGradientAsset {
+    pub id: String,
+    pub name: String,
+    pub stops: Vec<GradientStop>,
+}
+
+impl Default for SharedGradientAsset {
+    fn default() -> Self {
+        Self {
+            id: "grad-1".into(),
+            name: "Spectral Gradient".into(),
+            stops: floral_spectral_stops(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +537,10 @@ pub struct VideoClip {
     pub transition_in: Option<ClipTransition>,
     /// Marked true when media file is missing (preserves trims, FX & keyframes cleanly — V18!)
     pub offline: bool,
+    /// Shared editable composition reference when `clip_kind == ClipKind::Composition` (ST-09!)
+    pub source_comp_id: Option<String>,
+    /// Optional stable Project Bin asset reference ID (ST-05!)
+    pub source_asset_id: Option<u64>,
 }
 
 impl Default for VideoClip {
@@ -531,6 +592,8 @@ impl Default for VideoClip {
             sync_group: None,
             transition_in: None,
             offline: false,
+            source_comp_id: None,
+            source_asset_id: None,
         }
     }
 }
@@ -671,6 +734,15 @@ pub struct NleProject {
     pub assets: Vec<AssetRecord>,
     /// Procedural & Audio-Reactive parameter drivers (Doc 3 §8, V22)
     pub procedural_drivers: Vec<ProceduralDriver>,
+    // Studio Redesign shared project fields (ST-05 / ST-09 / ST-12 — all #[serde(default)]!)
+    pub project_id: String,
+    pub title: String,
+    /// Shared editable Image/Motion compositions usable directly inside Video sequences (ST-09!)
+    pub compositions: Vec<ImageDocument>,
+    pub active_comp_id: Option<String>,
+    /// Shared project Color Resource libraries (discrete palettes & emission gradients — ST-12!)
+    pub shared_palettes: Vec<SharedPaletteAsset>,
+    pub shared_gradients: Vec<SharedGradientAsset>,
 }
 
 impl Default for NleProject {
@@ -709,6 +781,12 @@ impl Default for NleProject {
             loop_work_area: false,
             assets: Vec::new(),
             procedural_drivers: Vec::new(),
+            project_id: String::new(),
+            title: "Untitled".into(),
+            compositions: Vec::new(),
+            active_comp_id: None,
+            shared_palettes: Vec::new(),
+            shared_gradients: Vec::new(),
         }
     }
 }
@@ -939,64 +1017,438 @@ impl NleProject {
             }
         };
 
+        // ST-05: Register imported media once in shared Project Bin (`assets`), deduplicated by canonical path!
+        let asset_id = self.register_asset_path(
+            path,
+            if is_img { "image" } else { "video" },
+            clip.source_width,
+            clip.source_height,
+            clip.source_fps,
+            if is_img { clip.out_frame } else { clip.source_frames },
+            clip.sync_group.is_some(),
+        );
+        let mut clip = clip;
+        clip.source_asset_id = Some(asset_id);
+
         self.tracks[track_idx].clips.push(clip);
         self.tracks[track_idx].clips.sort_by_key(|c| c.timeline_start);
         Ok(id)
     }
 
-    /// Shotcut-style Split at Playhead: cuts clip covering `playhead` into left & right clips!
-    pub fn split_clip_at(&mut self, track_idx: usize, clip_id: u64, playhead: u32) -> Option<u64> {
-        let tr = self.tracks.get_mut(track_idx)?;
-        let pos = tr.clips.iter().position(|c| c.id == clip_id)?;
-        let orig = tr.clips[pos].clone();
-        let dur = orig.timeline_duration();
-        if playhead <= orig.timeline_start || playhead >= orig.timeline_start + dur {
-            return None;
+    /// Register or reuse a shared Project Bin asset by canonical file identity (ST-05/ST-09).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_asset_path(
+        &mut self,
+        path: &str,
+        kind: &str,
+        width: u32,
+        height: u32,
+        fps: f64,
+        duration_frames: u32,
+        has_audio: bool,
+    ) -> u64 {
+        if path.is_empty() || path.starts_with('<') {
+            return 0;
         }
-        let rel = playhead - orig.timeline_start;
-        let speed = orig.speed.clamp(0.25, 4.0);
-        let src_delta = ((rel as f32) * speed).round().max(1.0) as u32;
-
-        let mut left = orig.clone();
-        let mut right = orig.clone();
-        let new_id = self.alloc_id();
-        right.id = new_id;
-        right.timeline_start = playhead;
-
-        if orig.is_image {
-            left.out_frame = left.in_frame + rel;
-            right.in_frame = 0;
-            right.out_frame = dur.saturating_sub(rel).max(1);
-        } else if orig.reverse {
-            let split_src = orig.out_frame.saturating_sub(src_delta).clamp(orig.in_frame + 1, orig.out_frame.saturating_sub(1));
-            left.in_frame = split_src;
-            right.out_frame = split_src;
-        } else {
-            let split_src = (orig.in_frame + src_delta).clamp(orig.in_frame + 1, orig.out_frame.saturating_sub(1));
-            left.out_frame = split_src;
-            right.in_frame = split_src;
+        let canon = std::fs::canonicalize(path)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| path.to_string());
+        if let Some(existing) = self.assets.iter_mut().find(|a| {
+            let ac = std::fs::canonicalize(&a.path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| a.path.clone());
+            ac == canon
+        }) {
+            if width > 0 { existing.width = width; }
+            if height > 0 { existing.height = height; }
+            if duration_frames > 0 { existing.duration_frames = duration_frames; }
+            existing.has_audio |= has_audio;
+            existing.offline = false;
+            return existing.id;
         }
-
-        let tr = self.tracks.get_mut(track_idx)?;
-        tr.clips[pos] = left;
-        tr.clips.insert(pos + 1, right);
-        Some(new_id)
+        let id = self.alloc_id();
+        let name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Asset")
+            .to_string();
+        self.assets.push(AssetRecord {
+            id,
+            name,
+            path: path.to_string(),
+            kind: kind.to_string(),
+            width,
+            height,
+            fps,
+            duration_frames,
+            has_audio,
+            tags: Vec::new(),
+            proxy_path: None,
+            offline: false,
+        });
+        id
     }
 
-    /// Delete (lift or ripple-delete) a clip from a track.
-    pub fn delete_clip(&mut self, track_idx: usize, clip_id: u64, ripple: bool) -> bool {
-        let Some(tr) = self.tracks.get_mut(track_idx) else { return false; };
-        let Some(pos) = tr.clips.iter().position(|c| c.id == clip_id) else { return false; };
-        let removed = tr.clips.remove(pos);
-        if ripple {
-            let shift = removed.timeline_duration();
-            for c in tr.clips.iter_mut() {
-                if c.timeline_start >= removed.timeline_end() {
-                    c.timeline_start = c.timeline_start.saturating_sub(shift);
+    /// Ensure the active Image workspace artwork exists as an editable shared `ImageComposition` (ST-09).
+    pub fn ensure_primary_composition(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        primary_path: &str,
+    ) -> String {
+        if !primary_path.is_empty() && !primary_path.starts_with('<') {
+            self.register_asset_path(primary_path, "image", width, height, self.fps, (self.fps.round() as u32).max(1) * 5, false);
+        }
+        // Sync active `image_doc` into `compositions` so both Image & Video edit the exact same composition!
+        let comp_id = self
+            .active_comp_id
+            .clone()
+            .or_else(|| self.image_doc.as_ref().map(|d| d.comp_id.clone()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "comp-main".to_string());
+
+        let doc = if let Some(ref existing) = self.image_doc {
+            let mut d = existing.clone();
+            if d.comp_id.is_empty() { d.comp_id = comp_id.clone(); }
+            if d.name.is_empty() { d.name = name.to_string(); }
+            if d.canvas_width == 0 { d.canvas_width = width; }
+            if d.canvas_height == 0 { d.canvas_height = height; }
+            d
+        } else {
+            let lid = self.alloc_id();
+            let content = if !primary_path.is_empty() && !primary_path.starts_with('<') {
+                ImageLayerContent::Media { path: primary_path.to_string() }
+            } else {
+                ImageLayerContent::PrimaryMedia
+            };
+            ImageDocument {
+                id: self.alloc_id(),
+                comp_id: comp_id.clone(),
+                name: name.to_string(),
+                canvas_width: width,
+                canvas_height: height,
+                background_rgba: [0, 0, 0, 0],
+                stack_mode: ImageStackMode::ExplicitStack,
+                timing: None,
+                layers: vec![ImageLayer {
+                    id: lid,
+                    name: name.to_string(),
+                    effects: self.image_effect_layers.clone(),
+                    content,
+                    ..ImageLayer::default()
+                }],
+                master_fx: Vec::new(),
+                next_id: lid + 10,
+            }
+        };
+
+        self.image_doc = Some(doc.clone());
+        self.image_doc_enabled = true;
+        self.image_stack_mode = ImageStackMode::ExplicitStack;
+        if let Some(slot) = self.compositions.iter_mut().find(|c| c.comp_id == comp_id) {
+            *slot = doc;
+        } else {
+            self.compositions.push(doc);
+        }
+        self.active_comp_id = Some(comp_id.clone());
+        comp_id
+    }
+
+    /// Add an image composition into a video sequence track using one of three explicit source modes (ST-09):
+    /// - `"editable"` (default): `ClipKind::Composition` referencing the live shared `ImageDocument`.
+    /// - `"original"`: `ClipKind::Media` referencing the raw source image path with no inherited FX.
+    /// - `"snapshot"`: freezes the current rendered composition into a unique derived asset PNG file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_composition_clip(
+        &mut self,
+        track_idx: usize,
+        comp_id: &str,
+        timeline_start: u32,
+        duration_frames: u32,
+        source_mode: &str,
+        primary_path: &str,
+        snapshot_path: Option<&str>,
+    ) -> Result<u64, String> {
+        while self.tracks.len() <= track_idx {
+            self.add_video_track();
+        }
+        let comp = self
+            .compositions
+            .iter()
+            .find(|c| c.comp_id == comp_id)
+            .or_else(|| self.image_doc.as_ref().filter(|d| d.comp_id == comp_id))
+            .cloned()
+            .ok_or_else(|| format!("Composition '{comp_id}' not found"))?;
+
+        let dur = duration_frames.max(1);
+        let cw = comp.canvas_width.max(self.width).max(16);
+        let ch = comp.canvas_height.max(self.height).max(16);
+        if !self.has_clips() && !self.lock_canvas && comp.canvas_width > 0 && comp.canvas_height > 0 {
+            self.width = (comp.canvas_width / 2).max(1) * 2;
+            self.height = (comp.canvas_height / 2).max(1) * 2;
+        }
+
+        let clip_id = self.alloc_id();
+        let clip = match source_mode {
+            "original" => {
+                if primary_path.is_empty() || primary_path.starts_with('<') {
+                    return Err("Original image asset path unavailable for this composition".into());
+                }
+                VideoClip {
+                    id: clip_id,
+                    name: format!("{} (Original)", comp.name),
+                    path: primary_path.to_string(),
+                    is_image: true,
+                    clip_kind: ClipKind::Media,
+                    source_width: cw,
+                    source_height: ch,
+                    source_fps: self.fps,
+                    source_frames: 10_000_000,
+                    timeline_start,
+                    in_frame: 0,
+                    out_frame: dur,
+                    ..VideoClip::default()
                 }
             }
+            "snapshot" => {
+                let sp = snapshot_path
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Snapshot mode requires a rendered snapshot path".to_string())?;
+                self.register_asset_path(sp, "image", cw, ch, self.fps, dur, false);
+                VideoClip {
+                    id: clip_id,
+                    name: format!("{} (Snapshot)", comp.name),
+                    path: sp.to_string(),
+                    is_image: true,
+                    clip_kind: ClipKind::Media,
+                    source_width: cw,
+                    source_height: ch,
+                    source_fps: self.fps,
+                    source_frames: 10_000_000,
+                    timeline_start,
+                    in_frame: 0,
+                    out_frame: dur,
+                    ..VideoClip::default()
+                }
+            }
+            _ => VideoClip {
+                id: clip_id,
+                name: comp.name.clone(),
+                path: primary_path.to_string(),
+                is_image: true,
+                clip_kind: ClipKind::Composition,
+                source_comp_id: Some(comp.comp_id.clone()),
+                source_width: cw,
+                source_height: ch,
+                source_fps: comp.timing.as_ref().map(|t| t.fps()).unwrap_or(self.fps),
+                source_frames: 10_000_000,
+                timeline_start,
+                in_frame: 0,
+                out_frame: dur,
+                ..VideoClip::default()
+            },
+        };
+
+        self.tracks[track_idx].clips.push(clip);
+        self.tracks[track_idx].clips.sort_by_key(|c| c.timeline_start);
+        Ok(clip_id)
+    }
+
+    /// Branch a composition clip into a unique independent copy so edits do not affect sibling instances (ST-09).
+    pub fn make_clip_composition_unique(
+        &mut self,
+        track_idx: usize,
+        clip_id: u64,
+    ) -> Result<String, String> {
+        let old_cid = self
+            .tracks
+            .get(track_idx)
+            .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
+            .and_then(|c| c.source_comp_id.clone())
+            .ok_or_else(|| "Selected clip is not a shared composition clip".to_string())?;
+
+        let orig = self
+            .compositions
+            .iter()
+            .find(|c| c.comp_id == old_cid)
+            .or_else(|| self.image_doc.as_ref().filter(|d| d.comp_id == old_cid))
+            .cloned()
+            .ok_or_else(|| format!("Source composition '{old_cid}' not found"))?;
+
+        let new_num = self.alloc_id();
+        let new_cid = format!("comp-copy-{new_num}");
+        let mut forked = orig;
+        forked.id = new_num;
+        forked.comp_id = new_cid.clone();
+        forked.name = format!("{} (Copy)", forked.name);
+        self.compositions.push(forked);
+
+        if let Some(tr) = self.tracks.get_mut(track_idx) {
+            if let Some(cl) = tr.clips.iter_mut().find(|c| c.id == clip_id) {
+                cl.source_comp_id = Some(new_cid.clone());
+                cl.name = format!("{} (Copy)", cl.name);
+            }
         }
-        true
+        Ok(new_cid)
+    }
+
+    /// Upgrade a still composition with a rational time domain (`Animate Artwork...`, ST-09/ST-18),
+    /// optionally placing an editable composition clip onto V1 atomically.
+    pub fn animate_composition(
+        &mut self,
+        comp_id: &str,
+        fps_num: u32,
+        fps_den: u32,
+        duration_frames: u32,
+        add_to_sequence: bool,
+        primary_path: &str,
+    ) -> Result<(String, Option<u64>), String> {
+        let timing = CompositionTiming {
+            fps_num: fps_num.max(1),
+            fps_den: fps_den.max(1),
+            duration_frames: duration_frames.max(2),
+        };
+        let mut found = false;
+        for c in &mut self.compositions {
+            if c.comp_id == comp_id {
+                c.timing = Some(timing.clone());
+                found = true;
+            }
+        }
+        if let Some(ref mut d) = self.image_doc {
+            if d.comp_id == comp_id || comp_id == "comp-main" {
+                d.timing = Some(timing.clone());
+                found = true;
+            }
+        }
+        if !found {
+            return Err(format!("Composition '{comp_id}' not found"));
+        }
+        self.fps = timing.fps();
+        self.fps_rational = format!("{}/{}", timing.fps_num, timing.fps_den);
+        self.work_in = Some(0);
+        self.work_out = Some(timing.duration_frames);
+        self.loop_work_area = true;
+
+        let clip_id = if add_to_sequence {
+            let cid = self.add_composition_clip(
+                0,
+                comp_id,
+                0,
+                timing.duration_frames,
+                "editable",
+                primary_path,
+                None,
+            )?;
+            Some(cid)
+        } else {
+            None
+        };
+        Ok((comp_id.to_string(), clip_id))
+    }
+
+    /// AE-style Precompose: atomically move selected layers in `comp_id` into a new nested composition,
+    /// replacing them with a single `ImageLayerContent::Composition` layer at their lowest visual index (ST-19)!
+    pub fn precompose_layers(
+        &mut self,
+        comp_id: &str,
+        layer_ids: &[u64],
+        new_name: &str,
+    ) -> Result<String, String> {
+        if layer_ids.is_empty() {
+            return Err("Select at least one layer to precompose".into());
+        }
+        let id_set: std::collections::HashSet<u64> = layer_ids.iter().copied().collect();
+        let target_doc = self
+            .compositions
+            .iter()
+            .find(|c| c.comp_id == comp_id)
+            .or_else(|| self.image_doc.as_ref().filter(|d| d.comp_id == comp_id))
+            .cloned()
+            .ok_or_else(|| format!("Composition '{comp_id}' not found"))?;
+
+        let mut moved = Vec::new();
+        let mut remaining = Vec::new();
+        let mut insert_pos: Option<usize> = None;
+        for l in target_doc.layers.into_iter() {
+            if id_set.contains(&l.id) {
+                if insert_pos.is_none() {
+                    insert_pos = Some(remaining.len());
+                }
+                moved.push(l);
+            } else {
+                remaining.push(l);
+            }
+        }
+        if moved.is_empty() {
+            return Err("No matching layers found to precompose".into());
+        }
+
+        let new_num = self.alloc_id();
+        let new_cid = format!("comp-pre-{new_num}");
+        let new_comp = ImageDocument {
+            id: new_num,
+            comp_id: new_cid.clone(),
+            name: new_name.to_string(),
+            canvas_width: target_doc.canvas_width,
+            canvas_height: target_doc.canvas_height,
+            background_rgba: [0, 0, 0, 0],
+            stack_mode: ImageStackMode::ExplicitStack,
+            timing: target_doc.timing.clone(),
+            layers: moved,
+            master_fx: Vec::new(),
+            next_id: new_num + 100,
+        };
+        let placeholder_layer = ImageLayer {
+            id: self.alloc_id(),
+            name: new_name.to_string(),
+            content: ImageLayerContent::Composition { comp_id: new_cid.clone() },
+            ..ImageLayer::default()
+        };
+        remaining.insert(insert_pos.unwrap_or(0), placeholder_layer);
+
+        let mut updated_parent = ImageDocument {
+            layers: remaining,
+            ..target_doc
+        };
+        updated_parent.next_id = updated_parent.next_id.max(self.next_id);
+
+        self.compositions.push(new_comp);
+        if let Some(slot) = self.compositions.iter_mut().find(|c| c.comp_id == comp_id) {
+            *slot = updated_parent.clone();
+        }
+        if let Some(ref mut d) = self.image_doc {
+            if d.comp_id == comp_id {
+                *d = updated_parent;
+            }
+        }
+        Ok(new_cid)
+    }
+
+    /// Shotcut-style Split at Playhead: delegates to authoritative `nle_edit::split_video_clip`
+    /// so rational mixed-FPS mapping, clip keyframes, and linked A/V sync groups stay atomic (QA-028).
+    pub fn split_clip_at(&mut self, track_idx: usize, clip_id: u64, playhead: u32) -> Option<u64> {
+        let track_id = self.tracks.get(track_idx)?.id;
+        let res = crate::nle_edit::split_video_clip(self, track_id, clip_id, playhead);
+        if res.ok {
+            res.created_ids.first().copied()
+        } else {
+            None
+        }
+    }
+
+    /// Delete (lift or ripple-delete) a clip from a track, atomically updating linked audio (QA-028).
+    pub fn delete_clip(&mut self, track_idx: usize, clip_id: u64, ripple: bool) -> bool {
+        let Some(track_id) = self.tracks.get(track_idx).map(|t| t.id) else {
+            return false;
+        };
+        let res = if ripple {
+            crate::nle_edit::ripple_delete_clip(self, track_id, clip_id)
+        } else {
+            crate::nle_edit::delete_clip_lift(self, track_id, clip_id)
+        };
+        res.ok
     }
 }
 
@@ -1021,6 +1473,44 @@ fn blend_channel(dst: f32, src: f32, mode: BlendMode) -> f32 {
         BlendMode::Lighten => dst.max(src),
         BlendMode::Darken => dst.min(src),
         BlendMode::Difference => (dst - src).abs(),
+        BlendMode::Subtract => (dst - src).max(0.0),
+        BlendMode::SoftLight => {
+            if src <= 0.5 {
+                dst - (1.0 - 2.0 * src) * dst * (1.0 - dst)
+            } else {
+                let d = if dst <= 0.25 {
+                    ((16.0 * dst - 12.0) * dst + 4.0) * dst
+                } else {
+                    dst.sqrt()
+                };
+                dst + (2.0 * src - 1.0) * (d - dst)
+            }
+        }
+        BlendMode::HardLight => {
+            if src < 0.5 {
+                2.0 * dst * src
+            } else {
+                1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
+            }
+        }
+        BlendMode::ColorDodge => {
+            if dst <= 0.0 {
+                0.0
+            } else if src >= 0.9999 {
+                1.0
+            } else {
+                (dst / (1.0 - src)).min(1.0)
+            }
+        }
+        BlendMode::ColorBurn => {
+            if dst >= 1.0 {
+                1.0
+            } else if src <= 0.0001 {
+                0.0
+            } else {
+                1.0 - ((1.0 - dst) / src).min(1.0)
+            }
+        }
     }
 }
 
@@ -1276,11 +1766,28 @@ pub fn apply_effect_layers_v2_driven(
     let frame_idx = ctx.frame_idx;
     let mut buf = src_rgba.to_vec();
     let eval_base = evaluate_config_at_frame(base_cfg, frame_idx);
+    let mut resolved_anim_cache: HashMap<(u64, String), f64> = HashMap::new();
 
-    for layer in layers {
-        if !layer.is_active_at(frame_idx, is_video) {
+    for raw_layer in layers {
+        if !raw_layer.is_active_at(frame_idx, is_video) {
             continue;
         }
+        let anim_owned: EffectLayer;
+        let layer: &EffectLayer = if !raw_layer.animated_channels.is_empty() {
+            let mut cl = raw_layer.clone();
+            apply_channels_to_layer(
+                &mut cl,
+                frame_idx,
+                ctx.fps,
+                project_seed,
+                audio_frame,
+                &mut resolved_anim_cache,
+            );
+            anim_owned = cl;
+            &anim_owned
+        } else {
+            raw_layer
+        };
         let mut op = layer.eval_opacity(frame_idx);
         let mut eval_nums = layer.evaluated_params(frame_idx);
         // Apply procedural & audio-reactive drivers deterministically in both preview & export (Doc 3 §8, V22)
@@ -1364,18 +1871,30 @@ pub fn apply_effect_layers_v2_driven(
             EffectKind::DuotoneMap => fx_duotone_gradient_v2(&buf, w, h, layer.color_a, layer.color_b, &layer.gradient, &eval_nums, strs),
             EffectKind::Transform => fx_transform_v2(&buf, w, h, &eval_nums, strs),
             EffectKind::Bloom => fx_bloom_v2(&buf, w, h, &eval_nums, strs, ctx),
-            // Legacy ModulationWave preserved bit-identically (and now receives ProceduralDrivers via eval_nums — QA-023!)
-            EffectKind::ModulationWave => crate::signal_fx::fx_modulation_wave(
-                &buf,
-                w,
-                h,
-                eval_nums.get("frequency").copied().unwrap_or(0.45),
-                eval_nums.get("amplitude").copied().unwrap_or(9.0),
-                eval_nums.get("threshold").copied().unwrap_or(0.50),
-                eval_nums.get("warp").copied().unwrap_or(0.0),
-                frame_idx,
-                None,
-            ),
+            // Legacy ModulationWave preserved bit-identically, with manual & animatable `phase_turns` (A05!)
+            EffectKind::ModulationWave => {
+                let pt = eval_nums.get("phase_turns").copied();
+                let has_phase_anim = layer
+                    .animated_channels
+                    .iter()
+                    .any(|c| c.enabled && (c.path == "phase_turns" || c.path == "params.phase_turns"));
+                let phase_opt = match pt {
+                    Some(v) if has_phase_anim || v.abs() > 1e-7 => Some(v),
+                    _ => None,
+                };
+                crate::signal_fx::fx_modulation_wave_ex(
+                    &buf,
+                    w,
+                    h,
+                    eval_nums.get("frequency").copied().unwrap_or(0.45),
+                    eval_nums.get("amplitude").copied().unwrap_or(9.0),
+                    eval_nums.get("threshold").copied().unwrap_or(0.50),
+                    eval_nums.get("warp").copied().unwrap_or(0.0),
+                    frame_idx,
+                    phase_opt,
+                    None,
+                )
+            }
             EffectKind::RuttEtra => fx_rutt_etra_v2(&buf, w, h, &eval_nums, strs, &layer.gradient, ctx),
             EffectKind::ChromaDelay => fx_chroma_delay_v2(&buf, w, h, &eval_nums, strs),
             EffectKind::FmAmWave => fx_fm_am_wave_v2(&buf, w, h, &eval_nums, strs, &layer.gradient, None, ctx),
@@ -1408,6 +1927,7 @@ pub fn apply_effect_layers_v2_driven(
                 let lstate = history.as_deref_mut().map(|h| h.get_or_create(layer.id));
                 fx_frame_hold_v2(&buf, w, h, &eval_nums, strs, ctx, lstate)
             }
+            EffectKind::Unknown => buf.clone(),
         };
 
         let mask_plane = if layer.mask.is_active() {
@@ -1524,7 +2044,7 @@ pub fn composite_nle_frame_full(
         video_cache: &mut HashMap<String, VideoInfo>,
         image_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
         streams: &mut HashMap<u64, PreviewStream>,
-        history: Option<&mut LayerHistoryStore>,
+        mut history: Option<&mut LayerHistoryStore>,
     ) -> Option<Vec<u8>> {
         let (raw, sw, sh): (Vec<u8>, u32, u32) = match clip.clip_kind {
             ClipKind::Adjustment => return None,
@@ -1554,6 +2074,87 @@ pub fn composite_nle_frame_full(
                 ch,
             ),
             ClipKind::Generator => (render_generator_rgba(cw, ch, clip.generator_kind, project.project_seed ^ clip.id, 16.0), cw, ch),
+            ClipKind::Composition => {
+                // Live evaluation of shared ImageComposition in clip-local time (Studio Redesign §3.4, ST-09!)
+                let comp_opt = clip.source_comp_id.as_deref().and_then(|cid| {
+                    project
+                        .compositions
+                        .iter()
+                        .find(|c| c.comp_id == cid)
+                        .or_else(|| {
+                            project
+                                .image_doc
+                                .as_ref()
+                                .filter(|d| d.comp_id == cid || cid == "comp-main")
+                        })
+                });
+                if let Some(comp) = comp_opt {
+                    let mut lookup: HashMap<String, &ImageDocument> = project
+                        .compositions
+                        .iter()
+                        .map(|c| (c.comp_id.clone(), c))
+                        .collect();
+                    if let Some(ref d) = project.image_doc {
+                        lookup.entry(d.comp_id.clone()).or_insert(d);
+                    }
+                    // Resolve primary image bytes if the comp uses PrimaryMedia and clip.path points to source
+                    let (prim_buf, pw, ph) = if !clip.path.is_empty() {
+                        if let Some(c) = image_cache.get(&clip.path) {
+                            c.clone()
+                        } else if let Ok(im) = image::open(&clip.path) {
+                            let rgba = im.to_rgba8();
+                            let tup = (rgba.as_raw().clone(), rgba.width(), rgba.height());
+                            image_cache.insert(clip.path.clone(), tup.clone());
+                            tup
+                        } else {
+                            (vec![0u8; (cw as usize) * (ch as usize) * 4], cw, ch)
+                        }
+                    } else {
+                        (vec![0u8; (cw as usize) * (ch as usize) * 4], cw, ch)
+                    };
+                    let comp_fps = comp.timing.as_ref().map(|t| t.fps()).unwrap_or(proj_fps);
+                    let comp_f = if let Some(ff) = clip.freeze_frame {
+                        ff
+                    } else {
+                        let scaled = ((rel_f as f64) * (clip.speed.clamp(0.1, 16.0) as f64)).round() as u32;
+                        if clip.reverse {
+                            clip.out_frame.saturating_sub(1).saturating_sub(scaled)
+                        } else {
+                            clip.in_frame.saturating_add(scaled)
+                        }
+                    };
+                    let comp_ctx = RenderContext::for_frame(comp_f, comp_fps, cw, ch);
+                    render_image_document_ex(
+                        comp,
+                        &prim_buf,
+                        pw,
+                        ph,
+                        base_cfg,
+                        &comp_ctx,
+                        true,
+                        false,
+                        &lookup,
+                        custom_pattern,
+                        image_cache,
+                        history.as_deref_mut(),
+                        0,
+                    )
+                } else {
+                    // Missing composition placeholder stripe
+                    let mut miss = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                    for y in 0..ch {
+                        for x in 0..cw {
+                            let i = (y as usize * cw as usize + x as usize) * 4;
+                            let s = ((x + y) / 14) % 2 == 0;
+                            miss[i] = if s { 165 } else { 22 };
+                            miss[i + 1] = 18;
+                            miss[i + 2] = if s { 120 } else { 26 };
+                            miss[i + 3] = 255;
+                        }
+                    }
+                    (miss, cw, ch)
+                }
+            }
             ClipKind::Media => {
                 if clip.offline {
                     // Explicit missing-media placeholder stripe pattern (never silent black/crash — V18!)

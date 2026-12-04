@@ -99,9 +99,35 @@ impl VideoRenderHandle {
     }
 }
 
+/// Spawn a host system tool (`ffmpeg`/`ffprobe`) with AppImage's bundled `LD_LIBRARY_PATH`
+/// stripped so bundled distro libraries (e.g. Debian 13 `libmpg123`) never break host binaries!
+pub fn host_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    if let Ok(orig) = std::env::var("UNDITHERED_ORIG_LD_LIBRARY_PATH") {
+        if orig.is_empty() {
+            cmd.env_remove("LD_LIBRARY_PATH");
+        } else {
+            cmd.env("LD_LIBRARY_PATH", orig);
+        }
+    } else if let Ok(appdir) = std::env::var("APPDIR") {
+        if let Ok(cur) = std::env::var("LD_LIBRARY_PATH") {
+            let kept: Vec<&str> = cur
+                .split(':')
+                .filter(|p| !p.is_empty() && !p.starts_with(&appdir))
+                .collect();
+            if kept.is_empty() {
+                cmd.env_remove("LD_LIBRARY_PATH");
+            } else {
+                cmd.env("LD_LIBRARY_PATH", kept.join(":"));
+            }
+        }
+    }
+    cmd
+}
+
 /// Probe a video file using `ffprobe` to extract resolution, FPS, frame count, and audio presence.
 pub fn probe_video(path: &str) -> Result<VideoInfo, String> {
-    let out = Command::new("ffprobe")
+    let out = host_command("ffprobe")
         .args([
             "-v", "error",
             "-print_format", "json",
@@ -239,7 +265,7 @@ impl PreviewStream {
             "rgba".to_string(),
             "pipe:1".to_string(),
         ]);
-        let mut child = Command::new("ffmpeg")
+        let mut child = host_command("ffmpeg")
             .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -321,7 +347,7 @@ pub fn decode_video_frame(
             "rgba".to_string(),
             "pipe:1".to_string(),
         ]);
-        let out = Command::new("ffmpeg")
+        let out = host_command("ffmpeg")
             .args(&args)
             .output()
             .map_err(|e| format!("ffmpeg decode failed: {e}"))?;
@@ -349,7 +375,7 @@ pub fn decode_video_frame(
 
 /// Probe whether RTX NVENC `h264_nvenc` is working on this machine (at >=256x256).
 pub fn nvenc_available() -> bool {
-    let status = Command::new("ffmpeg")
+    let status = host_command("ffmpeg")
         .args([
             "-v", "error",
             "-f", "lavfi",
@@ -450,7 +476,7 @@ pub fn render_video_sync(
         "pipe:1".to_string(),
     ]);
 
-    let mut decoder = Command::new("ffmpeg")
+    let mut decoder = host_command("ffmpeg")
         .args(&dec_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -568,7 +594,7 @@ pub fn render_video_sync(
 
         enc_args.push(opts.output_path.clone());
 
-        let mut enc = Command::new("ffmpeg")
+        let mut enc = host_command("ffmpeg")
             .args(&enc_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1075,7 +1101,7 @@ pub fn render_nle_video_sync(
         }
         enc_args.push(opts.output_path.clone());
 
-        let mut enc = Command::new("ffmpeg")
+        let mut enc = host_command("ffmpeg")
             .args(&enc_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

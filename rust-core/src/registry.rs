@@ -332,7 +332,11 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                     "waveform", &["pulse"],
                 ),
                 p_float("edge_softness_px", "Edge Softness", "Carrier", 0.5, 0.1, 2.0, "px", true, "Antialiasing footprint around trace edge"),
-                p_float("phase_offset_rad", "Phase Offset", "Carrier", 0.0, -3.1416, 3.1416, "rad", true, "Static phase shift across traces"),
+                p_float("phase_offset_rad", "Phase Offset", "Carrier", 0.0, -3.1416, 3.1416, "rad", false, "Static/animated carrier phase shift"),
+                with_cond(
+                    p_float("fine_phase_offset_rad", "Fine Phase Offset", "Carrier", 0.0, -3.1416, 3.1416, "rad", true, "Independent fine-carrier phase offset for dual-carrier loops"),
+                    "mode", &["dual_carrier"],
+                ),
                 // Guide Signal
                 p_choice("guide_source", "Guide Input", "Guide", "luma709", &[
                     ("luma709", "Luma 709"),
@@ -538,6 +542,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                 p_float("convergence_y", "Conv R/B Y", "Optics", 0.0, -8.0, 8.0, "px", true, "Vertical R/B beam misconvergence"),
                 p_float("corner_radius", "Bezel Corner", "Geometry", 0.04, 0.0, 0.25, "", true, "Rounded CRT tube corner mask"),
                 p_float("vignette", "Tube Vignette", "Optics", 0.25, 0.0, 1.0, "", true, "Glass edge light falloff"),
+                p_float("phase_turns", "Scanline Roll Phase", "Motion", 0.0, -4.0, 4.0, "turns", true, "Continuous seamless CRT scanline roll offset in turns"),
             ],
         },
         // 7. Chromatic Shift (§8.4)
@@ -723,8 +728,10 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                 p_choice("motion", "Cadence", "Time", "cadence24", &[
                     ("cadence24", "24Hz Film"),
                     ("every_frame", "Every Frame"),
+                    ("periodic", "Periodic Loop"),
                     ("locked", "Locked Still"),
                 ], true, "Temporal grain update rate"),
+                with_cond(p_int("loop_period_frames", "Loop Period", "Time", 150, 2, 3600, "f", false, "Exact repeating grain cycle length in frames"), "motion", &["periodic"]),
                 p_seed("seed", "Seed", "Time", "35", true, "Deterministic grain seed"),
             ],
         },
@@ -810,6 +817,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                 p_float("amplitude", "Amplitude", "Legacy", 9.0, 0.5, 24.0, "rad", false, "Legacy phase modulation amplitude"),
                 p_float("threshold", "Threshold", "Legacy", 0.50, 0.05, 0.95, "", false, "Binary wave threshold"),
                 p_float("warp", "Mode (Warp)", "Legacy", 0.0, 0.0, 1.5, "", false, "<0.05=scanline, 0.05..1.05=UV warp, >=1.05=vertical phosphor"),
+                p_float("phase_turns", "Wave Phase", "Motion", 0.0, -4.0, 4.0, "turns", false, "Manual carrier wave phase offset in turns (exact loop on integer cycles)"),
             ],
         },
         // 18. Rutt/Etra 3D (§7.2)
@@ -850,6 +858,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                     ("monochrome", "Phosphor Cyan"),
                 ], false, "Trace colouring mode"),
                 p_bool("transparent_bg", "Transparent Bg", "Optics", false, true, "Output transparent alpha outside scanlines"),
+                p_float("phase_turns", "Scan Travel Phase", "Motion", 0.0, -4.0, 4.0, "turns", false, "Continuous subpixel scanline travel offset in turns (exact loop when integer cycles)"),
             ],
         },
         // 19. Chroma/Luma Delay (§7.3)
@@ -909,6 +918,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                 p_float("duty_min", "Duty Min", "Carrier", 0.08, 0.02, 0.50, "", true, "Minimum pulse width in darks"),
                 p_float("duty_max", "Duty Max", "Carrier", 0.92, 0.50, 0.98, "", true, "Maximum pulse width in highlights"),
                 p_float("phase_speed", "Phase Speed", "Time", 0.0, -15.0, 15.0, "rad/s", true, "FPS-independent wave drift"),
+                p_float("phase_turns", "Phase Offset", "Motion", 0.0, -4.0, 4.0, "turns", false, "Exact periodic carrier phase offset in turns"),
                 p_bool("use_gradient", "Gradient Color", "Colour", false, true, "Map tone onto multi-stop gradient"),
             ],
         },
@@ -934,6 +944,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                 p_bool("crosshatch", "Crosshatch", "Stroke", false, false, "Add secondary perpendicular shadow hatch"),
                 p_float("cross_thresh", "Cross Thresh", "Stroke", 0.45, 0.1, 0.9, "", true, "Brightness below which crosshatch engages"),
                 p_bool("invert", "Invert Ink", "Colour", false, true, "Light strokes on dark plate"),
+                p_float("phase_turns", "Hatch Sweep Phase", "Motion", 0.0, -4.0, 4.0, "turns", false, "Continuous hatch line sweep offset in turns"),
             ],
         },
         // 22. Voronoi & Weighted Stipple (§6.9)
@@ -1054,9 +1065,9 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
             supports_history: false,
             has_basic_toggle: true,
             params: vec![
-                p_int("bit_plane", "Bit Plane", "Bits", 5, 0, 7, "", false, "Target bit 0 (LSB) to 7 (MSB) for Extract"),
+                with_cond(p_int("bit_plane", "Bit Plane", "Bits", 5, 0, 7, "", false, "Target bit 0 (LSB) to 7 (MSB) for Extract"), "op", &["extract"]),
                 p_float("xor_scale", "Pattern Scale", "Pattern", 1.0, 0.25, 8.0, "x", false, "Spatial scale of bitwise coordinate pattern"),
-                p_int("mode", "Legacy Mode", "Bits", 1, 0, 2, "", true, "Legacy 0=Extract 1=XOR 2=AND (overridden by Operation)"),
+                with_cond(p_int("mode", "Legacy Mode", "Bits", 1, 0, 2, "", true, "Legacy 0=Extract 1=XOR 2=AND (overridden by Operation)"), "op", &["__legacy__"]),
                 p_choice("op", "Operation", "Bits", "xor", &[
                     ("extract", "Extract Bit"),
                     ("xor", "Bitwise XOR"),
@@ -1081,7 +1092,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                     ("noise", "Seeded Byte Noise"),
                 ], true, "Bitwise operand generator"),
                 p_int("bit_mask", "8-Bit Mask", "Bits", 255, 0, 255, "", true, "Integer 0..255 mask enabling individual bits"),
-                p_int("rot_bits", "Rotate Shift", "Bits", 2, 0, 7, "", true, "Bit rotation count for Rotate Left"),
+                with_cond(p_int("rot_bits", "Rotate Shift", "Bits", 2, 0, 7, "", false, "Bit rotation count for Rotate Left"), "op", &["rol"]),
                 p_seed("seed", "Seed", "Pattern", "255", true, "Deterministic pattern seed"),
             ],
         },
@@ -1141,7 +1152,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                 p_float("decay", "Refresh / Decay", "Temporal", 0.20, 0.0, 1.0, "", false, "Rate at which fresh input replaces trails"),
                 p_float("half_life_s", "Half-Life", "Temporal", 0.45, 0.02, 8.0, "s", true, "FPS-independent exponential trail decay time"),
                 p_bool("motion_only", "Motion-Only Gate", "Motion", true, false, "Keep static frames rock-steady (no synthetic drift)"),
-                p_int("block_size", "Block Size", "Motion", 16, 4, 64, "px", true, "Macroblock grid size for Block Motion Mosh"),
+                with_cond(p_int("block_size", "Block Size", "Motion", 16, 4, 64, "px", true, "Macroblock grid size for Optical Flow / Block Mosh"), "mode", &["block_mosh", "optical_flow"]),
                 p_float("cut_reset_thresh", "Scene Cut Reset", "Temporal", 0.42, 0.0, 1.0, "", true, "Reset feedback automatically on sudden scene cuts (0 = hold)"),
                 p_choice("diagnostic", "View", "Debug", "final", &[
                     ("final", "Final Mosh"),
@@ -1162,7 +1173,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
             params: vec![
                 p_float("depth", "Max Delay", "Time", 24.0, 0.0, 60.0, "f", false, "Maximum lag depth into layer history buffer"),
                 p_float("min_delay", "Min Delay", "Time", 0.0, 0.0, 30.0, "f", true, "Minimum lag floor"),
-                p_float("map_mode", "Legacy Map", "Map", 1.0, 0.0, 2.0, "", true, "Legacy 0=linear 1=sine 2=radial"),
+                with_cond(p_float("map_mode", "Legacy Map", "Map", 1.0, 0.0, 2.0, "", true, "Legacy 0=linear 1=sine 2=radial (superseded by Time Map)"), "time_map", &["__legacy__"]),
                 p_choice("time_map", "Time Map", "Map", "sine", &[
                     ("vertical", "Vertical Ramp"),
                     ("horizontal", "Horizontal Ramp"),
@@ -1171,9 +1182,9 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                     ("radial", "Radial Rings"),
                     ("luma", "Luma Guide"),
                 ], false, "Spatial map determining which past frame each pixel samples"),
-                p_float("freq", "Map Freq", "Map", 2.0, 0.2, 12.0, "", false, "Wave cycles for Sine/Radial time maps"),
-                p_float("angle_deg", "Map Angle", "Map", 0.0, 0.0, 360.0, "deg", true, "Rotates ramp/wave map coordinates"),
-                p_float("phase", "Map Phase", "Map", 0.0, -3.1416, 3.1416, "rad", true, "Shifts wave map phase"),
+                with_cond(p_float("freq", "Map Freq", "Map", 2.0, 0.2, 12.0, "", false, "Wave cycles for Sine/Radial time maps"), "time_map", &["sine", "radial"]),
+                with_cond(p_float("angle_deg", "Map Angle", "Map", 0.0, 0.0, 360.0, "deg", true, "Rotates ramp/wave map coordinates"), "time_map", &["vertical", "horizontal", "diagonal", "sine"]),
+                with_cond(p_float("phase", "Map Phase", "Map", 0.0, -3.1416, 3.1416, "rad", true, "Shifts wave map phase"), "time_map", &["sine", "radial"]),
                 p_choice("interp", "Time Interp", "Quality", "linear", &[
                     ("linear", "Linear Blend"),
                     ("nearest", "Nearest Frame"),
@@ -1247,7 +1258,7 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                     ("trail", "Echo Trail"),
                     ("strobe", "Strobe Gate"),
                 ], false, "Temporal frame holding / motion-echo strategy"),
-                p_float("trail_decay", "Trail Decay", "Timing", 0.72, 0.0, 0.98, "", true, "Decay rate in Echo Trail mode"),
+                with_cond(p_float("trail_decay", "Trail Decay", "Timing", 0.72, 0.0, 0.98, "", false, "Decay rate in Echo Trail mode"), "hold_mode", &["trail"]),
             ],
         },
     ]

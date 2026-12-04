@@ -70,6 +70,32 @@ ffi.cdef[[
     char* ds_get_export_queue_json(DitherEngine* engine);
     int ds_cancel_export_job(DitherEngine* engine, uint64_t job_id);
     void ds_clear_finished_exports(DitherEngine* engine);
+
+    // Studio v3 services (Redesign)
+    char* ds_new_project_from_template(DitherEngine* engine, const char* req_json);
+    char* ds_save_project_dith(DitherEngine* engine, const char* path, const char* workspace_tab);
+    char* ds_load_project_dith(DitherEngine* engine, const char* path);
+    char* ds_collect_project_json(DitherEngine* engine, const char* dest_dir, const char* workspace_tab);
+    char* ds_relink_media_json(DitherEngine* engine, const char* mapping_json);
+    char* ds_get_missing_media_json(DitherEngine* engine);
+    char* ds_write_autosave_snapshot(DitherEngine* engine, const char* workspace_tab);
+    char* ds_scan_recovery_json(DitherEngine* engine);
+    char* ds_recover_session_json(DitherEngine* engine, const char* snapshot_path);
+    int ds_dismiss_recovery(DitherEngine* engine, const char* project_id, const char* session_id);
+    void ds_mark_clean_exit(DitherEngine* engine);
+    char* ds_get_recent_projects_json(DitherEngine* engine);
+    int ds_recent_project_action(DitherEngine* engine, const char* action, const char* path);
+    char* ds_get_preferences_json(DitherEngine* engine);
+    char* ds_set_preferences_json(DitherEngine* engine, const char* prefs_json);
+    char* ds_reset_preferences_category(DitherEngine* engine, const char* cat);
+    char* ds_composition_command_json(DitherEngine* engine, const char* cmd_json);
+    char* ds_get_motion_presets_json(uint32_t period_frames, int32_t cycles);
+    char* ds_validate_loop_json(DitherEngine* engine, uint32_t period_frames, double fps);
+    char* ds_eval_expression_json(const char* expr, const char* ctx_json);
+    char* ds_animation_command_json(DitherEngine* engine, const char* cmd_json);
+    char* ds_extract_palette_scoped_json(DitherEngine* engine, uint32_t count, int use_kmeans);
+    char* ds_export_image_spec_json(DitherEngine* engine, const char* spec_json);
+    int ds_render_source_preview(DitherEngine* engine, const char* source_id_or_path, uint32_t frame_idx, uint32_t w, uint32_t h, uint8_t* dst_ptr, size_t dst_len);
 ]]
 
 local function load_lib()
@@ -155,6 +181,23 @@ local function normalize_effect_list(list)
             if type(l.string_params) == "table" then json.object(l.string_params) end
             if type(l.keyframes) == "table" then json.array(l.keyframes) end
             if type(l.gradient) == "table" then json.array(l.gradient) end
+            if type(l.animated_channels) == "table" then
+                json.array(l.animated_channels)
+                for _, ch in ipairs(l.animated_channels) do
+                    if type(ch) == "table" and type(ch.keys) == "table" then json.array(ch.keys) end
+                end
+            end
+        end
+    end
+end
+
+local function normalize_doc_shapes(doc)
+    if type(doc) ~= "table" then return end
+    normalize_effect_list(doc.master_fx)
+    if type(doc.layers) == "table" then
+        json.array(doc.layers)
+        for _, il in ipairs(doc.layers) do
+            if type(il) == "table" then normalize_effect_list(il.effects) end
         end
     end
 end
@@ -175,13 +218,10 @@ local function normalize_nle_shapes(nle)
             end
         end
     end
-    if type(nle.image_doc) == "table" then
-        normalize_effect_list(nle.image_doc.master_fx)
-        if type(nle.image_doc.layers) == "table" then
-            for _, il in ipairs(nle.image_doc.layers) do
-                if type(il) == "table" then normalize_effect_list(il.effects) end
-            end
-        end
+    normalize_doc_shapes(nle.image_doc)
+    if type(nle.compositions) == "table" then
+        json.array(nle.compositions)
+        for _, c in ipairs(nle.compositions) do normalize_doc_shapes(c) end
     end
 end
 
@@ -439,8 +479,12 @@ function Bridge:render_preset_draft(preset_tbl, use_current_image, w, h)
     return img
 end
 
-function Bridge:render_scope(kind_idx, w, h)
+function Bridge:render_scope(kind_idx, w, h, rev_key)
     w, h = w or 220, h or 110
+    local sig = tostring(rev_key or "") .. ":" .. tostring(kind_idx or 0) .. ":" .. tostring(w) .. "x" .. tostring(h)
+    if rev_key ~= nil and self.scope_img and self._scope_sig == sig then
+        return self.scope_img
+    end
     if not self.scope_data or self.scope_w ~= w or self.scope_h ~= h then
         self.scope_w, self.scope_h = w, h
         self.scope_data = love.image.newImageData(w, h)
@@ -454,6 +498,7 @@ function Bridge:render_scope(kind_idx, w, h)
     else
         self.scope_img:replacePixels(self.scope_data)
     end
+    self._scope_sig = sig
     return self.scope_img
 end
 
@@ -483,6 +528,142 @@ end
 
 function Bridge:clear_finished_exports()
     C.ds_clear_finished_exports(self.ptr)
+end
+
+-- Studio v3 Bridge methods (Redesign)
+function Bridge:new_project_from_template(req_tbl)
+    local res = take_json(C.ds_new_project_from_template(self.ptr, json.encode(req_tbl or {})))
+    if res and res.ok then self:sync_textures() end
+    return res
+end
+
+function Bridge:save_project_dith(path, workspace_tab)
+    return take_json(C.ds_save_project_dith(self.ptr, path or "", workspace_tab or "image"))
+end
+
+function Bridge:load_project_dith(path)
+    local res = take_json(C.ds_load_project_dith(self.ptr, path or ""))
+    if res and res.ok then self:sync_textures() end
+    return res
+end
+
+function Bridge:collect_project(dest_dir, workspace_tab)
+    return take_json(C.ds_collect_project_json(self.ptr, dest_dir or "", workspace_tab or "image"))
+end
+
+function Bridge:relink_media(mapping_tbl)
+    local tbl = mapping_tbl or {}
+    json.object(tbl)
+    local res = take_json(C.ds_relink_media_json(self.ptr, json.encode(tbl)))
+    if res and res.ok then self:sync_textures() end
+    return res
+end
+
+function Bridge:get_missing_media()
+    return take_json(C.ds_get_missing_media_json(self.ptr)) or {}
+end
+
+function Bridge:write_autosave_snapshot(workspace_tab)
+    return take_json(C.ds_write_autosave_snapshot(self.ptr, workspace_tab or "image"))
+end
+
+function Bridge:scan_recovery()
+    return take_json(C.ds_scan_recovery_json(self.ptr)) or {}
+end
+
+function Bridge:recover_session(snapshot_path)
+    local res = take_json(C.ds_recover_session_json(self.ptr, snapshot_path or ""))
+    if res and res.ok then self:sync_textures() end
+    return res
+end
+
+function Bridge:dismiss_recovery(project_id, session_id)
+    return C.ds_dismiss_recovery(self.ptr, project_id or "", session_id or "") == 1
+end
+
+function Bridge:mark_clean_exit()
+    C.ds_mark_clean_exit(self.ptr)
+end
+
+function Bridge:get_recent_projects()
+    return take_json(C.ds_get_recent_projects_json(self.ptr)) or {}
+end
+
+function Bridge:recent_project_action(action, path)
+    return C.ds_recent_project_action(self.ptr, action or "", path or "") == 1
+end
+
+function Bridge:get_preferences()
+    return take_json(C.ds_get_preferences_json(self.ptr)) or {}
+end
+
+function Bridge:set_preferences(prefs_tbl)
+    if type(prefs_tbl) == "table" and type(prefs_tbl.shortcuts) == "table" and type(prefs_tbl.shortcuts.custom_bindings) == "table" then
+        json.object(prefs_tbl.shortcuts.custom_bindings)
+    end
+    return take_json(C.ds_set_preferences_json(self.ptr, json.encode(prefs_tbl or {})))
+end
+
+function Bridge:reset_preferences_category(cat)
+    return take_json(C.ds_reset_preferences_category(self.ptr, cat or "all"))
+end
+
+function Bridge:composition_command(cmd_tbl)
+    local res = take_json(C.ds_composition_command_json(self.ptr, json.encode(cmd_tbl or {})))
+    if res and res.ok then self:sync_textures() end
+    return res
+end
+
+function Bridge:get_motion_presets(period_frames, cycles)
+    return take_json(C.ds_get_motion_presets_json(period_frames or 150, cycles or 1)) or {}
+end
+
+function Bridge:validate_loop(period_frames, fps)
+    return take_json(C.ds_validate_loop_json(self.ptr, period_frames or 150, fps or 30.0))
+end
+
+function Bridge:eval_expression(expr, ctx_tbl)
+    return take_json(C.ds_eval_expression_json(expr or "", json.encode(ctx_tbl or {})))
+end
+
+function Bridge:animation_command(cmd_tbl)
+    local res = take_json(C.ds_animation_command_json(self.ptr, json.encode(cmd_tbl or {})))
+    if res and res.ok then self:sync_textures() end
+    return res
+end
+
+function Bridge:extract_palette_scoped(count, use_kmeans)
+    return take_json(C.ds_extract_palette_scoped_json(self.ptr, count or 16, use_kmeans and 1 or 0))
+end
+
+function Bridge:export_image_spec(spec_tbl)
+    return take_json(C.ds_export_image_spec_json(self.ptr, json.encode(spec_tbl or {})))
+end
+
+function Bridge:render_source_preview(source_key, frame_idx, w, h, rev_key)
+    w, h = w or 480, h or 270
+    local sig = tostring(source_key or "") .. ":" .. tostring(frame_idx or 0) .. ":" .. tostring(rev_key or 0) .. ":" .. tostring(w) .. "x" .. tostring(h)
+    if self.src_prev_img and self._src_prev_sig == sig then
+        return self.src_prev_img
+    end
+    if not self.src_prev_data or self.src_prev_w ~= w or self.src_prev_h ~= h then
+        self.src_prev_w, self.src_prev_h = w, h
+        self.src_prev_data = love.image.newImageData(w, h)
+        self.src_prev_img = nil
+    end
+    local ok = C.ds_render_source_preview(
+        self.ptr, source_key or "", frame_idx or 0, w, h,
+        ffi.cast("uint8_t*", self.src_prev_data:getFFIPointer()), w * h * 4
+    ) == 1
+    if not ok then return nil end
+    if not self.src_prev_img then
+        self.src_prev_img = love.graphics.newImage(self.src_prev_data)
+        self.src_prev_img:setFilter("linear", "linear")
+    else
+        self.src_prev_img:replacePixels(self.src_prev_data)
+    end
+    self._src_prev_sig = sig
+    return self.src_prev_img
 end
 
 return Bridge

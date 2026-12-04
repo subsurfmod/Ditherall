@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::color::{linear_to_srgb_u8, srgb_u8_to_linear};
 use crate::config::RenderConfig;
 use crate::nle::{apply_effect_layers_v2, BlendMode, EffectLayer};
 use crate::render_core::{
-    floral_spectral_stops, linear_to_srgb, sample_rgba_bicubic, sample_rgba_bilinear,
-    sample_rgba_nearest, srgb_to_linear, BorderMode, CompiledGradient, GradientInterp, GradientStop,
+    floral_spectral_stops, sample_rgba_bicubic, sample_rgba_bilinear,
+    sample_rgba_nearest, BorderMode, CompiledGradient, GradientInterp, GradientStop,
     LayerMask, RenderContext,
 };
 use crate::signal_fx::LayerHistoryStore;
@@ -85,6 +87,65 @@ pub enum GeneratorKind {
     RadialEdge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackMatteMode {
+    #[default]
+    Alpha,
+    AlphaInverted,
+    Luma,
+    LumaInverted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackMatte {
+    pub source_layer_id: u64,
+    pub mode: TrackMatteMode,
+}
+
+impl Default for TrackMatte {
+    fn default() -> Self {
+        Self {
+            source_layer_id: 0,
+            mode: TrackMatteMode::Alpha,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeKind {
+    #[default]
+    Rect,
+    Ellipse,
+    RoundedRect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompositionTiming {
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub duration_frames: u32,
+}
+
+impl Default for CompositionTiming {
+    fn default() -> Self {
+        Self {
+            fps_num: 30,
+            fps_den: 1,
+            duration_frames: 150,
+        }
+    }
+}
+
+impl CompositionTiming {
+    pub fn fps(&self) -> f64 {
+        (self.fps_num.max(1) as f64) / (self.fps_den.max(1) as f64)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ImageLayerContent {
@@ -92,6 +153,33 @@ pub enum ImageLayerContent {
     PrimaryMedia,
     /// Independent image file on disk (immutable asset).
     Media { path: String },
+    /// Shared Project Bin asset reference (ST-05/ST-09).
+    Asset {
+        asset_id: String,
+        #[serde(default)]
+        path: String,
+    },
+    /// Non-rendering AE-style control / parent transform null (ST-19).
+    Null,
+    /// Vector-rasterized parametric shape layer (ST-13/ST-21).
+    Shape {
+        #[serde(default)]
+        shape: ShapeKind,
+        #[serde(default = "default_white_rgba")]
+        fill: [u8; 4],
+        #[serde(default)]
+        stroke: [u8; 4],
+        #[serde(default)]
+        stroke_px: f32,
+        #[serde(default)]
+        corner_radius: f32,
+        #[serde(default = "default_shape_frac")]
+        width_frac: f32,
+        #[serde(default = "default_shape_frac")]
+        height_frac: f32,
+    },
+    /// Reusable nested composition reference (ST-09/ST-19).
+    Composition { comp_id: String },
     Solid { color: [u8; 4] },
     Gradient {
         #[serde(default = "floral_spectral_stops")]
@@ -135,6 +223,8 @@ pub enum ImageLayerContent {
     Group { children: Vec<ImageLayer> },
 }
 
+fn default_shape_frac() -> f32 { 0.5 }
+
 fn default_text_size() -> f32 { 42.0 }
 fn default_line_spacing() -> f32 { 1.25 }
 fn default_white_rgba() -> [u8; 4] { [255, 255, 255, 255] }
@@ -162,6 +252,14 @@ pub struct ImageLayer {
     pub mask: LayerMask,
     pub effects: Vec<EffectLayer>,
     pub content: ImageLayerContent,
+    // AE-style composition extensions (Studio Redesign §6.2, ST-16/ST-19)
+    pub parent_id: Option<u64>,
+    pub track_matte: Option<TrackMatte>,
+    pub guide_layer: bool,
+    /// Active frame range in timed composition (0..0 = always active).
+    pub in_frame: u32,
+    pub out_frame: u32,
+    pub start_offset: i32,
 }
 
 impl Default for ImageLayer {
@@ -178,6 +276,12 @@ impl Default for ImageLayer {
             mask: LayerMask::default(),
             effects: Vec::new(),
             content: ImageLayerContent::PrimaryMedia,
+            parent_id: None,
+            track_matte: None,
+            guide_layer: false,
+            in_frame: 0,
+            out_frame: 0,
+            start_offset: 0,
         }
     }
 }
@@ -186,11 +290,15 @@ impl Default for ImageLayer {
 #[serde(default)]
 pub struct ImageDocument {
     pub id: u64,
+    pub comp_id: String,
+    pub name: String,
     pub canvas_width: u32,
     pub canvas_height: u32,
     /// Transparent by default `[0,0,0,0]` for lossless alpha PNG export.
     pub background_rgba: [u8; 4],
     pub stack_mode: ImageStackMode,
+    /// Optional time domain when artwork is animated (`None` = still artwork).
+    pub timing: Option<CompositionTiming>,
     /// Bottom-to-top non-destructive layers.
     pub layers: Vec<ImageLayer>,
     /// Master FX applied after all layers composite (e.g. final CRT / Grain).
@@ -202,10 +310,13 @@ impl Default for ImageDocument {
     fn default() -> Self {
         Self {
             id: 1,
+            comp_id: "comp-main".into(),
+            name: "Main Artwork".into(),
             canvas_width: 0,
             canvas_height: 0,
             background_rgba: [0, 0, 0, 0],
             stack_mode: ImageStackMode::ExplicitStack,
+            timing: None,
             layers: vec![ImageLayer::default()],
             master_fx: Vec::new(),
             next_id: 10,
@@ -253,6 +364,201 @@ impl ImageDocument {
         }
         rec(&self.layers, id)
     }
+
+    /// Validate acyclic parenting, acyclic track mattes, and acyclic nested compositions (ST-05/ST-19).
+    pub fn validate_graph(&self, comps: &HashMap<String, &ImageDocument>) -> Result<(), String> {
+        let mut flat: HashMap<u64, &ImageLayer> = HashMap::new();
+        fn collect<'a>(layers: &'a [ImageLayer], map: &mut HashMap<u64, &'a ImageLayer>) {
+            for l in layers {
+                map.insert(l.id, l);
+                if let ImageLayerContent::Group { ref children } = l.content {
+                    collect(children, map);
+                }
+            }
+        }
+        collect(&self.layers, &mut flat);
+
+        // 1. Check parent chains for cycles
+        for (&id, _) in &flat {
+            let mut visited = std::collections::HashSet::new();
+            let mut cur = id;
+            visited.insert(cur);
+            while let Some(pid) = flat.get(&cur).and_then(|l| l.parent_id) {
+                if !visited.insert(pid) {
+                    return Err(format!("Parent cycle detected involving layer id {pid}"));
+                }
+                if !flat.contains_key(&pid) {
+                    break;
+                }
+                cur = pid;
+            }
+        }
+
+        // 2. Check track matte chains for self/cycle references
+        for (&id, _) in &flat {
+            let mut visited = std::collections::HashSet::new();
+            let mut cur = id;
+            visited.insert(cur);
+            while let Some(mid) = flat.get(&cur).and_then(|l| l.track_matte.as_ref().map(|m| m.source_layer_id)) {
+                if mid == 0 {
+                    break;
+                }
+                if !visited.insert(mid) {
+                    return Err(format!("Track matte cycle detected involving layer id {mid}"));
+                }
+                if !flat.contains_key(&mid) {
+                    break;
+                }
+                cur = mid;
+            }
+        }
+
+        // 3. Check nested composition graph for cycles
+        fn check_comp_cycles(
+            doc: &ImageDocument,
+            comps: &HashMap<String, &ImageDocument>,
+            stack: &mut Vec<String>,
+        ) -> Result<(), String> {
+            fn walk_layers(
+                layers: &[ImageLayer],
+                comps: &HashMap<String, &ImageDocument>,
+                stack: &mut Vec<String>,
+            ) -> Result<(), String> {
+                for l in layers {
+                    match &l.content {
+                        ImageLayerContent::Composition { comp_id } => {
+                            if stack.iter().any(|s| s == comp_id) {
+                                return Err(format!(
+                                    "Nested composition cycle: {} -> {}",
+                                    stack.join(" -> "),
+                                    comp_id
+                                ));
+                            }
+                            if let Some(child) = comps.get(comp_id) {
+                                stack.push(comp_id.clone());
+                                check_comp_cycles(child, comps, stack)?;
+                                stack.pop();
+                            }
+                        }
+                        ImageLayerContent::Group { children } => walk_layers(children, comps, stack)?,
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            walk_layers(&doc.layers, comps, stack)
+        }
+        let mut stack = vec![self.comp_id.clone()];
+        check_comp_cycles(self, comps, &mut stack)?;
+        Ok(())
+    }
+}
+
+/// Compose local transform with its ancestor parent chain (AE parenting: transform only, never FX/opacity!).
+pub fn resolve_world_transform(layer: &ImageLayer, doc: &ImageDocument) -> Transform2D {
+    let mut chain = vec![layer.transform.clone()];
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(layer.id);
+    let mut cur_pid = layer.parent_id;
+    while let Some(pid) = cur_pid {
+        if !visited.insert(pid) {
+            break;
+        }
+        if let Some(parent) = doc.find_layer(pid) {
+            chain.push(parent.transform.clone());
+            cur_pid = parent.parent_id;
+        } else {
+            break;
+        }
+    }
+    // Fold from root ancestor down to child
+    chain.reverse();
+    let mut world = chain[0].clone();
+    for child in chain.iter().skip(1) {
+        let rad = world.rotation_deg.to_radians();
+        let cr = rad.cos();
+        let sr = rad.sin();
+        let sx = world.scale_x.clamp(0.02, 32.0);
+        let sy = world.scale_y.clamp(0.02, 32.0);
+        let lx = child.pos_x * sx;
+        let ly = child.pos_y * sy;
+        world.pos_x += lx * cr - ly * sr;
+        world.pos_y += lx * sr + ly * cr;
+        world.scale_x = (world.scale_x * child.scale_x).clamp(0.02, 32.0);
+        world.scale_y = (world.scale_y * child.scale_y).clamp(0.02, 32.0);
+        world.rotation_deg += child.rotation_deg;
+        world.flip_h ^= child.flip_h;
+        world.flip_v ^= child.flip_v;
+        world.anchor_x = child.anchor_x;
+        world.anchor_y = child.anchor_y;
+        world.sampling = child.sampling;
+    }
+    world
+}
+
+/// Crisp SDF-antialiased parametric shape rasterizer (`Rect`, `Ellipse`, `RoundedRect`).
+pub fn render_shape_rgba(
+    w: u32,
+    h: u32,
+    shape: ShapeKind,
+    fill: [u8; 4],
+    stroke: [u8; 4],
+    stroke_px: f32,
+    corner_radius: f32,
+    width_frac: f32,
+    height_frac: f32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    if w == 0 || h == 0 {
+        return out;
+    }
+    let hw = (w as f32 * width_frac.clamp(0.02, 1.0)) * 0.5;
+    let hh = (h as f32 * height_frac.clamp(0.02, 1.0)) * 0.5;
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let r = match shape {
+        ShapeKind::Rect => 0.0,
+        ShapeKind::RoundedRect => corner_radius.clamp(0.0, hw.min(hh)),
+        ShapeKind::Ellipse => hw.min(hh),
+    };
+    let half_s = stroke_px.max(0.0) * 0.5;
+    let wi = w as usize;
+    out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+        let py = (y as f32 + 0.5) - cy;
+        for x in 0..wi {
+            let px = (x as f32 + 0.5) - cx;
+            let dist = match shape {
+                ShapeKind::Ellipse => {
+                    let nx = px / hw.max(1.0);
+                    let ny = py / hh.max(1.0);
+                    (nx.hypot(ny) - 1.0) * hw.min(hh)
+                }
+                _ => {
+                    let qx = px.abs() - (hw - r);
+                    let qy = py.abs() - (hh - r);
+                    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+                }
+            };
+            let fill_cov = (0.5 - dist).clamp(0.0, 1.0);
+            let stroke_cov = if half_s > 0.05 && stroke[3] > 0 {
+                (half_s + 0.5 - dist.abs()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let idx = x * 4;
+            let fa = (fill[3] as f32 * (1.0 / 255.0)) * fill_cov;
+            let sa = (stroke[3] as f32 * (1.0 / 255.0)) * stroke_cov;
+            let oa = (sa + fa * (1.0 - sa)).clamp(0.0, 1.0);
+            if oa > 1e-4 {
+                for c in 0..3 {
+                    let col = (stroke[c] as f32 * sa + fill[c] as f32 * fa * (1.0 - sa)) / oa;
+                    row[idx + c] = (col + 0.5).clamp(0.0, 255.0) as u8;
+                }
+                row[idx + 3] = (oa * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+    out
 }
 
 /// W3C Compositing & Blending (Doc 3 §5.3):
@@ -268,73 +574,115 @@ pub fn composite_rgba_premul_linear(
     mask: Option<&[f32]>,
 ) {
     let op = opacity.clamp(0.0, 1.0);
-    if op <= 1e-6 {
+    if op <= 1e-6 || w == 0 || h == 0 {
         return;
     }
-    let n = (w as usize) * (h as usize);
-    for p in 0..n {
-        let i = p * 4;
-        let m = mask.map(|mp| mp[p].clamp(0.0, 1.0)).unwrap_or(1.0);
-        let eff_op = op * m;
-        if eff_op <= 1e-6 {
-            continue;
-        }
-        let sa_raw = src[i + 3] as f32 / 255.0;
-        let sa = (sa_raw * eff_op).clamp(0.0, 1.0);
-        if sa <= 1e-6 {
-            continue;
-        }
-        let da = dst[i + 3] as f32 / 255.0;
-
-        let sr = srgb_to_linear(src[i] as f32 / 255.0);
-        let sg = srgb_to_linear(src[i + 1] as f32 / 255.0);
-        let sb = srgb_to_linear(src[i + 2] as f32 / 255.0);
-
-        let dr = srgb_to_linear(dst[i] as f32 / 255.0);
-        let dg = srgb_to_linear(dst[i + 1] as f32 / 255.0);
-        let db = srgb_to_linear(dst[i + 2] as f32 / 255.0);
-
-        let blend_ch = |cb: f32, cs: f32| -> f32 {
-            match blend {
-                BlendMode::Normal => cs,
-                BlendMode::Add => (cb + cs).min(1.0),
-                BlendMode::Screen => 1.0 - (1.0 - cb) * (1.0 - cs),
-                BlendMode::Multiply => cb * cs,
-                BlendMode::Overlay => {
-                    if cb < 0.5 {
-                        2.0 * cb * cs
-                    } else {
-                        1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
-                    }
+    let wi = w as usize;
+    let row_bytes = wi * 4;
+    let is_normal = blend == BlendMode::Normal;
+    dst.par_chunks_exact_mut(row_bytes)
+        .enumerate()
+        .for_each(|(y, drow)| {
+            let srow = &src[y * row_bytes..(y + 1) * row_bytes];
+            let mrow = mask.map(|mp| &mp[y * wi..(y + 1) * wi]);
+            for x in 0..wi {
+                let i = x * 4;
+                let sa_u8 = srow[i + 3];
+                if sa_u8 == 0 {
+                    continue;
                 }
-                BlendMode::Lighten => cb.max(cs),
-                BlendMode::Darken => cb.min(cs),
-                BlendMode::Difference => (cb - cs).abs(),
+                let m = mrow.map(|mr| mr[x].clamp(0.0, 1.0)).unwrap_or(1.0);
+                let eff_op = op * m;
+                if eff_op <= 1e-6 {
+                    continue;
+                }
+                let da_u8 = drow[i + 3];
+                // Fast opaque / empty-destination copy for BlendMode::Normal (zero powf / zero roundtrip!)
+                if is_normal && ((sa_u8 == 255 && eff_op >= 0.9999) || da_u8 == 0) {
+                    drow[i] = srow[i];
+                    drow[i + 1] = srow[i + 1];
+                    drow[i + 2] = srow[i + 2];
+                    drow[i + 3] = ((sa_u8 as f32 * eff_op) + 0.5).clamp(0.0, 255.0) as u8;
+                    continue;
+                }
+
+                let sa = (sa_u8 as f32 * (1.0 / 255.0) * eff_op).clamp(0.0, 1.0);
+                if sa <= 1e-6 {
+                    continue;
+                }
+                let da = da_u8 as f32 * (1.0 / 255.0);
+                let ao = (sa + da * (1.0 - sa)).clamp(0.0, 1.0);
+                if ao <= 1e-6 {
+                    drow[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    continue;
+                }
+
+                let sr = srgb_u8_to_linear(srow[i]);
+                let sg = srgb_u8_to_linear(srow[i + 1]);
+                let sb = srgb_u8_to_linear(srow[i + 2]);
+
+                let dr = srgb_u8_to_linear(drow[i]);
+                let dg = srgb_u8_to_linear(drow[i + 1]);
+                let db = srgb_u8_to_linear(drow[i + 2]);
+
+                let (cs_r, cs_g, cs_b) = if is_normal {
+                    (sr, sg, sb)
+                } else {
+                    let blend_ch = |cb: f32, cs: f32| -> f32 {
+                        match blend {
+                            BlendMode::Normal => cs,
+                            BlendMode::Add => (cb + cs).min(1.0),
+                            BlendMode::Screen => 1.0 - (1.0 - cb) * (1.0 - cs),
+                            BlendMode::Multiply => cb * cs,
+                            BlendMode::Overlay => {
+                                if cb < 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
+                            }
+                            BlendMode::Lighten => cb.max(cs),
+                            BlendMode::Darken => cb.min(cs),
+                            BlendMode::Difference => (cb - cs).abs(),
+                            BlendMode::Subtract => (cb - cs).max(0.0),
+                            BlendMode::SoftLight => {
+                                if cs <= 0.5 {
+                                    cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+                                } else {
+                                    let d = if cb <= 0.25 {
+                                        ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                                    } else {
+                                        cb.sqrt()
+                                    };
+                                    cb + (2.0 * cs - 1.0) * (d - cb)
+                                }
+                            }
+                            BlendMode::HardLight => {
+                                if cs < 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
+                            }
+                            BlendMode::ColorDodge => {
+                                if cb <= 0.0 { 0.0 } else if cs >= 0.9999 { 1.0 } else { (cb / (1.0 - cs)).min(1.0) }
+                            }
+                            BlendMode::ColorBurn => {
+                                if cb >= 1.0 { 1.0 } else if cs <= 0.0001 { 0.0 } else { 1.0 - ((1.0 - cb) / cs).min(1.0) }
+                            }
+                        }
+                    };
+                    (
+                        (1.0 - da) * sr + da * blend_ch(dr, sr),
+                        (1.0 - da) * sg + da * blend_ch(dg, sg),
+                        (1.0 - da) * sb + da * blend_ch(db, sb),
+                    )
+                };
+
+                let inv_ao = 1.0 / ao;
+                let dst_w = da * (1.0 - sa);
+                let out_r = (sa * cs_r + dst_w * dr) * inv_ao;
+                let out_g = (sa * cs_g + dst_w * dg) * inv_ao;
+                let out_b = (sa * cs_b + dst_w * db) * inv_ao;
+
+                drow[i] = linear_to_srgb_u8(out_r);
+                drow[i + 1] = linear_to_srgb_u8(out_g);
+                drow[i + 2] = linear_to_srgb_u8(out_b);
+                drow[i + 3] = (ao * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
-        };
-
-        // W3C general Porter-Duff Source-Over with separable blend function B(Cb, Cs):
-        // Cs' = (1 - Ab)*Cs + Ab*B(Cb, Cs)
-        // Co = As*Cs' + Ab*(1 - As)*Cb
-        // Ao = As + Ab*(1 - As)
-        let ao = (sa + da * (1.0 - sa)).clamp(0.0, 1.0);
-        if ao <= 1e-6 {
-            dst[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
-            continue;
-        }
-        let cs_r = (1.0 - da) * sr + da * blend_ch(dr, sr);
-        let cs_g = (1.0 - da) * sg + da * blend_ch(dg, sg);
-        let cs_b = (1.0 - da) * sb + da * blend_ch(db, sb);
-
-        let out_r = (sa * cs_r + da * (1.0 - sa) * dr) / ao;
-        let out_g = (sa * cs_g + da * (1.0 - sa) * dg) / ao;
-        let out_b = (sa * cs_b + da * (1.0 - sa) * db) / ao;
-
-        dst[i] = (linear_to_srgb(out_r) * 255.0).round().clamp(0.0, 255.0) as u8;
-        dst[i + 1] = (linear_to_srgb(out_g) * 255.0).round().clamp(0.0, 255.0) as u8;
-        dst[i + 2] = (linear_to_srgb(out_b) * 255.0).round().clamp(0.0, 255.0) as u8;
-        dst[i + 3] = (ao * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
+        });
 }
 
 /// Transform `src` (`sw × sh`) onto canvas (`cw × ch`) using inverse 3×3 affine sampling
@@ -365,93 +713,114 @@ pub fn transform_rgba_to_canvas(
     let src_ax = sw as f32 * tf.anchor_x;
     let src_ay = sh as f32 * tf.anchor_y;
 
-    for y in 0..ch {
-        let dy = (y as f32 + 0.5) - anchor_cy;
-        for x in 0..cw {
-            let dx = (x as f32 + 0.5) - anchor_cx;
-            // Inverse rotate then inverse scale
-            let rx = dx * cos_r + dy * sin_r;
-            let ry = -dx * sin_r + dy * cos_r;
-            let mut u = rx / (sx * fit_scale) + src_ax;
-            let mut v = ry / (sy * fit_scale) + src_ay;
-            if tf.flip_h {
-                u = sw as f32 - u;
+    let inv_sx = 1.0 / (sx * fit_scale);
+    let inv_sy = 1.0 / (sy * fit_scale);
+    let cwi = cw as usize;
+    let sw_f = sw as f32;
+    let sh_f = sh as f32;
+
+    out.par_chunks_exact_mut(cwi * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let dy = (y as f32 + 0.5) - anchor_cy;
+            for x in 0..cwi {
+                let dx = (x as f32 + 0.5) - anchor_cx;
+                let rx = dx * cos_r + dy * sin_r;
+                let ry = -dx * sin_r + dy * cos_r;
+                let mut u = rx * inv_sx + src_ax;
+                let mut v = ry * inv_sy + src_ay;
+                if tf.flip_h {
+                    u = sw_f - u;
+                }
+                if tf.flip_v {
+                    v = sh_f - v;
+                }
+                if u < 0.0 || v < 0.0 || u >= sw_f || v >= sh_f {
+                    continue;
+                }
+                let px = match tf.sampling {
+                    SamplingKernel::Nearest => sample_rgba_nearest(src, sw, sh, u - 0.5, v - 0.5, BorderMode::Transparent),
+                    SamplingKernel::Bilinear => sample_rgba_bilinear(src, sw, sh, u - 0.5, v - 0.5, BorderMode::Transparent),
+                    SamplingKernel::Bicubic => sample_rgba_bicubic(src, sw, sh, u - 0.5, v - 0.5, BorderMode::Transparent),
+                };
+                let idx = x * 4;
+                row[idx] = (px[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                row[idx + 1] = (px[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                row[idx + 2] = (px[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                row[idx + 3] = (px[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
-            if tf.flip_v {
-                v = sh as f32 - v;
-            }
-            if u < 0.0 || v < 0.0 || u >= sw as f32 || v >= sh as f32 {
-                continue;
-            }
-            let px = match tf.sampling {
-                SamplingKernel::Nearest => sample_rgba_nearest(src, sw, sh, u - 0.5, v - 0.5, BorderMode::Transparent),
-                SamplingKernel::Bilinear => sample_rgba_bilinear(src, sw, sh, u - 0.5, v - 0.5, BorderMode::Transparent),
-                SamplingKernel::Bicubic => sample_rgba_bicubic(src, sw, sh, u - 0.5, v - 0.5, BorderMode::Transparent),
-            };
-            let idx = (y as usize * cw as usize + x as usize) * 4;
-            for c in 0..4 {
-                out[idx + c] = (px[c] * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
+        });
     out
 }
 
 /// Procedural generators (`ColorBars`, `Checker`, `Noise`, `LumaRamp`, `RadialEdge`)
 pub fn render_generator_rgba(w: u32, h: u32, kind: GeneratorKind, seed: u64, scale: f32) -> Vec<u8> {
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-    let cell = scale.clamp(2.0, 256.0) as u32;
-    for y in 0..h {
-        let ny = y as f32 / (h.max(1) as f32);
-        for x in 0..w {
-            let nx = x as f32 / (w.max(1) as f32);
-            let idx = (y as usize * w as usize + x as usize) * 4;
-            let rgba: [u8; 4] = match kind {
-                GeneratorKind::ColorBars => {
-                    const BARS: [[u8; 3]; 7] = [
-                        [235, 235, 235],
-                        [235, 235, 16],
-                        [16, 235, 235],
-                        [16, 235, 16],
-                        [235, 16, 235],
-                        [235, 16, 16],
-                        [16, 16, 235],
-                    ];
-                    let b = ((nx * 7.0) as usize).min(6);
-                    [BARS[b][0], BARS[b][1], BARS[b][2], 255]
-                }
-                GeneratorKind::Checker => {
-                    let on = ((x / cell) + (y / cell)) % 2 == 0;
-                    let v = if on { 235 } else { 20 };
-                    [v, v, v, 255]
-                }
-                GeneratorKind::Noise => {
-                    let mut hsh = seed ^ ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ ((y as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-                    hsh ^= hsh >> 30;
-                    hsh = hsh.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    hsh ^= hsh >> 27;
-                    let v = (hsh & 0xFF) as u8;
-                    [v, v, v, 255]
-                }
-                GeneratorKind::LumaRamp => {
-                    let v = (nx * 255.0).round().clamp(0.0, 255.0) as u8;
-                    [v, v, v, 255]
-                }
-                GeneratorKind::RadialEdge => {
-                    let dx = nx - 0.5;
-                    let dy = ny - 0.5;
-                    let d = (dx * dx + dy * dy).sqrt();
-                    let v = if d < 0.34 {
-                        ((1.0 - d / 0.34) * 255.0) as u8
-                    } else {
-                        0
-                    };
-                    [v, v, v, 255]
-                }
-            };
-            out[idx..idx + 4].copy_from_slice(&rgba);
-        }
+    let wi = w as usize;
+    let hi = h as usize;
+    let mut out = vec![0u8; wi * hi * 4];
+    if wi == 0 || hi == 0 {
+        return out;
     }
+    let cell = scale.clamp(2.0, 256.0) as u32;
+    let inv_w = 1.0 / (w.max(1) as f32);
+    let inv_h = 1.0 / (h.max(1) as f32);
+    out.par_chunks_exact_mut(wi * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let yu = y as u32;
+            let ny = y as f32 * inv_h;
+            for x in 0..wi {
+                let xu = x as u32;
+                let nx = x as f32 * inv_w;
+                let idx = x * 4;
+                let rgba: [u8; 4] = match kind {
+                    GeneratorKind::ColorBars => {
+                        const BARS: [[u8; 3]; 7] = [
+                            [235, 235, 235],
+                            [235, 235, 16],
+                            [16, 235, 235],
+                            [16, 235, 16],
+                            [235, 16, 235],
+                            [235, 16, 16],
+                            [16, 16, 235],
+                        ];
+                        let b = ((nx * 7.0) as usize).min(6);
+                        [BARS[b][0], BARS[b][1], BARS[b][2], 255]
+                    }
+                    GeneratorKind::Checker => {
+                        let on = ((xu / cell) + (yu / cell)) % 2 == 0;
+                        let v = if on { 235 } else { 20 };
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::Noise => {
+                        let mut hsh = seed
+                            ^ ((xu as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            ^ ((yu as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        hsh ^= hsh >> 30;
+                        hsh = hsh.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        hsh ^= hsh >> 27;
+                        let v = (hsh & 0xFF) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::LumaRamp => {
+                        let v = (nx * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::RadialEdge => {
+                        let dx = nx - 0.5;
+                        let dy = ny - 0.5;
+                        let d = (dx * dx + dy * dy).sqrt();
+                        let v = if d < 0.34 {
+                            ((1.0 - d / 0.34) * 255.0) as u8
+                        } else {
+                            0
+                        };
+                        [v, v, v, 255]
+                    }
+                };
+                row[idx..idx + 4].copy_from_slice(&rgba);
+            }
+        });
     out
 }
 
@@ -639,7 +1008,8 @@ pub fn render_text_rgba(
 }
 
 /// Render an entire non-destructive `ImageDocument` bottom-to-top with per-layer FX,
-/// isolated groups, adjustment layers, transforms, masks, and Master FX (Doc 3 §5.2–§5.3).
+/// isolated groups, adjustment layers, transforms, masks, parenting, track mattes,
+/// null/shape/nested composition layers, and Master FX (Doc 3 §5.2–§5.3 + Studio Redesign §§5–6).
 #[allow(clippy::too_many_arguments)]
 pub fn render_image_document(
     doc: &ImageDocument,
@@ -653,16 +1023,336 @@ pub fn render_image_document(
 ) -> (Vec<u8>, u32, u32) {
     let cw = if doc.canvas_width > 0 { doc.canvas_width } else { primary_w.max(1) };
     let ch = if doc.canvas_height > 0 { doc.canvas_height } else { primary_h.max(1) };
+    let fps = doc.timing.as_ref().map(|t| t.fps()).unwrap_or(30.0);
+    let ctx = RenderContext::for_frame(0, fps, cw, ch);
+    let empty_comps: HashMap<String, &ImageDocument> = HashMap::new();
+    render_image_document_ex(
+        doc,
+        primary_rgba,
+        primary_w,
+        primary_h,
+        base_cfg,
+        &ctx,
+        false,
+        false,
+        &empty_comps,
+        custom_pattern,
+        media_cache,
+        history,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_image_document_ex(
+    doc: &ImageDocument,
+    primary_rgba: &[u8],
+    primary_w: u32,
+    primary_h: u32,
+    base_cfg: &RenderConfig,
+    ctx: &RenderContext,
+    is_video: bool,
+    is_export: bool,
+    comp_lookup: &HashMap<String, &ImageDocument>,
+    custom_pattern: Option<&crate::krita::CustomThresholdPattern>,
+    media_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
+    history: Option<&mut LayerHistoryStore>,
+    recursion_depth: u32,
+) -> (Vec<u8>, u32, u32) {
+    let cw = if doc.canvas_width > 0 { doc.canvas_width } else { primary_w.max(1) };
+    let ch = if doc.canvas_height > 0 { doc.canvas_height } else { primary_h.max(1) };
     let mut canvas = vec![0u8; (cw as usize) * (ch as usize) * 4];
     for px in canvas.chunks_exact_mut(4) {
         px.copy_from_slice(&doc.background_rgba);
     }
+    if recursion_depth > 8 {
+        return (canvas, cw, ch);
+    }
 
-    let ctx = RenderContext::for_frame(0, 30.0, cw, ch);
+    let local_ctx = RenderContext::for_frame(ctx.frame_idx, ctx.fps, cw, ch);
     let any_solo = doc.layers.iter().any(|l| l.solo && l.visible);
 
+    fn missing_placeholder(cw: u32, ch: u32) -> Vec<u8> {
+        let mut miss = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        for y in 0..ch {
+            for x in 0..cw {
+                let i = (y as usize * cw as usize + x as usize) * 4;
+                let stripe = ((x + y) / 16) % 2 == 0;
+                miss[i] = if stripe { 180 } else { 20 };
+                miss[i + 1] = 16;
+                miss[i + 2] = if stripe { 140 } else { 24 };
+                miss[i + 3] = 255;
+            }
+        }
+        miss
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_single_layer_buffer(
+        layer: &ImageLayer,
+        root_doc: &ImageDocument,
+        cw: u32,
+        ch: u32,
+        primary_rgba: &[u8],
+        primary_w: u32,
+        primary_h: u32,
+        base_cfg: &RenderConfig,
+        ctx: &RenderContext,
+        is_video: bool,
+        is_export: bool,
+        comp_lookup: &HashMap<String, &ImageDocument>,
+        custom_pattern: Option<&crate::krita::CustomThresholdPattern>,
+        media_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
+        mut history: Option<&mut LayerHistoryStore>,
+        recursion_depth: u32,
+    ) -> Option<Vec<u8>> {
+        let world_tf = resolve_world_transform(layer, root_doc);
+        let (src_buf, sw, sh): (Vec<u8>, u32, u32) = match &layer.content {
+            ImageLayerContent::Null | ImageLayerContent::Adjustment => return None,
+            ImageLayerContent::Group { children } => {
+                let mut sub = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                let child_solo = children.iter().any(|c| c.solo && c.visible);
+                eval_layer_list(
+                    children,
+                    root_doc,
+                    &mut sub,
+                    cw,
+                    ch,
+                    child_solo,
+                    primary_rgba,
+                    primary_w,
+                    primary_h,
+                    base_cfg,
+                    ctx,
+                    is_video,
+                    is_export,
+                    comp_lookup,
+                    custom_pattern,
+                    media_cache,
+                    history.as_deref_mut(),
+                    recursion_depth,
+                );
+                let processed = if layer.effects.is_empty() {
+                    sub
+                } else {
+                    apply_effect_layers_v2(
+                        &sub,
+                        cw,
+                        ch,
+                        ctx,
+                        is_video,
+                        base_cfg,
+                        &layer.effects,
+                        custom_pattern,
+                        history.as_deref_mut(),
+                    )
+                };
+                return Some(transform_rgba_to_canvas(&processed, cw, ch, cw, ch, &world_tf));
+            }
+            ImageLayerContent::PrimaryMedia => (primary_rgba.to_vec(), primary_w, primary_h),
+            ImageLayerContent::Media { path } | ImageLayerContent::Asset { path, .. } => {
+                if let Some((b, w, h)) = media_cache.get(path) {
+                    (b.clone(), *w, *h)
+                } else if !path.is_empty() && std::path::Path::new(path).exists() {
+                    if let Ok(img) = image::open(path) {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let v = rgba.into_raw();
+                        media_cache.insert(path.clone(), (v.clone(), w, h));
+                        (v, w, h)
+                    } else {
+                        (missing_placeholder(cw, ch), cw, ch)
+                    }
+                } else {
+                    (missing_placeholder(cw, ch), cw, ch)
+                }
+            }
+            ImageLayerContent::Shape {
+                shape, fill, stroke, stroke_px, corner_radius, width_frac, height_frac,
+            } => (
+                render_shape_rgba(cw, ch, *shape, *fill, *stroke, *stroke_px, *corner_radius, *width_frac, *height_frac),
+                cw,
+                ch,
+            ),
+            ImageLayerContent::Composition { comp_id } => {
+                if let Some(child_doc) = comp_lookup.get(comp_id) {
+                    let child_f = (ctx.frame_idx as i64 - layer.start_offset as i64).max(0) as u32;
+                    let child_fps = child_doc.timing.as_ref().map(|t| t.fps()).unwrap_or(ctx.fps);
+                    let c_ctx = RenderContext::for_frame(child_f, child_fps, cw, ch);
+                    render_image_document_ex(
+                        child_doc,
+                        primary_rgba,
+                        primary_w,
+                        primary_h,
+                        base_cfg,
+                        &c_ctx,
+                        is_video,
+                        is_export,
+                        comp_lookup,
+                        custom_pattern,
+                        media_cache,
+                        history.as_deref_mut(),
+                        recursion_depth + 1,
+                    )
+                } else {
+                    (missing_placeholder(cw, ch), cw, ch)
+                }
+            }
+            ImageLayerContent::Solid { color } => {
+                let mut buf = vec![0u8; (cw as usize) * (ch as usize) * 4];
+                for px in buf.chunks_exact_mut(4) {
+                    px.copy_from_slice(color);
+                }
+                (buf, cw, ch)
+            }
+            ImageLayerContent::Gradient { stops, angle_deg, radial } => {
+                let grad = CompiledGradient::compile(stops, GradientInterp::LinearRgb);
+                let rad = angle_deg.to_radians();
+                let dx = rad.cos();
+                let dy = rad.sin();
+                let cwi = cw as usize;
+                let inv_w = 1.0 / (cw.max(1) as f32);
+                let inv_h = 1.0 / (ch.max(1) as f32);
+                let is_radial = *radial;
+                let mut buf = vec![0u8; cwi * (ch as usize) * 4];
+                buf.par_chunks_exact_mut(cwi * 4)
+                    .enumerate()
+                    .for_each(|(y, row)| {
+                        let ny = y as f32 * inv_h - 0.5;
+                        for x in 0..cwi {
+                            let nx = x as f32 * inv_w - 0.5;
+                            let t = if is_radial {
+                                (nx.hypot(ny) * 2.0).clamp(0.0, 1.0)
+                            } else {
+                                (nx * dx + ny * dy + 0.5).clamp(0.0, 1.0)
+                            };
+                            let lin = grad.sample_linear(t);
+                            let i = x * 4;
+                            row[i] = linear_to_srgb_u8(lin[0]);
+                            row[i + 1] = linear_to_srgb_u8(lin[1]);
+                            row[i + 2] = linear_to_srgb_u8(lin[2]);
+                            row[i + 3] = 255;
+                        }
+                    });
+                (buf, cw, ch)
+            }
+            ImageLayerContent::Text {
+                text, size_px, color, align, tracking_px, line_spacing,
+                outline_px, outline_color, shadow_px, bg_color,
+            } => (
+                render_text_rgba(
+                    cw, ch, text, *size_px, *color, align, *tracking_px,
+                    *line_spacing, *outline_px, *outline_color, *shadow_px, *bg_color,
+                ),
+                cw,
+                ch,
+            ),
+            ImageLayerContent::Generator { kind, seed, scale } => {
+                (render_generator_rgba(cw, ch, *kind, *seed, *scale), cw, ch)
+            }
+        };
+
+        let on_canvas = transform_rgba_to_canvas(&src_buf, sw, sh, cw, ch, &world_tf);
+        let processed = if layer.effects.is_empty() {
+            on_canvas
+        } else {
+            apply_effect_layers_v2(
+                &on_canvas,
+                cw,
+                ch,
+                ctx,
+                is_video,
+                base_cfg,
+                &layer.effects,
+                custom_pattern,
+                history.as_deref_mut(),
+            )
+        };
+        Some(processed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_combined_mask(
+        layer: &ImageLayer,
+        layer_buf: &[u8],
+        root_doc: &ImageDocument,
+        cw: u32,
+        ch: u32,
+        primary_rgba: &[u8],
+        primary_w: u32,
+        primary_h: u32,
+        base_cfg: &RenderConfig,
+        ctx: &RenderContext,
+        is_video: bool,
+        is_export: bool,
+        comp_lookup: &HashMap<String, &ImageDocument>,
+        custom_pattern: Option<&crate::krita::CustomThresholdPattern>,
+        media_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
+        history: Option<&mut LayerHistoryStore>,
+        recursion_depth: u32,
+    ) -> Option<Vec<f32>> {
+        let mut combined: Option<Vec<f32>> = if layer.mask.is_active() {
+            Some(layer.mask.compute_plane(layer_buf, cw, ch))
+        } else {
+            None
+        };
+        if let Some(ref tm) = layer.track_matte {
+            if tm.source_layer_id != 0 && tm.source_layer_id != layer.id {
+                if let Some(matte_layer) = root_doc.find_layer(tm.source_layer_id) {
+                    // Track matte ALWAYS evaluates matte source even when matte layer visibility is hidden (AE contract!)
+                    if let Some(matte_buf) = render_single_layer_buffer(
+                        matte_layer,
+                        root_doc,
+                        cw,
+                        ch,
+                        primary_rgba,
+                        primary_w,
+                        primary_h,
+                        base_cfg,
+                        ctx,
+                        is_video,
+                        is_export,
+                        comp_lookup,
+                        custom_pattern,
+                        media_cache,
+                        history,
+                        recursion_depth + 1,
+                    ) {
+                        let n = (cw as usize) * (ch as usize);
+                        let mut mp = vec![1.0f32; n];
+                        for p in 0..n {
+                            let i = p * 4;
+                            let a = matte_buf[i + 3] as f32 / 255.0;
+                            let luma = (0.2126 * matte_buf[i] as f32
+                                + 0.7152 * matte_buf[i + 1] as f32
+                                + 0.0722 * matte_buf[i + 2] as f32)
+                                / 255.0;
+                            let v = match tm.mode {
+                                TrackMatteMode::Alpha => a,
+                                TrackMatteMode::AlphaInverted => 1.0 - a,
+                                TrackMatteMode::Luma => luma * a,
+                                TrackMatteMode::LumaInverted => 1.0 - (luma * a),
+                            };
+                            mp[p] = v.clamp(0.0, 1.0);
+                        }
+                        if let Some(ref mut existing) = combined {
+                            for (e, m) in existing.iter_mut().zip(mp.iter()) {
+                                *e *= *m;
+                            }
+                        } else {
+                            combined = Some(mp);
+                        }
+                    }
+                }
+            }
+        }
+        combined
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_layer_list(
         layers: &[ImageLayer],
+        root_doc: &ImageDocument,
         canvas: &mut Vec<u8>,
         cw: u32,
         ch: u32,
@@ -672,21 +1362,33 @@ pub fn render_image_document(
         primary_h: u32,
         base_cfg: &RenderConfig,
         ctx: &RenderContext,
+        is_video: bool,
+        is_export: bool,
+        comp_lookup: &HashMap<String, &ImageDocument>,
         custom_pattern: Option<&crate::krita::CustomThresholdPattern>,
         media_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
         mut history: Option<&mut LayerHistoryStore>,
+        recursion_depth: u32,
     ) {
         for layer in layers {
             if !layer.visible || layer.opacity <= 1e-4 {
                 continue;
             }
+            if is_export && layer.guide_layer {
+                continue;
+            }
             if any_solo && !layer.solo {
                 continue;
             }
+            // Active frame range check for timed compositions (0..0 = always active)
+            if layer.out_frame > layer.in_frame
+                && (ctx.frame_idx < layer.in_frame || ctx.frame_idx >= layer.out_frame)
+            {
+                continue;
+            }
             match &layer.content {
+                ImageLayerContent::Null => continue,
                 ImageLayerContent::Adjustment => {
-                    // Doc 3 §5.2: Adjustment layer takes accumulated lower composite as input,
-                    // runs its FX stack, then mixes back by opacity × mask!
                     if layer.effects.is_empty() {
                         continue;
                     }
@@ -695,17 +1397,31 @@ pub fn render_image_document(
                         cw,
                         ch,
                         ctx,
-                        false,
+                        is_video,
                         base_cfg,
                         &layer.effects,
                         custom_pattern,
                         history.as_deref_mut(),
                     );
-                    let mask_plane = if layer.mask.is_active() {
-                        Some(layer.mask.compute_plane(canvas, cw, ch))
-                    } else {
-                        None
-                    };
+                    let mask_plane = compute_combined_mask(
+                        layer,
+                        canvas,
+                        root_doc,
+                        cw,
+                        ch,
+                        primary_rgba,
+                        primary_w,
+                        primary_h,
+                        base_cfg,
+                        ctx,
+                        is_video,
+                        is_export,
+                        comp_lookup,
+                        custom_pattern,
+                        media_cache,
+                        history.as_deref_mut(),
+                        recursion_depth,
+                    );
                     let n = (cw as usize) * (ch as usize);
                     let op = layer.opacity.clamp(0.0, 1.0);
                     for p in 0..n {
@@ -721,155 +1437,46 @@ pub fn render_image_document(
                         }
                     }
                 }
-                ImageLayerContent::Group { children } => {
-                    // Isolated group composites children into transparent canvas, applies group FX, then blends
-                    let mut sub = vec![0u8; (cw as usize) * (ch as usize) * 4];
-                    let child_solo = children.iter().any(|c| c.solo && c.visible);
-                    eval_layer_list(
-                        children,
-                        &mut sub,
+                _ => {
+                    let Some(processed) = render_single_layer_buffer(
+                        layer,
+                        root_doc,
                         cw,
                         ch,
-                        child_solo,
                         primary_rgba,
                         primary_w,
                         primary_h,
                         base_cfg,
                         ctx,
+                        is_video,
+                        is_export,
+                        comp_lookup,
                         custom_pattern,
                         media_cache,
                         history.as_deref_mut(),
-                    );
-                    let processed = if layer.effects.is_empty() {
-                        sub
-                    } else {
-                        apply_effect_layers_v2(
-                            &sub,
-                            cw,
-                            ch,
-                            ctx,
-                            false,
-                            base_cfg,
-                            &layer.effects,
-                            custom_pattern,
-                            history.as_deref_mut(),
-                        )
+                        recursion_depth,
+                    ) else {
+                        continue;
                     };
-                    let transformed = transform_rgba_to_canvas(&processed, cw, ch, cw, ch, &layer.transform);
-                    let mask_plane = if layer.mask.is_active() {
-                        Some(layer.mask.compute_plane(&transformed, cw, ch))
-                    } else {
-                        None
-                    };
-                    composite_rgba_premul_linear(
-                        canvas,
-                        &transformed,
+                    let mask_plane = compute_combined_mask(
+                        layer,
+                        &processed,
+                        root_doc,
                         cw,
                         ch,
-                        layer.opacity,
-                        layer.blend_mode,
-                        mask_plane.as_deref(),
+                        primary_rgba,
+                        primary_w,
+                        primary_h,
+                        base_cfg,
+                        ctx,
+                        is_video,
+                        is_export,
+                        comp_lookup,
+                        custom_pattern,
+                        media_cache,
+                        history.as_deref_mut(),
+                        recursion_depth,
                     );
-                }
-                _ => {
-                    // Render source content at native or canvas dimensions
-                    let (src_buf, sw, sh) = match &layer.content {
-                        ImageLayerContent::PrimaryMedia => (primary_rgba.to_vec(), primary_w, primary_h),
-                        ImageLayerContent::Media { path } => {
-                            if let Some((b, w, h)) = media_cache.get(path) {
-                                (b.clone(), *w, *h)
-                            } else if let Ok(img) = image::open(path) {
-                                let rgba = img.to_rgba8();
-                                let (w, h) = rgba.dimensions();
-                                let v = rgba.into_raw();
-                                media_cache.insert(path.clone(), (v.clone(), w, h));
-                                (v, w, h)
-                            } else {
-                                // Missing asset magenta-black diagonal warning placeholder (never silent!)
-                                let mut miss = vec![0u8; (cw as usize) * (ch as usize) * 4];
-                                for y in 0..ch {
-                                    for x in 0..cw {
-                                        let i = (y as usize * cw as usize + x as usize) * 4;
-                                        let stripe = ((x + y) / 16) % 2 == 0;
-                                        miss[i] = if stripe { 180 } else { 20 };
-                                        miss[i + 1] = 16;
-                                        miss[i + 2] = if stripe { 140 } else { 24 };
-                                        miss[i + 3] = 255;
-                                    }
-                                }
-                                (miss, cw, ch)
-                            }
-                        }
-                        ImageLayerContent::Solid { color } => {
-                            let mut buf = vec![0u8; (cw as usize) * (ch as usize) * 4];
-                            for px in buf.chunks_exact_mut(4) {
-                                px.copy_from_slice(color);
-                            }
-                            (buf, cw, ch)
-                        }
-                        ImageLayerContent::Gradient { stops, angle_deg, radial } => {
-                            let grad = CompiledGradient::compile(stops, GradientInterp::LinearRgb);
-                            let rad = angle_deg.to_radians();
-                            let dx = rad.cos();
-                            let dy = rad.sin();
-                            let mut buf = vec![0u8; (cw as usize) * (ch as usize) * 4];
-                            for y in 0..ch {
-                                let ny = y as f32 / (ch.max(1) as f32) - 0.5;
-                                for x in 0..cw {
-                                    let nx = x as f32 / (cw.max(1) as f32) - 0.5;
-                                    let t = if *radial {
-                                        (nx.hypot(ny) * 2.0).clamp(0.0, 1.0)
-                                    } else {
-                                        (nx * dx + ny * dy + 0.5).clamp(0.0, 1.0)
-                                    };
-                                    let lin = grad.sample_linear(t);
-                                    let i = (y as usize * cw as usize + x as usize) * 4;
-                                    buf[i] = (linear_to_srgb(lin[0]) * 255.0).round().clamp(0.0, 255.0) as u8;
-                                    buf[i + 1] = (linear_to_srgb(lin[1]) * 255.0).round().clamp(0.0, 255.0) as u8;
-                                    buf[i + 2] = (linear_to_srgb(lin[2]) * 255.0).round().clamp(0.0, 255.0) as u8;
-                                    buf[i + 3] = 255;
-                                }
-                            }
-                            (buf, cw, ch)
-                        }
-                        ImageLayerContent::Text {
-                            text, size_px, color, align, tracking_px, line_spacing,
-                            outline_px, outline_color, shadow_px, bg_color,
-                        } => (
-                            render_text_rgba(
-                                cw, ch, text, *size_px, *color, align, *tracking_px,
-                                *line_spacing, *outline_px, *outline_color, *shadow_px, *bg_color,
-                            ),
-                            cw,
-                            ch,
-                        ),
-                        ImageLayerContent::Generator { kind, seed, scale } => {
-                            (render_generator_rgba(cw, ch, *kind, *seed, *scale), cw, ch)
-                        }
-                        ImageLayerContent::Adjustment | ImageLayerContent::Group { .. } => unreachable!(),
-                    };
-
-                    let on_canvas = transform_rgba_to_canvas(&src_buf, sw, sh, cw, ch, &layer.transform);
-                    let processed = if layer.effects.is_empty() {
-                        on_canvas
-                    } else {
-                        apply_effect_layers_v2(
-                            &on_canvas,
-                            cw,
-                            ch,
-                            ctx,
-                            false,
-                            base_cfg,
-                            &layer.effects,
-                            custom_pattern,
-                            history.as_deref_mut(),
-                        )
-                    };
-                    let mask_plane = if layer.mask.is_active() {
-                        Some(layer.mask.compute_plane(&processed, cw, ch))
-                    } else {
-                        None
-                    };
                     composite_rgba_premul_linear(
                         canvas,
                         &processed,
@@ -887,6 +1494,7 @@ pub fn render_image_document(
     let mut hist_opt = history;
     eval_layer_list(
         &doc.layers,
+        doc,
         &mut canvas,
         cw,
         ch,
@@ -895,10 +1503,14 @@ pub fn render_image_document(
         primary_w,
         primary_h,
         base_cfg,
-        &ctx,
+        &local_ctx,
+        is_video,
+        is_export,
+        comp_lookup,
         custom_pattern,
         media_cache,
         hist_opt.as_deref_mut(),
+        recursion_depth,
     );
 
     if !doc.master_fx.is_empty() {
@@ -906,8 +1518,8 @@ pub fn render_image_document(
             &canvas,
             cw,
             ch,
-            &ctx,
-            false,
+            &local_ctx,
+            is_video,
             base_cfg,
             &doc.master_fx,
             custom_pattern,

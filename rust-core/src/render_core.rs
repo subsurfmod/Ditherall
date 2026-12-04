@@ -517,22 +517,25 @@ pub fn separable_gaussian_rgb(src: &[[f32; 3]], w: u32, h: u32, sigma: f32) -> V
         .enumerate()
         .for_each(|(y, dst_row)| {
             let yi = y as i32;
+            let k0 = k[0];
+            let crow = &tmp[y * wi..(y + 1) * wi];
             for x in 0..wi {
-                let c0 = tmp[y * wi + x];
-                let mut a0 = c0[0] * k[0];
-                let mut a1 = c0[1] * k[0];
-                let mut a2 = c0[2] * k[0];
-                for d in 1..=r {
-                    let yu = (yi - d).clamp(0, hi as i32 - 1) as usize;
-                    let yd = (yi + d).clamp(0, hi as i32 - 1) as usize;
-                    let wgt = k[d as usize];
-                    let cu = tmp[yu * wi + x];
-                    let cd = tmp[yd * wi + x];
-                    a0 += (cu[0] + cd[0]) * wgt;
-                    a1 += (cu[1] + cd[1]) * wgt;
-                    a2 += (cu[2] + cd[2]) * wgt;
+                let c0 = crow[x];
+                dst_row[x] = [c0[0] * k0, c0[1] * k0, c0[2] * k0];
+            }
+            for d in 1..=r {
+                let yu = (yi - d).clamp(0, hi as i32 - 1) as usize;
+                let yd = (yi + d).clamp(0, hi as i32 - 1) as usize;
+                let wgt = k[d as usize];
+                let row_u = &tmp[yu * wi..(yu + 1) * wi];
+                let row_d = &tmp[yd * wi..(yd + 1) * wi];
+                for x in 0..wi {
+                    let cu = row_u[x];
+                    let cd = row_d[x];
+                    dst_row[x][0] += (cu[0] + cd[0]) * wgt;
+                    dst_row[x][1] += (cu[1] + cd[1]) * wgt;
+                    dst_row[x][2] += (cu[2] + cd[2]) * wgt;
                 }
-                dst_row[x] = [a0, a1, a2];
             }
         });
 
@@ -921,50 +924,59 @@ pub fn encode_linear_rgba(
 ) -> Vec<u8> {
     let n = emission_lin.len();
     let mut out = vec![0u8; n * 4];
-    out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
-        let sa_u8 = src_alpha[i];
-        let sa = sa_u8 as f32 / 255.0;
-        let e = emission_lin[i];
-        let g = glow_lin[i];
-        if alpha_policy == AlphaPolicy::Preserve && sa_u8 == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-            px[3] = 0;
-            return;
-        }
-        let lin = if glow_only {
-            [g[0] * glow_strength, g[1] * glow_strength, g[2] * glow_strength]
-        } else {
-            let mut bg = bg_lin;
-            if alpha_policy == AlphaPolicy::Preserve {
-                bg[0] *= sa;
-                bg[1] *= sa;
-                bg[2] *= sa;
-            }
-            [
-                bg[0] + e[0] + g[0] * glow_strength,
-                bg[1] + e[1] + g[1] * glow_strength,
-                bg[2] + e[2] + g[2] * glow_strength,
-            ]
-        };
+    const PIXELS_PER_CHUNK: usize = 4096;
+    out.par_chunks_mut(PIXELS_PER_CHUNK * 4)
+        .enumerate()
+        .for_each(|(chunk_idx, chunk)| {
+            let base = chunk_idx * PIXELS_PER_CHUNK;
+            let count = chunk.len() / 4;
+            for k in 0..count {
+                let i = base + k;
+                let o = k * 4;
+                let sa_u8 = src_alpha[i];
+                let sa = sa_u8 as f32 * (1.0 / 255.0);
+                let e = emission_lin[i];
+                let g = glow_lin[i];
+                if alpha_policy == AlphaPolicy::Preserve && sa_u8 == 0 {
+                    chunk[o] = 0;
+                    chunk[o + 1] = 0;
+                    chunk[o + 2] = 0;
+                    chunk[o + 3] = 0;
+                    continue;
+                }
+                let lin = if glow_only {
+                    [g[0] * glow_strength, g[1] * glow_strength, g[2] * glow_strength]
+                } else {
+                    let mut bg = bg_lin;
+                    if alpha_policy == AlphaPolicy::Preserve {
+                        bg[0] *= sa;
+                        bg[1] *= sa;
+                        bg[2] *= sa;
+                    }
+                    [
+                        bg[0] + e[0] + g[0] * glow_strength,
+                        bg[1] + e[1] + g[1] * glow_strength,
+                        bg[2] + e[2] + g[2] * glow_strength,
+                    ]
+                };
 
-        let out_a = match alpha_policy {
-            AlphaPolicy::OpaqueCanvas => 1.0,
-            AlphaPolicy::Preserve => sa,
-            AlphaPolicy::ExpandedGlow => {
-                let glow_a = (g[0].max(g[1]).max(g[2]) * glow_strength).clamp(0.0, 1.0);
-                let em_a = e[0].max(e[1]).max(e[2]).clamp(0.0, 1.0);
-                sa.max(em_a).max(glow_a).clamp(0.0, 1.0)
-            }
-        };
+                let out_a = match alpha_policy {
+                    AlphaPolicy::OpaqueCanvas => 1.0,
+                    AlphaPolicy::Preserve => sa,
+                    AlphaPolicy::ExpandedGlow => {
+                        let glow_a = (g[0].max(g[1]).max(g[2]) * glow_strength).clamp(0.0, 1.0);
+                        let em_a = e[0].max(e[1]).max(e[2]).clamp(0.0, 1.0);
+                        sa.max(em_a).max(glow_a).clamp(0.0, 1.0)
+                    }
+                };
 
-        let mapped = tonemap_linear(lin, ev, tonemap);
-        px[0] = (linear_to_srgb(mapped[0]) * 255.0).round() as u8;
-        px[1] = (linear_to_srgb(mapped[1]) * 255.0).round() as u8;
-        px[2] = (linear_to_srgb(mapped[2]) * 255.0).round() as u8;
-        px[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-    });
+                let mapped = tonemap_linear(lin, ev, tonemap);
+                chunk[o] = crate::color::linear_to_srgb_u8(mapped[0]);
+                chunk[o + 1] = crate::color::linear_to_srgb_u8(mapped[1]);
+                chunk[o + 2] = crate::color::linear_to_srgb_u8(mapped[2]);
+                chunk[o + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        });
     out
 }
 

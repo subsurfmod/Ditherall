@@ -293,6 +293,7 @@ fn p12_p13_p14_p17_reorder_mask_multilayer_image_doc_and_project_roundtrip() {
         ],
         master_fx: Vec::new(),
         next_id: 50,
+        ..ImageDocument::default()
     };
 
     let mut cache = HashMap::new();

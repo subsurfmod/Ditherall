@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
@@ -169,7 +169,7 @@ pub fn probe_audio_info(path: &str) -> AudioProbeInfo {
             error: format!("Audio file not found: {path}"),
         };
     }
-    let out = Command::new("ffprobe")
+    let out = crate::video::host_command("ffprobe")
         .args([
             "-v", "error",
             "-select_streams", "a:0",
@@ -254,7 +254,7 @@ pub fn decode_audio_pcm_48k(path: &str) -> Result<AudioBuffer, String> {
     if path.is_empty() || !Path::new(path).exists() {
         return Err(format!("Audio file not found: {path}"));
     }
-    let out = Command::new("ffmpeg")
+    let out = crate::video::host_command("ffmpeg")
         .args([
             "-v", "error",
             "-i", path,
@@ -427,8 +427,8 @@ pub fn mix_audio_block(
 
                 let out_i = (s - start_sample) as usize * 2;
                 let g = clip_gain * env;
-                out[out_i] += sl * g * pan_l * 1.4142135;
-                out[out_i + 1] += sr_v * g * pan_r * 1.4142135;
+                out[out_i] += sl * g * pan_l * std::f32::consts::SQRT_2;
+                out[out_i + 1] += sr_v * g * pan_r * std::f32::consts::SQRT_2;
             }
         }
     }

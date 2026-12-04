@@ -3,13 +3,35 @@ use std::sync::OnceLock;
 
 /// Precomputed 256-entry sRGB u8 -> Linear f32 lookup table.
 static SRGB_TO_LIN_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+/// Precomputed 1025-entry sRGB f32 [0..1] -> Linear f32 lookup table (interpolated, < 2e-6 error).
+static SRGB_F32_TO_LIN_LUT: OnceLock<[f32; 1025]> = OnceLock::new();
+/// Precomputed 4097-entry Linear f32 [0..1] -> sRGB u8 lookup table (exact to 0/255 u8 error).
+static LIN_TO_SRGB_U8_LUT: OnceLock<[u8; 4097]> = OnceLock::new();
+
+#[inline]
+fn exact_srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn exact_linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
 
 #[inline]
 pub fn srgb_u8_to_linear(v: u8) -> f32 {
     let lut = SRGB_TO_LIN_LUT.get_or_init(|| {
         let mut t = [0.0f32; 256];
-        for i in 0..256 {
-            t[i] = srgb_to_linear(i as f32 / 255.0);
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = exact_srgb_to_linear(i as f32 / 255.0);
         }
         t
     });
@@ -17,13 +39,41 @@ pub fn srgb_u8_to_linear(v: u8) -> f32 {
 }
 
 #[inline]
+pub fn linear_to_srgb_u8(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        return (c * (12.92 * 255.0) + 0.5) as u8;
+    }
+    let lut = LIN_TO_SRGB_U8_LUT.get_or_init(|| {
+        let mut t = [0u8; 4097];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let s = exact_linear_to_srgb(i as f32 / 4096.0);
+            *slot = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        t
+    });
+    lut[(c * 4096.0 + 0.5) as usize]
+}
+
+#[inline]
 pub fn srgb_to_linear(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+        return c * (1.0 / 12.92);
     }
+    let lut = SRGB_F32_TO_LIN_LUT.get_or_init(|| {
+        let mut t = [0.0f32; 1025];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = exact_srgb_to_linear(i as f32 / 1024.0);
+        }
+        t
+    });
+    let scaled = c * 1024.0;
+    let idx = scaled as usize;
+    let frac = scaled - idx as f32;
+    let a = lut[idx.min(1024)];
+    let b = lut[(idx + 1).min(1024)];
+    a + (b - a) * frac
 }
 
 #[inline]

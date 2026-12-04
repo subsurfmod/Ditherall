@@ -2,22 +2,23 @@
   <img src="love-ui/assets/icon.png" alt="Undithered" width="220" />
 </p>
 
-<h1 align="center">Undithered</h1>
+<h1 align="center">Undithered Studio v1.0.0</h1>
 
 <p align="center">
-  <strong>Non-destructive Rust + LÖVE2D dithering, spectral phosphor synthesis, signal-processing, and multi-track video editing studio.</strong>
+  <strong>Non-destructive Rust + LÖVE2D dithering, spectral phosphor synthesis, signal-processing, multi-track video editing, and seamless loop animation studio.</strong>
 </p>
 
 ---
 
 ## Features
 
-### Four Unified Workspaces + Visual Gallery
-- **`IMAGE` Workspace (Non-Destructive Layers & FX Stack)**: Edit single images or multi-layer compositions (`Media`, `Text`, `Solid`, `Gradient`, `Generator`, `Adjustment`, `Group`) with W3C linear-light premultiplied compositing, per-layer FX stacks, Master FX, per-layer masks (`LumaRange`, `Ellipse`, `Rectangle`), independent palettes per Dither pass, and live diagnostic Scopes (`Histogram`, `Luma Waveform`, `RGB Parade`, `Vectorscope`).
-- **`VIDEO` Workspace (Multi-Track NLE)**: Rational-time multi-track video (`V1..Vn`) and 48 kHz audio (`A1..An` with waveform peaks, mute/solo/lock/pan/equal-power fades), Clip / Track / Adjustment / Master FX scopes, SMPTE drop-frame & non-drop-frame timecode, markers, work-area In/Out ranges, 10 timed two-input transitions (including monotonic `Ordered Bayer Dissolve`, `Palette Morph`, `Pixel Dissolve`, `Signal Tear`, `Datamosh Bridge`, `Halftone Wipe`, `CRT Power Cycle`), and professional NLE edit tools (`Split`, `Ripple`, `Roll`, `Slip`, `Slide`, `Insert`, `Overwrite`, `Lift/Extract`, `Rate Stretch`, `Freeze Frame`).
-- **`PRESET LAB` (Editable Versioned Recipes & Macros)**: Every built-in and user preset opens as an inspectable multi-pass `.undither-preset.json` (v2) recipe. Edit stages, macro knobs, gradients, and masks in an isolated preview workspace without mutating your open project, fork built-ins into `$XDG_DATA_HOME/undithered/presets` with atomic saves, and append or replace stacks per workspace.
-- **`EXPORT Q` (Immutable Snapshot Export Queue)**: Queue multiple delivery variants (`MP4 H.264 4:2:0`, `MP4 H.264 4:4:4`, lossless `MKV FFV1 bgr0`, `PNG Sequence`, `Animated GIF`, `48 kHz WAV Audio`) with work-area range scheduling, temporal preroll, multi-track audio mixdown, cancellation, and automatic `ffprobe` stream verification.
-- **`DITHER GALLERY`**: Full-canvas live visual browser rendering all **53 algorithms** on the studio test image without wiping existing FX passes.
+### Four Unified Workspaces + Integrated Video Animation Dock
+- **`HOME` Workspace (Welcome, Recovery & Starter Templates)**: Clean cold start with Crash Recovery discovery (atomic autosave ring buffer + corrupt-snapshot quarantine), pinned Recent `.dith` Projects, 8 Starter Templates (Image, Video, and certified Seamless Loops), and a technical New Project Wizard.
+- **`IMAGE` Workspace (Non-Destructive Layers & FX Stack)**: Edit single images or multi-layer compositions (`Media`, `Text`, `Solid`, `Gradient`, `Generator`, `Adjustment`, `Null`, `Group`, nested `Pre-Comp`) with 13 W3C linear-light blend modes (`Normal`, `Multiply`, `Screen`, `Overlay`, `Add`, `Darken`, `Lighten`, `Difference`, `Subtract`, `SoftLight`, `HardLight`, `ColorDodge`, `ColorBurn`), per-layer & Master FX stacks, `Basic | Advanced` schema inspector across all 31 effects and 53 dithering algorithms, per-layer masks, scoped palettes, Before/After compare, live diagnostic Scopes, and one-click `Send Editable Artwork -> Video` / `Animate Artwork...` handoff.
+- **`VIDEO` Workspace (Multi-Track NLE + Embedded Animation Dock)**: Rational-time multi-track video (`V1..Vn`), live linked editable Image Compositions, 48 kHz audio (`A1..An` with waveform peaks, mute/solo/lock/pan/equal-power fades), Source & Project Monitors, Clip / Track / Adjustment / Master FX scopes, SMPTE timecode, markers, work-area In/Out ranges, 10 timed transitions, atomic NLE editing (`Select`, `Razor`, `Trim`, `Roll`, `Slip`, `Slide`, `Rate Stretch`, `Three-Point Insert/Overwrite`, `Split`, `Ripple Delete`, `Unlink`, `Freeze`), AND an embedded **`Timeline | Keyframes | Curves | Drivers & Loop`** dock featuring per-property `[f]` drivers (`Phase Loop`, `Sine`, `Loop Noise`, `Linear`, `Audio`, sandboxed `Expression`), Blender-style **F-Curve Modifiers** (`Generator`, `Function`, `Cycles`, periodic/free `Noise`, `Envelope`, `Limits`, `Stepped`, `Expression`), curve baking, compatible loop recipes, and exact pixel-level seamless loop certification (`frame 0 == virtual frame N`).
+- **`PRESET LAB` (Editable Versioned Recipes & Macros)**: Inspect, edit, fork, and save multi-pass `.undither-preset.json` (v2) recipes in an isolated preview lab while keeping your active Image or Video FX target explicitly locked.
+- **Unified `Export...` Delivery Dialog (`Ctrl+E`) & Background Render Queue**: Export still images (`PNG`, `JPEG` with alpha flatten, `WebP`), certified seamless loops (`Animated GIF`, pure-RIFF-verified `Animated WebP`, `MP4 H.264`, `PNG Sequence 0..N-1`), and full multi-track video/audio (`H.264 4:2:0`, `H.264 4:4:4`, lossless `FFV1 MKV`, `PNG Sequence`, `48 kHz WAV`) with automatic post-export verification (`ffprobe` + built-in RIFF WebP / PNG-sequence verifiers).
+- **Preferences, Project Packaging & Logical UI Scaling**: Atomic `.dith` project save/load with referential integrity checks, Collect Files & Relink Missing Media workflows, and responsive logical UI scaling (`0.75x–2.0x`).
 
 ### 53 Dithering, Spectral Phosphor, Print & Signal Modes
 - **Ordered & Blue Noise (16)**: 64×64 Void-and-Cluster Blue Noise, Temporal R2 Blue Noise (with locked/animated/loop policies), Bayer 2×2 / 4×4 / 8×8 / 16×16, Clustered Dot 4×4 & 8×8, Diagonal / Horizontal / Vertical / Crosshatch matrices, Interleaved Gradient Noise, Custom Pattern Tile, Nearest Quantize, and Raw Bypass.
@@ -66,16 +67,15 @@ Rebuild the Rust core after code changes:
 ### Shortcuts
 | Key | Action |
 |---|---|
+| `Ctrl+K` | Command Palette |
+| `Ctrl+E` | Deliver / Export Dialog |
+| `Ctrl+,` | Preferences (Themes, Logical UI Scale, Autosave Retention, FPS) |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
-| `Ctrl+N` / `Ctrl+Shift+O` / `Ctrl+Shift+S` | New / Open / Save `.undither` project |
-| `Ctrl+O` / `Ctrl+S` | Add media / Save image or project |
-| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Switch `IMAGE` / `VIDEO` / `PRESET LAB` workspace |
-| `Space` / `,` / `.` | Play-Pause / Step -1f / Step +1f |
-| `S` / `Delete` | Split clip at playhead / Delete clip |
-| `I` / `O` / `M` | Set Work Area In / Out / Add Timeline Marker |
-| `[` / `]` | Cycle dithering algorithm on selected Dither instance |
-| `C` / `H` / `Shift+S` | Split compare / Toggle Scopes / Cycle Scope (`Hist/Wave/RGB/Vec`) |
-| `1` / `F` / `B` | 1:1 pixel zoom / Fit canvas / Cycle backdrop (`checker/dark/black/white`) |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` | New / Open / Save / Save As `.dith` project |
+| `Alt+1` / `Alt+2` / `Alt+3` / `Alt+4` | Switch `HOME` / `IMAGE` / `VIDEO` (or Animation Dock) / `PRESETS` |
+| `Space` / `J` / `K` / `L` / `Left` / `Right` | Play-Pause / Shuttle Reverse-Stop-Forward / Step -1f / +1f |
+| `V` / `X` / `S` / `U` | Select tool / Razor tool / Split at playhead / Reveal Animated Keyframes |
+| `0` / `1` / `\` | Fit canvas / 100% 1:1 pixel zoom / Before-After Compare (Image) |
 
 ---
 
