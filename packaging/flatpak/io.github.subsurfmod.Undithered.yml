@@ -76,8 +76,9 @@ modules:
       - install -Dm644 packaging/flatpak/io.github.subsurfmod.Undithered.desktop /app/share/applications/io.github.subsurfmod.Undithered.desktop
       - install -Dm644 packaging/flatpak/io.github.subsurfmod.Undithered.png /app/share/icons/hicolor/512x512/apps/io.github.subsurfmod.Undithered.png
       - install -Dm644 packaging/flatpak/io.github.subsurfmod.Undithered.metainfo.xml /app/share/metainfo/io.github.subsurfmod.Undithered.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/io.github.subsurfmod.Undithered/LICENSE
     sources:
       - type: git
         url: https://github.com/subsurfmod/Undithered.git
-        commit: acb3d2b7edb636b93eb1db4c855e328bf5557a0e
+        commit: 30f474c8f6359a72b0f69cf82ec4e68335122871
       - cargo-sources.json
