@@ -39,7 +39,7 @@ modules:
       - type: git
         url: https://github.com/openresty/luajit2.git
         tag: v2.1-20261117
-        commit: 2769af8852a4b32687dfdfc55040c4cb4e6a8417
+        commit: acb3d2b7edb636b93eb1db4c855e328bf5557a0e
 
   - name: libmodplug
     buildsystem: autotools
@@ -79,5 +79,5 @@ modules:
     sources:
       - type: git
         url: https://github.com/subsurfmod/Undithered.git
-        commit: d05e830d063857d126067ffc5c9ef65ab0cb54a0
+        commit: acb3d2b7edb636b93eb1db4c855e328bf5557a0e
       - cargo-sources.json
