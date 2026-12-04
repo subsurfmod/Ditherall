@@ -1263,22 +1263,46 @@ dispatch = function(action, payload)
                     for i = #resolved.mirror_effects, 1, -1 do resolved.mirror_effects[i] = nil end
                 end
             end
-            for _, l in ipairs(inst.layers) do
-                resolved.primary_effects[#resolved.primary_effects + 1] = l
-                if resolved.mirror_effects then
-                    resolved.mirror_effects[#resolved.mirror_effects + 1] = json.deep_copy(l)
+            local insert_idx = #resolved.primary_effects + 1
+            if mode == "insert_after" and state.selected_fx_id then
+                for i, ex in ipairs(resolved.primary_effects) do
+                    if ex.id == state.selected_fx_id then
+                        insert_idx = i + 1
+                        break
+                    end
                 end
-                state.selected_fx_id = l.id
+            end
+            local focus_layer = nil
+            for offset, l in ipairs(inst.layers) do
+                local pos = (mode == "insert_after") and (insert_idx + offset - 1) or (#resolved.primary_effects + 1)
+                table.insert(resolved.primary_effects, pos, l)
+                if resolved.mirror_effects then
+                    local mpos = math.min(pos, #resolved.mirror_effects + 1)
+                    table.insert(resolved.mirror_effects, mpos, json.deep_copy(l))
+                end
+                if not focus_layer or (l.kind == "Dither" and focus_layer.kind ~= "Dither") then
+                    focus_layer = l
+                end
+            end
+            if focus_layer then
+                Inspector.tab = "fx"
+                state.selected_fx_id = focus_layer.id
                 state.selected_fx_ref = {
                     comp_id = resolved.comp_id,
                     clip_id = resolved.clip_id,
                     scope = resolved.scope,
                     owner_id = resolved.owner_id or 0,
-                    effect_id = l.id,
+                    effect_id = focus_layer.id,
+                    effect_name = focus_layer.name,
                 }
             end
-            commit_nle_live((mode == "replace" and "Replace Preset: " or "Append Preset: ") .. (pr.name or "Preset"))
-            notify((mode == "replace" and "Replaced stack with " or "Appended ") .. (pr.name or "Preset") .. " -> " .. (resolved.breadcrumb or ""))
+            local n_fx = #inst.layers
+            local fx_word = (n_fx == 1) and "1 effect" or (tostring(n_fx) .. " effects")
+            local verb = (mode == "replace" and "Replaced stack with ")
+                or (mode == "insert_after" and "Inserted ")
+                or "Appended "
+            commit_nle_live(verb .. (pr.name or "Preset") .. " (" .. fx_word .. ")")
+            notify(verb .. (pr.name or "Preset") .. " (" .. fx_word .. ") -> " .. (resolved.breadcrumb or ""))
             return { ok = true }
         end
     elseif action == "palette.extract_to_effect" and payload and payload.fx then

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{builtin_style_presets, RenderConfig};
+use crate::config::{builtin_style_presets, Algorithm, EffectsSettings, GrayscaleMode, RenderConfig};
 use crate::nle::{EffectKind, EffectLayer, NleProject};
 
 pub const PRESET_FORMAT_TAG: &str = "undithered.preset";
@@ -436,41 +436,242 @@ pub fn instantiate_preset_v2(
     Ok(preset.instantiate(project))
 }
 
+/// Clean canonical tool title for a Dither Engine stage based on its real algorithm name
+/// (never wraps the preset name like `"Dither: Cyber Phosphor CRT"`).
+pub fn canonical_dither_stage_name(algo: Algorithm) -> String {
+    if algo == Algorithm::SpectralPhosphor {
+        "Spectral Phosphor".to_string()
+    } else {
+        format!("Dither · {}", algo.info().name)
+    }
+}
+
+/// Decompose a monolithic `RenderConfig` into explicit, individually inspectable `EffectLayer`
+/// stages in exact rendering order:
+///   Pre-dither (`ColorGrade` -> `Blur` -> `Sharpen` -> `SobelEdge`)
+///   -> Core `Dither` (retaining `pixel_scale`/`upscale_output`, with unpacked fields zeroed)
+///   -> Post-dither (`ChromaticAberration` -> `Bloom` -> `CrtScanlines` -> `Pixelate` -> `Vignette` -> `FilmGrain`)
+///
+/// Guarantees zero double-application of unpacked adjustments or post-effects.
+pub fn decompose_render_config_to_stages(cfg: RenderConfig) -> Vec<EffectLayer> {
+    let mut out = Vec::new();
+    let mut dither_cfg = cfg;
+    let adj = dither_cfg.adjust.clone();
+    let post_fx = dither_cfg.effects.clone();
+    let pixel_scale = adj.pixel_scale.max(1);
+
+    // 1. Pre-dither Color Grade (tonal/color adjustments + Rec709 grayscale -> saturation = -1.0)
+    let unpack_rec709 = adj.grayscale == GrayscaleMode::Rec709;
+    let has_grade = adj.exposure.abs() > 1e-4
+        || adj.brightness.abs() > 1e-4
+        || adj.contrast.abs() > 1e-4
+        || (adj.gamma - 1.0).abs() > 1e-4
+        || adj.highlights.abs() > 1e-4
+        || adj.shadows.abs() > 1e-4
+        || adj.saturation.abs() > 1e-4
+        || adj.hue_shift.abs() > 1e-4
+        || adj.temperature.abs() > 1e-4
+        || adj.tint.abs() > 1e-4
+        || unpack_rec709;
+    if has_grade {
+        let mut cg = EffectLayer::new(1, EffectKind::ColorGrade);
+        // Overwrite ALL tonal params explicitly so schema defaults (e.g. contrast = 0.15) never leak in.
+        cg.params.insert("exposure".into(), adj.exposure);
+        cg.params.insert("brightness".into(), adj.brightness);
+        cg.params.insert("contrast".into(), adj.contrast);
+        cg.params.insert("gamma".into(), adj.gamma);
+        cg.params.insert("highlights".into(), adj.highlights);
+        cg.params.insert("shadows".into(), adj.shadows);
+        cg.params.insert(
+            "saturation".into(),
+            if unpack_rec709 { -1.0 } else { adj.saturation },
+        );
+        cg.params.insert("hue_shift".into(), adj.hue_shift);
+        cg.params.insert("temperature".into(), adj.temperature);
+        cg.params.insert("tint".into(), adj.tint);
+        out.push(cg);
+
+        dither_cfg.adjust.exposure = 0.0;
+        dither_cfg.adjust.brightness = 0.0;
+        dither_cfg.adjust.contrast = 0.0;
+        dither_cfg.adjust.gamma = 1.0;
+        dither_cfg.adjust.highlights = 0.0;
+        dither_cfg.adjust.shadows = 0.0;
+        dither_cfg.adjust.saturation = 0.0;
+        dither_cfg.adjust.hue_shift = 0.0;
+        dither_cfg.adjust.temperature = 0.0;
+        dither_cfg.adjust.tint = 0.0;
+        if unpack_rec709 {
+            dither_cfg.adjust.grayscale = GrayscaleMode::None;
+        }
+    }
+
+    // 2. Pre-dither Blur
+    if adj.blur >= 0.5 {
+        let mut bl = EffectLayer::new(1, EffectKind::Blur);
+        bl.params.insert("radius".into(), adj.blur.clamp(0.0, 32.0));
+        bl.string_params.insert("kernel".into(), "gaussian".into());
+        out.push(bl);
+        dither_cfg.adjust.blur = 0.0;
+    }
+
+    // 3. Pre-dither Sharpen
+    if adj.sharpen > 0.01 {
+        let mut sh = EffectLayer::new(1, EffectKind::Sharpen);
+        sh.params.insert("amount".into(), adj.sharpen.clamp(0.0, 3.0));
+        sh.params.insert("radius".into(), 1.0);
+        sh.params.insert("threshold".into(), 0.0);
+        out.push(sh);
+        dither_cfg.adjust.sharpen = 0.0;
+    }
+
+    // 4. Pre-dither Sobel Ink Edge overlay
+    if adj.sobel_edge_mix > 0.01 {
+        let mut se = EffectLayer::new(1, EffectKind::SobelEdge);
+        se.params
+            .insert("strength".into(), adj.sobel_edge_mix.clamp(0.0, 1.0));
+        se.string_params.insert("operator".into(), "sobel".into());
+        se.string_params
+            .insert("display".into(), "ink_overlay".into());
+        out.push(se);
+        dither_cfg.adjust.sobel_edge_mix = 0.0;
+    }
+
+    // 5. Core Dither Engine stage (effects cleared so post-FX are never double-applied)
+    dither_cfg.effects = EffectsSettings::default();
+    let mut d = EffectLayer::new(1, EffectKind::Dither);
+    d.name = canonical_dither_stage_name(dither_cfg.dither.algorithm);
+    if (post_fx.effect_mix - 1.0).abs() > 0.005 {
+        d.opacity = post_fx.effect_mix.clamp(0.0, 1.0);
+    }
+    d.dither_config = Some(dither_cfg);
+    ensure_stable_gradient_stop_ids(&mut d);
+    out.push(d);
+
+    // 6. Post-dither effects in exact `apply_post_effects` order
+    if post_fx.chromatic_aberration > 0.2 {
+        let mut ca = EffectLayer::new(1, EffectKind::ChromaticAberration);
+        ca.params
+            .insert("amount".into(), post_fx.chromatic_aberration.clamp(-32.0, 32.0));
+        ca.params.insert("green_offset".into(), 0.0);
+        ca.params.insert("angle_deg".into(), 0.0);
+        ca.string_params.insert("mode".into(), "linear".into());
+        out.push(ca);
+    }
+
+    if post_fx.bloom > 0.01 {
+        let mut bm = EffectLayer::new(1, EffectKind::Bloom);
+        bm.params
+            .insert("intensity".into(), post_fx.bloom.clamp(0.0, 4.0));
+        bm.params
+            .insert("threshold".into(), post_fx.bloom_threshold.clamp(0.05, 0.98));
+        bm.params
+            .insert("radius".into(), (post_fx.bloom_radius as f32).clamp(0.5, 48.0));
+        out.push(bm);
+    }
+
+    if post_fx.scanlines > 0.005 || post_fx.crt_curvature > 0.005 {
+        let mut crt = EffectLayer::new(1, EffectKind::CrtScanlines);
+        crt.params
+            .insert("scanlines".into(), post_fx.scanlines.clamp(0.0, 1.0));
+        crt.params
+            .insert("pitch".into(), post_fx.scanline_spacing.clamp(2, 10) as f32);
+        crt.params
+            .insert("curvature".into(), post_fx.crt_curvature.clamp(0.0, 0.65));
+        // Zero CRT's bundled secondary passes so standalone Bloom / Chromatic / Vignette stages stay authoritative.
+        crt.params.insert("bloom".into(), 0.0);
+        crt.params.insert("vignette".into(), 0.0);
+        crt.params.insert("convergence_x".into(), 0.0);
+        crt.params.insert("convergence_y".into(), 0.0);
+        crt.params.insert("mask_strength".into(), 0.0);
+        crt.params.insert(
+            "corner_radius".into(),
+            if post_fx.crt_curvature > 0.005 { 0.04 } else { 0.0 },
+        );
+        crt.string_params.insert("mask_type".into(), "none".into());
+        out.push(crt);
+    }
+
+    if post_fx.pixel_grid > 0.005 {
+        let mut pg = EffectLayer::new(1, EffectKind::Pixelate);
+        pg.params.insert("scale".into(), pixel_scale.max(2) as f32);
+        pg.params.insert("aspect".into(), 1.0);
+        pg.params
+            .insert("grid_outline".into(), post_fx.pixel_grid.clamp(0.0, 1.0));
+        pg.string_params.insert("shape".into(), "square".into());
+        pg.string_params
+            .insert("sample_mode".into(), "nearest".into());
+        out.push(pg);
+    }
+
+    if post_fx.vignette > 0.005 {
+        let mut vig = EffectLayer::new(1, EffectKind::Vignette);
+        vig.params
+            .insert("strength".into(), post_fx.vignette.clamp(-1.0, 1.5));
+        out.push(vig);
+    }
+
+    if post_fx.film_grain > 0.005 {
+        let mut fg = EffectLayer::new(1, EffectKind::FilmGrain);
+        fg.params
+            .insert("amount".into(), post_fx.film_grain.clamp(0.0, 0.65));
+        fg.params.insert("chroma_mix".into(), 0.0);
+        out.push(fg);
+    }
+
+    out
+}
+
 /// Convert all immutable built-in `StylePreset`s into inspectable v2 `PresetRecord` recipes (Doc 3 §4.5, P01/P07).
+/// Every built-in preset is unpacked into real, individually editable effect stages with canonical tool names.
 pub fn builtin_preset_records() -> Vec<PresetRecord> {
     builtin_style_presets()
         .into_iter()
         .map(|sp| {
-            let mut stages = Vec::new();
-            let mut requires_temporal = false;
+            let mut raw_layers: Vec<EffectLayer> = Vec::new();
             if !sp.effect_chain.is_empty() {
-                for (i, mut layer) in sp.effect_chain.into_iter().enumerate() {
-                    if matches!(
-                        layer.kind,
-                        EffectKind::Datamosh
-                            | EffectKind::SlitScan
-                            | EffectKind::VideoFeedback
-                            | EffectKind::RgbTimeSplit
-                            | EffectKind::FrameHold
-                    ) {
-                        requires_temporal = true;
+                for mut layer in sp.effect_chain {
+                    if layer.kind == EffectKind::Dither {
+                        if let Some(dc) = layer.dither_config.take() {
+                            let mut unpacked = decompose_render_config_to_stages(dc);
+                            // Preserve original blend_mode/opacity on the core Dither stage if customized
+                            if let Some(core) = unpacked.iter_mut().find(|l| l.kind == EffectKind::Dither) {
+                                core.blend_mode = layer.blend_mode;
+                                if (layer.opacity - 1.0).abs() > 1e-4 {
+                                    core.opacity = layer.opacity;
+                                }
+                            }
+                            raw_layers.extend(unpacked);
+                        } else {
+                            layer.name = layer.kind.label().to_string();
+                            raw_layers.push(layer);
+                        }
+                    } else {
+                        layer.name = layer.kind.label().to_string();
+                        raw_layers.push(layer);
                     }
-                    ensure_stable_gradient_stop_ids(&mut layer);
-                    stages.push(RecipeStage {
-                        local_id: format!("stage_{}", i + 1),
-                        layer,
-                        unknown_kind_raw: None,
-                        unknown_raw_json: None,
-                    });
                 }
             } else {
-                let mut d = EffectLayer::new(1, EffectKind::Dither);
-                d.name = format!("Dither: {}", sp.name);
-                d.dither_config = Some(sp.config);
-                ensure_stable_gradient_stop_ids(&mut d);
+                raw_layers = decompose_render_config_to_stages(sp.config);
+            }
+
+            let mut stages = Vec::with_capacity(raw_layers.len());
+            let mut requires_temporal = false;
+            for (i, mut layer) in raw_layers.into_iter().enumerate() {
+                if matches!(
+                    layer.kind,
+                    EffectKind::Datamosh
+                        | EffectKind::SlitScan
+                        | EffectKind::VideoFeedback
+                        | EffectKind::RgbTimeSplit
+                        | EffectKind::FrameHold
+                ) {
+                    requires_temporal = true;
+                }
+                ensure_stable_gradient_stop_ids(&mut layer);
                 stages.push(RecipeStage {
-                    local_id: "dither_1".to_string(),
-                    layer: d,
+                    local_id: format!("stage_{}", i + 1),
+                    layer,
                     unknown_kind_raw: None,
                     unknown_raw_json: None,
                 });
@@ -727,15 +928,14 @@ pub fn parse_preset_json(raw: &str) -> Result<(PresetRecord, Vec<String>), Strin
         }
     }
     if stages.is_empty() {
-        let mut d = EffectLayer::new(1, EffectKind::Dither);
-        d.name = format!("Dither: {:?}", cfg.dither.algorithm);
-        d.dither_config = Some(cfg);
-        stages.push(RecipeStage {
-            local_id: "legacy_dither".into(),
-            layer: d,
-            unknown_kind_raw: None,
-            unknown_raw_json: None,
-        });
+        for (i, layer) in decompose_render_config_to_stages(cfg).into_iter().enumerate() {
+            stages.push(RecipeStage {
+                local_id: format!("legacy_stage_{}", i + 1),
+                layer,
+                unknown_kind_raw: None,
+                unknown_raw_json: None,
+            });
+        }
     }
     let rec = PresetRecord {
         preset_id: "usr:migrated_v1".into(),
@@ -865,5 +1065,107 @@ mod tests {
             inst_grad.string_params.get(GRADIENT_STOP_IDS_KEY).map(|s| s.as_str()),
             Some(expected_custom.as_str())
         );
+    }
+
+    #[test]
+    fn builtin_presets_decompose_into_real_individual_effect_stages() {
+        let builtins = builtin_preset_records();
+        assert!(builtins.len() >= 27);
+
+        // 1. Cyber Phosphor CRT must unpack into all 6 constituent real effects in pipeline order
+        let cyber = builtins
+            .iter()
+            .find(|p| p.preset_id == "builtin:cyber_crt")
+            .expect("cyber_crt preset exists");
+        let cyber_kinds: Vec<EffectKind> = cyber.stages.iter().map(|s| s.layer.kind).collect();
+        assert_eq!(
+            cyber_kinds,
+            vec![
+                EffectKind::ColorGrade,
+                EffectKind::Dither,
+                EffectKind::ChromaticAberration,
+                EffectKind::Bloom,
+                EffectKind::CrtScanlines,
+                EffectKind::Vignette,
+            ],
+            "Cyber Phosphor CRT must list every individual tool used"
+        );
+        let cyber_names: Vec<&str> = cyber.stages.iter().map(|s| s.layer.name.as_str()).collect();
+        assert_eq!(
+            cyber_names,
+            vec![
+                "Color Grade",
+                "Dither · Bayer 8x8",
+                "Chromatic Shift",
+                "Bloom Glow",
+                "CRT & Scanlines",
+                "Vignette",
+            ]
+        );
+        // Verify exact unpacked values and zero double-application
+        assert!((cyber.stages[0].layer.params["contrast"] - 0.22).abs() < 1e-4);
+        assert!(cyber.stages[0].layer.params["saturation"].abs() < 1e-4);
+        let d_cfg = cyber.stages[1].layer.dither_config.as_ref().unwrap();
+        assert_eq!(d_cfg.dither.algorithm, Algorithm::Bayer8);
+        assert_eq!(d_cfg.adjust.pixel_scale, 2);
+        assert!(d_cfg.adjust.contrast.abs() < 1e-4);
+        assert!(d_cfg.effects.is_identity(), "Unpacked Dither stage must have zero leftover post-effects");
+        assert!((cyber.stages[2].layer.params["amount"] - 2.0).abs() < 1e-4);
+        assert!((cyber.stages[3].layer.params["intensity"] - 0.55).abs() < 1e-4);
+        assert!((cyber.stages[3].layer.params["threshold"] - 0.45).abs() < 1e-4);
+        assert!((cyber.stages[4].layer.params["scanlines"] - 0.45).abs() < 1e-4);
+        assert!((cyber.stages[4].layer.params["curvature"] - 0.12).abs() < 1e-4);
+        assert!(cyber.stages[4].layer.params["bloom"].abs() < 1e-4, "CRT internal bloom zeroed to avoid doubling");
+        assert!(cyber.stages[4].layer.params["vignette"].abs() < 1e-4, "CRT internal vignette zeroed to avoid doubling");
+        assert!((cyber.stages[5].layer.params["strength"] - 0.45).abs() < 1e-4);
+        assert!(cyber.macros.iter().any(|m| m.id == "glow_intensity"), "Glow Intensity macro binds to unpacked Bloom");
+
+        // 2. GameBoy DMG LCD unpacks Pixelate (LCD pixel grid) + Vignette + ColorGrade + Dither
+        let gb = builtins.iter().find(|p| p.preset_id == "builtin:gameboy_dmg").unwrap();
+        let gb_kinds: Vec<EffectKind> = gb.stages.iter().map(|s| s.layer.kind).collect();
+        assert_eq!(
+            gb_kinds,
+            vec![EffectKind::ColorGrade, EffectKind::Dither, EffectKind::Pixelate, EffectKind::Vignette]
+        );
+        assert!((gb.stages[2].layer.params["grid_outline"] - 0.35).abs() < 1e-4);
+
+        // 3. Obra Dinn 1-Bit unpacks ColorGrade (grayscale) + SobelEdge + Dither
+        let obra = builtins.iter().find(|p| p.preset_id == "builtin:obra_dinn_1bit").unwrap();
+        let obra_kinds: Vec<EffectKind> = obra.stages.iter().map(|s| s.layer.kind).collect();
+        assert_eq!(
+            obra_kinds,
+            vec![EffectKind::ColorGrade, EffectKind::SobelEdge, EffectKind::Dither]
+        );
+        assert!((obra.stages[0].layer.params["saturation"] - (-1.0)).abs() < 1e-4);
+        assert!((obra.stages[1].layer.params["strength"] - 0.18).abs() < 1e-4);
+
+        // 4. Every built-in preset must validate, avoid legacy "Dither: <Preset>" labels,
+        //    and leave zero hidden post-effects inside any Dither stage.
+        for pr in &builtins {
+            let warns = pr.validate().unwrap_or_else(|e| panic!("Preset {} invalid: {e}", pr.preset_id));
+            assert!(warns.is_empty(), "Preset {} warnings: {:?}", pr.preset_id, warns);
+            assert_eq!(
+                pr.kind,
+                if pr.stages.len() > 1 { PresetKind::EffectStack } else { PresetKind::Effect },
+                "Preset {} kind mismatch",
+                pr.preset_id
+            );
+            for st in &pr.stages {
+                assert!(
+                    !st.layer.name.starts_with("Dither: "),
+                    "Preset {} still has legacy opaque stage label '{}'",
+                    pr.preset_id,
+                    st.layer.name
+                );
+                if st.layer.kind == EffectKind::Dither {
+                    let dc = st.layer.dither_config.as_ref().expect("dither_config present");
+                    assert!(
+                        dc.effects.is_identity(),
+                        "Preset {} still hides post-effects inside Dither stage",
+                        pr.preset_id
+                    );
+                }
+            }
+        }
     }
 }

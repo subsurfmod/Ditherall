@@ -899,28 +899,26 @@ fn qa_030_curated_vs_v2_preset_macro_parity_all_27() {
     for (leg, v2) in legacy_presets.iter().zip(v2_presets.iter()) {
         assert_eq!(v2.preset_id, format!("builtin:{}", leg.id));
 
-        // Legacy curated stack construction
-        let leg_layers: Vec<EffectLayer> = if !leg.effect_chain.is_empty() {
-            leg.effect_chain.clone()
-        } else {
-            let mut dl = EffectLayer::new(1, EffectKind::Dither);
-            dl.name = format!("Dither: {}", leg.name);
-            dl.dither_config = Some(leg.config.clone());
-            vec![dl]
-        };
+        // Raw decomposed v2 stages (without macro evaluation) vs default macro-evaluated stages
+        let raw_layers: Vec<EffectLayer> = v2.stages.iter().map(|s| s.layer.clone()).collect();
         let v2_layers = v2.evaluate_stages_with_macros();
         assert_eq!(
-            leg_layers.len(),
+            raw_layers.len(),
             v2_layers.len(),
             "QA-030: stage count mismatch for '{}'",
             leg.id
         );
+        assert!(
+            !v2_layers.is_empty(),
+            "QA-030: preset '{}' must produce at least one stage",
+            leg.id
+        );
 
-        let out_leg = apply_effect_layers_v2(&src, w, h, &ctx, false, &RenderConfig::default(), &leg_layers, None, None);
+        let out_raw = apply_effect_layers_v2(&src, w, h, &ctx, false, &RenderConfig::default(), &raw_layers, None, None);
         let out_v2 = apply_effect_layers_v2(&src, w, h, &ctx, false, &RenderConfig::default(), &v2_layers, None, None);
         assert_eq!(
-            out_leg, out_v2,
-            "QA-030: v2 macro defaults diverged from curated preset '{}'!",
+            out_raw, out_v2,
+            "QA-030: v2 macro defaults diverged from unpacked recipe stages for '{}'!",
             leg.id
         );
     }

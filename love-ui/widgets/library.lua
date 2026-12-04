@@ -266,10 +266,16 @@ local function build_items(view, state)
         for _, pr in ipairs((state and state.presets_v2) or {}) do
             local st_n = pr.stages and #pr.stages or 0
             local stage_tags = ""
+            local stage_names = {}
             if pr.stages then
                 local parts = {}
                 for _, stg in ipairs(pr.stages) do
                     local k = (stg.layer and stg.layer.kind) or stg.kind
+                    local nm = (stg.layer and stg.layer.name) or k
+                    if nm and nm ~= "" then
+                        stage_names[#stage_names + 1] = tostring(nm)
+                        parts[#parts + 1] = tostring(nm)
+                    end
                     if k then
                         parts[#parts + 1] = tostring(k)
                         if EFFECT_SEARCH_TAGS[k] then parts[#parts + 1] = EFFECT_SEARCH_TAGS[k] end
@@ -282,6 +288,7 @@ local function build_items(view, state)
                 end
                 stage_tags = table.concat(parts, " ")
             end
+            local stage_chain = (#stage_names > 0) and table.concat(stage_names, " -> ") or ""
             if matches_tokens(tokens, pr.name, pr.preset_id, pr.description, pr.category, stage_tags, "preset stack look") then
                 items[#items + 1] = {
                     key = "preset:" .. tostring(pr.preset_id or pr.name),
@@ -289,9 +296,9 @@ local function build_items(view, state)
                     preset_id = tostring(pr.preset_id or pr.name),
                     name = pr.name or pr.preset_id or "Preset",
                     badge = string.format("%d FX", st_n),
-                    sub = string.format("Preset · %d stage(s)", st_n),
-                    desc = (pr.description and pr.description ~= "") and pr.description or string.format("Multi-stage preset (%d effect stage(s)). Append adds to stack; Replace swaps current stack.", st_n),
-                    compat = "Choose Append (keeps existing FX) or Replace (swaps target FX stack)",
+                    sub = (stage_chain ~= "") and stage_chain or string.format("Preset · %d stage(s)", st_n),
+                    desc = (pr.description and pr.description ~= "") and pr.description or string.format("Multi-stage preset (%d effect stage(s)).", st_n),
+                    compat = (stage_chain ~= "") and ("Stack: " .. stage_chain) or "Choose Append (keeps existing FX) or Replace (swaps target FX stack)",
                     raw = pr,
                 }
             end
@@ -515,7 +522,10 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
         end
         cy = list_y + 78
     else
-        local disable_tip = target_ok and nil or tostring((target and target.warning) or "Select a valid target first")
+        local disable_tip = nil
+        if not target_ok then
+            disable_tip = tostring((target and target.warning) or "Select a valid target first")
+        end
         for _, it in ipairs(items) do
             local is_sel = (view.selected == it.key)
             local is_confirm = (it.group == "presets" and view._confirm_replace == it.preset_id)
@@ -642,7 +652,10 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
         love.graphics.print(UI.truncate(UI.fonts.xs, sel_item.compat or "", iw - 12), ix + 6, dy + 37)
 
         local by = dy + dh - 28
-        local disable_tip = target_ok and nil or tostring((target and target.warning) or "Select a valid target first")
+        local disable_tip = nil
+        if not target_ok then
+            disable_tip = tostring((target and target.warning) or "Select a valid target first")
+        end
         if sel_item.group == "presets" then
             local bw = math.floor((iw - 16) * 0.5)
             if UI.button("lib_det_app", "Append Preset", ix + 6, by, bw, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
