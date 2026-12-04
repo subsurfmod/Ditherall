@@ -22,21 +22,12 @@
 
 ## Install (Linux & Windows 10+)
 
-Download finalised release packages from **[GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest)**:
-
-- **Debian / Ubuntu (APT — `.deb`):**
+- **Linux (Debian/Ubuntu `apt`, Fedora/RHEL `dnf`, Arch `pacman`, or `flatpak` — auto-detected with SHA-256 verification):**
   ```bash
-  sudo apt install ./undithered_1.1.2-1_amd64.deb
+  curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh
   ```
-- **Fedora / RHEL (DNF — `.rpm`):**
-  ```bash
-  sudo dnf install ./undithered-1.1.2-1.x86_64.rpm
-  ```
-- **Arch Linux (Pacman — `.pkg.tar.zst` / AUR `PKGBUILD`):**
-  ```bash
-  sudo pacman -U ./undithered-1.1.2-1-x86_64.pkg.tar.zst
-  ```
-- **Windows 10 / 11 (x64):**
+  *(Prefer a specific format? Pass `UNDITHERED_METHOD=flatpak` / `apt` / `dnf` / `pacman`, or grab packages directly from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest).)*
+- **Windows 10 / 11 (x64)** — from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest):
   - **Installer:** `Undithered-1.1.2-win64-Setup.exe`
   - **Portable (no install / no admin):** `Undithered-1.1.2-win64-Portable.exe` (or `Undithered-1.1.2-win64-Portable.zip`)
 
