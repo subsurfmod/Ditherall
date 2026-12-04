@@ -91,6 +91,7 @@ ffi.cdef[[
     char* ds_composition_command_json(DitherEngine* engine, const char* cmd_json);
     char* ds_get_motion_presets_json(uint32_t period_frames, int32_t cycles);
     char* ds_validate_loop_json(DitherEngine* engine, uint32_t period_frames, double fps);
+    char* ds_validate_loop_range_json(DitherEngine* engine, const char* req_json);
     char* ds_eval_expression_json(const char* expr, const char* ctx_json);
     char* ds_animation_command_json(DitherEngine* engine, const char* cmd_json);
     char* ds_extract_palette_scoped_json(DitherEngine* engine, uint32_t count, int use_kmeans);
@@ -148,8 +149,14 @@ function Bridge.new()
     self.orig_img = nil
     self.w = 0
     self.h = 0
+    self.preview_max_width = 960
     self:sync_textures()
     return self
+end
+
+function Bridge:set_preview_cap(max_w)
+    self.preview_max_width = math.max(240, math.min(1920, math.floor(tonumber(max_w) or 960)))
+    return self.preview_max_width
 end
 
 function Bridge:destroy()
@@ -171,6 +178,19 @@ function Bridge:reset_project(w, h, fps, is_video)
     return ok
 end
 
+local function normalize_channel(ch)
+    if type(ch) ~= "table" then return end
+    if type(ch.keys) == "table" then json.array(ch.keys) end
+    if type(ch.modifiers) == "table" then
+        json.array(ch.modifiers)
+        for _, m in ipairs(ch.modifiers) do
+            if type(m) == "table" and type(m.points) == "table" then
+                json.array(m.points)
+            end
+        end
+    end
+end
+
 -- Belt-and-suspenders guard: guarantee every EffectLayer's typed map fields
 -- (`params`, `string_params`) carry object metatable so empty maps ALWAYS serialize as `{}` (QA-002).
 local function normalize_effect_list(list)
@@ -184,7 +204,7 @@ local function normalize_effect_list(list)
             if type(l.animated_channels) == "table" then
                 json.array(l.animated_channels)
                 for _, ch in ipairs(l.animated_channels) do
-                    if type(ch) == "table" and type(ch.keys) == "table" then json.array(ch.keys) end
+                    normalize_channel(ch)
                 end
             end
         end
@@ -356,7 +376,8 @@ function Bridge:load_image(path)
 end
 
 function Bridge:load_video(path, max_preview_width)
-    local ok = C.ds_load_video(self.ptr, path, max_preview_width or 960) == 1
+    local cap = max_preview_width or self.preview_max_width or 960
+    local ok = C.ds_load_video(self.ptr, path, cap) == 1
     if ok then self:sync_textures() end
     return ok
 end
@@ -622,14 +643,82 @@ function Bridge:validate_loop(period_frames, fps)
     return take_json(C.ds_validate_loop_json(self.ptr, period_frames or 150, fps or 30.0))
 end
 
+function Bridge:validate_loop_range(req_tbl)
+    local payload, enc_err = safe_encode(req_tbl or {})
+    if not payload then
+        return { certification = "not_certified", error = "Loop validation encode error: " .. tostring(enc_err) }
+    end
+    return take_json(C.ds_validate_loop_range_json(self.ptr, payload))
+end
+
 function Bridge:eval_expression(expr, ctx_tbl)
     return take_json(C.ds_eval_expression_json(expr or "", json.encode(ctx_tbl or {})))
 end
 
+local READONLY_ANIM_OPS = {
+    list_animatable_properties = true,
+    check_recipe_compat = true,
+    eval_effect_channels = true,
+}
+
 function Bridge:animation_command(cmd_tbl)
-    local res = take_json(C.ds_animation_command_json(self.ptr, json.encode(cmd_tbl or {})))
-    if res and res.ok then self:sync_textures() end
+    local cmd = {}
+    if type(cmd_tbl) == "table" then
+        for k, v in pairs(cmd_tbl) do
+            cmd[k] = v
+        end
+    end
+    if cmd.comp_id ~= nil then
+        local cid = tostring(cmd.comp_id)
+        if cid ~= "" then
+            cmd.comp_id = cid
+        else
+            cmd.comp_id = nil
+        end
+    end
+    if cmd.clip_id ~= nil then
+        local cid_num = tonumber(cmd.clip_id)
+        if cid_num and cid_num > 0 then
+            cmd.clip_id = math.floor(cid_num)
+        else
+            cmd.clip_id = nil
+        end
+    end
+    if type(cmd.channel) == "table" then
+        normalize_channel(cmd.channel)
+    end
+    json.object(cmd)
+    local payload, enc_err = safe_encode(cmd)
+    if not payload then
+        return { ok = false, error = "Animation command encode error: " .. tostring(enc_err) }
+    end
+    local res = take_json(C.ds_animation_command_json(self.ptr, payload))
+    if res and res.ok and not READONLY_ANIM_OPS[cmd.op] then
+        self:sync_textures()
+    end
     return res
+end
+
+function Bridge:list_animatable_properties(req_tbl)
+    local cmd = {}
+    if type(req_tbl) == "table" then
+        for k, v in pairs(req_tbl) do
+            cmd[k] = v
+        end
+    end
+    cmd.op = "list_animatable_properties"
+    return self:animation_command(cmd)
+end
+
+function Bridge:change_dither_algorithm(req_tbl)
+    local cmd = {}
+    if type(req_tbl) == "table" then
+        for k, v in pairs(req_tbl) do
+            cmd[k] = v
+        end
+    end
+    cmd.op = "change_dither_algorithm"
+    return self:animation_command(cmd)
 end
 
 function Bridge:extract_palette_scoped(count, use_kmeans)

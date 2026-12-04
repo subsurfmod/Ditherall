@@ -2,8 +2,10 @@
 //! Unifies Image Mode & Shotcut-inspired Multi-Track Video NLE Mode + Layered Effects Stack.
 
 use crate::animation::{
-    builtin_motion_presets, eval_sandboxed_expression, validate_seamless_loop, ExprEnv,
-    LoopCertification, LoopValidationReport,
+    builtin_motion_presets, eval_sandboxed_expression, normalize_channel_path_for_layer,
+    property_wrap_period, resolve_recipe_for_layer, sample_layer_channel_curve_with,
+    validate_and_normalize_channels_for_layer, validate_seamless_loop_ex, AnimationEvalContext,
+    ExprEnv, LoopCertification, LoopValidationReport,
 };
 use crate::audio::{
     analyze_audio_timeline, decode_audio_pcm_48k, mix_audio_block, probe_audio_info,
@@ -24,20 +26,22 @@ use crate::nle::{
 };
 use crate::nle_edit::{
     delete_clip_lift, freeze_clip_at, insert_clip, lift_or_extract_range, move_clip, overwrite_clip,
-    rate_stretch_clip, ripple_delete_clip, roll_edit, sanitize_project_unique_ids, slide_clip,
-    slip_clip, split_video_clip, trim_clip, unlink_clip, EditOutcome, UndoHistory,
+    rate_stretch_clip, ripple_delete_clip, roll_edit, sanitize_project_unique_ids, set_clip_reverse,
+    set_clip_speed, slide_clip, slip_clip, split_video_clip, trim_clip, unlink_clip, EditOutcome,
+    UndoHistory,
 };
 use crate::palette::{builtin_palettes, extract_palette, format_gpl, parse_palette_file};
 use crate::preferences::{
     load_preferences_from, save_preferences_atomic, xdg_config_dir, xdg_state_dir, AppPreferences,
 };
 use crate::preset_store::{
-    default_user_preset_dir, delete_user_preset_from_dir, load_all_presets, parse_preset_json,
-    save_user_preset_to_dir, PresetRecord,
+    default_user_preset_dir, delete_user_preset_from_dir, instantiate_preset_v2, load_all_presets,
+    parse_preset_json, save_user_preset_to_dir, PresetRecord,
 };
 use crate::project_io::{
     collect_project_to_dir, generate_project_id, load_project_staged, relink_project_media,
-    resolve_project_media, save_dith_atomic, DithProjectFile, DithViewState, MissingMediaItem,
+    resolve_project_media, save_dith_atomic, validate_nle_graph, DithProjectFile, DithViewState,
+    MissingMediaItem,
 };
 use crate::recovery::{
     dismiss_recovery_session, load_recent_projects, load_recovery_snapshot, record_recent_project,
@@ -207,6 +211,40 @@ impl DitherEngine {
         }
     }
 
+    /// FU-09: Mirror canonical `nle.compositions[cid]` back into `nle.image_doc` whenever `image_doc`
+    /// views `cid`, preventing Video source-artwork edits from being overwritten by stale `image_doc`.
+    fn sync_comp_to_active_doc(&mut self, comp_id: &str) {
+        if let Some(comp) = self.nle.compositions.iter().find(|c| c.comp_id == comp_id).cloned() {
+            let matches_active = self.nle.active_comp_id.as_deref() == Some(comp_id)
+                || self.nle.image_doc.as_ref().map(|d| d.comp_id.as_str()) == Some(comp_id);
+            if matches_active {
+                self.nle.image_doc = Some(comp);
+            }
+        }
+    }
+
+    /// FU-09: Sync `compositions[active_comp_id]` -> `image_doc` (registry-canonical direction).
+    fn sync_registry_to_active_comp(&mut self) {
+        let active_cid = self
+            .nle
+            .active_comp_id
+            .clone()
+            .or_else(|| self.nle.image_doc.as_ref().map(|d| d.comp_id.clone()))
+            .unwrap_or_default();
+        if !active_cid.is_empty() {
+            self.sync_comp_to_active_doc(&active_cid);
+        }
+    }
+
+    /// FU-09: Bidirectional sync helper after any targeted mutation.
+    fn sync_comp_bidirectional(&mut self, comp_id: Option<&str>) {
+        if let Some(cid) = comp_id.filter(|s| !s.is_empty()) {
+            self.sync_comp_to_active_doc(cid);
+        } else {
+            self.sync_active_comp_to_registry();
+        }
+    }
+
     fn build_dith_manifest(&mut self, workspace_tab: &str) -> DithProjectFile {
         self.sync_active_comp_to_registry();
         DithProjectFile {
@@ -355,7 +393,16 @@ impl DitherEngine {
                     (buf, w, h)
                 }
             };
-            let ctx = RenderContext::for_frame(self.current_frame, proj_fps, cw, ch);
+            let work_in = self.nle.work_in.unwrap_or(0);
+            let work_period = self.nle.work_out.and_then(|o| o.checked_sub(work_in)).filter(|&d| d > 0);
+            let ctx = RenderContext::for_frame(self.current_frame, proj_fps, cw, ch).with_domains(
+                self.current_frame as f64,
+                None,
+                None,
+                None,
+                work_in,
+                work_period,
+            );
             let final_rgba = apply_effect_layers_v2_driven(
                 &raw,
                 cw,
@@ -390,7 +437,16 @@ impl DitherEngine {
             };
             let cw_hint = if img_doc.canvas_width > 0 { img_doc.canvas_width } else { self.src_w.max(1) };
             let ch_hint = if img_doc.canvas_height > 0 { img_doc.canvas_height } else { self.src_h.max(1) };
-            let ctx = RenderContext::for_frame(self.current_frame, comp_fps, cw_hint, ch_hint);
+            let work_in = self.nle.work_in.unwrap_or(0);
+            let work_period = self.nle.work_out.and_then(|o| o.checked_sub(work_in)).filter(|&d| d > 0);
+            let ctx = RenderContext::for_frame(self.current_frame, comp_fps, cw_hint, ch_hint).with_domains(
+                self.current_frame as f64,
+                Some(self.current_frame as f64),
+                Some(self.current_frame as f64),
+                Some(self.current_frame as f64),
+                work_in,
+                work_period,
+            );
             let (final_rgba, cw, ch) = render_image_document_ex(
                 &img_doc,
                 &self.src_rgba,
@@ -878,39 +934,93 @@ pub extern "C" fn ds_reset_project(
     1
 }
 
+/// Normalize & validate all animated channels across an entire `NleProject` (ENG-01 / ENG-T04).
+fn normalize_all_nle_channels(nle: &mut NleProject) -> Vec<String> {
+    fn norm_list(list: &mut Vec<EffectLayer>, out: &mut Vec<String>) {
+        for fx in list.iter_mut() {
+            if !fx.animated_channels.is_empty() {
+                if let Ok(w) = validate_and_normalize_channels_for_layer(fx, false) {
+                    out.extend(w);
+                }
+            }
+        }
+    }
+    fn norm_layers(layers: &mut Vec<ImageLayer>, out: &mut Vec<String>) {
+        for il in layers.iter_mut() {
+            norm_list(&mut il.effects, out);
+            if let ImageLayerContent::Group { ref mut children } = il.content {
+                norm_layers(children, out);
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    norm_list(&mut nle.effect_layers, &mut warnings);
+    norm_list(&mut nle.image_effect_layers, &mut warnings);
+    for tr in &mut nle.tracks {
+        norm_list(&mut tr.effects, &mut warnings);
+        for cl in &mut tr.clips {
+            norm_list(&mut cl.effects, &mut warnings);
+        }
+    }
+    if let Some(ref mut doc) = nle.image_doc {
+        norm_layers(&mut doc.layers, &mut warnings);
+        norm_list(&mut doc.master_fx, &mut warnings);
+    }
+    for comp in &mut nle.compositions {
+        norm_layers(&mut comp.layers, &mut warnings);
+        norm_list(&mut comp.master_fx, &mut warnings);
+    }
+    warnings
+}
+
 #[no_mangle]
 pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_char) -> c_int {
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     let Some(j) = cstr_to_str(json_str) else { return 0; };
     match serde_json::from_str::<NleProject>(j) {
-        Ok(proj) => {
+        Ok(mut proj) => {
+            // ENG-04 & ENG-01: Validate graph invariants and normalize channels BEFORE mutating live state!
+            if let Err(err) = validate_nle_graph(&proj, None) {
+                e.last_error = format!("NLE graph validation failed: {}", err);
+                return 0;
+            }
+            let _ = normalize_all_nle_channels(&mut proj);
             // Invalidate raw composite, temporal history, and audio analysis on relevant edits (QA-022 / QA-023)
             let canvas_changed = e.nle.width != proj.width
                 || e.nle.height != proj.height
                 || (e.nle.fps - proj.fps).abs() > 1e-4
                 || e.nle.fps_rational != proj.fps_rational;
             let tracks_changed = canvas_changed
-                || serde_json::to_string(&e.nle.tracks).ok()
-                    != serde_json::to_string(&proj.tracks).ok();
-            let image_doc_changed = serde_json::to_string(&e.nle.image_doc).ok()
-                != serde_json::to_string(&proj.image_doc).ok();
+                || serde_json::to_value(&e.nle.tracks).ok()
+                    != serde_json::to_value(&proj.tracks).ok();
+            let image_doc_changed = serde_json::to_value(&e.nle.image_doc).ok()
+                != serde_json::to_value(&proj.image_doc).ok();
+            let comps_changed = serde_json::to_value(&e.nle.compositions).ok()
+                != serde_json::to_value(&proj.compositions).ok();
             let fx_changed = image_doc_changed
-                || serde_json::to_string(&e.nle.effect_layers).ok()
-                    != serde_json::to_string(&proj.effect_layers).ok()
-                || serde_json::to_string(&e.nle.image_effect_layers).ok()
-                    != serde_json::to_string(&proj.image_effect_layers).ok();
+                || comps_changed
+                || serde_json::to_value(&e.nle.effect_layers).ok()
+                    != serde_json::to_value(&proj.effect_layers).ok()
+                || serde_json::to_value(&e.nle.image_effect_layers).ok()
+                    != serde_json::to_value(&proj.image_effect_layers).ok();
             let audio_changed = canvas_changed
-                || serde_json::to_string(&e.nle.audio_tracks).ok()
-                    != serde_json::to_string(&proj.audio_tracks).ok();
+                || serde_json::to_value(&e.nle.audio_tracks).ok()
+                    != serde_json::to_value(&proj.audio_tracks).ok();
             let has_comp_clips = proj
                 .tracks
                 .iter()
                 .any(|t| t.clips.iter().any(|c| c.clip_kind == crate::nle::ClipKind::Composition));
             e.nle = proj;
-            e.sync_active_comp_to_registry();
+            // FU-09: Respect whichever side actually changed so editing a linked composition from Video
+            // NEVER gets clobbered by a stale `image_doc` copy!
+            if comps_changed && !image_doc_changed {
+                e.sync_registry_to_active_comp();
+            } else {
+                e.sync_active_comp_to_registry();
+            }
             e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             // Keep cached raw video composite intact when ONLY Master FX changed (fast Master FX slider drag!)
-            if tracks_changed || (image_doc_changed && has_comp_clips) {
+            if tracks_changed || ((image_doc_changed || comps_changed) && has_comp_clips) {
                 e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
                 e.cached_nle_raw = None;
             }
@@ -1645,6 +1755,15 @@ pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *cons
         "lift" => lift_or_extract_range(&mut candidate, u64_f("track_id"), u32_f("start"), u32_f("end"), false),
         "extract" => lift_or_extract_range(&mut candidate, u64_f("track_id"), u32_f("start"), u32_f("end"), true),
         "rate_stretch" => rate_stretch_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("target_duration")),
+        "set_speed" | "set_clip_speed" => {
+            let speed = val.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let preserve_dur = val.get("preserve_timeline_dur").and_then(|v| v.as_bool()).unwrap_or(false);
+            set_clip_speed(&mut candidate, u64_f("track_id"), u64_f("clip_id"), speed, preserve_dur)
+        }
+        "set_reverse" | "set_clip_reverse" => {
+            let rev = val.get("reverse").and_then(|v| v.as_bool()).unwrap_or(false);
+            set_clip_reverse(&mut candidate, u64_f("track_id"), u64_f("clip_id"), rev)
+        }
         "freeze" => freeze_clip_at(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("frame")),
         "insert" => {
             match serde_json::from_value::<crate::nle::VideoClip>(val.get("clip").cloned().unwrap_or_default()) {
@@ -1763,10 +1882,12 @@ pub extern "C" fn ds_instantiate_preset_v2_json(
             );
         }
     };
-    let mut layers = preset.evaluate_stages_with_macros();
-    for l in &mut layers {
-        l.id = e.nle.alloc_id();
-    }
+    let layers = match instantiate_preset_v2(&preset, &mut e.nle) {
+        Ok(l) => l,
+        Err(err) => {
+            return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
+        }
+    };
     string_to_c(
         serde_json::json!({
             "ok": true,
@@ -2437,9 +2558,12 @@ fn install_loaded_project(
     opened_path: &str,
     mark_dirty: bool,
 ) -> String {
+    let mut loaded = loaded;
     let proj = loaded.project;
     e.config = proj.image_config;
     e.nle = proj.nle;
+    let chan_warns = normalize_all_nle_channels(&mut e.nle);
+    loaded.warnings.extend(chan_warns);
     if e.nle.title.is_empty() {
         e.nle.title = proj.title.clone();
     }
@@ -3163,17 +3287,17 @@ pub extern "C" fn ds_get_motion_presets_json(period_frames: u32, cycles: i32) ->
     string_to_c(serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
 }
 
-#[no_mangle]
-pub extern "C" fn ds_validate_loop_json(
-    engine: *mut DitherEngine,
+fn validate_loop_internal(
+    e: &mut DitherEngine,
+    start_frame: u32,
     period_frames: u32,
     fps: f64,
-) -> *mut c_char {
-    let Some(e) = (unsafe { engine.as_mut() }) else {
-        return string_to_c("{\"certification\":\"not_certified\"}".into());
-    };
+    full_resolution: bool,
+) -> serde_json::Value {
     let n = period_frames.max(2);
+    let end_frame = start_frame.saturating_add(n);
     let eff_fps = if fps >= 1.0 { fps } else { e.active_comp_timing().1 };
+    let proj_rate = e.nle.project_rate();
 
     // Shared loop-safety inspector for stateful layers & non-periodic drivers/modifiers
     let check_fx_list = |list: &[EffectLayer], st_out: &mut Vec<String>, np_out: &mut Vec<String>| {
@@ -3191,7 +3315,7 @@ pub extern "C" fn ds_validate_loop_json(
                 st_out.push(format!("{} ({:?})", l.name, l.kind));
             }
             for ch in &l.animated_channels {
-                if !ch.enabled { continue; }
+                if !ch.enabled || ch.orphan_reason.is_some() { continue; }
                 if matches!(ch.driver, Some(crate::animation::MotionDriver::LinearDrift { .. } | crate::animation::MotionDriver::AudioEnvelope { .. })) {
                     np_out.push(format!("{}.{}", l.name, ch.path));
                 }
@@ -3212,7 +3336,7 @@ pub extern "C" fn ds_validate_loop_json(
             }
         }
     };
-    let build_report = |f0: &[u8], f1: &[u8], flast: &[u8], fvirt: &[u8], stateful_layers: Vec<String>, nonperiodic: Vec<String>| -> LoopValidationReport {
+    let build_report_json = |f0: &[u8], f1: &[u8], fmid: &[u8], flast: &[u8], fvirt: &[u8], vw: u32, vh: u32, nw: u32, nh: u32, stateful_layers: Vec<String>, nonperiodic: Vec<String>| -> serde_json::Value {
         let cmp = |a: &[u8], b: &[u8]| -> (u8, f64) {
             if a.len() != b.len() || a.is_empty() { return (255, 255.0); }
             let mut max_d = 0u8;
@@ -3226,8 +3350,10 @@ pub extern "C" fn ds_validate_loop_json(
         };
         let (ep_max, ep_mae) = cmp(f0, fvirt);
         let (_, step_0_1) = cmp(f0, f1);
+        let (_, step_0_mid) = cmp(f0, fmid);
         let (_, step_last_0) = cmp(flast, f0);
-        let has_motion = step_0_1 > 0.05 || step_last_0 > 0.05;
+        let has_motion = step_0_1 > 0.05 || step_0_mid > 0.05 || step_last_0 > 0.05;
+        let is_native = vw == nw && vh == nh;
         let mut notes = Vec::new();
         let certification = if !stateful_layers.is_empty() {
             notes.push(format!("Stateful temporal layers present: {}", stateful_layers.join(", ")));
@@ -3237,16 +3363,26 @@ pub extern "C" fn ds_validate_loop_json(
             LoopCertification::NotCertified
         } else if ep_max <= 1 && ep_mae < 0.02 {
             if has_motion {
-                notes.push(format!("Exact seamless loop verified: frame 0 == virtual frame {n}; export 0..{}", n - 1));
+                notes.push(format!(
+                    "Exact seamless loop verified ({}x{} {}): frame {} == virtual frame {}; export {}..{}",
+                    vw, vh, if is_native { "native" } else { "preview" },
+                    start_frame, end_frame, start_frame, end_frame.saturating_sub(1)
+                ));
             } else {
                 notes.push("Endpoints match identically; add an animated parameter or Motion Preset for visible motion".into());
             }
+            if !is_native {
+                notes.push(format!(
+                    "Sampled preview match at {}x{}; enable Native Exact to verify full {}x{} pixels",
+                    vw, vh, nw, nh
+                ));
+            }
             LoopCertification::ExactSeamless
         } else {
-            notes.push(format!("Seam mismatch: frame 0 vs virtual frame {n} max diff {ep_max}/255 (MAE {ep_mae:.2})"));
+            notes.push(format!("Seam mismatch: frame {} vs virtual frame {} max diff {}/255 (MAE {:.2})", start_frame, end_frame, ep_max, ep_mae));
             LoopCertification::NotCertified
         };
-        LoopValidationReport {
+        let report = LoopValidationReport {
             certification,
             period_frames: n,
             fps: eff_fps,
@@ -3258,12 +3394,28 @@ pub extern "C" fn ds_validate_loop_json(
             has_motion,
             stateful_layers,
             notes,
+        };
+        let mut obj = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(m) = obj.as_object_mut() {
+            m.insert("start_frame".into(), serde_json::json!(start_frame));
+            m.insert("end_frame".into(), serde_json::json!(end_frame));
+            m.insert("validated_width".into(), serde_json::json!(vw));
+            m.insert("validated_height".into(), serde_json::json!(vh));
+            m.insert("native_width".into(), serde_json::json!(nw));
+            m.insert("native_height".into(), serde_json::json!(nh));
+            m.insert("resolution_mode".into(), serde_json::json!(if is_native { "native_exact" } else { "sampled_preview" }));
         }
+        obj
     };
 
+    let mid_frame = start_frame.saturating_add(n / 2);
+    let last_frame = end_frame.saturating_sub(1);
+
     // Validate full composition when image_doc is active, full Video composite when Video clips exist, otherwise active effect stack
-    let report: LoopValidationReport = if e.workspace_mode == 0 && e.nle.image_doc_enabled && e.nle.image_doc.is_some() {
+    if e.workspace_mode == 0 && e.nle.image_doc_enabled && e.nle.image_doc.is_some() {
         let doc = e.nle.image_doc.as_ref().unwrap().clone();
+        let nw = doc.canvas_width.max(16);
+        let nh = doc.canvas_height.max(16);
         let comp_lookup: HashMap<String, &ImageDocument> = e
             .nle
             .compositions
@@ -3277,17 +3429,24 @@ pub extern "C" fn ds_validate_loop_json(
         }
         check_fx_list(&doc.master_fx, &mut stateful_layers, &mut nonperiodic);
 
-        // Downscale validation preview if huge so Validate Loop returns in <150ms
-        let mut small_doc = doc.clone();
-        if small_doc.canvas_width > 384 {
-            let s = 384.0 / small_doc.canvas_width as f32;
-            small_doc.canvas_width = 384;
-            small_doc.canvas_height = ((small_doc.canvas_height as f32 * s).round() as u32).max(16);
+        let mut val_doc = doc.clone();
+        if !full_resolution && val_doc.canvas_width > 384 {
+            let s = 384.0 / val_doc.canvas_width as f32;
+            val_doc.canvas_width = 384;
+            val_doc.canvas_height = ((val_doc.canvas_height as f32 * s).round() as u32).max(16);
         }
+        let (vw, vh) = (val_doc.canvas_width, val_doc.canvas_height);
         let mut render_f = |f: u32| -> Vec<u8> {
-            let ctx = RenderContext::for_frame(f, eff_fps, small_doc.canvas_width, small_doc.canvas_height);
+            let ctx = RenderContext::for_frame(f, eff_fps, vw, vh).with_domains(
+                f as f64,
+                Some(f as f64),
+                Some(f as f64),
+                Some(f as f64),
+                start_frame,
+                Some(n),
+            );
             let (buf, _, _) = render_image_document_ex(
-                &small_doc,
+                &val_doc,
                 &e.src_rgba,
                 e.src_w,
                 e.src_h,
@@ -3303,11 +3462,12 @@ pub extern "C" fn ds_validate_loop_json(
             );
             buf
         };
-        let f0 = render_f(0);
-        let f1 = render_f(1);
-        let flast = render_f(n - 1);
-        let fvirt = render_f(n);
-        build_report(&f0, &f1, &flast, &fvirt, stateful_layers, nonperiodic)
+        let f0 = render_f(start_frame);
+        let f1 = render_f(start_frame.saturating_add(1));
+        let fmid = render_f(mid_frame);
+        let flast = render_f(last_frame);
+        let fvirt = render_f(end_frame);
+        build_report_json(&f0, &f1, &fmid, &flast, &fvirt, vw, vh, nw, nh, stateful_layers, nonperiodic)
     } else if e.workspace_mode == 1 && e.nle.has_clips() {
         let mut stateful_layers = Vec::new();
         let mut nonperiodic = Vec::new();
@@ -3330,36 +3490,54 @@ pub extern "C" fn ds_validate_loop_json(
                 }
             }
         }
-        // Clone NLE, cap composition preview dimensions to 384px, and extend clips ending at `n` by +1 frame so virtual seam frame `n` evaluates cleanly
+        // Read-only NLE clone with explicit work_in/work_out, optional preview cap, and rational tail extension for virtual endpoint `end_frame` (V1-009)
+        let nw = e.nle.width.max(2);
+        let nh = e.nle.height.max(2);
+        let max_w = if full_resolution { 0 } else { 384 };
         let mut val_nle = e.nle.clone();
-        for c in &mut val_nle.compositions {
-            if c.canvas_width > 384 {
-                let s = 384.0 / c.canvas_width as f32;
-                c.canvas_width = 384;
-                c.canvas_height = ((c.canvas_height as f32 * s).round() as u32).max(16);
+        val_nle.work_in = Some(start_frame);
+        val_nle.work_out = Some(end_frame);
+        if !full_resolution {
+            for c in &mut val_nle.compositions {
+                if c.canvas_width > 384 {
+                    let s = 384.0 / c.canvas_width as f32;
+                    c.canvas_width = 384;
+                    c.canvas_height = ((c.canvas_height as f32 * s).round() as u32).max(16);
+                }
+            }
+            if let Some(ref mut d) = val_nle.image_doc {
+                if d.canvas_width > 384 {
+                    let s = 384.0 / d.canvas_width as f32;
+                    d.canvas_width = 384;
+                    d.canvas_height = ((d.canvas_height as f32 * s).round() as u32).max(16);
+                }
             }
         }
-        if let Some(ref mut d) = val_nle.image_doc {
-            if d.canvas_width > 384 {
-                let s = 384.0 / d.canvas_width as f32;
-                d.canvas_width = 384;
-                d.canvas_height = ((d.canvas_height as f32 * s).round() as u32).max(16);
-            }
-        }
+        // Extend any clip whose rational timeline end equals `end_frame` by enough source frames to cover 1 extra timeline frame (without mutating live project!)
         for tr in &mut val_nle.tracks {
             for cl in &mut tr.clips {
-                let dur = cl.out_frame.saturating_sub(cl.in_frame);
-                if cl.timeline_start.saturating_add(dur) == n {
-                    cl.out_frame = cl.out_frame.saturating_add(1);
+                let tl_dur = cl.timeline_duration_at(proj_rate);
+                if cl.timeline_start.saturating_add(tl_dur) == end_frame {
+                    let rate_ratio = if cl.source_fps.is_finite() && cl.source_fps > 0.1 {
+                        (cl.source_fps / eff_fps.max(1.0)) * (cl.speed.clamp(0.1, 16.0) as f64)
+                    } else {
+                        cl.speed.clamp(0.1, 16.0) as f64
+                    };
+                    let extra_src = rate_ratio.ceil().max(1.0) as u32;
+                    cl.out_frame = cl.out_frame.saturating_add(extra_src);
+                    if cl.source_frames < cl.out_frame {
+                        cl.source_frames = cl.out_frame;
+                    }
                 }
             }
         }
         let marker_times: Vec<f64> = val_nle.markers.iter().map(|m| m.frame as f64 / eff_fps.max(1.0)).collect();
+        let mut last_dims = (nw, nh);
         let mut render_vid_f = |f: u32| -> Vec<u8> {
             let (raw, cw, ch) = composite_nle_frame_full(
                 &val_nle,
                 f,
-                384,
+                max_w,
                 &e.config,
                 e.custom_pattern.as_ref(),
                 &mut e.nle_video_cache,
@@ -3368,7 +3546,15 @@ pub extern "C" fn ds_validate_loop_json(
                 None,
                 None,
             );
-            let ctx = RenderContext::for_frame(f, eff_fps, cw, ch);
+            last_dims = (cw, ch);
+            let ctx = RenderContext::for_frame(f, eff_fps, cw, ch).with_domains(
+                f as f64,
+                None,
+                None,
+                None,
+                start_frame,
+                Some(n),
+            );
             apply_effect_layers_v2_driven(
                 &raw,
                 cw,
@@ -3385,11 +3571,12 @@ pub extern "C" fn ds_validate_loop_json(
                 &marker_times,
             )
         };
-        let f0 = render_vid_f(0);
-        let f1 = render_vid_f(1);
-        let flast = render_vid_f(n - 1);
-        let fvirt = render_vid_f(n);
-        build_report(&f0, &f1, &flast, &fvirt, stateful_layers, nonperiodic)
+        let f0 = render_vid_f(start_frame);
+        let f1 = render_vid_f(start_frame.saturating_add(1));
+        let fmid = render_vid_f(mid_frame);
+        let flast = render_vid_f(last_frame);
+        let fvirt = render_vid_f(end_frame);
+        build_report_json(&f0, &f1, &fmid, &flast, &fvirt, last_dims.0, last_dims.1, nw, nh, stateful_layers, nonperiodic)
     } else {
         let layers = if e.workspace_mode == 1 {
             &e.nle.effect_layers
@@ -3401,9 +3588,56 @@ pub extern "C" fn ds_validate_loop_json(
         } else {
             (&e.src_rgba, e.src_w, e.src_h)
         };
-        validate_seamless_loop(src.0, src.1, src.2, eff_fps, n, &e.config, layers, e.custom_pattern.as_ref())
+        let rep = validate_seamless_loop_ex(src.0, src.1, src.2, eff_fps, start_frame, n, &e.config, layers, e.custom_pattern.as_ref());
+        let mut obj = serde_json::to_value(&rep).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(m) = obj.as_object_mut() {
+            m.insert("start_frame".into(), serde_json::json!(start_frame));
+            m.insert("end_frame".into(), serde_json::json!(end_frame));
+            m.insert("validated_width".into(), serde_json::json!(src.1));
+            m.insert("validated_height".into(), serde_json::json!(src.2));
+            m.insert("native_width".into(), serde_json::json!(src.1));
+            m.insert("native_height".into(), serde_json::json!(src.2));
+            m.insert("resolution_mode".into(), serde_json::json!("native_exact"));
+        }
+        obj
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_validate_loop_json(
+    engine: *mut DitherEngine,
+    period_frames: u32,
+    fps: f64,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"certification\":\"not_certified\"}".into());
     };
-    string_to_c(serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()))
+    let start_f = e.nle.work_in.unwrap_or(0);
+    let rep = validate_loop_internal(e, start_f, period_frames, fps, false);
+    string_to_c(rep.to_string())
+}
+
+/// V1-009: Structured loop validation supporting explicit `[start_frame, start_frame + period_frames)`
+/// and `full_resolution` (`native_exact` vs `sampled_preview`) without mutating live project state.
+#[no_mangle]
+pub extern "C" fn ds_validate_loop_range_json(
+    engine: *mut DitherEngine,
+    req_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"certification\":\"not_certified\"}".into());
+    };
+    let val: serde_json::Value = cstr_to_str(req_ptr)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let start_f = val.get("start_frame").and_then(|v| v.as_u64()).map(|u| u as u32).unwrap_or_else(|| e.nle.work_in.unwrap_or(0));
+    let period_f = val.get("period_frames").and_then(|v| v.as_u64()).map(|u| u as u32).unwrap_or_else(|| {
+        e.nle.work_out.and_then(|o| o.checked_sub(start_f)).filter(|&d| d >= 2).unwrap_or(150)
+    });
+    let fps = val.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let full_res = val.get("full_resolution").and_then(|v| v.as_bool()).unwrap_or(false);
+    let rep = validate_loop_internal(e, start_f, period_f, fps, full_res);
+    string_to_c(rep.to_string())
 }
 
 #[no_mangle]
@@ -3423,41 +3657,94 @@ pub extern "C" fn ds_eval_expression_json(
     }
 }
 
-/// Resolve an explicit `(scope, owner_id, effect_id)` to a mutable `EffectLayer` without ANY silent fallback (ANI-02 / A14 / A15!).
-fn resolve_effect_mut<'a>(
+fn find_layer_effect_mut_recursive<'a>(
+    layers: &'a mut [ImageLayer],
+    owner_id: u64,
+    effect_id: u64,
+) -> Option<&'a mut EffectLayer> {
+    for il in layers.iter_mut() {
+        if il.id == owner_id {
+            if let Some(fx) = il.effects.iter_mut().find(|fx| fx.id == effect_id) {
+                return Some(fx);
+            }
+        }
+        if let ImageLayerContent::Group { ref mut children } = il.content {
+            if let Some(fx) = find_layer_effect_mut_recursive(children, owner_id, effect_id) {
+                return Some(fx);
+            }
+        }
+    }
+    None
+}
+
+fn layers_contain_id_recursive(layers: &[ImageLayer], owner_id: u64) -> bool {
+    for il in layers {
+        if il.id == owner_id {
+            return true;
+        }
+        if let ImageLayerContent::Group { ref children } = il.content {
+            if layers_contain_id_recursive(children, owner_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolve an explicit `(comp_id, scope, owner_id, effect_id)` to a mutable `EffectLayer` without ANY silent fallback (ANI-02 / FU-09!).
+/// When `comp_id` is provided, resolves STRICTLY inside canonical `nle.compositions[comp_id]` so switching
+/// Image compositions never causes wrong-composition mutations from Video!
+fn resolve_effect_mut_in_comp<'a>(
     nle: &'a mut NleProject,
+    comp_id: Option<&str>,
     scope: &str,
     owner_id: u64,
     effect_id: u64,
 ) -> Result<&'a mut EffectLayer, String> {
+    let cid = comp_id.filter(|s| !s.is_empty());
     match scope {
-        "image_layer" => {
+        "image_layer" | "comp_layer" => {
+            if let Some(target_cid) = cid {
+                let comp = nle
+                    .compositions
+                    .iter_mut()
+                    .find(|c| c.comp_id == target_cid)
+                    .ok_or_else(|| format!("Composition '{}' not found", target_cid))?;
+                return find_layer_effect_mut_recursive(&mut comp.layers, owner_id, effect_id)
+                    .ok_or_else(|| format!("Effect id={} not found in comp='{}' layer={}", effect_id, target_cid, owner_id));
+            }
             let in_doc = nle
                 .image_doc
                 .as_ref()
-                .and_then(|d| d.layers.iter().find(|l| l.id == owner_id))
-                .map(|l| l.effects.iter().any(|fx| fx.id == effect_id))
+                .map(|d| layers_contain_id_recursive(&d.layers, owner_id))
                 .unwrap_or(false);
             if in_doc {
-                if let Some(fx) = nle
-                    .image_doc
-                    .as_mut()
-                    .and_then(|d| d.layers.iter_mut().find(|l| l.id == owner_id))
-                    .and_then(|l| l.effects.iter_mut().find(|fx| fx.id == effect_id))
-                {
-                    return Ok(fx);
-                }
-            }
-            for comp in &mut nle.compositions {
-                if let Some(layer) = comp.layers.iter_mut().find(|l| l.id == owner_id) {
-                    if let Some(fx) = layer.effects.iter_mut().find(|fx| fx.id == effect_id) {
+                if let Some(ref mut doc) = nle.image_doc {
+                    if let Some(fx) = find_layer_effect_mut_recursive(&mut doc.layers, owner_id, effect_id) {
                         return Ok(fx);
                     }
                 }
             }
-            Err(format!("Effect id={} not found in scope='image_layer' owner_id={}", effect_id, owner_id))
+            for comp in &mut nle.compositions {
+                if let Some(fx) = find_layer_effect_mut_recursive(&mut comp.layers, owner_id, effect_id) {
+                    return Ok(fx);
+                }
+            }
+            Err(format!("Effect id={} not found in scope='{}' owner_id={}", effect_id, scope, owner_id))
         }
-        "image_master" => {
+        "image_master" | "comp_master" => {
+            if let Some(target_cid) = cid {
+                let comp = nle
+                    .compositions
+                    .iter_mut()
+                    .find(|c| c.comp_id == target_cid)
+                    .ok_or_else(|| format!("Composition '{}' not found", target_cid))?;
+                return comp
+                    .master_fx
+                    .iter_mut()
+                    .find(|fx| fx.id == effect_id)
+                    .ok_or_else(|| format!("Effect id={} not found in comp='{}' master_fx", effect_id, target_cid));
+            }
             let in_doc = nle
                 .image_doc
                 .as_ref()
@@ -3477,7 +3764,7 @@ fn resolve_effect_mut<'a>(
                     return Ok(fx);
                 }
             }
-            Err(format!("Effect id={} not found in scope='image_master'", effect_id))
+            Err(format!("Effect id={} not found in scope='{}'", effect_id, scope))
         }
         "image_legacy" => nle
             .image_effect_layers
@@ -3537,8 +3824,259 @@ fn validate_channel_expressions(ch: &crate::animation::AnimatedChannel, base: f6
     Ok(())
 }
 
-/// Authoritative transactional animation command API (ANI-02..10, A06..A17):
-/// `set_channel`, `remove_channel`, `apply_recipe`, `bake_channel`, `eval_effect_channels`.
+fn resolve_domain_frames_for_target(
+    nle: &NleProject,
+    comp_id: Option<&str>,
+    clip_id: Option<u64>,
+    scope: &str,
+    owner_id: u64,
+    seq_frame: f64,
+    fps: f64,
+) -> (f64, Option<f64>, Option<f64>, Option<f64>, u32, Option<u32>) {
+    let work_in = nle.work_in.unwrap_or(0);
+    let work_period = nle.work_out.and_then(|o| o.checked_sub(work_in)).filter(|&d| d > 0);
+    let map_clip = |cl: &crate::nle::VideoClip| -> (f64, f64) {
+        let rel = seq_frame - cl.timeline_start as f64;
+        let src = if let Some(ff) = cl.freeze_frame {
+            ff as f64
+        } else {
+            let rate_ratio = if cl.source_fps.is_finite() && cl.source_fps > 0.1 {
+                cl.source_fps / fps.max(1.0)
+            } else {
+                1.0
+            };
+            let scaled = rel * (cl.speed.clamp(0.1, 16.0) as f64) * rate_ratio;
+            if cl.reverse {
+                (cl.out_frame as f64 - 1.0 - scaled).max(0.0)
+            } else {
+                cl.in_frame as f64 + scaled
+            }
+        };
+        (rel, src)
+    };
+    match scope {
+        "clip" | "video_clip" => {
+            if let Some(cl) = nle.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == owner_id) {
+                let (rel, src) = map_clip(cl);
+                let comp = if cl.clip_kind == crate::nle::ClipKind::Composition { Some(src) } else { None };
+                return (seq_frame, Some(rel), Some(src), comp, work_in, work_period);
+            }
+            (seq_frame, Some(seq_frame), Some(seq_frame), None, work_in, work_period)
+        }
+        "image_layer" | "image_master" | "comp_layer" | "comp_master" => {
+            // FU-09 / §14.4 / FU-T19: Prefer explicit `clip_id` when inspecting a linked composition through a Video clip!
+            if let Some(cid_u64) = clip_id.filter(|&id| id > 0) {
+                if let Some(cl) = nle.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == cid_u64) {
+                    let (rel, comp_f) = map_clip(cl);
+                    return (seq_frame, Some(rel), Some(comp_f), Some(comp_f), work_in, work_period);
+                }
+            }
+            let comp_id_opt = comp_id.filter(|s| !s.is_empty()).or_else(|| {
+                nle.compositions
+                    .iter()
+                    .find(|c| {
+                        ((scope == "image_layer" || scope == "comp_layer") && layers_contain_id_recursive(&c.layers, owner_id))
+                            || ((scope == "image_master" || scope == "comp_master") && !c.master_fx.is_empty())
+                    })
+                    .map(|c| c.comp_id.as_str())
+                    .or(nle.active_comp_id.as_deref())
+            });
+            if let Some(cid) = comp_id_opt {
+                if let Some(cl) = nle.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| {
+                    c.clip_kind == crate::nle::ClipKind::Composition && c.source_comp_id.as_deref() == Some(cid)
+                }) {
+                    let (rel, comp_f) = map_clip(cl);
+                    return (seq_frame, Some(rel), Some(comp_f), Some(comp_f), work_in, work_period);
+                }
+            }
+            (seq_frame, Some(seq_frame), Some(seq_frame), Some(seq_frame), work_in, work_period)
+        }
+        _ => (seq_frame, None, None, None, work_in, work_period),
+    }
+}
+
+/// FU-02 / FU-T08: Build authoritative list of EVERY registry-eligible animatable numeric property on `fx`
+/// (even when `fx.animated_channels` is empty!) with exact base, evaluated, range, and channel metadata.
+fn list_animatable_properties_for_effect(
+    fx: &EffectLayer,
+    anim_ctx: &AnimationEvalContext<'_>,
+) -> Vec<serde_json::Value> {
+    let mut probe = fx.clone();
+    let mut resolved = HashMap::new();
+    crate::animation::apply_channels_to_layer_ctx(&mut probe, anim_ctx, Some(&mut resolved));
+
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_prop = |raw_path: &str, label: &str, group: &str, unit: &str| {
+        let canon = normalize_channel_path_for_layer(fx, raw_path);
+        if !seen.insert(canon.clone()) {
+            return;
+        }
+        let Ok((base, lo, hi)) = crate::animation::validate_channel_path_for_layer(fx, &canon) else {
+            return;
+        };
+        let evaluated = crate::animation::read_layer_param_path(&probe, &canon).unwrap_or(base);
+        let ch_opt = fx.animated_channels.iter().find(|c| {
+            c.orphan_reason.is_none() && normalize_channel_path_for_layer(fx, &c.path) == canon
+        });
+        out.push(serde_json::json!({
+            "path": canon,
+            "label": label,
+            "group": group,
+            "unit": unit,
+            "min": lo,
+            "max": hi,
+            "base": base,
+            "evaluated": evaluated,
+            "has_channel": ch_opt.is_some(),
+            "enabled": ch_opt.map(|c| c.enabled).unwrap_or(false),
+            "key_count": ch_opt.map(|c| c.keys.len()).unwrap_or(0),
+            "has_driver": ch_opt.and_then(|c| c.driver.as_ref()).is_some(),
+        }));
+    };
+
+    push_prop("opacity", "Mix / Opacity", "Blend", "");
+
+    match fx.kind {
+        EffectKind::Dither => {
+            if let Some(ref dc) = fx.dither_config {
+                let algo = dc.dither.algorithm;
+                if algo == Algorithm::SpectralPhosphor {
+                    for sid in crate::modulation::ALL_SPECTRAL_NUMERIC_IDS {
+                        let p = format!("dither.spectral.{}", sid);
+                        let lbl = sid.replace('_', " ");
+                        let unit = if sid.ends_with("_px") { "px" } else if sid.ends_with("_deg") { "°" } else if sid.ends_with("_rad") { "rad" } else { "" };
+                        push_prop(&p, &lbl, "Spectral Phosphor", unit);
+                    }
+                    if let Some(ref sp) = dc.dither.spectral {
+                        let stop_ids = sp.resolved_stop_ids();
+                        for (i, sid) in stop_ids.iter().enumerate() {
+                            push_prop(&format!("dither.spectral.gradient.{}.pos", sid), &format!("Stop {} Position", i + 1), "Emission Gradient", "");
+                        }
+                    }
+                } else {
+                    let info = algo.info();
+                    push_prop("dither.pixel_scale", "Pixel Scale", "Dither", "x");
+                    if info.uses_spread { push_prop("dither.spread", "Dither Spread", "Dither", ""); }
+                    if info.uses_threshold_bias { push_prop("dither.threshold_bias", "Threshold Bias", "Dither", ""); }
+                    if info.uses_jitter { push_prop("dither.noise_jitter", "Noise Jitter", "Dither", ""); }
+                    if info.uses_error_strength { push_prop("dither.error_strength", "Error Strength", "Diffusion", ""); }
+                    if info.uses_error_clamp { push_prop("dither.error_limit", "Error Limit", "Diffusion", ""); }
+                    if info.uses_pattern_offset {
+                        push_prop("dither.pattern_scale", "Pattern Scale", "Pattern", "x");
+                        push_prop("dither.pattern_offset_x", "Pattern Origin X", "Pattern", "px");
+                        push_prop("dither.pattern_offset_y", "Pattern Origin Y", "Pattern", "px");
+                    }
+                    if info.uses_temporal { push_prop("dither.temporal_stability", "Temporal Stability", "Temporal", ""); }
+                    if info.uses_halftone {
+                        push_prop("dither.halftone_cell", "Halftone Cell", "Halftone", "px");
+                        push_prop("dither.halftone_angle", "Halftone Angle", "Halftone", "°");
+                        push_prop("dither.halftone_softness", "Halftone Softness", "Halftone", "");
+                        push_prop("dither.halftone_dot_gain", "Halftone Dot Gain", "Halftone", "");
+                        push_prop("dither.halftone_aspect", "Halftone Aspect", "Halftone", "");
+                    }
+                    if info.uses_cmyk {
+                        push_prop("dither.cmyk_gcr", "CMYK GCR", "CMYK", "");
+                        push_prop("dither.cmyk_ink_limit", "CMYK Ink Limit", "CMYK", "");
+                    }
+                    if info.uses_riemersma {
+                        push_prop("dither.riemersma_queue", "Riemersma Queue", "Riemersma", "");
+                        push_prop("dither.riemersma_ratio", "Riemersma Ratio", "Riemersma", "");
+                    }
+                    if info.uses_wave_phase {
+                        push_prop("dither.phase_turns", "Wave Phase", "Signal Wave", "turns");
+                    }
+                    if info.supports_ascii {
+                        push_prop("dither.ascii_cell_size", "ASCII Cell Size", "ASCII", "px");
+                    }
+                    push_prop("dither.alpha_clip", "Alpha Clip", "Alpha", "");
+                }
+                for (aid, albl, aunit) in [
+                    ("dither.adjust.exposure", "Pre Exposure", "EV"),
+                    ("dither.adjust.brightness", "Pre Brightness", ""),
+                    ("dither.adjust.contrast", "Pre Contrast", ""),
+                    ("dither.adjust.gamma", "Pre Gamma", ""),
+                    ("dither.adjust.highlights", "Pre Highlights", ""),
+                    ("dither.adjust.shadows", "Pre Shadows", ""),
+                    ("dither.adjust.saturation", "Pre Saturation", ""),
+                    ("dither.adjust.hue_shift", "Pre Hue Shift", "°"),
+                    ("dither.adjust.temperature", "Pre Temperature", ""),
+                    ("dither.adjust.tint", "Pre Tint", ""),
+                    ("dither.adjust.sharpen", "Pre Sharpen", ""),
+                    ("dither.adjust.blur", "Pre Blur", "px"),
+                    ("dither.adjust.sobel_edge_mix", "Pre Edge Mix", ""),
+                ] {
+                    push_prop(aid, albl, "Pre-Dither Adjust", aunit);
+                }
+            }
+        }
+        EffectKind::SpectralPhosphor => {
+            for sid in crate::modulation::ALL_SPECTRAL_NUMERIC_IDS {
+                let lbl = sid.replace('_', " ");
+                let unit = if sid.ends_with("_px") { "px" } else if sid.ends_with("_deg") { "°" } else if sid.ends_with("_rad") { "rad" } else { "" };
+                push_prop(sid, &lbl, "Spectral Phosphor", unit);
+            }
+            for i in 0..fx.gradient.len() {
+                push_prop(&format!("gradient.{}.pos", i), &format!("Stop {} Position", i + 1), "Emission Gradient", "");
+            }
+        }
+        _ => {
+            let kind_str = format!("{:?}", fx.kind);
+            if let Some(sc) = crate::registry::cached_effect_schemas().iter().find(|s| s.kind == kind_str) {
+                for p in &sc.params {
+                    if matches!(p.kind.as_str(), "float" | "int" | "seed") {
+                        push_prop(&p.id, &p.label, &p.group, &p.unit);
+                    }
+                }
+            }
+            for i in 0..fx.gradient.len() {
+                push_prop(&format!("gradient.{}.pos", i), &format!("Stop {} Position", i + 1), "Gradient", "");
+            }
+        }
+    }
+    out
+}
+
+/// Ensure cached timeline audio analysis is ready and return the `AudioAnalysisFrame` for `frame_idx` (V1-007).
+fn ensure_audio_analysis_for_frame(e: &mut DitherEngine, frame_idx: u32) -> Option<AudioAnalysisFrame> {
+    let proj_rate = e.nle.project_rate();
+    let audio_tracks = e.nle.effective_audio_tracks();
+    let has_audio = audio_tracks.iter().any(|t| !t.muted && !t.clips.is_empty());
+    if !has_audio {
+        return None;
+    }
+    let need_reanalyze = match e.cached_audio_analysis {
+        Some((rev, _)) => rev != e.audio_tracks_rev,
+        None => true,
+    };
+    if need_reanalyze {
+        for tr in &audio_tracks {
+            for cl in &tr.clips {
+                if !cl.path.is_empty() && !e.audio_cache.contains_key(&cl.path) {
+                    if let Ok(buf) = decode_audio_pcm_48k(&cl.path) {
+                        e.audio_cache.insert(cl.path.clone(), buf);
+                    }
+                }
+            }
+        }
+        let tf = e.nle.total_frames().max(frame_idx + 1).max(1);
+        let total_samples = ((tf as f64 / proj_rate.to_f64()) * PROJECT_SAMPLE_RATE as f64).ceil() as usize;
+        let analysis = if total_samples > 0 && total_samples <= 48_000 * 600 {
+            let (mixed, _meter) = mix_audio_block(&audio_tracks, proj_rate, 0, total_samples, PROJECT_SAMPLE_RATE, &e.audio_cache);
+            analyze_audio_timeline(&mixed, PROJECT_SAMPLE_RATE, proj_rate, tf)
+        } else {
+            Vec::new()
+        };
+        e.cached_audio_analysis = Some((e.audio_tracks_rev, analysis));
+    }
+    e.cached_audio_analysis
+        .as_ref()
+        .and_then(|(_, v)| v.get(frame_idx as usize).copied())
+}
+
+/// Authoritative transactional animation command API (ANI-02..10, V1-001..007, ENG-01..03):
+/// `set_channel`, `remove_channel`, `apply_recipe`, `check_recipe_compat`, `bake_channel`,
+/// `eval_effect_channels`, `sample_property_curve`, `toggle_keyframe`, `set_keyframe_at`.
 /// Strictly validates explicit target + path + expressions before mutating live state (zero silent fallback!).
 #[no_mangle]
 pub extern "C" fn ds_animation_command_json(
@@ -3556,6 +4094,8 @@ pub extern "C" fn ds_animation_command_json(
     };
     let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
     let scope = val.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+    let comp_id = val.get("comp_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let clip_id = val.get("clip_id").and_then(|v| v.as_u64()).filter(|&id| id > 0);
     let owner_id = val.get("owner_id").and_then(|v| v.as_u64()).unwrap_or(0);
     let effect_id = val.get("effect_id").and_then(|v| v.as_u64()).unwrap_or(0);
     let fps = if e.workspace_mode == 1 {
@@ -3569,55 +4109,197 @@ pub extern "C" fn ds_animation_command_json(
             let Some(ch_val) = val.get("channel") else {
                 return string_to_c("{\"ok\":false,\"error\":\"missing channel\"}".into());
             };
-            let ch: crate::animation::AnimatedChannel = match serde_json::from_value(ch_val.clone()) {
+            let mut ch: crate::animation::AnimatedChannel = match serde_json::from_value(ch_val.clone()) {
                 Ok(c) => c,
                 Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": format!("parse channel: {err}")}).to_string()),
             };
-            // Pre-validate target, path, and expressions BEFORE pushing undo or mutating state!
-            let base = {
-                let fx = match resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id) {
+            let proj_seed = e.nle.project_seed;
+            // Pre-validate on a cloned EffectLayer BEFORE pushing undo or mutating live state!
+            let canonical_path = {
+                let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
                     Ok(f) => f,
                     Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
                 };
-                match crate::animation::validate_channel_path_for_layer(fx, &ch.path) {
+                let canon = normalize_channel_path_for_layer(fx, &ch.path);
+                ch.path = canon.clone();
+                ch.orphan_reason = None;
+                let base = match crate::animation::validate_channel_path_for_layer(fx, &ch.path) {
                     Ok((b, _, _)) => b,
                     Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                };
+                if let Err(err) = validate_channel_expressions(&ch, base, fps, proj_seed ^ effect_id) {
+                    return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
                 }
+                let mut probe = fx.clone();
+                if let Some(slot) = probe.animated_channels.iter_mut().find(|c| normalize_channel_path_for_layer(fx, &c.path) == canon) {
+                    *slot = ch.clone();
+                } else {
+                    probe.animated_channels.push(ch.clone());
+                }
+                if let Err(err) = validate_and_normalize_channels_for_layer(&mut probe, true) {
+                    return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
+                }
+                canon
             };
-            if let Err(err) = validate_channel_expressions(&ch, base, fps, e.nle.project_seed ^ effect_id) {
-                return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
-            }
-            e.undo_history.push_before_edit(&format!("Animate {}", ch.path), &e.config, &e.nle);
-            let fx = resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).unwrap();
-            // Deduplicate strictly by property path (A16!)
-            if let Some(slot) = fx.animated_channels.iter_mut().find(|c| c.path == ch.path) {
-                *slot = ch.clone();
+            e.undo_history.push_before_edit(&format!("Animate {}", canonical_path), &e.config, &e.nle);
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id).unwrap();
+            let pos = fx.animated_channels.iter().position(|c| normalize_channel_path_for_layer(fx, &c.path) == canonical_path);
+            if let Some(i) = pos {
+                fx.animated_channels[i] = ch.clone();
             } else {
                 fx.animated_channels.push(ch.clone());
             }
-            e.sync_active_comp_to_registry();
+            if canonical_path == "dither.phase_turns" {
+                if let Some(ref mut dc) = fx.dither_config {
+                    dc.dither.phase_override = true;
+                }
+            }
+            let _ = validate_and_normalize_channels_for_layer(fx, false);
+            e.sync_comp_bidirectional(comp_id);
             e.cached_nle_raw = None;
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
             e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.render_now();
-            string_to_c(serde_json::json!({"ok": true, "path": ch.path}).to_string())
+            string_to_c(serde_json::json!({"ok": true, "path": canonical_path, "revision": e.nle_state_rev}).to_string())
+        }
+        "toggle_keyframe" | "set_keyframe_at" => {
+            let raw_path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let value = val.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if !value.is_finite() {
+                return string_to_c("{\"ok\":false,\"error\":\"non-finite keyframe value\"}".into());
+            }
+            let seq_f = val.get("frame").and_then(|v| v.as_f64()).unwrap_or(e.current_frame as f64);
+            let (sf, clf, srcf, cmpf, ls, lp) = resolve_domain_frames_for_target(&e.nle, comp_id, clip_id, scope, owner_id, seq_f, fps);
+            let canonical_path = {
+                let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
+                    Ok(f) => f,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                };
+                let canon = normalize_channel_path_for_layer(fx, raw_path);
+                if let Err(err) = crate::animation::validate_channel_path_for_layer(fx, &canon) {
+                    return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
+                }
+                canon
+            };
+            let proj_seed = e.nle.project_seed;
+            e.undo_history.push_before_edit(&format!("Keyframe {}", canonical_path), &e.config, &e.nle);
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id).unwrap();
+            let existing_idx = fx.animated_channels.iter().position(|c| normalize_channel_path_for_layer(fx, &c.path) == canonical_path);
+            let ch_idx = match existing_idx {
+                Some(i) => i,
+                None => {
+                    let default_domain = match scope {
+                        "clip" | "video_clip" => crate::animation::TimeDomain::ClipLocal,
+                        "image_layer" | "image_master" | "comp_layer" | "comp_master" => crate::animation::TimeDomain::Composition,
+                        _ => crate::animation::TimeDomain::Sequence,
+                    };
+                    fx.animated_channels.push(crate::animation::AnimatedChannel {
+                        path: canonical_path.clone(),
+                        enabled: true,
+                        domain: default_domain,
+                        ..crate::animation::AnimatedChannel::default()
+                    });
+                    fx.animated_channels.len() - 1
+                }
+            };
+            let empty_map = HashMap::new();
+            let domain = fx.animated_channels[ch_idx].domain;
+            let ctx = AnimationEvalContext {
+                sequence_frame: sf,
+                clip_local_frame: clf,
+                source_frame: srcf,
+                comp_local_frame: cmpf,
+                loop_start_frame: ls,
+                loop_period_frames: lp,
+                fps,
+                seed: proj_seed ^ effect_id,
+                audio: None,
+                prior_values: &empty_map,
+            };
+            let key_frame = ctx.frame_for_domain(domain);
+            let ch = &mut fx.animated_channels[ch_idx];
+            let mut action_taken = "added";
+            if let Some(pos) = ch.keys.iter().position(|k| (k.frame - key_frame).abs() < 0.5) {
+                if op == "toggle_keyframe" {
+                    ch.keys.remove(pos);
+                    action_taken = "removed";
+                } else {
+                    ch.keys[pos].value = value;
+                    action_taken = "updated";
+                }
+            } else {
+                ch.keys.push(crate::animation::CurveKey {
+                    frame: key_frame,
+                    value,
+                    interp: crate::animation::KeyInterp::EaseInOut,
+                    ..crate::animation::CurveKey::default()
+                });
+                ch.keys.sort_by(|a, b| a.frame.partial_cmp(&b.frame).unwrap_or(std::cmp::Ordering::Equal));
+            }
+            if canonical_path == "dither.phase_turns" {
+                if let Some(ref mut dc) = fx.dither_config {
+                    dc.dither.phase_override = true;
+                }
+            }
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "path": canonical_path, "frame": key_frame, "action": action_taken, "revision": e.nle_state_rev}).to_string())
         }
         "remove_channel" => {
             let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).is_err() {
-                return string_to_c("{\"ok\":false,\"error\":\"target effect not found\"}".into());
-            }
-            e.undo_history.push_before_edit(&format!("Clear Animation {}", path), &e.config, &e.nle);
+            let canon = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
+                Ok(fx) => normalize_channel_path_for_layer(fx, path),
+                Err(_) => return string_to_c("{\"ok\":false,\"error\":\"target effect not found\"}".into()),
+            };
+            e.undo_history.push_before_edit(&format!("Clear Animation {}", canon), &e.config, &e.nle);
             let removed = {
-                let fx = resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).unwrap();
+                let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id).unwrap();
                 let before = fx.animated_channels.len();
-                fx.animated_channels.retain(|c| c.path != path);
+                let keep: Vec<bool> = fx
+                    .animated_channels
+                    .iter()
+                    .map(|c| c.path != path && normalize_channel_path_for_layer(fx, &c.path) != canon)
+                    .collect();
+                let mut idx = 0usize;
+                fx.animated_channels.retain(|_| {
+                    let k = keep[idx];
+                    idx += 1;
+                    k
+                });
                 before.saturating_sub(fx.animated_channels.len())
             };
-            e.sync_active_comp_to_registry();
+            e.sync_comp_bidirectional(comp_id);
             e.cached_nle_raw = None;
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
             e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.render_now();
-            string_to_c(serde_json::json!({"ok": true, "removed": removed}).to_string())
+            string_to_c(serde_json::json!({"ok": true, "removed": removed, "revision": e.nle_state_rev}).to_string())
+        }
+        "check_recipe_compat" => {
+            let period_frames = val.get("period_frames").and_then(|v| v.as_u64()).unwrap_or(150).max(2) as u32;
+            let cycles = val.get("cycles").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+            let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
+                Ok(f) => f.clone(),
+                Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            };
+            let presets = builtin_motion_presets(period_frames, cycles);
+            let items: Vec<serde_json::Value> = presets.iter().map(|p| {
+                match resolve_recipe_for_layer(p, &fx) {
+                    Ok(chs) => serde_json::json!({
+                        "id": p.id, "name": p.name, "description": p.description,
+                        "compatible": true, "reason": null,
+                        "paths": chs.iter().map(|c| c.path.clone()).collect::<Vec<_>>(),
+                    }),
+                    Err(reason) => serde_json::json!({
+                        "id": p.id, "name": p.name, "description": p.description,
+                        "compatible": false, "reason": reason, "paths": [],
+                    }),
+                }
+            }).collect();
+            string_to_c(serde_json::json!({"ok": true, "recipes": items}).to_string())
         }
         "apply_recipe" => {
             let recipe_id = val.get("recipe_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -3628,95 +4310,293 @@ pub extern "C" fn ds_animation_command_json(
                 return string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown motion recipe '{}'", recipe_id)}).to_string());
             };
             let matched = {
-                let fx = match resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id) {
+                let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
                     Ok(f) => f,
                     Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
                 };
-                crate::animation::filter_preset_channels_for_layer(&preset, fx)
+                match resolve_recipe_for_layer(&preset, fx) {
+                    Ok(m) => m,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                }
             };
-            if matched.is_empty() {
-                return string_to_c(serde_json::json!({
-                    "ok": false,
-                    "error": format!("Recipe '{}' has no compatible parameters on the selected effect", preset.name)
-                }).to_string());
-            }
             e.undo_history.push_before_edit(&format!("Apply Recipe: {}", preset.name), &e.config, &e.nle);
-            let fx = resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).unwrap();
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id).unwrap();
             let mut applied_paths = Vec::new();
-            for ch in matched {
-                applied_paths.push(ch.path.clone());
-                if let Some(slot) = fx.animated_channels.iter_mut().find(|c| c.path == ch.path) {
-                    *slot = ch;
+            for mut ch in matched {
+                if matches!(scope, "image_layer" | "image_master" | "comp_layer" | "comp_master") {
+                    ch.domain = crate::animation::TimeDomain::Composition;
+                }
+                let canon = normalize_channel_path_for_layer(fx, &ch.path);
+                applied_paths.push(canon.clone());
+                if canon == "dither.phase_turns" {
+                    if let Some(ref mut dc) = fx.dither_config {
+                        dc.dither.phase_override = true;
+                    }
+                }
+                let pos = fx.animated_channels.iter().position(|c| normalize_channel_path_for_layer(fx, &c.path) == canon);
+                if let Some(i) = pos {
+                    fx.animated_channels[i] = ch;
                 } else {
                     fx.animated_channels.push(ch);
                 }
             }
-            e.sync_active_comp_to_registry();
+            let _ = validate_and_normalize_channels_for_layer(fx, false);
+            e.sync_comp_bidirectional(comp_id);
             e.cached_nle_raw = None;
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
             e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.render_now();
-            string_to_c(serde_json::json!({"ok": true, "applied_paths": applied_paths}).to_string())
+            string_to_c(serde_json::json!({"ok": true, "applied_paths": applied_paths, "revision": e.nle_state_rev}).to_string())
+        }
+        "change_dither_algorithm" => {
+            // FU-05 / FU-T09: Switch an existing Dither effect's algorithm IN-PLACE without adding a duplicate pass!
+            let algo_str = val.get("algorithm").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(new_algo) = Algorithm::ALL.iter().copied().find(|a| a.info().id == algo_str || a.info().name == algo_str) else {
+                return string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown dither algorithm '{}'", algo_str)}).to_string());
+            };
+            {
+                let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
+                    Ok(f) => f,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                };
+                if fx.kind != EffectKind::Dither {
+                    return string_to_c(serde_json::json!({"ok": false, "error": format!("Effect id={} is {:?}, not a Dither effect", effect_id, fx.kind)}).to_string());
+                }
+            }
+            e.undo_history.push_before_edit(&format!("Switch Algorithm -> {}", new_algo.info().name), &e.config, &e.nle);
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id).unwrap();
+            let dc = fx.dither_config.get_or_insert_with(RenderConfig::default);
+            dc.dither.algorithm = new_algo;
+            let _ = validate_and_normalize_channels_for_layer(fx, false);
+            let orphaned: Vec<serde_json::Value> = fx
+                .animated_channels
+                .iter()
+                .filter_map(|c| c.orphan_reason.as_ref().map(|r| serde_json::json!({"path": c.path, "reason": r})))
+                .collect();
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({
+                "ok": true,
+                "effect_id": effect_id,
+                "algorithm": new_algo.info().id,
+                "orphaned_channels": orphaned,
+                "revision": e.nle_state_rev
+            }).to_string())
+        }
+        "list_animatable_properties" => {
+            // FU-02 / FU-T08: Return ALL eligible properties on the target effect (even with 0 channels!)
+            let frame = val.get("frame").and_then(|v| v.as_f64()).unwrap_or(e.current_frame as f64);
+            let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
+                Ok(f) => f.clone(),
+                Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            };
+            let aud = ensure_audio_analysis_for_frame(e, frame.max(0.0).round() as u32);
+            let (sf, clf, srcf, cmpf, ls, lp) = resolve_domain_frames_for_target(&e.nle, comp_id, clip_id, scope, owner_id, frame, fps);
+            let empty_map = HashMap::new();
+            let anim_ctx = AnimationEvalContext {
+                sequence_frame: sf,
+                clip_local_frame: clf,
+                source_frame: srcf,
+                comp_local_frame: cmpf,
+                loop_start_frame: ls,
+                loop_period_frames: lp,
+                fps,
+                seed: e.nle.project_seed,
+                audio: aud,
+                prior_values: &empty_map,
+            };
+            let props = list_animatable_properties_for_effect(&fx, &anim_ctx);
+            string_to_c(serde_json::json!({
+                "ok": true,
+                "effect_id": effect_id,
+                "effect_name": fx.name,
+                "mapped_source_frame": cmpf.or(srcf),
+                "properties": props
+            }).to_string())
         }
         "bake_channel" => {
-            let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let start_f = val.get("start_frame").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let end_f = val.get("end_frame").and_then(|v| v.as_u64()).unwrap_or(150).max(start_f as u64 + 1) as u32;
             let step = val.get("step").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
             let proj_seed = e.nle.project_seed;
-            let baked = {
-                let fx = match resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id) {
-                    Ok(f) => f,
-                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
-                };
-                let Some(ch) = fx.animated_channels.iter().find(|c| c.path == path).cloned() else {
-                    return string_to_c(serde_json::json!({"ok": false, "error": format!("No animation channel '{}' to bake", path)}).to_string());
-                };
-                let base = crate::animation::read_layer_param_path(fx, path).unwrap_or(0.0);
-                let mut keys = Vec::new();
-                let empty_map = HashMap::new();
-                let mut f = start_f;
-                while f <= end_f {
-                    let v = crate::animation::eval_channel(&ch, base, f, fps, proj_seed ^ fx.id, None, &empty_map);
-                    keys.push(crate::animation::CurveKey {
-                        frame: f as f64,
-                        value: v,
-                        interp: crate::animation::KeyInterp::Linear,
-                        ..crate::animation::CurveKey::default()
-                    });
-                    if f == end_f { break; }
-                    f = (f + step).min(end_f);
+            let (fx_clone, canon_path) = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
+                Ok(f) => {
+                    let cp = normalize_channel_path_for_layer(f, raw_path);
+                    (f.clone(), cp)
                 }
-                keys
+                Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
             };
-            e.undo_history.push_before_edit(&format!("Bake Animation {}", path), &e.config, &e.nle);
-            let fx = resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id).unwrap();
-            if let Some(ch) = fx.animated_channels.iter_mut().find(|c| c.path == path) {
-                ch.keys = baked;
-                ch.driver = None;
-                ch.modifiers.clear();
+            let Some(ch) = fx_clone.animated_channels.iter().find(|c| normalize_channel_path_for_layer(&fx_clone, &c.path) == canon_path).cloned() else {
+                return string_to_c(serde_json::json!({"ok": false, "error": format!("No animation channel '{}' to bake", canon_path)}).to_string());
+            };
+            let mut frames = Vec::new();
+            let mut f = start_f;
+            while f <= end_f {
+                frames.push(f as f64);
+                if f == end_f { break; }
+                f = (f + step).min(end_f);
             }
-            e.sync_active_comp_to_registry();
+            let mut audio_per_frame: Vec<Option<AudioAnalysisFrame>> = Vec::with_capacity(frames.len());
+            for &fr in &frames {
+                audio_per_frame.push(ensure_audio_analysis_for_frame(e, fr.max(0.0).round() as u32));
+            }
+            let nle_snap = e.nle.clone();
+            let empty_map = HashMap::new();
+            let mut frame_idx_cursor = 0usize;
+            let samples = match sample_layer_channel_curve_with(&fx_clone, &canon_path, &frames, |fr| {
+                let (sf, clf, srcf, cmpf, ls, lp) = resolve_domain_frames_for_target(&nle_snap, comp_id, clip_id, scope, owner_id, fr, fps);
+                let aud = audio_per_frame.get(frame_idx_cursor).copied().flatten();
+                frame_idx_cursor = (frame_idx_cursor + 1).min(audio_per_frame.len().saturating_sub(1));
+                AnimationEvalContext {
+                    sequence_frame: sf,
+                    clip_local_frame: clf,
+                    source_frame: srcf,
+                    comp_local_frame: cmpf,
+                    loop_start_frame: ls,
+                    loop_period_frames: lp,
+                    fps,
+                    seed: proj_seed ^ fx_clone.id,
+                    audio: aud,
+                    prior_values: &empty_map,
+                }
+            }) {
+                Ok(s) => s,
+                Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            };
+            let baked: Vec<crate::animation::CurveKey> = samples
+                .into_iter()
+                .map(|pt| crate::animation::CurveKey {
+                    frame: pt.domain_frame,
+                    value: pt.evaluated,
+                    interp: crate::animation::KeyInterp::Linear,
+                    ..crate::animation::CurveKey::default()
+                })
+                .collect();
+            e.undo_history.push_before_edit(&format!("Bake Animation {}", canon_path), &e.config, &e.nle);
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id).unwrap();
+            let pos = fx.animated_channels.iter().position(|c| normalize_channel_path_for_layer(fx, &c.path) == canon_path);
+            if let Some(i) = pos {
+                let slot = &mut fx.animated_channels[i];
+                slot.path = canon_path.clone();
+                slot.domain = ch.domain;
+                slot.keys = baked;
+                slot.driver = None;
+                slot.modifiers.clear();
+            }
+            e.sync_comp_bidirectional(comp_id);
             e.cached_nle_raw = None;
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
             e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.render_now();
-            string_to_c(serde_json::json!({"ok": true, "path": path}).to_string())
+            string_to_c(serde_json::json!({"ok": true, "path": canon_path, "revision": e.nle_state_rev}).to_string())
         }
         "eval_effect_channels" => {
-            let frame = val.get("frame").and_then(|v| v.as_u64()).map(|u| u as u32).unwrap_or(e.current_frame);
-            let fx = match resolve_effect_mut(&mut e.nle, scope, owner_id, effect_id) {
+            let frame = val.get("frame").and_then(|v| v.as_f64()).unwrap_or(e.current_frame as f64);
+            let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
                 Ok(f) => f.clone(),
                 Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
             };
-            let mut evaluated = serde_json::Map::new();
-            let mut bases = serde_json::Map::new();
+            let aud = ensure_audio_analysis_for_frame(e, frame.max(0.0).round() as u32);
+            let (sf, clf, srcf, cmpf, ls, lp) = resolve_domain_frames_for_target(&e.nle, comp_id, clip_id, scope, owner_id, frame, fps);
             let empty_map = HashMap::new();
+            let anim_ctx = AnimationEvalContext {
+                sequence_frame: sf,
+                clip_local_frame: clf,
+                source_frame: srcf,
+                comp_local_frame: cmpf,
+                loop_start_frame: ls,
+                loop_period_frames: lp,
+                fps,
+                seed: e.nle.project_seed,
+                audio: aud,
+                prior_values: &empty_map,
+            };
+            let mut bases = serde_json::Map::new();
+            let mut evaluated = serde_json::Map::new();
+            let mut domain_frames = serde_json::Map::new();
+            let mut probe = fx.clone();
+            let mut resolved_cache: HashMap<String, f64> = HashMap::new();
+            crate::animation::apply_channels_to_layer_ctx(&mut probe, &anim_ctx, Some(&mut resolved_cache));
             for ch in &fx.animated_channels {
+                if ch.orphan_reason.is_some() { continue; }
                 let b = crate::animation::read_layer_param_path(&fx, &ch.path).unwrap_or(0.0);
-                let ev = crate::animation::eval_channel(ch, b, frame, fps, e.nle.project_seed ^ fx.id, None, &empty_map);
+                let ev = crate::animation::read_layer_param_path(&probe, &ch.path).unwrap_or(b);
                 bases.insert(ch.path.clone(), serde_json::json!(b));
                 evaluated.insert(ch.path.clone(), serde_json::json!(ev));
+                domain_frames.insert(ch.path.clone(), serde_json::json!(anim_ctx.frame_for_domain(ch.domain)));
             }
-            string_to_c(serde_json::json!({"ok": true, "frame": frame, "values": evaluated, "base_values": bases}).to_string())
+            string_to_c(serde_json::json!({
+                "ok": true,
+                "frame": frame,
+                "mapped_source_frame": cmpf.or(srcf),
+                "values": evaluated,
+                "base_values": bases,
+                "domain_frames": domain_frames
+            }).to_string())
+        }
+        "sample_property_curve" => {
+            // V1-005 / ENG-T10 / FU-09: Single authoritative Rust batch curve evaluator for Value & Speed graphs!
+            let raw_path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
+                Ok(f) => f.clone(),
+                Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            };
+            let canon_path = normalize_channel_path_for_layer(&fx, raw_path);
+            let sample_frames: Vec<f64> = if let Some(arr) = val.get("frames").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|x| x.as_f64()).take(512).collect()
+            } else {
+                let start_f = val.get("start_frame").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let end_f = val.get("end_frame").and_then(|v| v.as_f64()).unwrap_or(149.0).max(start_f + 1.0);
+                let count = val.get("samples").and_then(|v| v.as_u64()).unwrap_or(160).clamp(2, 512) as usize;
+                (0..count)
+                    .map(|i| start_f + (end_f - start_f) * (i as f64 / (count - 1) as f64))
+                    .collect()
+            };
+            if sample_frames.is_empty() {
+                return string_to_c("{\"ok\":false,\"error\":\"empty sample_frames\"}".into());
+            }
+            let mut audio_vec: Vec<Option<AudioAnalysisFrame>> = Vec::with_capacity(sample_frames.len());
+            for &fr in &sample_frames {
+                audio_vec.push(ensure_audio_analysis_for_frame(e, fr.max(0.0).round() as u32));
+            }
+            let nle_snap = e.nle.clone();
+            let proj_seed = e.nle.project_seed;
+            let empty_map = HashMap::new();
+            let mut idx = 0usize;
+            match sample_layer_channel_curve_with(&fx, &canon_path, &sample_frames, |fr| {
+                let (sf, clf, srcf, cmpf, ls, lp) = resolve_domain_frames_for_target(&nle_snap, comp_id, clip_id, scope, owner_id, fr, fps);
+                let aud = audio_vec.get(idx).copied().flatten();
+                idx = (idx + 1).min(audio_vec.len().saturating_sub(1));
+                AnimationEvalContext {
+                    sequence_frame: sf,
+                    clip_local_frame: clf,
+                    source_frame: srcf,
+                    comp_local_frame: cmpf,
+                    loop_start_frame: ls,
+                    loop_period_frames: lp,
+                    fps,
+                    seed: proj_seed,
+                    audio: aud,
+                    prior_values: &empty_map,
+                }
+            }) {
+                Ok(pts) => {
+                    let base = crate::animation::read_layer_param_path(&fx, &canon_path).unwrap_or(0.0);
+                    let wrap = property_wrap_period(&fx, &canon_path);
+                    string_to_c(serde_json::json!({
+                        "ok": true,
+                        "path": canon_path,
+                        "base": base,
+                        "wrap_period": wrap,
+                        "samples": pts,
+                    }).to_string())
+                }
+                Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            }
         }
         _ => string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown animation op '{}'", op)}).to_string()),
     }

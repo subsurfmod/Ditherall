@@ -1,37 +1,352 @@
--- Approved 3-Pane Image Workspace (Studio Redesign Part I §5 & Part II §§1–6, IMG-01..04)
--- Left resizable dock: Layers | Assets | Effects
--- Center viewport: Composition tabs, slim tool strip, fit/1:1/compare/scopes, on-canvas transform drag
+-- Approved 3-Pane Image Workspace (Studio Redesign Part I §5 & Part II §§1–6, IMG-01..04, UX-09..16, UX-45, FU-07)
+-- Left resizable dock: Layers (scrollable 30+ layers, sticky Master FX & Add Layer picker) | Assets (searchable scrollable bin) | Effects
+-- Center viewport: Scrollable Composition tabs + overflow dropdown, slim tool strip, checkerboard, cursor-anchored zoom,
+--                  safe Select hit-testing + 3px threshold + selection & mask overlays, explicit Compare & Scopes
 -- Right resizable dock: Universal Contextual Inspector (strict palette vs gradient separation!)
 local UI = require("lib.ui")
 local Library = require("widgets.library")
 local Inspector = require("widgets.inspector")
+local Popovers = require("widgets.popovers")
 
 local ImageWS = {}
 
 ImageWS.left_tab = "layers" -- "layers" | "assets" | "effects"
 ImageWS.left_w = 256
 ImageWS.right_w = 340
-ImageWS.tool = "select" -- "select" | "hand"
-ImageWS.selected_layer_id = nil -- nil or "master" or numeric layer id
+ImageWS.tool = "select" -- "select" | "hand" | "zoom" | "brush" | "eyedropper" | "text" | "crop"
+ImageWS.selected_layer_id = nil -- nil (auto-pick top) | "none" (explicitly deselected) | "master" | numeric layer id
 ImageWS.zoom = 1.0
 ImageWS.fit_mode = true
 ImageWS.pan_x = 0
 ImageWS.pan_y = 0
+
+-- Explicit Compare mode: "off" | "split" (Orig vs Proc) | "bypass" (Bypass FX)
+-- Kept synchronized with legacy boolean `ImageWS.compare_mode` for main.lua `view.compare` shortcut!
 ImageWS.compare_mode = false
+ImageWS.compare_variant = "off" -- "off" | "split" | "bypass"
+ImageWS._synced_compare_mode = false
 ImageWS.compare_split = 0.5
+
 ImageWS.show_scopes = false
-ImageWS.scope_kind = 0
+ImageWS.scope_kind = 0 -- 0=Histogram, 1=Luma Wave, 2=RGB Parade, 3=Vectorscope
+
 ImageWS.layer_scroll = 0
-ImageWS._drag_mode = nil -- nil | "pan" | "split" | "transform" | "resize_l" | "resize_r"
+ImageWS._layer_max_scroll = 0
+ImageWS.bin_query = ""
+ImageWS.bin_scroll = 0
+ImageWS._bin_max_scroll = 0
+
+-- Open composition tab management (closing a tab NEVER deletes the composition from project/video!)
+ImageWS.closed_comp_ids = {}
+ImageWS.comp_overflow_open = false
+ImageWS.comp_overflow_scroll = 0
+ImageWS._comp_overflow_max_scroll = 0
+ImageWS._comp_overflow_anchor = nil
+
+ImageWS.picked_color = nil -- { r, g, b, a }
+ImageWS._drag_mode = nil -- nil | "pan" | "split" | "transform" | "brush" | "crop" | "resize_l" | "resize_r"
+ImageWS._drag_layer_id = nil
 ImageWS._drag_mx = 0
 ImageWS._drag_my = 0
 ImageWS._drag_orig_x = 0
 ImageWS._drag_orig_y = 0
+ImageWS._drag_moved = false
+ImageWS._drag_started = false
+ImageWS._drag_orig_mask = nil
+ImageWS._crop_rect = nil
+ImageWS._mmb_panning = false
+ImageWS._vp_rect = nil
+ImageWS._img_w = 0
+ImageWS._img_h = 0
+
+-- Cached subtle dark checkerboard pattern for transparent artwork (UX-15)
+local checker_img = nil
+local checker_quad = nil
+local function get_checkerboard()
+    if checker_img then return checker_img, checker_quad end
+    local tile = 16
+    local half = 8
+    local data = love.image.newImageData(tile, tile)
+    for py = 0, tile - 1 do
+        for px = 0, tile - 1 do
+            local a = (math.floor(px / half) + math.floor(py / half)) % 2 == 0
+            local v = a and 0.125 or 0.175
+            data:setPixel(px, py, v, v, v + 0.012, 1.0)
+        end
+    end
+    checker_img = love.graphics.newImage(data)
+    checker_img:setWrap("repeat", "repeat")
+    checker_img:setFilter("nearest", "nearest")
+    checker_quad = love.graphics.newQuad(0, 0, tile, tile, tile, tile)
+    return checker_img, checker_quad
+end
+
+local function clamp(v, lo, hi)
+    if hi < lo then return lo end
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+local function matches_query(q, ...)
+    if not q or q == "" then return true end
+    local ql = tostring(q):lower()
+    for i = 1, select("#", ...) do
+        local s = select(i, ...)
+        if s and tostring(s):lower():find(ql, 1, true) then return true end
+    end
+    return false
+end
+
+-- Keep legacy boolean `ImageWS.compare_mode` and explicit `ImageWS.compare_variant` synchronized
+local function sync_compare_state()
+    if ImageWS.compare_mode ~= ImageWS._synced_compare_mode then
+        if ImageWS.compare_mode then
+            if ImageWS.compare_variant == "off" then
+                ImageWS.compare_variant = "split"
+            end
+        else
+            ImageWS.compare_variant = "off"
+        end
+        ImageWS._synced_compare_mode = ImageWS.compare_mode
+    end
+end
+
+local function set_compare_variant(v)
+    ImageWS.compare_variant = v
+    ImageWS.compare_mode = (v ~= "off")
+    ImageWS._synced_compare_mode = ImageWS.compare_mode
+end
+
+-- Cursor-anchored zoom: keeps the image pixel under (ax, ay) stationary! (UX-15)
+local function zoom_at_point(new_zoom, ax, ay)
+    local vp = ImageWS._vp_rect
+    local iw, ih = ImageWS._img_w or 0, ImageWS._img_h or 0
+    local old_z = math.max(0.05, ImageWS.zoom or 1.0)
+    local nz = clamp(new_zoom, 0.08, 16.0)
+    if vp and iw > 0 and ih > 0 and ax and ay then
+        local old_dx = vp.x + (vp.w - iw * old_z) * 0.5 + ImageWS.pan_x
+        local old_dy = vp.y + (vp.h - ih * old_z) * 0.5 + ImageWS.pan_y
+        local img_x = (ax - old_dx) / old_z
+        local img_y = (ay - old_dy) / old_z
+        ImageWS.fit_mode = false
+        ImageWS.zoom = nz
+        ImageWS.pan_x = ax - img_x * nz - (vp.x + (vp.w - iw * nz) * 0.5)
+        ImageWS.pan_y = ay - img_y * nz - (vp.y + (vp.h - ih * nz) * 0.5)
+    else
+        ImageWS.fit_mode = false
+        ImageWS.zoom = nz
+    end
+end
+
+-- Crisp dashed rectangle & dashed ellipse helpers for Selection & Mask overlays (UX-13 / UX-14)
+local function draw_dashed_segment(x1, y1, x2, y2, dash, gap)
+    local dx, dy = x2 - x1, y2 - y1
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 1 then return end
+    local ux, uy = dx / len, dy / len
+    local step = dash + gap
+    local d = 0
+    while d < len do
+        local d2 = math.min(len, d + dash)
+        love.graphics.line(x1 + ux * d, y1 + uy * d, x1 + ux * d2, y1 + uy * d2)
+        d = d + step
+    end
+end
+
+local function draw_dashed_rect(x, y, w, h, col, dash, gap)
+    dash, gap = dash or 6, gap or 4
+    local x1, y1 = math.floor(x) + 0.5, math.floor(y) + 0.5
+    local x2, y2 = math.floor(x + w) - 0.5, math.floor(y + h) - 0.5
+    if x2 <= x1 or y2 <= y1 then return end
+    love.graphics.setLineWidth(1)
+    -- Dark contrast halo under dashes so selection/mask is readable on bright & dark art
+    love.graphics.setColor(0, 0, 0, 0.65)
+    draw_dashed_segment(x1 + 1, y1 + 1, x2 + 1, y1 + 1, dash, gap)
+    draw_dashed_segment(x2 + 1, y1 + 1, x2 + 1, y2 + 1, dash, gap)
+    draw_dashed_segment(x2 + 1, y2 + 1, x1 + 1, y2 + 1, dash, gap)
+    draw_dashed_segment(x1 + 1, y2 + 1, x1 + 1, y1 + 1, dash, gap)
+    UI.set_color(col)
+    draw_dashed_segment(x1, y1, x2, y1, dash, gap)
+    draw_dashed_segment(x2, y1, x2, y2, dash, gap)
+    draw_dashed_segment(x2, y2, x1, y2, dash, gap)
+    draw_dashed_segment(x1, y2, x1, y1, dash, gap)
+end
+
+local function draw_dashed_ellipse(cx, cy, rx, ry, col)
+    if rx < 2 or ry < 2 then return end
+    local segs = math.max(24, math.min(96, math.floor((rx + ry) * 0.45)))
+    if segs % 2 == 1 then segs = segs + 1 end
+    love.graphics.setLineWidth(1.5)
+    for pass = 1, 2 do
+        if pass == 1 then
+            love.graphics.setColor(0, 0, 0, 0.65)
+        else
+            UI.set_color(col)
+        end
+        local off = (pass == 1) and 1 or 0
+        for i = 0, segs - 1, 2 do
+            local a1 = (i / segs) * math.pi * 2
+            local a2 = ((i + 1) / segs) * math.pi * 2
+            love.graphics.line(
+                cx + off + math.cos(a1) * rx, cy + off + math.sin(a1) * ry,
+                cx + off + math.cos(a2) * rx, cy + off + math.sin(a2) * ry
+            )
+        end
+    end
+    love.graphics.setLineWidth(1)
+end
+
+-- Compute layer screen-space bounding box & anchor point from Transform2D + LayerContent (UX-13)
+local function compute_layer_bounds(layer, dx, dy, dw, dh, iw, ih)
+    local t = layer.transform or {}
+    local px = tonumber(t.pos_x) or 0.0
+    local py = tonumber(t.pos_y) or 0.0
+    local sx = math.max(0.05, math.abs(tonumber(t.scale_x) or 1.0))
+    local sy = math.max(0.05, math.abs(tonumber(t.scale_y) or 1.0))
+    local ax = clamp(tonumber(t.anchor_x) or 0.5, 0.0, 1.0)
+    local ay = clamp(tonumber(t.anchor_y) or 0.5, 0.0, 1.0)
+    local rot_deg = tonumber(t.rotation_deg) or 0.0
+
+    local bw_frac, bh_frac = 1.0, 1.0
+    local c = layer.content
+    local ctype = c and c.type or "primary_media"
+    if ctype == "shape" then
+        bw_frac = clamp(tonumber(c.width_frac) or 0.5, 0.04, 2.0)
+        bh_frac = clamp(tonumber(c.height_frac) or 0.5, 0.04, 2.0)
+    elseif ctype == "text" then
+        local txt = tostring(c.text or "Text")
+        local size_px = math.max(10, tonumber(c.size_px) or 42)
+        local max_line_chars = 1
+        local lines = 0
+        for line in (txt .. "\n"):gmatch("([^\n]*)\n") do
+            lines = lines + 1
+            if #line > max_line_chars then max_line_chars = #line end
+        end
+        lines = math.max(1, lines)
+        local est_w = math.max(size_px * 1.5, max_line_chars * size_px * 0.62)
+        local est_h = math.max(size_px * 1.2, lines * size_px * (tonumber(c.line_spacing) or 1.25))
+        bw_frac = clamp(est_w / math.max(1, iw), 0.12, 0.96)
+        bh_frac = clamp(est_h / math.max(1, ih), 0.08, 0.90)
+    elseif ctype == "null" then
+        bw_frac = 0.14
+        bh_frac = 0.14
+    end
+
+    local lw_px = math.max(18, dw * bw_frac * sx)
+    local lh_px = math.max(18, dh * bh_frac * sy)
+    local anchor_px_x = dx + dw * (ax + px)
+    local anchor_px_y = dy + dh * (ay + py)
+    local lx = anchor_px_x - lw_px * ax
+    local ly = anchor_px_y - lh_px * ay
+
+    return {
+        x = lx,
+        y = ly,
+        w = lw_px,
+        h = lh_px,
+        anchor_x = anchor_px_x,
+        anchor_y = anchor_px_y,
+        rot_rad = math.rad(rot_deg),
+        ctype = ctype,
+    }
+end
+
+local function point_in_layer_bounds(mx, my, b)
+    local px, py = mx, my
+    if math.abs(b.rot_rad) > 1e-4 then
+        local vx = mx - b.anchor_x
+        local vy = my - b.anchor_y
+        local cs = math.cos(-b.rot_rad)
+        local sn = math.sin(-b.rot_rad)
+        px = b.anchor_x + vx * cs - vy * sn
+        py = b.anchor_y + vx * sn + vy * cs
+    end
+    return px >= b.x and px <= b.x + b.w and py >= b.y and py <= b.y + b.h
+end
+
+local function hit_test_layers(doc, mx, my, dx, dy, dw, dh, iw, ih)
+    local layers = (doc and doc.layers) or {}
+    local hit_unlocked = nil
+    local hit_locked = nil
+    for idx = #layers, 1, -1 do
+        local l = layers[idx]
+        if l.visible ~= false then
+            local b = compute_layer_bounds(l, dx, dy, dw, dh, iw, ih)
+            if point_in_layer_bounds(mx, my, b) then
+                if l.locked then
+                    if not hit_locked then hit_locked = l end
+                else
+                    hit_unlocked = l
+                    break
+                end
+            end
+        end
+    end
+    return hit_unlocked, hit_locked
+end
+
+function ImageWS.cancel_drag(state, dispatch)
+    if ImageWS.comp_overflow_open then
+        ImageWS.comp_overflow_open = false
+        return true
+    end
+    if not ImageWS._drag_mode then return false end
+    local mode = ImageWS._drag_mode
+    local tgt = state and ImageWS.resolve_target(state)
+    local drag_lyr = nil
+    if state and state.nle and state.nle.image_doc and ImageWS._drag_layer_id then
+        for _, l in ipairs(state.nle.image_doc.layers or {}) do
+            if l.id == ImageWS._drag_layer_id then drag_lyr = l; break end
+        end
+    end
+    drag_lyr = drag_lyr or (tgt and tgt.layer)
+    if mode == "transform" and drag_lyr and drag_lyr.transform then
+        drag_lyr.transform.pos_x = ImageWS._drag_orig_x
+        drag_lyr.transform.pos_y = ImageWS._drag_orig_y
+        if dispatch then dispatch("nle.preview_live") end
+    elseif (mode == "brush" or mode == "crop") and drag_lyr and ImageWS._drag_orig_mask then
+        drag_lyr.mask = ImageWS._drag_orig_mask
+        if dispatch then dispatch("nle.preview_live") end
+    end
+    ImageWS._drag_mode = nil
+    ImageWS._drag_layer_id = nil
+    ImageWS._drag_moved = false
+    ImageWS._drag_started = false
+    ImageWS._drag_orig_mask = nil
+    ImageWS._crop_rect = nil
+    return true
+end
 
 function ImageWS.reset_view()
     ImageWS.fit_mode = true
     ImageWS.pan_x = 0
     ImageWS.pan_y = 0
+end
+
+function ImageWS.handle_text(t)
+    if UI.focused_input_id == "img_bin_search" then
+        ImageWS.bin_query = UI.text_edit_insert("img_bin_search", ImageWS.bin_query, t)
+        ImageWS.bin_scroll = 0
+        return true
+    end
+    return false
+end
+
+function ImageWS.handle_key(key)
+    if UI.focused_input_id == "img_bin_search" then
+        local nq, handled = UI.text_edit_key("img_bin_search", ImageWS.bin_query, key)
+        if nq ~= ImageWS.bin_query then
+            ImageWS.bin_query = nq
+            ImageWS.bin_scroll = 0
+        end
+        if handled then return true end
+    end
+    if key == "escape" and ImageWS.comp_overflow_open then
+        ImageWS.comp_overflow_open = false
+        return true
+    end
+    return false
 end
 
 function ImageWS.resolve_target(state)
@@ -48,7 +363,7 @@ function ImageWS.resolve_target(state)
         }
     end
     local cname = doc.name or "Composition"
-    if ImageWS.selected_layer_id == "master" then
+    if ImageWS.selected_layer_id == "master" or ImageWS.selected_layer_id == "none" then
         doc.master_fx = doc.master_fx or {}
         return {
             valid = true,
@@ -64,7 +379,7 @@ function ImageWS.resolve_target(state)
     for _, l in ipairs(layers) do
         if l.id == ImageWS.selected_layer_id then sel = l; break end
     end
-    if not sel and layers[1] then
+    if not sel and ImageWS.selected_layer_id == nil and layers[1] then
         sel = layers[#layers]
         ImageWS.selected_layer_id = sel.id
     end
@@ -90,32 +405,24 @@ function ImageWS.resolve_target(state)
     }
 end
 
+-- UX-09 & UX-12 & UX-16: Scrollable Layers panel with sticky [+ Add Layer...] picker & [M] MASTER FX header
 local function draw_layers_panel(x, y, w, h, state, dispatch)
     local pad = 8
     local ix = x + pad
     local iw = w - pad * 2
     local cy = y + pad
 
-    -- Add Layer compact row
-    local add_btns = {
-        { id = "media",      lbl = "+Img" },
-        { id = "text",       lbl = "+Txt" },
-        { id = "shape",      lbl = "+Shp" },
-        { id = "adjustment", lbl = "+Adj" },
-        { id = "solid",      lbl = "+Sol" },
-        { id = "null",       lbl = "+Nul" },
-    }
-    local bw = math.floor((iw - 10) / 3)
-    for i, b in ipairs(add_btns) do
-        local col = (i - 1) % 3
-        local row = math.floor((i - 1) / 3)
-        local bx = ix + col * (bw + 5)
-        local by = cy + row * 26
-        if UI.button("img_addl_" .. b.id, b.lbl, bx, by, bw, 22, { font = UI.fonts.xs, align = "center" }) then
-            dispatch("layer.add_kind", b.id)
-        end
+    -- UX-12: Unified [+ Add Layer…] button exposing ALL 9 layer types via Popovers.open_layer_picker
+    local add_btn_h = 26
+    local add_lbl = (iw < 160) and "+ Layer…" or "+ Add Layer…"
+    if UI.button("img_add_layer_picker", add_lbl, ix, cy, iw, add_btn_h, {
+        font = UI.fonts.xs,
+        align = "center",
+        tooltip = "Add Layer (Image, Text, Shape, Solid, Gradient, Generator, Adjustment, Group, Null)",
+    }) then
+        Popovers.open_layer_picker({ x = ix, y = cy, w = iw, h = add_btn_h }, state)
     end
-    cy = cy + 56
+    cy = cy + add_btn_h + 6
     UI.dotted_hline(x, cy, w)
     cy = cy + 6
 
@@ -127,7 +434,7 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
         return
     end
 
-    -- Explicit Master FX row at top of layer hierarchy
+    -- Sticky [M] MASTER FX row at top of layer hierarchy
     local is_master = (ImageWS.selected_layer_id == "master")
     local mhov = UI.in_rect(ix, cy, iw, 28) and UI.active_id == nil
     UI.set_color(is_master and UI.theme.surface_active or (mhov and UI.theme.surface_hi or UI.theme.bg))
@@ -136,142 +443,428 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.accent or UI.theme.text)
     local mcnt = doc.master_fx and #doc.master_fx or 0
-    love.graphics.print(string.format("[M] MASTER FX  (%d)", mcnt), ix + 8, cy + 7)
-    if mhov and UI.pressed then
-        ImageWS.selected_layer_id = "master"
-        state.selected_fx_id = nil
+    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("[M] MASTER FX  (%d)", mcnt), iw - 12), ix + 8, cy + 7)
+    if mhov then
+        UI.set_tooltip("Composition-wide post-processing effects applied after all layers")
+        if UI.pressed then
+            ImageWS.selected_layer_id = "master"
+            state.selected_fx_id = nil
+        end
     end
     cy = cy + 34
 
-    -- Layer list (top-to-bottom visual stacking order: iterate from #layers down to 1)
+    -- UX-09: Scrollable layer list (supports 30+ layers cleanly with clip stack + visible scroll region + scrollbar!)
     local layers = doc.layers or {}
     local list_y = cy
-    local list_h = math.max(60, (y + h) - list_y - 36)
-    UI.set_clip(x, list_y, w, list_h)
+    local footer_h = 38
+    local list_h = math.max(60, (y + h) - list_y - footer_h)
+    local row_h = 34
+    local row_gap = 4
+    local content_h = #layers * (row_h + row_gap)
+    ImageWS._layer_max_scroll = math.max(0, content_h - list_h)
+    ImageWS.layer_scroll = clamp(ImageWS.layer_scroll or 0, 0, ImageWS._layer_max_scroll)
+
+    -- Register visible scroll region (z = 10 > viewport z = 1 so wheel over Layers NEVER zooms canvas!)
+    UI.register_scroll_region("img_layers", x, list_y, w, list_h, 10, function(dy)
+        ImageWS.layer_scroll = clamp((ImageWS.layer_scroll or 0) - dy * 38, 0, ImageWS._layer_max_scroll)
+        return true
+    end)
+
+    local sb_reserve = (ImageWS._layer_max_scroll > 1) and 9 or 0
+    local row_w = math.max(40, iw - sb_reserve)
+
+    UI.push_clip(x, list_y, math.max(1, w - sb_reserve), list_h)
     local ly = list_y - ImageWS.layer_scroll
     local changed = false
     for idx = #layers, 1, -1 do
         local l = layers[idx]
         local is_sel = (ImageWS.selected_layer_id == l.id)
-        local row_h = 34
         if ly + row_h >= list_y and ly <= list_y + list_h then
-            local hov = UI.in_rect(ix + 24, ly, iw - 82, row_h) and UI.active_id == nil
+            local compact_l = (row_w < 190)
+            local btn_w = compact_l and 17 or 20
+            local r_btns = btn_w * 4 + 10
+            local hov = UI.in_rect(ix + 24, ly, math.max(24, row_w - 24 - r_btns), row_h) and UI.active_id == nil
             UI.set_color(is_sel and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.surface))
-            love.graphics.rectangle("fill", ix, ly, iw, row_h)
-            if is_sel then UI.solid_rect_outline(ix, ly, iw, row_h, UI.theme.accent or UI.theme.border_solid) else UI.dotted_rect(ix, ly, iw, row_h) end
+            love.graphics.rectangle("fill", ix, ly, row_w, row_h)
+            if is_sel then UI.solid_rect_outline(ix, ly, row_w, row_h, UI.theme.accent or UI.theme.border_solid) else UI.dotted_rect(ix, ly, row_w, row_h) end
 
             -- Eye toggle
-            if UI.button("ly_vis_" .. tostring(l.id), l.visible ~= false and "V" or "-", ix + 3, ly + 6, 20, 22, { active = l.visible ~= false, ghost = true, font = UI.fonts.xs, align = "center" }) then
+            if UI.button("ly_vis_" .. tostring(l.id), l.visible ~= false and "V" or "-", ix + 3, ly + 6, 20, 22, { active = l.visible ~= false, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle layer visibility" }) then
                 l.visible = not (l.visible ~= false)
                 changed = true
             end
 
             love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(l.visible ~= false and UI.theme.text or UI.theme.text_muted)
+            UI.set_color(l.locked and UI.theme.warn or (l.visible ~= false and UI.theme.text or UI.theme.text_muted))
             local kind_tag = (l.content and l.content.type) or "layer"
             local fx_n = (l.effects and #l.effects) or 0
-            love.graphics.print(UI.truncate(UI.fonts.xs, l.name or "Layer", iw - 96), ix + 26, ly + 4)
+            local lbl_max = math.max(16, row_w - 30 - r_btns)
+            love.graphics.print(UI.truncate(UI.fonts.xs, (l.locked and "[L] " or "") .. (l.name or "Layer"), lbl_max), ix + 26, ly + 4)
             UI.set_color(UI.theme.text_muted)
-            local meta = kind_tag .. (fx_n > 0 and (" · " .. fx_n .. " FX") or "") .. (l.guide_layer and " · GUIDE" or "")
-            love.graphics.print(UI.truncate(UI.fonts.xs, meta, iw - 96), ix + 26, ly + 18)
+            local mask_tag = (l.mask and l.mask.shape and l.mask.shape ~= "none") and (" · MASK") or ""
+            local meta = kind_tag .. (fx_n > 0 and (" · " .. fx_n .. " FX") or "") .. mask_tag .. (l.guide_layer and " · GUIDE" or "")
+            love.graphics.print(UI.truncate(UI.fonts.xs, meta, lbl_max), ix + 26, ly + 18)
 
             if hov and UI.pressed then
                 ImageWS.selected_layer_id = l.id
                 state.selected_fx_id = nil
             end
 
-            -- Reorder & Delete buttons
-            if UI.button("ly_up_" .. tostring(l.id), "↑", ix + iw - 68, ly + 6, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) and idx < #layers then
+            -- Lock, Reorder & Delete buttons
+            local bx = ix + row_w - r_btns + 2
+            if UI.button("ly_lk_" .. tostring(l.id), "L", bx, ly + 6, btn_w, 22, { active = l.locked == true, danger = l.locked == true, ghost = not l.locked, font = UI.fonts.xs, align = "center", tooltip = "Lock/unlock layer" }) then
+                l.locked = not (l.locked == true)
+                changed = true
+            end
+            bx = bx + btn_w + 2
+            if UI.button("ly_up_" .. tostring(l.id), "↑", bx, ly + 6, btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer up" }) and idx < #layers then
                 layers[idx], layers[idx + 1] = layers[idx + 1], layers[idx]
                 changed = true
             end
-            if UI.button("ly_dn_" .. tostring(l.id), "↓", ix + iw - 46, ly + 6, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) and idx > 1 then
+            bx = bx + btn_w + 2
+            if UI.button("ly_dn_" .. tostring(l.id), "↓", bx, ly + 6, btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer down" }) and idx > 1 then
                 layers[idx], layers[idx - 1] = layers[idx - 1], layers[idx]
                 changed = true
             end
-            if UI.button("ly_rm_" .. tostring(l.id), "×", ix + iw - 24, ly + 6, 21, 22, { danger = true, font = UI.fonts.xs, align = "center" }) then
+            bx = bx + btn_w + 2
+            if UI.button("ly_rm_" .. tostring(l.id), "×", bx, ly + 6, btn_w + 1, 22, { danger = true, font = UI.fonts.xs, align = "center", tooltip = "Delete layer" }) then
                 dispatch("layer.delete", l.id)
                 break
             end
         end
-        ly = ly + row_h + 4
+        ly = ly + row_h + row_gap
     end
-    UI.set_clip()
+    UI.pop_clip()
 
-    -- Bottom handoff button: Send Editable Artwork to Video Sequence (ST-09, responsive at 150% scale — S04-014!)
+    local ns_l, _ = UI.draw_scrollbar("img_layers_sb", x, list_y, w, list_h, ImageWS.layer_scroll, content_h)
+    ImageWS.layer_scroll = ns_l
+
+    -- UX-16 / FU-07: Bottom handoff button opens Handoff Dialog (shows mode, track, duration, actual sequence FPS)
     local by = y + h - 32
-    local send_lbl = (iw < 210) and "Send -> Video" or "Send Editable Artwork -> Video"
-    if UI.button("img_send_vid", UI.truncate(UI.fonts.xs, send_lbl, iw - 10), ix, by, iw, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
-        dispatch("comp.add_editable")
+    local send_lbl = (iw < 210) and "Send -> Video…" or "Send Editable Artwork -> Video"
+    if UI.button("img_send_vid", UI.truncate(UI.fonts.xs, send_lbl, iw - 10), ix, by, iw, 26, {
+        primary = true,
+        font = UI.fonts.xs,
+        align = "center",
+        tooltip = "Configure mode, destination track, duration & sequence FPS before sending to Video",
+    }) then
+        Popovers.open_handoff_dialog("send", state)
     end
 
     if changed then dispatch("nle.commit_live") end
 end
 
+-- UX-10: Scrollable & Searchable Assets + Compositions Bin (supports 50+ Assets & 20+ Comps, zero truncating breaks!)
 local function draw_assets_panel(x, y, w, h, state, dispatch)
     local pad = 8
     local ix = x + pad
     local iw = w - pad * 2
     local cy = y + pad
 
-    if UI.button("bin_imp", "+ Import Media to Bin…", ix, cy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
+    if UI.button("bin_imp", "+ Import Media to Bin…", ix, cy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Import image, video, or audio into shared Project Bin" }) then
         dispatch("media.import_bin")
     end
-    cy = cy + 32
+    cy = cy + 31
+
+    -- Search box "img_bin_search"
+    UI.text_box("img_bin_search", ImageWS.bin_query, "Search comps & assets…", ix, cy, iw, 24, {
+        font = UI.fonts.xs,
+        tooltip = "Filter compositions and media assets by name or type",
+        on_change = function(v)
+            ImageWS.bin_query = v
+            ImageWS.bin_scroll = 0
+        end,
+    })
+    cy = cy + 30
+    UI.dotted_hline(x, cy, w)
+    cy = cy + 6
+
+    local all_comps = (state.nle and state.nle.compositions) or {}
+    local all_assets = (state.nle and state.nle.assets) or {}
+
+    local comps = {}
+    for _, c in ipairs(all_comps) do
+        if matches_query(ImageWS.bin_query, c.name, c.comp_id) then
+            comps[#comps + 1] = c
+        end
+    end
+    local assets = {}
+    for _, a in ipairs(all_assets) do
+        if matches_query(ImageWS.bin_query, a.name, a.kind, a.path) then
+            assets[#assets + 1] = a
+        end
+    end
+
+    local list_y = cy
+    local list_h = math.max(60, (y + h) - list_y - 4)
+    local row_h = 34
+    local row_step = 38
+
+    -- Precompute exact content height for scrollbar + scroll bounds (NO `break` dropping items!)
+    local content_h = 16 -- COMPOSITIONS header
+    if #comps == 0 then
+        content_h = content_h + 22
+    else
+        content_h = content_h + #comps * row_step
+    end
+    content_h = content_h + 6 + 16 -- gap + ASSETS header
+    if #assets == 0 then
+        content_h = content_h + 24
+    else
+        content_h = content_h + #assets * row_step
+    end
+    content_h = content_h + 6
+
+    ImageWS._bin_max_scroll = math.max(0, content_h - list_h)
+    ImageWS.bin_scroll = clamp(ImageWS.bin_scroll or 0, 0, ImageWS._bin_max_scroll)
+
+    UI.register_scroll_region("img_bin", x, list_y, w, list_h, 10, function(dy)
+        ImageWS.bin_scroll = clamp((ImageWS.bin_scroll or 0) - dy * 38, 0, ImageWS._bin_max_scroll)
+        return true
+    end)
+
+    local sb_reserve = (ImageWS._bin_max_scroll > 1) and 9 or 0
+    local row_w = math.max(40, iw - sb_reserve)
+
+    UI.push_clip(x, list_y, math.max(1, w - sb_reserve), list_h)
+    local ly = list_y - ImageWS.bin_scroll
 
     -- Shared Editable Compositions
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.accent or UI.theme.text)
-    love.graphics.print("COMPOSITIONS", ix, cy)
-    cy = cy + 16
-    local comps = (state.nle and state.nle.compositions) or {}
-    for _, c in ipairs(comps) do
-        local act = (state.status and state.status.active_comp_id == c.comp_id)
-        UI.set_color(act and UI.theme.surface_active or UI.theme.surface)
-        love.graphics.rectangle("fill", ix, cy, iw, 34)
-        UI.dotted_rect(ix, cy, iw, 34)
-        UI.set_color(UI.theme.text)
-        love.graphics.print(UI.truncate(UI.fonts.xs, c.name or c.comp_id, iw - 68), ix + 6, cy + 4)
-        UI.set_color(UI.theme.text_muted)
-        love.graphics.print(string.format("%dx%d · %dL", c.canvas_width or 0, c.canvas_height or 0, c.layers and #c.layers or 0), ix + 6, cy + 18)
-        if UI.button("bin_op_c_" .. tostring(c.comp_id), "Open", ix + iw - 58, cy + 6, 52, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-            dispatch("comp.select", c.comp_id)
+    if ly + 16 >= list_y and ly <= list_y + list_h then
+        love.graphics.print(string.format("COMPOSITIONS (%d/%d)", #comps, #all_comps), ix, ly)
+    end
+    ly = ly + 16
+    if #comps == 0 then
+        if ly + 22 >= list_y and ly <= list_y + list_h then
+            UI.set_color(UI.theme.text_muted)
+            love.graphics.print(ImageWS.bin_query ~= "" and "No matching compositions." or "No compositions yet.", ix, ly + 2)
         end
-        cy = cy + 38
+        ly = ly + 22
+    else
+        for _, c in ipairs(comps) do
+            if ly + row_h >= list_y and ly <= list_y + list_h then
+                local act = (state.status and state.status.active_comp_id == c.comp_id)
+                UI.set_color(act and UI.theme.surface_active or UI.theme.surface)
+                love.graphics.rectangle("fill", ix, ly, row_w, row_h)
+                UI.dotted_rect(ix, ly, row_w, row_h)
+                UI.set_color(UI.theme.text)
+                love.graphics.print(UI.truncate(UI.fonts.xs, c.name or c.comp_id, math.max(20, row_w - 64)), ix + 6, ly + 4)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print(string.format("%dx%d · %dL", c.canvas_width or 0, c.canvas_height or 0, c.layers and #c.layers or 0), ix + 6, ly + 18)
+                if UI.button("bin_op_c_" .. tostring(c.comp_id), "Open", ix + row_w - 56, ly + 6, 50, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Open composition in Image workspace" }) then
+                    ImageWS.closed_comp_ids[c.comp_id] = nil
+                    dispatch("comp.select", c.comp_id)
+                end
+            end
+            ly = ly + row_step
+        end
     end
 
-    cy = cy + 6
-    UI.set_color(UI.theme.text_dim)
-    love.graphics.print("PROJECT BIN ASSETS (" .. tostring(state.nle and state.nle.assets and #state.nle.assets or 0) .. ")", ix, cy)
-    cy = cy + 16
-    local assets = (state.nle and state.nle.assets) or {}
+    ly = ly + 6
+    if ly + 16 >= list_y and ly <= list_y + list_h then
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print(string.format("MEDIA ASSETS (%d/%d)", #assets, #all_assets), ix, ly)
+    end
+    ly = ly + 16
     if #assets == 0 then
-        UI.set_color(UI.theme.text_muted)
-        love.graphics.print("No media assets registered yet.", ix, cy + 4)
+        if ly + 24 >= list_y and ly <= list_y + list_h then
+            UI.set_color(UI.theme.text_muted)
+            love.graphics.print(ImageWS.bin_query ~= "" and "No matching media assets." or "No media assets registered yet.", ix, ly + 4)
+        end
     else
         for _, a in ipairs(assets) do
-            if cy + 36 > y + h - 4 then break end
-            UI.set_color(UI.theme.surface)
-            love.graphics.rectangle("fill", ix, cy, iw, 34)
-            UI.dotted_rect(ix, cy, iw, 34)
-            UI.set_color(a.offline and UI.theme.danger or UI.theme.text)
-            love.graphics.print(UI.truncate(UI.fonts.xs, (a.offline and "[OFF] " or "") .. (a.name or "Asset"), iw - 64), ix + 6, cy + 4)
-            UI.set_color(UI.theme.text_muted)
-            love.graphics.print(string.format("%s · %dx%d", tostring(a.kind or "media"), a.width or 0, a.height or 0), ix + 6, cy + 18)
-            if UI.button("bin_use_a_" .. tostring(a.id), "+Layer", ix + iw - 56, cy + 6, 50, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-                dispatch("layer.add_media_path", a.path)
+            if ly + row_h >= list_y and ly <= list_y + list_h then
+                UI.set_color(UI.theme.surface)
+                love.graphics.rectangle("fill", ix, ly, row_w, row_h)
+                UI.dotted_rect(ix, ly, row_w, row_h)
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(a.offline and UI.theme.danger or UI.theme.text)
+                love.graphics.print(UI.truncate(UI.fonts.xs, (a.offline and "[OFF] " or "") .. (a.name or "Asset"), math.max(20, row_w - 64)), ix + 6, ly + 4)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%s · %dx%d", tostring(a.kind or "media"), a.width or 0, a.height or 0), math.max(20, row_w - 64)), ix + 6, ly + 18)
+                if UI.button("bin_use_a_" .. tostring(a.id), "+Layer", ix + row_w - 56, ly + 6, 50, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Add asset as new layer in active composition" }) then
+                    dispatch("layer.add_media_path", a.path)
+                end
             end
-            cy = cy + 38
+            ly = ly + row_step
         end
+    end
+
+    UI.pop_clip()
+    local ns_b, _ = UI.draw_scrollbar("img_bin_sb", x, list_y, w, list_h, ImageWS.bin_scroll, content_h)
+    ImageWS.bin_scroll = ns_b
+end
+
+-- Helper to build visible open composition tabs (active comp is always un-closed & revealed!) (UX-11)
+local function collect_open_comps(state)
+    local all_comps = (state.nle and state.nle.compositions) or {}
+    local active_id = (state.status and state.status.active_comp_id) or (state.nle and state.nle.active_comp_id)
+    if active_id then
+        ImageWS.closed_comp_ids[active_id] = nil
+    end
+    local open_list = {}
+    local closed_list = {}
+    for _, c in ipairs(all_comps) do
+        if ImageWS.closed_comp_ids[c.comp_id] then
+            closed_list[#closed_list + 1] = c
+        else
+            open_list[#open_list + 1] = c
+        end
+    end
+    if #open_list == 0 and all_comps[1] then
+        ImageWS.closed_comp_ids[all_comps[1].comp_id] = nil
+        open_list[1] = all_comps[1]
+        for i = #closed_list, 1, -1 do
+            if closed_list[i].comp_id == all_comps[1].comp_id then
+                table.remove(closed_list, i)
+            end
+        end
+    end
+    return open_list, closed_list, active_id
+end
+
+-- Draw floating Composition Overflow Dropdown (`[▾ N]`) cleanly on top (UX-11)
+local function draw_comp_overflow_dropdown(open_comps, closed_comps, active_id, dispatch)
+    if not ImageWS.comp_overflow_open or not ImageWS._comp_overflow_anchor then return end
+    local W, H = UI.logical_dimensions()
+    local anc = ImageWS._comp_overflow_anchor
+    local pw = math.min(280, math.max(190, W - 24))
+    local row_h = 28
+    local total_rows = #open_comps + (#closed_comps > 0 and (#closed_comps + 1) or 0)
+    local content_h = math.max(row_h, total_rows * (row_h + 3) + 6)
+    local max_body_h = math.min(300, math.max(84, H - (anc.y + anc.h) - 24))
+    local body_h = math.min(max_body_h, content_h)
+    local ph = body_h + 28
+    local px = math.floor(clamp(anc.x + anc.w - pw, 8, W - pw - 8))
+    local py = math.floor(clamp(anc.y + anc.h + 2, 8, H - ph - 8))
+
+    -- Dismiss on Escape or click outside
+    if UI._esc_pressed or (UI.pressed and not UI.in_rect(px, py, pw, ph) and not UI.in_rect(anc.x, anc.y, anc.w, anc.h)) then
+        ImageWS.comp_overflow_open = false
+        return
+    end
+
+    -- Shadow & shell
+    love.graphics.setColor(0, 0, 0, 0.45)
+    love.graphics.rectangle("fill", px + 4, py + 4, pw, ph)
+    UI.set_color(UI.theme.bg)
+    love.graphics.rectangle("fill", px, py, pw, ph)
+    UI.solid_rect_outline(px, py, pw, ph, UI.theme.border_solid)
+
+    love.graphics.setFont(UI.fonts.xs)
+    UI.set_color(UI.theme.accent or UI.theme.text_dim)
+    love.graphics.print(string.format("OPEN COMPOSITIONS (%d)", #open_comps), px + 8, py + 6)
+    UI.dotted_hline(px + 1, py + 22, pw - 2)
+
+    local list_x = px + 6
+    local list_y = py + 25
+    local list_w = pw - 12
+    ImageWS._comp_overflow_max_scroll = math.max(0, content_h - body_h)
+    ImageWS.comp_overflow_scroll = clamp(ImageWS.comp_overflow_scroll or 0, 0, ImageWS._comp_overflow_max_scroll)
+
+    UI.register_scroll_region("img_comp_overflow", px, py, pw, ph, 160, function(dy)
+        ImageWS.comp_overflow_scroll = clamp((ImageWS.comp_overflow_scroll or 0) - dy * 34, 0, ImageWS._comp_overflow_max_scroll)
+        return true
+    end)
+
+    local sb_w = (ImageWS._comp_overflow_max_scroll > 1) and 9 or 0
+    local rw = list_w - sb_w
+
+    UI.push_clip(list_x, list_y, rw, body_h)
+    local ry = list_y - ImageWS.comp_overflow_scroll
+    local close_after = false
+
+    for _, comp in ipairs(open_comps) do
+        if ry + row_h >= list_y and ry <= list_y + body_h then
+            local act = (active_id == comp.comp_id)
+            local can_close = (#open_comps > 1)
+            local close_w = can_close and 22 or 0
+            local hov = UI.in_rect(list_x, ry, rw - close_w, row_h) and UI.active_id == nil
+            UI.set_color(act and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.surface))
+            love.graphics.rectangle("fill", list_x, ry, rw, row_h)
+            if act then
+                UI.solid_rect_outline(list_x, ry, rw, row_h, UI.theme.accent or UI.theme.border_solid)
+            else
+                UI.dotted_rect(list_x, ry, rw, row_h)
+            end
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(act and (UI.theme.accent or UI.theme.text) or UI.theme.text)
+            local full_name = comp.name or comp.comp_id
+            local meta = string.format(" (%dL)", comp.layers and #comp.layers or 0)
+            love.graphics.print(UI.truncate(UI.fonts.xs, full_name .. meta, math.max(24, rw - close_w - 10)), list_x + 6, ry + 7)
+            if hov and UI.pressed then
+                dispatch("comp.select", comp.comp_id)
+                close_after = true
+            end
+            if can_close then
+                if UI.button("cov_x_" .. tostring(comp.comp_id), "×", list_x + rw - close_w, ry + 3, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Close tab (keeps composition in Bin & Video)" }) then
+                    ImageWS.closed_comp_ids[comp.comp_id] = true
+                    if act then
+                        for _, other in ipairs(open_comps) do
+                            if other.comp_id ~= comp.comp_id then
+                                dispatch("comp.select", other.comp_id)
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        ry = ry + row_h + 3
+    end
+
+    if #closed_comps > 0 then
+        if ry + 20 >= list_y and ry <= list_y + body_h then
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text_muted)
+            love.graphics.print(string.format("CLOSED TABS (%d — click to reopen)", #closed_comps), list_x + 2, ry + 4)
+        end
+        ry = ry + 22
+        for _, comp in ipairs(closed_comps) do
+            if ry + row_h >= list_y and ry <= list_y + body_h then
+                local hov = UI.in_rect(list_x, ry, rw, row_h) and UI.active_id == nil
+                UI.set_color(hov and UI.theme.surface_hi or UI.theme.bg)
+                love.graphics.rectangle("fill", list_x, ry, rw, row_h)
+                UI.dotted_rect(list_x, ry, rw, row_h)
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "+ " .. (comp.name or comp.comp_id), math.max(24, rw - 10)), list_x + 6, ry + 7)
+                if hov and UI.pressed then
+                    ImageWS.closed_comp_ids[comp.comp_id] = nil
+                    dispatch("comp.select", comp.comp_id)
+                    close_after = true
+                end
+            end
+            ry = ry + row_h + 3
+        end
+    end
+
+    UI.pop_clip()
+    local ns, _ = UI.draw_scrollbar("img_comp_ov_sb", list_x, list_y, list_w, body_h, ImageWS.comp_overflow_scroll, content_h)
+    ImageWS.comp_overflow_scroll = ns
+
+    if close_after then
+        ImageWS.comp_overflow_open = false
     end
 end
 
 function ImageWS.draw(x, y, w, h, state, dispatch)
-    -- Clamp dock widths cleanly for any logical viewport (including 1280x720 @ 150% -> 853x480! S04-014)
-    local lw = math.max(176, math.min(math.floor(w * 0.26), ImageWS.left_w))
-    local rw = math.max(224, math.min(math.floor(w * 0.33), ImageWS.right_w))
+    sync_compare_state()
+
+    -- Strictly clamp dock widths for ANY logical viewport (125%, 150%, 200% scale — V1-011 / S04-014)!
+    local min_cw = math.min(200, math.floor(w * 0.36))
+    local lw = math.max(136, math.min(math.floor(w * 0.26), ImageWS.left_w))
+    local rw = math.max(176, math.min(math.floor(w * 0.33), ImageWS.right_w))
+    if lw + rw + min_cw > w then
+        local avail_side = math.max(0, w - min_cw)
+        lw = math.floor(avail_side * 0.44)
+        rw = avail_side - lw
+    end
     local cx = x + lw
-    local cw = math.max(220, w - lw - rw)
+    local cw = math.max(0, w - lw - rw)
     local rx = cx + cw
 
     -- 1. Left Resizable Dock: Layers | Assets | Effects
@@ -279,8 +872,13 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     love.graphics.rectangle("fill", x, y, lw, h)
     UI.dotted_vline(cx - 1, y, h)
 
-    local tab_w = math.floor((lw - 16) / 3)
-    for i, t in ipairs({ { "layers", "Layers" }, { "assets", "Assets" }, { "effects", "Effects" } }) do
+    local tab_w = math.max(36, math.floor((lw - 16) / 3))
+    local short_lt = (tab_w < 54)
+    for i, t in ipairs({
+        { "layers",  short_lt and "Lyr" or "Layers" },
+        { "assets",  short_lt and "Bin" or "Assets" },
+        { "effects", short_lt and "FX"  or "Effects" },
+    }) do
         if UI.button("img_ltab_" .. t[1], t[2], x + 6 + (i - 1) * (tab_w + 2), y + 6, tab_w, 24, { active = ImageWS.left_tab == t[1], font = UI.fonts.xs, align = "center" }) then
             ImageWS.left_tab = t[1]
         end
@@ -297,29 +895,138 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     -- 2. Center Viewport (Composition strip + Canvas + Bottom Viewport Toolbar)
     local top_strip_h = 30
     local bot_strip_h = 32
-    local vx, vy, vw, vh = cx, y + top_strip_h, cw, h - top_strip_h - bot_strip_h
+    local vx, vy, vw, vh = cx, y + top_strip_h, cw, math.max(40, h - top_strip_h - bot_strip_h)
 
-    -- Top composition/tool strip
+    -- Top tool + scrollable composition tab strip (UX-11)
     UI.set_color(UI.theme.bg)
     love.graphics.rectangle("fill", cx, y, cw, top_strip_h)
     UI.dotted_hline(cx, y + top_strip_h - 1, cw)
-    local tx = cx + 8
-    for _, tool in ipairs({ { "select", "Select" }, { "hand", "Hand" } }) do
-        if UI.button("itool_" .. tool[1], tool[2], tx, y + 4, 58, 22, { active = ImageWS.tool == tool[1], font = UI.fonts.xs, align = "center" }) then
-            ImageWS.tool = tool[1]
+    local tx = cx + 6
+    local compact_tools = (cw < 580)
+    local tool_defs = {
+        { id = "select",     lbl = compact_tools and "Sel" or "Select", tip = "Select & Move Layer [V]" },
+        { id = "hand",       lbl = compact_tools and "Hnd" or "Hand",   tip = "Pan Canvas (or hold Space / Middle-Mouse)" },
+        { id = "zoom",       lbl = compact_tools and "Zm"  or "Zoom",   tip = "Click to Zoom In at Cursor (Alt/Shift+Click to Zoom Out)" },
+        { id = "brush",      lbl = compact_tools and "Br"  or "Brush",  tip = "Paint Non-Destructive Layer Mask" },
+        { id = "eyedropper", lbl = compact_tools and "Eye" or "Pick",   tip = "Sample Canvas Pixel Color" },
+        { id = "text",       lbl = compact_tools and "Txt" or "Text",   tip = "Edit or Place Text Layer" },
+        { id = "crop",       lbl = compact_tools and "Crp" or "Crop",   tip = "Drag Rectangular Crop Mask on Layer" },
+    }
+    -- Reserve room for at least the active composition tab + overflow button
+    local open_comps, closed_comps, active_comp_id = collect_open_comps(state)
+    local tool_limit = cx + cw - ((#open_comps > 0) and math.min(140, math.floor(cw * 0.34)) or 6)
+    for _, tool in ipairs(tool_defs) do
+        local bw = UI.fonts.xs:getWidth(tool.lbl) + (compact_tools and 9 or 13)
+        if tx + bw > tool_limit then break end
+        if UI.button("itool_" .. tool.id, tool.lbl, tx, y + 4, bw, 22, { active = ImageWS.tool == tool.id, font = UI.fonts.xs, align = "center", tooltip = tool.tip }) then
+            ImageWS.tool = tool.id
         end
-        tx = tx + 62
+        tx = tx + bw + 3
     end
-    -- Composition tabs
-    local comps = (state.nle and state.nle.compositions) or {}
-    for _, comp in ipairs(comps) do
-        local act = (state.status and state.status.active_comp_id == comp.comp_id)
-        local tw = math.min(130, UI.fonts.xs:getWidth(comp.name or comp.comp_id) + 16)
-        if tx + tw > cx + cw - 8 then break end
-        if UI.button("ctab_" .. tostring(comp.comp_id), UI.truncate(UI.fonts.xs, comp.name or comp.comp_id, tw - 10), tx, y + 4, tw, 22, { active = act, ghost = true, font = UI.fonts.xs, align = "center" }) then
-            dispatch("comp.select", comp.comp_id)
+
+    -- UX-11: Composition tabs (always reveals active composition, adds [▾ N] overflow dropdown & safe [×] close!)
+    if #open_comps > 0 then
+        UI.dotted_vline(tx, y + 4, top_strip_h - 8)
+        tx = tx + 5
+        local can_close_tab = (#open_comps > 1)
+        local close_btn_w = can_close_tab and 16 or 0
+
+        local tab_widths = {}
+        local total_tabs_w = 0
+        local active_idx = 1
+        for i, comp in ipairs(open_comps) do
+            if comp.comp_id == active_comp_id then active_idx = i end
+            local tw = math.min(132, math.max(54, UI.fonts.xs:getWidth(comp.name or comp.comp_id) + 14 + close_btn_w))
+            tab_widths[i] = tw
+            total_tabs_w = total_tabs_w + tw + 4
         end
-        tx = tx + tw + 4
+
+        local avail_tabs_w = (cx + cw - 6) - tx
+        local has_overflow = (total_tabs_w > avail_tabs_w) or (#closed_comps > 0)
+        local ov_lbl = "▾ " .. tostring(#open_comps)
+        local ov_w = has_overflow and math.max(36, UI.fonts.xs:getWidth(ov_lbl) + 12) or 0
+        local tabs_end_x = (cx + cw - 6) - (has_overflow and (ov_w + 4) or 0)
+        local tabs_budget = math.max(0, tabs_end_x - tx)
+
+        -- Build ordered visible slice guaranteed to include `active_idx`!
+        local vis_indices = {}
+        if #open_comps > 0 and tabs_budget >= 42 then
+            local used = 0
+            -- Always include active tab first, then expand outward symmetrically
+            local act_w = math.min(tabs_budget, tab_widths[active_idx])
+            used = act_w + 4
+            local lo, hi = active_idx, active_idx
+            while true do
+                local added = false
+                if hi + 1 <= #open_comps and (used + tab_widths[hi + 1] + 4) <= tabs_budget then
+                    hi = hi + 1
+                    used = used + tab_widths[hi] + 4
+                    added = true
+                end
+                if lo - 1 >= 1 and (used + tab_widths[lo - 1] + 4) <= tabs_budget then
+                    lo = lo - 1
+                    used = used + tab_widths[lo] + 4
+                    added = true
+                end
+                if not added then break end
+            end
+            for i = lo, hi do vis_indices[#vis_indices + 1] = i end
+        end
+
+        local tab_x = tx
+        for _, idx in ipairs(vis_indices) do
+            local comp = open_comps[idx]
+            local act = (active_comp_id == comp.comp_id)
+            local tw = math.min(tab_widths[idx], math.max(38, tabs_end_x - tab_x))
+            local main_w = math.max(22, tw - close_btn_w)
+            local cname = comp.name or comp.comp_id
+            if UI.button("ctab_" .. tostring(comp.comp_id), UI.truncate(UI.fonts.xs, cname, main_w - 8), tab_x, y + 4, main_w, 22, {
+                active = act,
+                ghost = not act,
+                font = UI.fonts.xs,
+                align = "center",
+                tooltip = cname,
+            }) then
+                dispatch("comp.select", comp.comp_id)
+            end
+            if can_close_tab and close_btn_w > 0 then
+                if UI.button("ctab_x_" .. tostring(comp.comp_id), "×", tab_x + main_w, y + 4, close_btn_w, 22, {
+                    active = act,
+                    ghost = true,
+                    font = UI.fonts.xs,
+                    align = "center",
+                    tooltip = "Close tab (keeps composition in Project Bin & Video timeline)",
+                }) then
+                    ImageWS.closed_comp_ids[comp.comp_id] = true
+                    if act then
+                        local nxt = open_comps[idx + 1] or open_comps[idx - 1]
+                        if nxt then dispatch("comp.select", nxt.comp_id) end
+                    end
+                end
+            end
+            tab_x = tab_x + tw + 4
+        end
+
+        if has_overflow and ov_w > 0 then
+            local ov_x = cx + cw - ov_w - 6
+            ImageWS._comp_overflow_anchor = { x = ov_x, y = y + 4, w = ov_w, h = 22 }
+            if UI.button("ctab_overflow", ov_lbl, ov_x, y + 4, ov_w, 22, {
+                active = ImageWS.comp_overflow_open,
+                ghost = not ImageWS.comp_overflow_open,
+                font = UI.fonts.xs,
+                align = "center",
+                tooltip = "Show all open compositions (" .. tostring(#open_comps) .. " open)",
+            }) then
+                ImageWS.comp_overflow_open = not ImageWS.comp_overflow_open
+                ImageWS.comp_overflow_scroll = 0
+            end
+        else
+            ImageWS.comp_overflow_open = false
+            ImageWS._comp_overflow_anchor = nil
+        end
+    else
+        ImageWS.comp_overflow_open = false
+        ImageWS._comp_overflow_anchor = nil
     end
 
     -- Canvas Viewport Background
@@ -329,25 +1036,38 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     local st = state.status or {}
     local target = ImageWS.resolve_target(state)
 
+    ImageWS._vp_rect = { x = vx, y = vy, w = vw, h = vh }
+
+    -- UX-45: Register active viewport wheel zoom (z = 1, lower than docks z = 10 & popovers z = 200!)
+    UI.register_scroll_region("img_viewport", vx, vy, vw, vh, 1, function(dy)
+        if not st.has_user_media then return false end
+        local fac = dy > 0 and 1.15 or (1 / 1.15)
+        zoom_at_point((ImageWS.zoom or 1.0) * fac, UI.mx, UI.my)
+        return true
+    end)
+
     if not st.has_user_media then
-        -- Clean Empty Canvas State (HOME-01: zero hidden demo sphere!)
-        local bx, by = math.floor(vx + vw * 0.5 - 170), math.floor(vy + vh * 0.5 - 64)
+        -- Clean Empty Canvas State (HOME-01: zero hidden demo sphere! Responsive at 200% scale)
+        local card_w = math.min(340, math.max(180, vw - 16))
+        local card_h = 128
+        local bx, by = math.floor(vx + (vw - card_w) * 0.5), math.floor(vy + (vh - card_h) * 0.5)
         UI.set_color(UI.theme.surface)
-        love.graphics.rectangle("fill", bx, by, 340, 128)
-        UI.dotted_rect(bx, by, 340, 128)
+        love.graphics.rectangle("fill", bx, by, card_w, card_h)
+        UI.dotted_rect(bx, by, card_w, card_h)
         love.graphics.setFont(UI.fonts.sm)
         UI.set_color(UI.theme.text)
-        love.graphics.printf("No Image Loaded", bx, by + 16, 340, "center")
+        love.graphics.printf("No Image Loaded", bx, by + 16, card_w, "center")
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_dim)
-        love.graphics.printf("Drop an image onto the window or pick an action:", bx + 12, by + 40, 316, "center")
-        if UI.button("emp_open", "Open Image…", bx + 16, by + 76, 100, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
+        love.graphics.printf("Drop an image onto the window or pick an action:", bx + 10, by + 38, card_w - 20, "center")
+        local b3w = math.max(50, math.floor((card_w - 28) / 3))
+        if UI.button("emp_open", UI.truncate(UI.fonts.xs, "Open…", b3w - 4), bx + 8, by + 76, b3w, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
             dispatch("media.open_image")
         end
-        if UI.button("emp_new", "New Canvas", bx + 122, by + 76, 96, 28, { font = UI.fonts.xs, align = "center" }) then
+        if UI.button("emp_new", UI.truncate(UI.fonts.xs, "New", b3w - 4), bx + 14 + b3w, by + 76, b3w, 28, { font = UI.fonts.xs, align = "center" }) then
             dispatch("project.create_template", { template = "blank" })
         end
-        if UI.button("emp_smp", "Load Sample", bx + 224, by + 76, 100, 28, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("emp_smp", UI.truncate(UI.fonts.xs, "Sample", b3w - 4), bx + 20 + b3w * 2, by + 76, card_w - 28 - b3w * 2, 28, { ghost = true, font = UI.fonts.xs, align = "center" }) then
             dispatch("help.load_sample")
         end
     else
@@ -355,68 +1075,303 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
         local orig_img = state.bridge and state.bridge.orig_img
         if out_img then
             local iw, ih = out_img:getWidth(), out_img:getHeight()
+            ImageWS._img_w, ImageWS._img_h = iw, ih
             if ImageWS.fit_mode then
-                ImageWS.zoom = math.min((vw - 32) / math.max(1, iw), (vh - 32) / math.max(1, ih))
+                ImageWS.zoom = math.max(0.05, math.min((vw - 24) / math.max(1, iw), (vh - 24) / math.max(1, ih)))
             end
             local dw = iw * ImageWS.zoom
             local dh = ih * ImageWS.zoom
             local dx = math.floor(vx + (vw - dw) * 0.5 + ImageWS.pan_x)
             local dy = math.floor(vy + (vh - dh) * 0.5 + ImageWS.pan_y)
 
-            UI.set_clip(vx, vy, vw, vh)
-            -- Subtle transparency checkerboard behind image
-            love.graphics.setColor(0.14, 0.14, 0.16, 1)
-            love.graphics.rectangle("fill", dx, dy, dw, dh)
-            love.graphics.setColor(1, 1, 1, 1)
+            UI.push_clip(vx, vy, vw, vh)
 
-            if ImageWS.compare_mode and orig_img then
+            -- UX-15: Real alternating subtle dark checkerboard behind transparent artwork!
+            local cb_img, cb_quad = get_checkerboard()
+            cb_quad:setViewport(0, 0, math.max(1, dw), math.max(1, dh))
+            love.graphics.setColor(1, 1, 1, 1)
+            love.graphics.draw(cb_img, cb_quad, dx, dy)
+
+            if ImageWS.compare_variant == "split" and orig_img then
                 local sx = math.floor(dx + dw * ImageWS.compare_split)
-                UI.set_clip(vx, vy, math.max(0, sx - vx), vh)
+                UI.push_clip(vx, vy, math.max(0, sx - vx), vh)
                 love.graphics.draw(orig_img, dx, dy, 0, ImageWS.zoom, ImageWS.zoom)
-                UI.set_clip(sx, vy, math.max(0, (vx + vw) - sx), vh)
+                UI.pop_clip()
+                UI.push_clip(sx, vy, math.max(0, (vx + vw) - sx), vh)
                 love.graphics.draw(out_img, dx, dy, 0, ImageWS.zoom, ImageWS.zoom)
-                UI.set_clip(vx, vy, vw, vh)
+                UI.pop_clip()
                 UI.set_color(UI.theme.accent or UI.theme.border_solid)
                 love.graphics.rectangle("fill", sx - 1, dy, 2, dh)
-                UI.pill("BEFORE", dx + 8, dy + 8, UI.theme.bg, UI.theme.text)
-                UI.pill("AFTER", sx + 8, dy + 8, UI.theme.bg, UI.theme.accent or UI.theme.text)
+                UI.pill("ORIG", dx + 8, dy + 8, UI.theme.bg, UI.theme.text)
+                UI.pill("PROC", sx + 8, dy + 8, UI.theme.bg, UI.theme.accent or UI.theme.text)
+            elseif ImageWS.compare_variant == "bypass" and orig_img then
+                love.graphics.draw(orig_img, dx, dy, 0, ImageWS.zoom, ImageWS.zoom)
+                UI.pill("BYPASS FX (ORIGINAL)", dx + 8, dy + 8, UI.theme.warn_bg, UI.theme.warn)
             else
                 love.graphics.draw(out_img, dx, dy, 0, ImageWS.zoom, ImageWS.zoom)
             end
             UI.dotted_rect(dx, dy, dw, dh)
 
-            -- Viewport pointer interactions: compare divider, hand pan, or on-canvas layer transform drag!
-            local in_vp = UI.in_rect(vx, vy, vw, vh)
-            if in_vp and UI.pressed and UI.active_id == nil then
+            -- UX-13 & UX-14: Draw Selection Bounding Box + Corner/Anchor Markers & Mask Overlay!
+            local doc = state.nle and state.nle.image_doc
+            if target and target.layer and target.layer.visible ~= false then
+                local b = compute_layer_bounds(target.layer, dx, dy, dw, dh, iw, ih)
+                local sel_col = target.layer.locked and UI.theme.warn or (UI.theme.accent or UI.theme.border_solid)
+                draw_dashed_rect(b.x, b.y, b.w, b.h, sel_col, 6, 4)
+
+                -- Corner handle squares (6x6)
+                local hs = 6
+                local corners = {
+                    { b.x, b.y },
+                    { b.x + b.w, b.y },
+                    { b.x + b.w, b.y + b.h },
+                    { b.x, b.y + b.h },
+                }
+                for _, pt in ipairs(corners) do
+                    local hx, hy = math.floor(pt[1] - hs * 0.5), math.floor(pt[2] - hs * 0.5)
+                    UI.set_color(UI.theme.bg)
+                    love.graphics.rectangle("fill", hx, hy, hs, hs)
+                    UI.solid_rect_outline(hx, hy, hs, hs, sel_col)
+                end
+
+                -- Anchor point crosshair + diamond marker
+                local axp, ayp = math.floor(b.anchor_x), math.floor(b.anchor_y)
+                UI.set_color(sel_col)
+                love.graphics.line(axp - 7, ayp, axp + 7, ayp)
+                love.graphics.line(axp, ayp - 7, axp, ayp + 7)
+                UI.diamond(axp, ayp, 4, false, sel_col)
+
+                -- UX-14: Visible dashed Rectangle / Ellipse overlay when layer has a rect/ellipse mask!
+                local mask = target.layer.mask
+                if mask and (mask.shape == "rect" or mask.shape == "ellipse") then
+                    local mcx = dx + dw * (tonumber(mask.x) or 0.5)
+                    local mcy = dy + dh * (tonumber(mask.y) or 0.5)
+                    local mw = math.max(8, dw * (tonumber(mask.width) or 0.6))
+                    local mh = math.max(8, dh * (tonumber(mask.height) or 0.6))
+                    local mcol = UI.theme.kf_active or UI.theme.warn
+                    if mask.shape == "rect" then
+                        draw_dashed_rect(mcx - mw * 0.5, mcy - mh * 0.5, mw, mh, mcol, 5, 4)
+                    else
+                        draw_dashed_ellipse(mcx, mcy, mw * 0.5, mh * 0.5, mcol)
+                    end
+                    local mtag = (mask.shape == "rect" and "MASK: RECT" or "MASK: ELLIPSE") .. (mask.invert and " [INV]" or "")
+                    UI.pill(mtag, clamp(mcx - mw * 0.5 + 4, vx + 4, vx + vw - 110), clamp(mcy - mh * 0.5 + 4, vy + 4, vy + vh - 22), UI.theme.bg, mcol, UI.fonts.xs)
+                end
+            end
+
+            -- Middle-mouse pan works in ANY tool
+            local in_vp = UI.in_rect(vx, vy, vw, vh) and not ImageWS.comp_overflow_open
+            local mmb_down = love.mouse.isDown(3)
+            if mmb_down and not ImageWS._mmb_panning and in_vp then
+                ImageWS._mmb_panning = true
+                ImageWS._drag_mode = "pan"
+                ImageWS._drag_mx, ImageWS._drag_my = UI.mx, UI.my
+                ImageWS._drag_orig_x, ImageWS._drag_orig_y = ImageWS.pan_x, ImageWS.pan_y
+            elseif (not mmb_down) and ImageWS._mmb_panning then
+                ImageWS._mmb_panning = false
+                if ImageWS._drag_mode == "pan" then ImageWS._drag_mode = nil end
+            end
+
+            -- Helper to clone mask for clean single-undo commit
+            local function copy_mask(m)
+                if type(m) ~= "table" then return nil end
+                local o = {}
+                for k, v in pairs(m) do o[k] = v end
+                return o
+            end
+
+            -- Viewport pointer interactions: compare divider, pan, safe Select hit-test/drag, cursor-anchored Zoom, Brush, Eyedropper, Text, Crop!
+            if in_vp and UI.pressed and UI.active_id == nil and not mmb_down then
                 local split_x = dx + dw * ImageWS.compare_split
-                if ImageWS.compare_mode and math.abs(UI.mx - split_x) < 12 then
+                if ImageWS.compare_variant == "split" and math.abs(UI.mx - split_x) < 12 then
                     ImageWS._drag_mode = "split"
                 elseif ImageWS.tool == "hand" or love.keyboard.isDown("space") then
                     ImageWS._drag_mode = "pan"
                     ImageWS._drag_mx, ImageWS._drag_my = UI.mx, UI.my
                     ImageWS._drag_orig_x, ImageWS._drag_orig_y = ImageWS.pan_x, ImageWS.pan_y
-                elseif ImageWS.tool == "select" and target and target.layer then
-                    target.layer.transform = target.layer.transform or { pos_x = 0, pos_y = 0, scale_x = 1, scale_y = 1, rotation_deg = 0 }
-                    ImageWS._drag_mode = "transform"
-                    ImageWS._drag_mx, ImageWS._drag_my = UI.mx, UI.my
-                    ImageWS._drag_orig_x = target.layer.transform.pos_x or 0
-                    ImageWS._drag_orig_y = target.layer.transform.pos_y or 0
+                elseif ImageWS.tool == "zoom" then
+                    local out_mod = love.keyboard.isDown("lalt") or love.keyboard.isDown("ralt")
+                        or love.keyboard.isDown("lshift") or love.keyboard.isDown("rshift")
+                    local fac = out_mod and (1 / 1.25) or 1.25
+                    zoom_at_point((ImageWS.zoom or 1.0) * fac, UI.mx, UI.my)
+                elseif ImageWS.tool == "eyedropper" then
+                    if state.bridge and state.bridge.out_data and dw > 0 and dh > 0 then
+                        local px = math.max(0, math.min(iw - 1, math.floor((UI.mx - dx) / ImageWS.zoom)))
+                        local py = math.max(0, math.min(ih - 1, math.floor((UI.my - dy) / ImageWS.zoom)))
+                        local r, g, b, a = state.bridge.out_data:getPixel(px, py)
+                        local r8, g8, b8 = math.floor(r * 255 + 0.5), math.floor(g * 255 + 0.5), math.floor(b * 255 + 0.5)
+                        ImageWS.picked_color = { r8, g8, b8, math.floor(a * 255 + 0.5) }
+                        dispatch("ui.notify", string.format("Sampled #%02X%02X%02X (%d, %d, %d) @ %d,%d", r8, g8, b8, r8, g8, b8, px, py))
+                    end
+                elseif ImageWS.tool == "text" then
+                    if target and target.layer and target.layer.content and target.layer.content.type == "text" then
+                        UI.focused_input_id = "layer_text_edit"
+                        Inspector.tab = "props"
+                    else
+                        dispatch("layer.add_kind", "text")
+                        UI.focused_input_id = "layer_text_edit"
+                        Inspector.tab = "props"
+                    end
+                elseif ImageWS.tool == "brush" and target and target.layer then
+                    if target.layer.locked then
+                        dispatch("ui.notify_err", "Selected layer is locked — unlock it to paint mask")
+                    else
+                        ImageWS._drag_orig_mask = copy_mask(target.layer.mask) or { shape = "none", x = 0.5, y = 0.5, width = 0.6, height = 0.6, feather = 0.05, invert = false }
+                        target.layer.mask = copy_mask(ImageWS._drag_orig_mask)
+                        target.layer.mask.shape = "ellipse"
+                        target.layer.mask.x = clamp((UI.mx - dx) / math.max(1, dw), 0, 1)
+                        target.layer.mask.y = clamp((UI.my - dy) / math.max(1, dh), 0, 1)
+                        target.layer.mask.width = target.layer.mask.width or 0.35
+                        target.layer.mask.height = target.layer.mask.height or 0.35
+                        ImageWS._drag_mode = "brush"
+                        ImageWS._drag_layer_id = target.layer.id
+                        ImageWS._drag_moved = true
+                        dispatch("nle.preview_live")
+                    end
+                elseif ImageWS.tool == "crop" and target and target.layer then
+                    if target.layer.locked then
+                        dispatch("ui.notify_err", "Selected layer is locked — unlock it to crop")
+                    else
+                        ImageWS._drag_orig_mask = copy_mask(target.layer.mask) or { shape = "none", x = 0.5, y = 0.5, width = 0.6, height = 0.6, feather = 0.05, invert = false }
+                        ImageWS._drag_mode = "crop"
+                        ImageWS._drag_layer_id = target.layer.id
+                        ImageWS._drag_mx, ImageWS._drag_my = UI.mx, UI.my
+                        ImageWS._drag_moved = false
+                        ImageWS._crop_rect = { x1 = UI.mx, y1 = UI.my, x2 = UI.mx, y2 = UI.my }
+                    end
+                elseif ImageWS.tool == "select" and doc then
+                    -- UX-13: Safe Select hit-testing!
+                    -- Hit topmost visible unlocked layer; never drag previously selected layer or move on empty-space click!
+                    local hit_unlocked, hit_locked = hit_test_layers(doc, UI.mx, UI.my, dx, dy, dw, dh, iw, ih)
+                    if hit_unlocked then
+                        if hit_unlocked.id ~= ImageWS.selected_layer_id then
+                            -- Select the newly clicked unlocked layer (do NOT drag the previous layer!)
+                            ImageWS.selected_layer_id = hit_unlocked.id
+                            state.selected_fx_id = nil
+                        end
+                        hit_unlocked.transform = hit_unlocked.transform or { pos_x = 0, pos_y = 0, scale_x = 1, scale_y = 1, rotation_deg = 0 }
+                        ImageWS._drag_mode = "transform"
+                        ImageWS._drag_layer_id = hit_unlocked.id
+                        ImageWS._drag_mx, ImageWS._drag_my = UI.mx, UI.my
+                        ImageWS._drag_orig_x = hit_unlocked.transform.pos_x or 0
+                        ImageWS._drag_orig_y = hit_unlocked.transform.pos_y or 0
+                        ImageWS._drag_moved = false
+                        ImageWS._drag_started = false -- requires >= 3px drag threshold!
+                    elseif hit_locked then
+                        dispatch("ui.notify_err", "Layer '" .. tostring(hit_locked.name or "Layer") .. "' is locked")
+                    else
+                        -- Empty space outside all layer bounds: deselect cleanly, do NOT move any layer!
+                        ImageWS.selected_layer_id = "none"
+                        state.selected_fx_id = nil
+                    end
                 end
             end
-            if ImageWS._drag_mode and UI.down then
+
+            -- Resolve exact dragged layer (by _drag_layer_id) so drag never mutates the wrong layer
+            local drag_layer = nil
+            if doc and ImageWS._drag_layer_id then
+                for _, l in ipairs(doc.layers or {}) do
+                    if l.id == ImageWS._drag_layer_id then drag_layer = l; break end
+                end
+            end
+            drag_layer = drag_layer or (target and target.layer)
+
+            if ImageWS._drag_mode and (UI.down or ImageWS._mmb_panning) then
                 if ImageWS._drag_mode == "split" then
-                    ImageWS.compare_split = math.max(0.05, math.min(0.95, (UI.mx - dx) / math.max(1, dw)))
+                    ImageWS.compare_split = clamp((UI.mx - dx) / math.max(1, dw), 0.05, 0.95)
                 elseif ImageWS._drag_mode == "pan" then
                     ImageWS.fit_mode = false
                     ImageWS.pan_x = ImageWS._drag_orig_x + (UI.mx - ImageWS._drag_mx)
                     ImageWS.pan_y = ImageWS._drag_orig_y + (UI.my - ImageWS._drag_my)
-                elseif ImageWS._drag_mode == "transform" and target and target.layer and target.layer.transform then
-                    target.layer.transform.pos_x = ImageWS._drag_orig_x + (UI.mx - ImageWS._drag_mx) / math.max(1, dw)
-                    target.layer.transform.pos_y = ImageWS._drag_orig_y + (UI.my - ImageWS._drag_my) / math.max(1, dh)
-                    dispatch("nle.commit_live")
+                elseif ImageWS._drag_mode == "transform" and drag_layer and drag_layer.transform then
+                    -- UX-13: Require 3px drag threshold before starting move!
+                    local dpx = UI.mx - ImageWS._drag_mx
+                    local dpy = UI.my - ImageWS._drag_my
+                    if not ImageWS._drag_started and (math.abs(dpx) >= 3 or math.abs(dpy) >= 3) then
+                        ImageWS._drag_started = true
+                    end
+                    if ImageWS._drag_started then
+                        local nx = ImageWS._drag_orig_x + dpx / math.max(1, dw)
+                        local ny = ImageWS._drag_orig_y + dpy / math.max(1, dh)
+                        if math.abs(nx - (drag_layer.transform.pos_x or 0)) > 1e-5 or math.abs(ny - (drag_layer.transform.pos_y or 0)) > 1e-5 then
+                            drag_layer.transform.pos_x = nx
+                            drag_layer.transform.pos_y = ny
+                            ImageWS._drag_moved = true
+                            dispatch("nle.preview_live")
+                        end
+                        UI.pill(string.format("Move: %.3f, %.3f", drag_layer.transform.pos_x or 0, drag_layer.transform.pos_y or 0), vx + 8, vy + 8, UI.theme.surface_active, UI.theme.accent or UI.theme.text)
+                    end
+                elseif ImageWS._drag_mode == "brush" and drag_layer and drag_layer.mask then
+                    local mx_n = clamp((UI.mx - dx) / math.max(1, dw), 0, 1)
+                    local my_n = clamp((UI.my - dy) / math.max(1, dh), 0, 1)
+                    if math.abs(mx_n - (drag_layer.mask.x or 0.5)) > 1e-4 or math.abs(my_n - (drag_layer.mask.y or 0.5)) > 1e-4 then
+                        drag_layer.mask.x = mx_n
+                        drag_layer.mask.y = my_n
+                        ImageWS._drag_moved = true
+                        dispatch("nle.preview_live")
+                    end
+                elseif ImageWS._drag_mode == "crop" and ImageWS._crop_rect then
+                    ImageWS._crop_rect.x2 = UI.mx
+                    ImageWS._crop_rect.y2 = UI.my
+                    if math.abs(UI.mx - ImageWS._drag_mx) > 4 and math.abs(UI.my - ImageWS._drag_my) > 4 then
+                        ImageWS._drag_moved = true
+                    end
+                    local rx1 = math.min(ImageWS._crop_rect.x1, ImageWS._crop_rect.x2)
+                    local ry1 = math.min(ImageWS._crop_rect.y1, ImageWS._crop_rect.y2)
+                    local rw_c = math.abs(ImageWS._crop_rect.x2 - ImageWS._crop_rect.x1)
+                    local rh_c = math.abs(ImageWS._crop_rect.y2 - ImageWS._crop_rect.y1)
+                    UI.solid_rect_outline(rx1, ry1, math.max(2, rw_c), math.max(2, rh_c), UI.theme.accent or UI.theme.border_solid)
                 end
-            elseif ImageWS._drag_mode and not UI.down then
+            elseif ImageWS._drag_mode and not UI.down and not ImageWS._mmb_panning then
+                if ImageWS._drag_mode == "transform" and ImageWS._drag_moved and drag_layer and drag_layer.transform then
+                    dispatch("nle.commit_transform_drag", {
+                        layer_id = drag_layer.id,
+                        orig_x = ImageWS._drag_orig_x,
+                        orig_y = ImageWS._drag_orig_y,
+                        final_x = drag_layer.transform.pos_x,
+                        final_y = drag_layer.transform.pos_y,
+                        label = "Move Layer",
+                    })
+                elseif ImageWS._drag_mode == "brush" and ImageWS._drag_moved and drag_layer and drag_layer.mask then
+                    dispatch("nle.commit_mask_drag", {
+                        layer_id = drag_layer.id,
+                        orig_mask = ImageWS._drag_orig_mask,
+                        final_mask = copy_mask(drag_layer.mask),
+                        label = "Paint Layer Mask",
+                    })
+                elseif ImageWS._drag_mode == "crop" and ImageWS._drag_moved and ImageWS._crop_rect and drag_layer and dw > 0 and dh > 0 then
+                    local rx1 = math.min(ImageWS._crop_rect.x1, ImageWS._crop_rect.x2)
+                    local ry1 = math.min(ImageWS._crop_rect.y1, ImageWS._crop_rect.y2)
+                    local rx2 = math.max(ImageWS._crop_rect.x1, ImageWS._crop_rect.x2)
+                    local ry2 = math.max(ImageWS._crop_rect.y1, ImageWS._crop_rect.y2)
+                    local u1 = clamp((rx1 - dx) / dw, 0, 1)
+                    local v1 = clamp((ry1 - dy) / dh, 0, 1)
+                    local u2 = clamp((rx2 - dx) / dw, 0, 1)
+                    local v2 = clamp((ry2 - dy) / dh, 0, 1)
+                    if (u2 - u1) >= 0.02 and (v2 - v1) >= 0.02 then
+                        local final_mask = {
+                            shape = "rect",
+                            x = (u1 + u2) * 0.5,
+                            y = (v1 + v2) * 0.5,
+                            width = u2 - u1,
+                            height = v2 - v1,
+                            feather = 0.0,
+                            invert = false,
+                        }
+                        dispatch("nle.commit_mask_drag", {
+                            layer_id = drag_layer.id,
+                            orig_mask = ImageWS._drag_orig_mask,
+                            final_mask = final_mask,
+                            label = "Crop Layer Mask",
+                        })
+                    end
+                end
                 ImageWS._drag_mode = nil
+                ImageWS._drag_layer_id = nil
+                ImageWS._drag_moved = false
+                ImageWS._drag_started = false
+                ImageWS._drag_orig_mask = nil
+                ImageWS._crop_rect = nil
             end
 
             -- Optional Live Video/Image Scopes HUD (cached by rendered_revision!)
@@ -424,70 +1379,133 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                 local sc_img = state.bridge:render_scope(ImageWS.scope_kind, 220, 110, st.rendered_revision or 0)
                 if sc_img then
                     local sx_o, sy_o = vx + vw - 232, vy + vh - 134
-                    UI.set_color(UI.theme.bg, 0.88)
-                    love.graphics.rectangle("fill", sx_o - 4, sy_o - 20, 228, 134)
-                    UI.solid_rect_outline(sx_o - 4, sy_o - 20, 228, 134, UI.theme.border_dotted)
+                    UI.set_color(UI.theme.bg, 0.90)
+                    love.graphics.rectangle("fill", sx_o - 4, sy_o - 22, 228, 136)
+                    UI.solid_rect_outline(sx_o - 4, sy_o - 22, 228, 136, UI.theme.border_dotted)
                     local names = { "Histogram", "Luma Wave", "RGB Parade", "Vectorscope" }
                     love.graphics.setFont(UI.fonts.xs)
                     UI.set_color(UI.theme.text_dim)
-                    love.graphics.print(names[ImageWS.scope_kind + 1] or "Scope", sx_o, sy_o - 17)
-                    if UI.button("img_sc_next", "Next", sx_o + 178, sy_o - 19, 42, 16, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                    love.graphics.print(names[ImageWS.scope_kind + 1] or "Scope", sx_o, sy_o - 18)
+                    if UI.button("img_sc_next", "Next", sx_o + 178, sy_o - 20, 42, 16, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Cycle Histogram / Luma Wave / RGB Parade / Vectorscope" }) then
                         ImageWS.scope_kind = (ImageWS.scope_kind + 1) % 4
                     end
                     love.graphics.setColor(1, 1, 1, 1)
                     love.graphics.draw(sc_img, sx_o, sy_o)
                 end
             end
-            UI.set_clip()
+            UI.pop_clip()
         end
     end
 
-    -- Viewport Bottom Bar: Fit | 1:1 | Compare | Scopes | Animate... (responsive for 150% scale — S04-014!)
+    -- Viewport Bottom Bar: Fit | 1:1 | Explicit Compare selector | Explicit Scopes selector | Info | Animate Artwork… (UX-15 / UX-16)
     local by = vy + vh
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", cx, by, cw, bot_strip_h)
     UI.dotted_hline(cx, by, cw)
-    local compact_vp = (cw < 480)
+    local compact_vp = (cw < 540)
+    local anim_w = compact_vp and 82 or 126
+    local anim_lbl = compact_vp and "Animate…" or "Animate Artwork…"
+    local right_limit = cx + cw - anim_w - 10
     local bx = cx + 6
-    if UI.button("vp_fit", "Fit", bx, by + 5, 34, 22, { active = ImageWS.fit_mode, font = UI.fonts.xs, align = "center" }) then
+
+    if UI.button("vp_fit", "Fit", bx, by + 5, 32, 22, { active = ImageWS.fit_mode, font = UI.fonts.xs, align = "center", tooltip = "Fit artwork to viewport [0]" }) then
         ImageWS.reset_view()
     end
-    bx = bx + 38
-    if UI.button("vp_100", "1:1", bx, by + 5, 34, 22, { active = (not ImageWS.fit_mode and math.abs(ImageWS.zoom - 1.0) < 0.02), font = UI.fonts.xs, align = "center" }) then
+    bx = bx + 36
+    if UI.button("vp_100", "1:1", bx, by + 5, 32, 22, { active = (not ImageWS.fit_mode and math.abs(ImageWS.zoom - 1.0) < 0.02), font = UI.fonts.xs, align = "center", tooltip = "Zoom to 100% pixel-accurate view [1]" }) then
         ImageWS.fit_mode = false; ImageWS.zoom = 1.0; ImageWS.pan_x = 0; ImageWS.pan_y = 0
     end
-    bx = bx + 38
-    local cmp_w = compact_vp and 46 or 64
-    if UI.button("vp_cmp", compact_vp and "Cmp" or "Compare", bx, by + 5, cmp_w, 22, { active = ImageWS.compare_mode, font = UI.fonts.xs, align = "center" }) then
-        ImageWS.compare_mode = not ImageWS.compare_mode
-    end
-    bx = bx + cmp_w + 4
-    local scp_w = compact_vp and 46 or 58
-    if UI.button("vp_scp", compact_vp and "Scp" or "Scopes", bx, by + 5, scp_w, 22, { active = ImageWS.show_scopes, font = UI.fonts.xs, align = "center" }) then
-        ImageWS.show_scopes = not ImageWS.show_scopes
-    end
-    bx = bx + scp_w + 6
+    bx = bx + 36
 
-    local anim_w = compact_vp and 86 or 130
-    local anim_lbl = compact_vp and "Animate…" or "Animate Artwork…"
-    local info_avail = (cx + cw - anim_w - 12) - bx
-    if info_avail > 64 then
+    -- UX-15: Explicit Compare mode selector (Off | Orig vs Proc | Bypass FX)
+    local cmp_labels = { off = "Compare: Off", split = "Orig vs Proc", bypass = "Bypass FX" }
+    local cmp_short  = { off = "Cmp:Off", split = "Orig/Proc", bypass = "Bypass" }
+    local cmp_lbl = compact_vp and (cmp_short[ImageWS.compare_variant] or "Cmp:Off") or (cmp_labels[ImageWS.compare_variant] or "Compare: Off")
+    local cmp_w = math.max(compact_vp and 66 or 96, UI.fonts.xs:getWidth(cmp_lbl) + 12)
+    if bx + cmp_w <= right_limit then
+        if UI.button("vp_cmp", cmp_lbl, bx, by + 5, cmp_w, 22, {
+            active = (ImageWS.compare_variant ~= "off"),
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = "Compare Mode [\\]: click to cycle Off | Orig vs Proc (split wipe) | Bypass FX (original image)",
+        }) then
+            if ImageWS.compare_variant == "off" then
+                set_compare_variant("split")
+            elseif ImageWS.compare_variant == "split" then
+                set_compare_variant("bypass")
+            else
+                set_compare_variant("off")
+            end
+        end
+        bx = bx + cmp_w + 4
+    end
+
+    -- UX-15: Explicit Scopes selector (Off | Hist | Wave | Vec)
+    local scp_state_lbl
+    if not ImageWS.show_scopes then
+        scp_state_lbl = compact_vp and "Scp:Off" or "Scopes: Off"
+    elseif ImageWS.scope_kind == 0 then
+        scp_state_lbl = compact_vp and "Scp:Hist" or "Scopes: Hist"
+    elseif ImageWS.scope_kind == 1 then
+        scp_state_lbl = compact_vp and "Scp:Wave" or "Scopes: Wave"
+    elseif ImageWS.scope_kind == 2 then
+        scp_state_lbl = compact_vp and "Scp:Prde" or "Scopes: Parade"
+    else
+        scp_state_lbl = compact_vp and "Scp:Vec" or "Scopes: Vec"
+    end
+    local scp_w = math.max(compact_vp and 62 or 90, UI.fonts.xs:getWidth(scp_state_lbl) + 12)
+    if bx + scp_w <= right_limit then
+        if UI.button("vp_scp", scp_state_lbl, bx, by + 5, scp_w, 22, {
+            active = ImageWS.show_scopes,
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = "Image Scopes: click to cycle Off | Hist (Histogram) | Wave (Luma Waveform) | Vec (Vectorscope)",
+        }) then
+            if not ImageWS.show_scopes then
+                ImageWS.show_scopes = true
+                ImageWS.scope_kind = 0
+            elseif ImageWS.scope_kind == 0 then
+                ImageWS.scope_kind = 1
+            elseif ImageWS.scope_kind == 1 then
+                ImageWS.scope_kind = 3
+            else
+                ImageWS.show_scopes = false
+            end
+        end
+        bx = bx + scp_w + 6
+    end
+
+    local info_avail = right_limit - bx
+    if ImageWS.picked_color and info_avail > 26 then
+        UI.color_swatch("vp_picked", ImageWS.picked_color, bx, by + 7, 18, 18, false, { tooltip = "Last sampled pixel color" })
+        bx = bx + 22
+        info_avail = info_avail - 22
+    end
+    if info_avail > 52 then
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
         local info_s = string.format("%dx%d · %.0f%% · %.1fms", st.out_w or 0, st.out_h or 0, ImageWS.zoom * 100, st.last_render_ms or 0)
         love.graphics.print(UI.truncate(UI.fonts.xs, info_s, info_avail), bx, by + 9)
     end
 
-    if UI.button("vp_anim_art", anim_lbl, cx + cw - anim_w - 6, by + 5, anim_w, 22, { primary = true, font = UI.fonts.xs, align = "center" }) then
-        dispatch("comp.animate_artwork")
+    -- UX-16 / FU-07: Route Animate Artwork through Popovers.open_handoff_dialog("animate", state)!
+    if cw >= anim_w + 12 then
+        if UI.button("vp_anim_art", anim_lbl, cx + cw - anim_w - 6, by + 5, anim_w, 22, {
+            primary = true,
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = "Animate this artwork in Video timeline (choose mode, track, duration & sequence FPS)",
+        }) then
+            Popovers.open_handoff_dialog("animate", state)
+        end
     end
 
     -- 3. Right Resizable Dock: Universal Contextual Inspector
     Inspector.draw(rx, y, rw, h, target, state, dispatch)
 
     -- Dock splitter handles (resize left & right docks smoothly)
-    local l_split_hov = UI.in_rect(cx - 4, y, 8, h) and UI.active_id == nil
-    local r_split_hov = UI.in_rect(rx - 4, y, 8, h) and UI.active_id == nil
+    local l_split_hov = UI.in_rect(cx - 4, y, 8, h) and UI.active_id == nil and not ImageWS.comp_overflow_open
+    local r_split_hov = UI.in_rect(rx - 4, y, 8, h) and UI.active_id == nil and not ImageWS.comp_overflow_open
     if l_split_hov and UI.pressed then ImageWS._drag_mode = "resize_l" end
     if r_split_hov and UI.pressed then ImageWS._drag_mode = "resize_r" end
     if ImageWS._drag_mode == "resize_l" and UI.down then
@@ -495,16 +1513,25 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     elseif ImageWS._drag_mode == "resize_r" and UI.down then
         ImageWS.right_w = math.max(280, math.min(520, (x + w) - UI.mx))
     end
-    ImageWS._vp_rect = { x = vx, y = vy, w = vw, h = vh }
+
+    -- Draw floating Composition Overflow Dropdown last so it renders cleanly above viewport & docks
+    draw_comp_overflow_dropdown(open_comps, closed_comps, active_comp_id, dispatch)
 end
 
+-- UX-45: Strictly visible scroll routing! Never forward wheel to hidden Library tab!
 function ImageWS.on_wheel(wx, wy)
-    if Library.on_wheel(wy) then return true end
-    if Inspector.on_wheel(wy) then return true end
+    if UI.dispatch_wheel and UI.dispatch_wheel(wx, wy) then
+        return true
+    end
+    if ImageWS.left_tab == "effects" and Library.on_wheel(wy) then
+        return true
+    end
+    if Inspector.on_wheel(wy) then
+        return true
+    end
     if ImageWS._vp_rect and UI.in_rect(ImageWS._vp_rect.x, ImageWS._vp_rect.y, ImageWS._vp_rect.w, ImageWS._vp_rect.h) then
-        ImageWS.fit_mode = false
         local f = wy > 0 and 1.15 or (1 / 1.15)
-        ImageWS.zoom = math.max(0.1, math.min(16.0, ImageWS.zoom * f))
+        zoom_at_point((ImageWS.zoom or 1.0) * f, UI.mx, UI.my)
         return true
     end
     return false

@@ -2,7 +2,7 @@
   <img src="love-ui/assets/icon.png" alt="Undithered" width="220" />
 </p>
 
-<h1 align="center">Undithered Studio v1.0.0</h1>
+<h1 align="center">Undithered Studio v1.1.0</h1>
 
 <p align="center">
   <strong>Non-destructive Rust + LÖVE2D dithering, spectral phosphor synthesis, signal-processing, multi-track video editing, and seamless loop animation studio.</strong>

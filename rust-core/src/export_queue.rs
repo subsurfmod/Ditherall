@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,33 @@ pub enum ExportProfileId {
     GifLoop,
     WebpLoop,
     AudioWavOnly,
+}
+
+impl ExportProfileId {
+    pub fn default_extension(self) -> &'static str {
+        match self {
+            ExportProfileId::WebH264 | ExportProfileId::High444H264 => "mp4",
+            ExportProfileId::PixelPerfectMasterFfv1 => "mkv",
+            ExportProfileId::PngSequence => "png",
+            ExportProfileId::GifLoop => "gif",
+            ExportProfileId::WebpLoop => "webp",
+            ExportProfileId::AudioWavOnly => "wav",
+        }
+    }
+
+    pub fn is_video_profile(self) -> bool {
+        !matches!(self, ExportProfileId::AudioWavOnly)
+    }
+
+    pub fn is_frame_exact(self) -> bool {
+        matches!(
+            self,
+            ExportProfileId::WebH264
+                | ExportProfileId::High444H264
+                | ExportProfileId::PixelPerfectMasterFfv1
+                | ExportProfileId::PngSequence
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,8 +144,86 @@ pub struct ExportVerification {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frame_durations_ms: Vec<u32>,
     #[serde(default)]
-    pub status: String, // "verified" | "partial" | "verification_unavailable" | "failed"
+    pub status: String, // "verified" | "partial_verification" | "verification_unavailable" | "failed"
     pub notes: Vec<String>,
+}
+
+/// Fast decoded frame-count fallback (`ENG-05` / `ENG-T20`) for containers like MKV (`FFV1`) and WebM
+/// that omit `stream.nb_frames` in container stream headers.
+fn probe_decoded_frame_count(path: &str) -> Option<u32> {
+    let out = crate::video::host_command("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
+            path,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Ok(n) = line.trim().parse::<u32>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn path_expects_video_stream(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    !matches!(
+        ext.as_str(),
+        "wav" | "flac" | "ogg" | "mp3" | "m4a" | "aac" | "opus"
+    )
+}
+
+/// Build a job-scoped sibling temporary output path (`<stem>.part-job<id>.<ext>`) for single-file
+/// exports (`mp4`, `mkv`, `gif`, `webp`, `wav`) so in-flight failure or cancellation NEVER corrupts
+/// or deletes a pre-existing user file at `output_path` (`ENG-T27`).
+pub fn build_job_temp_output_path(
+    output_path: &str,
+    job_id: u64,
+    profile: ExportProfileId,
+) -> Option<String> {
+    if profile == ExportProfileId::PngSequence || output_path.trim().is_empty() {
+        return None;
+    }
+    let p = Path::new(output_path);
+    let parent = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("export");
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| profile.default_extension());
+    Some(
+        parent
+            .join(format!("{stem}.part-job{job_id}.{ext}"))
+            .display()
+            .to_string(),
+    )
 }
 
 /// Independent pure-Rust WebP RIFF `VP8X`/`ANIM`/`ANMF` parser (S04-016) so animated WebP
@@ -143,7 +248,7 @@ pub fn verify_webp_riff(path: &str) -> ExportVerification {
     };
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return fail("Not a valid RIFF WEBP container".into());
-    }
+    };
     let mut width = 0u32;
     let mut height = 0u32;
     let mut has_alpha = false;
@@ -278,7 +383,8 @@ pub fn verify_png_sequence(dir_path: &str, expected_frames: u32, fps: f64) -> Ex
     }
 }
 
-/// Inspect a finished export file with `ffprobe` to verify actual streams, dimensions, pix_fmt, and expected audio (Doc 3 §11.3, V20, QA-018, S04-016).
+/// Inspect a finished export file with `ffprobe` to verify actual streams, dimensions, pix_fmt,
+/// decoded frame count (including FFV1 MKV fallback), and expected audio (`ENG-05` / `ENG-T20`).
 pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> ExportVerification {
     if !Path::new(path).exists() {
         return ExportVerification {
@@ -299,6 +405,7 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
     if path.to_ascii_lowercase().ends_with(".webp") {
         return verify_webp_riff(path);
     }
+    let expects_video = path_expects_video_stream(path);
     let out = crate::video::host_command("ffprobe")
         .args(["-v", "error", "-show_streams", "-show_format", "-of", "json", path])
         .output();
@@ -314,8 +421,8 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
             frame_count: 0,
             loop_count: 0,
             frame_durations_ms: Vec::new(),
-            status: "verification_unavailable".into(),
-            notes: vec!["ffprobe unavailable".into()],
+            status: "partial_verification".into(),
+            notes: vec!["ffprobe unavailable for full stream inspection".into()],
         };
     };
     if !out.status.success() {
@@ -350,7 +457,8 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
             notes: vec!["Failed to parse ffprobe JSON".into()],
         };
     };
-    let mut codec = String::new();
+    let mut video_codec = String::new();
+    let mut audio_codec = String::new();
     let mut pix_fmt = String::new();
     let mut width = 0u32;
     let mut height = 0u32;
@@ -360,52 +468,83 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
     if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
         for s in streams {
             let stype = s.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
-            if stype == "video" && codec.is_empty() {
+            if stype == "video" && video_codec.is_empty() {
                 has_video = true;
-                codec = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                video_codec = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 pix_fmt = s.get("pix_fmt").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 frame_count = s
                     .get("nb_frames")
-                    .and_then(|v| v.as_str())
-                    .and_then(|n| n.parse::<u32>().ok())
+                    .and_then(|v| v.as_str().and_then(|n| n.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)))
                     .unwrap_or(0);
             } else if stype == "audio" {
                 has_audio = true;
-                if codec.is_empty() {
-                    codec = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                if audio_codec.is_empty() {
+                    audio_codec = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 }
             }
         }
     }
+
+    // ENG-05: Fallback to `ffprobe -count_frames` (`nb_read_frames`) when container omits `nb_frames` (e.g. FFV1 MKV)!
+    if has_video && frame_count == 0 {
+        if let Some(decoded_count) = probe_decoded_frame_count(path) {
+            frame_count = decoded_count;
+        }
+    }
+
     let duration_sec = json
         .get("format")
         .and_then(|f| f.get("duration"))
-        .and_then(|d| d.as_str())
-        .and_then(|s| s.parse::<f64>().ok())
+        .and_then(|d| d.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| d.as_f64()))
         .unwrap_or(0.0);
 
     let mut notes = Vec::new();
     if pix_fmt == "yuv420p" {
-        notes.push("4:2:0 chroma subsampling active (1px saturated lines may soften; use 4:4:4 or FFV1 for pixel-exact archive)".into());
+        notes.push(
+            "4:2:0 chroma subsampling active (1px saturated lines may soften; use 4:4:4 or FFV1 for pixel-exact archive)"
+                .into(),
+        );
     }
-    let mut verified = !codec.is_empty() && (!has_video || (width > 0 && height > 0));
-    if has_video && (width == 0 || height == 0) {
-        notes.push("Video stream metadata missing width/height (verification unavailable)".into());
+
+    let codec = if expects_video || has_video {
+        video_codec.clone()
+    } else {
+        audio_codec.clone()
+    };
+
+    let mut verified = if expects_video {
+        has_video && !video_codec.is_empty() && width > 0 && height > 0 && frame_count > 0
+    } else {
+        has_audio && !audio_codec.is_empty()
+    };
+
+    if expects_video && (!has_video || video_codec.is_empty()) {
+        verified = false;
+        notes.push("Expected video stream is missing in exported output".into());
+    } else if has_video && (width == 0 || height == 0) {
+        verified = false;
+        notes.push("Video stream metadata missing width/height".into());
+    } else if expects_video && frame_count == 0 {
+        verified = false;
+        notes.push("Decoded video frame count is 0 or unavailable".into());
     }
+
     if expect_audio && !has_audio {
         verified = false;
         notes.push("Expected audio stream is missing in exported output".into());
     }
+
     let status = if verified {
         "verified"
-    } else if has_video && (width == 0 || height == 0) {
-        "verification_unavailable"
+    } else if has_video && width > 0 && height > 0 && frame_count == 0 {
+        "partial_verification"
     } else {
         "failed"
     }
     .into();
+
     ExportVerification {
         verified,
         codec,
@@ -424,6 +563,131 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
 
 pub fn verify_export_with_ffprobe(path: &str) -> ExportVerification {
     verify_export_with_ffprobe_expected(path, false)
+}
+
+/// Full specification-aware export verifier (`ENG-05` / `ENG-T20`).
+/// Validates stream presence, exact dimensions, expected audio, and decoded `frame_count == expected_frames`
+/// on frame-exact profiles (`FFV1`, `PNG Sequence`, `H.264`), distinguishing `"verified"`,
+/// `"partial_verification"`, and `"failed"`.
+pub fn verify_export_against_spec(
+    path: &str,
+    profile: ExportProfileId,
+    expected_w: u32,
+    expected_h: u32,
+    expected_frames: u32,
+    expect_audio: bool,
+) -> ExportVerification {
+    if profile == ExportProfileId::PngSequence {
+        let mut ver = verify_png_sequence(path, expected_frames, 30.0);
+        if ver.verified && expected_w > 0 && expected_h > 0 && (ver.width != expected_w || ver.height != expected_h) {
+            ver.verified = false;
+            ver.status = "failed".into();
+            ver.notes.push(format!(
+                "Expected PNG dimensions {}x{}, got {}x{}",
+                expected_w, expected_h, ver.width, ver.height
+            ));
+        }
+        return ver;
+    }
+
+    if profile == ExportProfileId::AudioWavOnly {
+        let mut ver = verify_export_with_ffprobe_expected(path, true);
+        if !ver.has_audio || ver.codec.is_empty() {
+            if ver.status != "partial_verification" {
+                ver.verified = false;
+                ver.status = "failed".into();
+            }
+        }
+        return ver;
+    }
+
+    // Video / animation profiles MUST have a valid video/animation stream (never audio-only!)
+    let mut ver = if profile == ExportProfileId::WebpLoop {
+        verify_webp_riff(path)
+    } else {
+        verify_export_with_ffprobe_expected(path, expect_audio)
+    };
+
+    if ver.status == "partial_verification" || ver.status == "verification_unavailable" {
+        if !Path::new(path).exists() {
+            ver.verified = false;
+            ver.status = "failed".into();
+            return ver;
+        }
+        if profile == ExportProfileId::WebpLoop {
+            ver.verified = false;
+            ver.status = "failed".into();
+            return ver;
+        }
+        ver.verified = false;
+        ver.status = "partial_verification".into();
+        return ver;
+    }
+
+    if ver.codec.is_empty() || ver.width == 0 || ver.height == 0 {
+        ver.verified = false;
+        ver.status = "failed".into();
+        if ver.notes.is_empty() {
+            ver.notes.push("Missing video stream or dimensions in video export".into());
+        }
+        return ver;
+    }
+
+    if (expected_w > 0 && ver.width != expected_w) || (expected_h > 0 && ver.height != expected_h) {
+        ver.verified = false;
+        ver.status = "failed".into();
+        ver.notes.push(format!(
+            "Dimension mismatch: expected {}x{}, got {}x{}",
+            expected_w, expected_h, ver.width, ver.height
+        ));
+        return ver;
+    }
+
+    if expect_audio && !ver.has_audio {
+        ver.verified = false;
+        ver.status = "failed".into();
+        return ver;
+    }
+
+    if expected_frames > 0 {
+        if ver.frame_count == 0 {
+            ver.verified = false;
+            ver.status = "partial_verification".into();
+            ver.notes.push("Decoded frame count unavailable".into());
+            return ver;
+        }
+        if profile.is_frame_exact() {
+            if ver.frame_count != expected_frames {
+                ver.verified = false;
+                ver.status = "failed".into();
+                ver.notes.push(format!(
+                    "Frame count mismatch: expected {}, decoded {}",
+                    expected_frames, ver.frame_count
+                ));
+                return ver;
+            }
+        } else if ver.frame_count > expected_frames {
+            ver.verified = false;
+            ver.status = "failed".into();
+            ver.notes.push(format!(
+                "Decoded frame count {} exceeds expected {}",
+                ver.frame_count, expected_frames
+            ));
+            return ver;
+        } else if ver.frame_count < expected_frames {
+            ver.verified = true;
+            ver.status = "partial_verification".into();
+            ver.notes.push(format!(
+                "Animated loop encoder coalesced identical frames ({} chunks for {} timeline frames)",
+                ver.frame_count, expected_frames
+            ));
+            return ver;
+        }
+    }
+
+    ver.verified = true;
+    ver.status = "verified".into();
+    ver
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +731,8 @@ struct QueuedJob {
     handle: Option<VideoRenderHandle>,
     started_at: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
+    temp_output_path: Option<String>,
+    temp_cleaned: bool,
 }
 
 /// Manages immutable queued export jobs cleanly across preview edits.
@@ -482,6 +748,29 @@ impl Default for ExportQueue {
             next_job_id: 1,
             jobs: Vec::new(),
             audio_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl Drop for ExportQueue {
+    fn drop(&mut self) {
+        for job in &mut self.jobs {
+            if !job.temp_cleaned {
+                job.cancel_flag.store(true, Ordering::Relaxed);
+                if let Some(ref h) = job.handle {
+                    h.cancel_flag.store(true, Ordering::Relaxed);
+                    for _ in 0..40 {
+                        if h.status().done {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                if let Some(ref tp) = job.temp_output_path {
+                    let _ = std::fs::remove_file(tp);
+                }
+                job.temp_cleaned = true;
+            }
         }
     }
 }
@@ -535,6 +824,8 @@ impl ExportQueue {
             handle: None,
             started_at: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            temp_output_path: None,
+            temp_cleaned: true,
         });
         self.poll_and_advance();
         id
@@ -545,6 +836,24 @@ impl ExportQueue {
             job.cancel_flag.store(true, Ordering::Relaxed);
             if let Some(ref h) = job.handle {
                 h.cancel_flag.store(true, Ordering::Relaxed);
+                // Wait briefly for worker thread to terminate FFmpeg and release the `.part-job<id>` handle
+                for _ in 0..80 {
+                    if h.status().done {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if h.status().done && !job.temp_cleaned {
+                    if let Some(ref tp) = job.temp_output_path {
+                        let _ = std::fs::remove_file(tp);
+                    }
+                    job.temp_cleaned = true;
+                }
+            } else if !job.temp_cleaned {
+                if let Some(ref tp) = job.temp_output_path {
+                    let _ = std::fs::remove_file(tp);
+                }
+                job.temp_cleaned = true;
             }
             if job.summary.status == ExportJobStatus::Queued || job.summary.status == ExportJobStatus::Running {
                 job.summary.status = ExportJobStatus::Cancelled;
@@ -558,6 +867,19 @@ impl ExportQueue {
     pub fn poll_and_advance(&mut self) {
         let mut any_running = false;
         for job in &mut self.jobs {
+            // Sweep deferred temp cleanup on any cancelled/failed job whose background thread just exited
+            if matches!(job.summary.status, ExportJobStatus::Cancelled | ExportJobStatus::Failed)
+                && !job.temp_cleaned
+            {
+                let handle_done = job.handle.as_ref().map(|h| h.status().done).unwrap_or(true);
+                if handle_done {
+                    if let Some(ref tp) = job.temp_output_path {
+                        let _ = std::fs::remove_file(tp);
+                    }
+                    job.temp_cleaned = true;
+                }
+            }
+
             if job.summary.status == ExportJobStatus::Running {
                 if let Some(t0) = job.started_at {
                     job.summary.elapsed_sec = t0.elapsed().as_secs_f32();
@@ -570,46 +892,102 @@ impl ExportQueue {
                         0.0
                     };
                     if st.done {
-                        if st.cancelled {
+                        if st.cancelled || job.cancel_flag.load(Ordering::Relaxed) {
+                            if let Some(ref tp) = job.temp_output_path {
+                                let _ = std::fs::remove_file(tp);
+                            }
+                            job.temp_cleaned = true;
                             job.summary.status = ExportJobStatus::Cancelled;
                             job.summary.phase = "cancelled".into();
                         } else if !st.error.is_empty() {
+                            if let Some(ref tp) = job.temp_output_path {
+                                let _ = std::fs::remove_file(tp);
+                            }
+                            job.temp_cleaned = true;
                             job.summary.status = ExportJobStatus::Failed;
                             job.summary.phase = "failed".into();
                             job.summary.error = Some(st.error);
                         } else {
+                            // ENG-T27: Only atomically replace `output_path` AFTER encoding succeeds!
+                            if let Some(ref tp) = job.temp_output_path {
+                                if let Err(re) = std::fs::rename(tp, &job.summary.output_path) {
+                                    let _ = std::fs::remove_file(tp);
+                                    job.temp_cleaned = true;
+                                    job.summary.status = ExportJobStatus::Failed;
+                                    job.summary.phase = "failed".into();
+                                    job.summary.error = Some(format!(
+                                        "Failed finalizing export '{}': {re}",
+                                        job.summary.output_path
+                                    ));
+                                    continue;
+                                }
+                                if let Some(parent) = Path::new(&job.summary.output_path).parent() {
+                                    let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+                                }
+                            }
+                            job.temp_cleaned = true;
                             job.summary.status = ExportJobStatus::Done;
                             job.summary.phase = "verified".into();
                             job.summary.progress = 1.0;
-                            if job.summary.profile == ExportProfileId::PngSequence {
-                                let expected = job.summary.end_frame.saturating_sub(job.summary.start_frame);
-                                let ver = verify_png_sequence(&job.summary.output_path, expected, job.summary.fps);
-                                if !ver.verified {
-                                    job.summary.phase = "verification_failed".into();
-                                    job.summary.error = ver.notes.last().cloned();
-                                }
-                                job.summary.verification = Some(ver);
+
+                            let total_proj = job.nle_snapshot.total_frames().max(1);
+                            let start_f = job.summary.start_frame.min(total_proj.saturating_sub(1));
+                            let end_f = if job.summary.end_frame == 0 || job.summary.end_frame > total_proj {
+                                total_proj
                             } else {
-                                let expects_audio = job.keep_audio
-                                    && matches!(
-                                        job.summary.profile,
-                                        ExportProfileId::WebH264
-                                            | ExportProfileId::High444H264
-                                            | ExportProfileId::PixelPerfectMasterFfv1
-                                    )
-                                    && !job.nle_snapshot.effective_audio_tracks().is_empty()
-                                    && job.nle_snapshot.effective_audio_tracks().iter().any(|t| {
-                                        t.clips.iter().any(|c| {
-                                            !c.path.is_empty() && crate::audio::probe_audio_info(&c.path).has_audio
-                                        })
-                                    });
-                                let ver = verify_export_with_ffprobe_expected(&job.summary.output_path, expects_audio);
-                                if !ver.verified {
-                                    job.summary.phase = "verification_failed".into();
-                                    job.summary.error = ver.notes.last().cloned();
-                                }
-                                job.summary.verification = Some(ver);
+                                job.summary.end_frame.max(start_f + 1)
+                            };
+                            let proj_fps = job.nle_snapshot.fps.max(1.0);
+                            let use_custom_fps = job.summary.fps >= 1.0 && (job.summary.fps - proj_fps).abs() > 0.01;
+                            let out_fps = if use_custom_fps {
+                                job.summary.fps.clamp(1.0, 120.0)
+                            } else {
+                                proj_fps
+                            };
+                            let proj_span = end_f.saturating_sub(start_f).max(1);
+                            let expected_frames = if use_custom_fps {
+                                ((proj_span as f64) * out_fps / proj_fps).round().max(1.0) as u32
+                            } else {
+                                proj_span
+                            };
+                            let exp_w = if job.summary.width >= 16 {
+                                (job.summary.width / 2).max(1) * 2
+                            } else {
+                                0
+                            };
+                            let exp_h = if job.summary.height >= 16 {
+                                (job.summary.height / 2).max(1) * 2
+                            } else {
+                                0
+                            };
+
+                            let expects_audio = job.keep_audio
+                                && matches!(
+                                    job.summary.profile,
+                                    ExportProfileId::WebH264
+                                        | ExportProfileId::High444H264
+                                        | ExportProfileId::PixelPerfectMasterFfv1
+                                )
+                                && !job.nle_snapshot.effective_audio_tracks().is_empty()
+                                && job.nle_snapshot.effective_audio_tracks().iter().any(|t| {
+                                    t.clips.iter().any(|c| {
+                                        !c.path.is_empty() && crate::audio::probe_audio_info(&c.path).has_audio
+                                    })
+                                });
+
+                            let ver = verify_export_against_spec(
+                                &job.summary.output_path,
+                                job.summary.profile,
+                                exp_w,
+                                exp_h,
+                                expected_frames,
+                                expects_audio,
+                            );
+                            if !ver.verified {
+                                job.summary.phase = "verification_failed".into();
+                                job.summary.error = ver.notes.last().cloned();
                             }
+                            job.summary.verification = Some(ver);
                         }
                     } else {
                         job.summary.phase = "rendering".into();
@@ -625,12 +1003,46 @@ impl ExportQueue {
 
         // Start next queued job
         if let Some(job) = self.jobs.iter_mut().find(|j| j.summary.status == ExportJobStatus::Queued) {
+            if job.summary.output_path.trim().is_empty() {
+                job.summary.status = ExportJobStatus::Failed;
+                job.summary.phase = "failed".into();
+                job.summary.error = Some("Output path must not be empty".into());
+                return;
+            }
+            if job.summary.profile != ExportProfileId::PngSequence {
+                if let Some(parent) = Path::new(&job.summary.output_path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        job.summary.status = ExportJobStatus::Failed;
+                        job.summary.phase = "failed".into();
+                        job.summary.error = Some(format!(
+                            "Cannot create destination directory '{}': {e}",
+                            parent.display()
+                        ));
+                        return;
+                    }
+                }
+            }
+
             job.summary.status = ExportJobStatus::Running;
             job.summary.phase = "preparing".into();
             job.started_at = Some(Instant::now());
 
+            let tmp_opt = build_job_temp_output_path(
+                &job.summary.output_path,
+                job.summary.job_id,
+                job.summary.profile,
+            );
+            job.temp_output_path = tmp_opt.clone();
+            job.temp_cleaned = tmp_opt.is_none();
+            let encode_dest = tmp_opt
+                .as_deref()
+                .unwrap_or(job.summary.output_path.as_str())
+                .to_string();
+
             if job.summary.profile == ExportProfileId::AudioWavOnly {
-                // Synchronous fast WAV mixdown using explicit OR synthesized video-clip audio tracks (QA-018!)
                 let rate = job.nle_snapshot.project_rate();
                 let s0 = RationalTime::from_frames(job.summary.start_frame as i64, rate)
                     .to_audio_sample(PROJECT_SAMPLE_RATE, RoundPolicy::Floor);
@@ -656,18 +1068,49 @@ impl ExportQueue {
                     PROJECT_SAMPLE_RATE,
                     &cache,
                 );
-                match write_wav_s16(&job.summary.output_path, &pcm, PROJECT_SAMPLE_RATE as u32) {
+                if job.cancel_flag.load(Ordering::Relaxed) {
+                    if let Some(ref tp) = job.temp_output_path {
+                        let _ = std::fs::remove_file(tp);
+                    }
+                    job.temp_cleaned = true;
+                    job.summary.status = ExportJobStatus::Cancelled;
+                    job.summary.phase = "cancelled".into();
+                    return;
+                }
+                match write_wav_s16(&encode_dest, &pcm, PROJECT_SAMPLE_RATE as u32) {
                     Ok(()) => {
+                        if let Some(ref tp) = job.temp_output_path {
+                            if let Err(re) = std::fs::rename(tp, &job.summary.output_path) {
+                                let _ = std::fs::remove_file(tp);
+                                job.temp_cleaned = true;
+                                job.summary.status = ExportJobStatus::Failed;
+                                job.summary.phase = "failed".into();
+                                job.summary.error = Some(format!("WAV atomic rename failed: {re}"));
+                                return;
+                            }
+                        }
+                        job.temp_cleaned = true;
                         job.summary.status = ExportJobStatus::Done;
                         job.summary.phase = "verified".into();
                         job.summary.progress = 1.0;
-                        let ver = verify_export_with_ffprobe_expected(&job.summary.output_path, true);
+                        let ver = verify_export_against_spec(
+                            &job.summary.output_path,
+                            ExportProfileId::AudioWavOnly,
+                            0,
+                            0,
+                            0,
+                            true,
+                        );
                         if !ver.verified {
                             job.summary.phase = "verification_failed".into();
                         }
                         job.summary.verification = Some(ver);
                     }
                     Err(e) => {
+                        if let Some(ref tp) = job.temp_output_path {
+                            let _ = std::fs::remove_file(tp);
+                        }
+                        job.temp_cleaned = true;
                         job.summary.status = ExportJobStatus::Failed;
                         job.summary.phase = "failed".into();
                         job.summary.error = Some(e);
@@ -685,7 +1128,7 @@ impl ExportQueue {
                 _ => "mp4_nvenc",
             };
             let opts = VideoExportOptions {
-                output_path: job.summary.output_path.clone(),
+                output_path: encode_dest,
                 format: fmt.to_string(),
                 crf: job.crf,
                 start_frame: job.summary.start_frame,
@@ -711,6 +1154,182 @@ impl ExportQueue {
     }
 
     pub fn clear_finished(&mut self) {
-        self.jobs.retain(|j| matches!(j.summary.status, ExportJobStatus::Queued | ExportJobStatus::Running));
+        self.jobs
+            .retain(|j| matches!(j.summary.status, ExportJobStatus::Queued | ExportJobStatus::Running));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::GeneratorKind;
+    use crate::nle::{ClipKind, VideoClip};
+    use crate::video::render_nle_video_sync;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn ffv1_exact_decoded_frame_count_and_audio_only_video_rejection() {
+        let dir = std::env::temp_dir().join(format!("undithered_expq_ffv1_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut proj = NleProject::default();
+        proj.width = 64;
+        proj.height = 48;
+        proj.fps = 24.0;
+        proj.fps_rational = "24/1".into();
+        proj.tracks[0].clips.push(VideoClip {
+            id: 10,
+            clip_kind: ClipKind::Generator,
+            generator_kind: GeneratorKind::ColorBars,
+            is_image: true,
+            timeline_start: 0,
+            in_frame: 0,
+            out_frame: 9,
+            ..VideoClip::default()
+        });
+
+        let mkv_path = dir.join("ffv1_9frames.mkv");
+        let opts = VideoExportOptions {
+            output_path: mkv_path.display().to_string(),
+            format: "mkv_ffv1".into(),
+            crf: 0,
+            start_frame: 0,
+            end_frame: 9,
+            keep_audio: false,
+            export_width: 64,
+            export_height: 48,
+            export_fps: 24.0,
+            ..VideoExportOptions::default()
+        };
+        render_nle_video_sync(
+            &proj,
+            &RenderConfig::default(),
+            &opts,
+            None,
+            &AtomicBool::new(false),
+            &AtomicU32::new(0),
+            &AtomicU32::new(0),
+        )
+        .expect("FFV1 render");
+
+        let ver = verify_export_against_spec(
+            mkv_path.to_str().unwrap(),
+            ExportProfileId::PixelPerfectMasterFfv1,
+            64,
+            48,
+            9,
+            false,
+        );
+        assert!(ver.verified, "FFV1 spec verification failed: {:?}", ver.notes);
+        assert_eq!(ver.status, "verified");
+        assert_eq!(ver.frame_count, 9, "ENG-05: FFV1 MKV must decode exact nb_read_frames == 9!");
+
+        // Mismatched expected_frames MUST fail verification
+        let ver_mismatch = verify_export_against_spec(
+            mkv_path.to_str().unwrap(),
+            ExportProfileId::PixelPerfectMasterFfv1,
+            64,
+            48,
+            10,
+            false,
+        );
+        assert!(!ver_mismatch.verified);
+        assert_eq!(ver_mismatch.status, "failed");
+
+        // Audio-only file disguised as `.mkv` MUST NEVER pass video verification!
+        let fake_mkv = dir.join("audio_only.mkv");
+        let tone = AudioBuffer::test_sine(440.0, 0.25, 48_000, 0.5);
+        write_wav_s16(fake_mkv.to_str().unwrap(), &tone.samples, 48_000).unwrap();
+        let ver_fake = verify_export_against_spec(
+            fake_mkv.to_str().unwrap(),
+            ExportProfileId::PixelPerfectMasterFfv1,
+            64,
+            48,
+            9,
+            true,
+        );
+        assert!(!ver_fake.verified, "Audio-only stream must never verify as a video profile!");
+        assert_eq!(ver_fake.status, "failed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_cancel_and_failure_preserve_preexisting_user_output_file() {
+        let dir = std::env::temp_dir().join(format!("undithered_expq_atomic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target_mkv = dir.join("precious_master.mkv");
+        let precious_bytes = b"PRECIOUS_EXISTING_USER_MASTER_BYTES_DO_NOT_TOUCH".to_vec();
+        std::fs::write(&target_mkv, &precious_bytes).unwrap();
+
+        // Build a slow/long 240-frame project so we can cancel mid-flight
+        let mut proj = NleProject::default();
+        proj.width = 128;
+        proj.height = 96;
+        proj.tracks[0].clips.push(VideoClip {
+            id: 10,
+            clip_kind: ClipKind::Generator,
+            generator_kind: GeneratorKind::Noise,
+            is_image: true,
+            timeline_start: 0,
+            in_frame: 0,
+            out_frame: 240,
+            ..VideoClip::default()
+        });
+
+        let mut queue = ExportQueue::default();
+        let jid = queue.enqueue(
+            "Cancel Test".into(),
+            target_mkv.display().to_string(),
+            ExportProfileId::PixelPerfectMasterFfv1,
+            &proj,
+            &RenderConfig::default(),
+            None,
+            128,
+            96,
+            30.0,
+            0,
+            240,
+            false,
+            18,
+            1,
+        );
+        assert!(queue.cancel_job(jid));
+        queue.poll_and_advance();
+
+        // Pre-existing user file at `target_mkv` MUST remain 100% intact and `.part-job*` cleaned up!
+        assert_eq!(std::fs::read(&target_mkv).unwrap(), precious_bytes);
+        let part_leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".part-job"))
+            .count();
+        assert_eq!(part_leftovers, 0, "ENG-T27: cancelled job must remove its .part-job temp file");
+
+        // Also test encoder failure (when target path is a directory, rename or open fails cleanly without touching unrelated files)
+        let bad_parent = target_mkv.join("impossible_child.mp4");
+        let jid_fail = queue.enqueue(
+            "Invalid Dest".into(),
+            bad_parent.display().to_string(),
+            ExportProfileId::WebH264,
+            &proj,
+            &RenderConfig::default(),
+            None,
+            64,
+            48,
+            30.0,
+            0,
+            5,
+            false,
+            18,
+            1,
+        );
+        queue.poll_and_advance();
+        let fail_sum = queue.summaries().into_iter().find(|s| s.job_id == jid_fail).unwrap();
+        assert_eq!(fail_sum.status, ExportJobStatus::Failed);
+        assert_eq!(std::fs::read(&target_mkv).unwrap(), precious_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

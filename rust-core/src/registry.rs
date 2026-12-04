@@ -230,7 +230,16 @@ fn with_cond(mut p: ParamSpec, key: &str, vals: &[&str]) -> ParamSpec {
     p
 }
 
+pub fn cached_effect_schemas() -> &'static [EffectSchema] {
+    static SCHEMAS: std::sync::OnceLock<Vec<EffectSchema>> = std::sync::OnceLock::new();
+    SCHEMAS.get_or_init(build_effect_schemas_inner).as_slice()
+}
+
 pub fn build_effect_schemas() -> Vec<EffectSchema> {
+    cached_effect_schemas().to_vec()
+}
+
+fn build_effect_schemas_inner() -> Vec<EffectSchema> {
     vec![
         // 1. Dither Engine Layer
         EffectSchema {
@@ -564,8 +573,14 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                 ], false, "Linear offset or camera lens radial fringing"),
                 p_float("angle_deg", "Angle", "Shift", 0.0, 0.0, 360.0, "deg", true, "Axis direction for Linear mode"),
                 p_float("green_offset", "Green Offset", "Shift", 0.0, -16.0, 16.0, "px", true, "Independent green channel shift"),
-                p_float("center_x", "Center X", "Lens", 0.5, 0.0, 1.0, "", true, "Optical axis X for radial dispersion"),
-                p_float("center_y", "Center Y", "Lens", 0.5, 0.0, 1.0, "", true, "Optical axis Y for radial dispersion"),
+                with_cond(
+                    p_float("center_x", "Center X", "Lens", 0.5, 0.0, 1.0, "", true, "Optical axis X for radial dispersion"),
+                    "mode", &["radial", "tangential", "barrel"],
+                ),
+                with_cond(
+                    p_float("center_y", "Center Y", "Lens", 0.5, 0.0, 1.0, "", true, "Optical axis Y for radial dispersion"),
+                    "mode", &["radial", "tangential", "barrel"],
+                ),
                 p_choice("border", "Border", "Quality", "clamp", &[
                     ("clamp", "Clamp"),
                     ("mirror", "Mirror"),
@@ -669,8 +684,14 @@ pub fn build_effect_schemas() -> Vec<EffectSchema> {
                     ("motion", "Directional Motion"),
                     ("radial", "Radial Zoom"),
                 ], false, "Separable alpha-premultiplied Gaussian or directional blur"),
-                p_float("anisotropy", "Aspect X/Y", "Blur", 1.0, 0.1, 4.0, "x", true, "Stretch Gaussian blur horizontally or vertically"),
-                p_float("angle_deg", "Motion Angle", "Blur", 0.0, 0.0, 360.0, "deg", true, "Direction for Motion blur"),
+                with_cond(
+                    p_float("anisotropy", "Aspect X/Y", "Blur", 1.0, 0.1, 4.0, "x", true, "Stretch Gaussian blur horizontally or vertically"),
+                    "kernel", &["gaussian"],
+                ),
+                with_cond(
+                    p_float("angle_deg", "Motion Angle", "Blur", 0.0, 0.0, 360.0, "deg", true, "Direction for Motion blur"),
+                    "kernel", &["motion", "directional"],
+                ),
             ],
         },
         // 12. Sharpen (§8.8)

@@ -5,7 +5,7 @@
 //! full multi-threaded Rayon frame rendering for live Love2D preview & NVENC export.
 
 use crate::adjust::{is_adjust_identity, preprocess_image_only, upscale_nearest};
-use crate::animation::{apply_channels_to_layer, AnimatedChannel};
+use crate::animation::AnimatedChannel;
 use crate::audio::{evaluate_driver, AudioAnalysisFrame, AudioTrack, ProceduralDriver};
 use crate::compositor::{
     composite_rgba_premul_linear, render_generator_rgba, render_image_document_ex, render_text_rgba,
@@ -242,14 +242,14 @@ impl EffectLayer {
             .ok()
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .unwrap_or_default();
-        for schema in crate::registry::build_effect_schemas() {
+        for schema in crate::registry::cached_effect_schemas() {
             if schema.kind == kind_str {
-                for p in schema.params {
+                for p in &schema.params {
                     if let Some(dv) = p.default_num {
                         params.insert(p.id.clone(), dv);
                     }
-                    if let Some(ds) = p.default_str {
-                        string_params.insert(p.id.clone(), ds);
+                    if let Some(ref ds) = p.default_str {
+                        string_params.insert(p.id.clone(), ds.clone());
                     }
                 }
                 break;
@@ -1766,7 +1766,7 @@ pub fn apply_effect_layers_v2_driven(
     let frame_idx = ctx.frame_idx;
     let mut buf = src_rgba.to_vec();
     let eval_base = evaluate_config_at_frame(base_cfg, frame_idx);
-    let mut resolved_anim_cache: HashMap<(u64, String), f64> = HashMap::new();
+    let mut prior_resolved: HashMap<String, f64> = HashMap::new();
 
     for raw_layer in layers {
         if !raw_layer.is_active_at(frame_idx, is_video) {
@@ -1774,25 +1774,43 @@ pub fn apply_effect_layers_v2_driven(
         }
         let anim_owned: EffectLayer;
         let layer: &EffectLayer = if !raw_layer.animated_channels.is_empty() {
+            let anim_ctx = crate::animation::AnimationEvalContext {
+                sequence_frame: ctx.sequence_frame,
+                clip_local_frame: ctx.clip_local_frame,
+                source_frame: ctx.source_frame,
+                comp_local_frame: ctx.comp_local_frame,
+                loop_start_frame: ctx.loop_start_frame,
+                loop_period_frames: ctx.loop_period_frames,
+                fps: ctx.fps,
+                seed: project_seed,
+                audio: audio_frame,
+                prior_values: &prior_resolved,
+            };
             let mut cl = raw_layer.clone();
-            apply_channels_to_layer(
+            let mut layer_resolved: HashMap<String, f64> = HashMap::new();
+            crate::animation::apply_channels_to_layer_ctx(
                 &mut cl,
-                frame_idx,
-                ctx.fps,
-                project_seed,
-                audio_frame,
-                &mut resolved_anim_cache,
+                &anim_ctx,
+                Some(&mut layer_resolved),
             );
+            prior_resolved.extend(layer_resolved);
             anim_owned = cl;
             &anim_owned
         } else {
             raw_layer
         };
-        let mut op = layer.eval_opacity(frame_idx);
+        let mut op = if crate::animation::layer_has_active_channel(layer, "opacity") {
+            layer.opacity
+        } else {
+            layer.eval_opacity(frame_idx)
+        };
         let mut eval_nums = layer.evaluated_params(frame_idx);
-        // Apply procedural & audio-reactive drivers deterministically in both preview & export (Doc 3 §8, V22)
+        // ENG-03: Authoritative `animated_channels` take precedence over legacy `ProceduralDriver` on the same path!
         for drv in drivers {
             if drv.enabled && drv.target_layer_id == layer.id {
+                if crate::animation::layer_has_active_channel(layer, &drv.target_param) {
+                    continue;
+                }
                 if drv.target_param == "opacity" {
                     op = evaluate_driver(drv, op, ctx.time_seconds, project_seed, audio_frame, marker_times_sec).clamp(0.0, 1.0);
                 } else {
@@ -2030,6 +2048,7 @@ pub fn composite_nle_frame_full(
     #[allow(clippy::too_many_arguments)]
     fn render_clip_canvas(
         clip: &VideoClip,
+        timeline_frame: u32,
         src_f: u32,
         rel_f: u32,
         cw: u32,
@@ -2046,6 +2065,29 @@ pub fn composite_nle_frame_full(
         streams: &mut HashMap<u64, PreviewStream>,
         mut history: Option<&mut LayerHistoryStore>,
     ) -> Option<Vec<u8>> {
+        let work_in = project.work_in.unwrap_or(0);
+        let work_period = project
+            .work_out
+            .and_then(|o| o.checked_sub(work_in))
+            .filter(|&d| d > 0);
+        // Logical source frame for `TimeDomain::Source` (honors clip.in_frame, speed, reverse, freeze & rate ratio even on stills/comps!)
+        let anim_src_f: f64 = if clip.clip_kind == ClipKind::Media && !clip.is_image {
+            src_f as f64
+        } else if let Some(ff) = clip.freeze_frame {
+            ff as f64
+        } else {
+            let rate_ratio = if clip.source_fps.is_finite() && clip.source_fps > 0.1 {
+                clip.source_fps / proj_fps.max(1.0)
+            } else {
+                1.0
+            };
+            let scaled = (rel_f as f64) * (clip.speed.clamp(0.1, 16.0) as f64) * rate_ratio;
+            if clip.reverse {
+                (clip.out_frame as f64 - 1.0 - scaled).max(0.0)
+            } else {
+                clip.in_frame as f64 + scaled
+            }
+        };
         let (raw, sw, sh): (Vec<u8>, u32, u32) = match clip.clip_kind {
             ClipKind::Adjustment => return None,
             ClipKind::Solid => {
@@ -2123,7 +2165,14 @@ pub fn composite_nle_frame_full(
                             clip.in_frame.saturating_add(scaled)
                         }
                     };
-                    let comp_ctx = RenderContext::for_frame(comp_f, comp_fps, cw, ch);
+                    let comp_ctx = RenderContext::for_frame(comp_f, comp_fps, cw, ch).with_domains(
+                        timeline_frame as f64,
+                        Some(rel_f as f64),
+                        Some(anim_src_f),
+                        Some(comp_f as f64),
+                        work_in,
+                        work_period,
+                    );
                     render_image_document_ex(
                         comp,
                         &prim_buf,
@@ -2270,9 +2319,16 @@ pub fn composite_nle_frame_full(
         };
         let mut on_canvas = transform_rgba_to_canvas(&cropped, crw, crh, cw, ch, &tf);
 
-        // 3. Apply Clip-scope FX in clip-local time (Doc 3 §7.5, V08!)
+        // 3. Apply Clip-scope FX with full 5-domain evaluation context (V1-007!)
         if !clip.effects.is_empty() {
-            let clip_ctx = RenderContext::for_frame(rel_f, proj_fps, cw, ch);
+            let clip_ctx = RenderContext::for_frame(rel_f, proj_fps, cw, ch).with_domains(
+                timeline_frame as f64,
+                Some(rel_f as f64),
+                Some(anim_src_f),
+                if clip.clip_kind == ClipKind::Composition { Some(anim_src_f) } else { None },
+                work_in,
+                work_period,
+            );
             on_canvas = apply_effect_layers_v2_driven(
                 &on_canvas,
                 cw,
@@ -2421,12 +2477,12 @@ pub fn composite_nle_frame_full(
             let (prev_sf, prev_rf) = sample_clip_for_transition(prev_clip, false);
             let (curr_sf, curr_rf) = sample_clip_for_transition(clip, true);
             let prev_rgba_opt = render_clip_canvas(
-                prev_clip, prev_sf, prev_rf, cw, ch, proj_fps, max_preview_w, base_cfg,
+                prev_clip, timeline_frame, prev_sf, prev_rf, cw, ch, proj_fps, max_preview_w, base_cfg,
                 custom_pattern, project, &marker_times, audio_frame, video_cache, image_cache,
                 streams, history.as_deref_mut(),
             );
             let curr_rgba_opt = render_clip_canvas(
-                clip, curr_sf, curr_rf, cw, ch, proj_fps, max_preview_w, base_cfg,
+                clip, timeline_frame, curr_sf, curr_rf, cw, ch, proj_fps, max_preview_w, base_cfg,
                 custom_pattern, project, &marker_times, audio_frame, video_cache, image_cache,
                 streams, history.as_deref_mut(),
             );
@@ -2464,7 +2520,16 @@ pub fn composite_nle_frame_full(
             // Adjustment clip processes accumulated lower canvas, then mixes back by opacity × mask!
             if clip.clip_kind == ClipKind::Adjustment {
                 if !clip.effects.is_empty() {
-                    let ctx = RenderContext::for_frame(timeline_frame, proj_fps, cw, ch);
+                    let work_in = project.work_in.unwrap_or(0);
+                    let work_period = project.work_out.and_then(|o| o.checked_sub(work_in)).filter(|&d| d > 0);
+                    let ctx = RenderContext::for_frame(timeline_frame, proj_fps, cw, ch).with_domains(
+                        timeline_frame as f64,
+                        Some(rel_f as f64),
+                        Some(clip.in_frame as f64 + rel_f as f64),
+                        None,
+                        work_in,
+                        work_period,
+                    );
                     let processed = apply_effect_layers_v2_driven(
                         &canvas,
                         cw,
@@ -2493,6 +2558,7 @@ pub fn composite_nle_frame_full(
 
             let Some(clip_rgba) = render_clip_canvas(
                 clip,
+                timeline_frame,
                 src_f,
                 rel_f,
                 cw,
@@ -2546,7 +2612,16 @@ pub fn composite_nle_frame_full(
 
         // Apply Track-scope FX if any clip rendered on this track (Doc 3 §7.5, V08!)
         if has_track_fx && track_touched {
-            let ctx = RenderContext::for_frame(timeline_frame, proj_fps, cw, ch);
+            let work_in = project.work_in.unwrap_or(0);
+            let work_period = project.work_out.and_then(|o| o.checked_sub(work_in)).filter(|&d| d > 0);
+            let ctx = RenderContext::for_frame(timeline_frame, proj_fps, cw, ch).with_domains(
+                timeline_frame as f64,
+                None,
+                None,
+                None,
+                work_in,
+                work_period,
+            );
             let processed_tr = apply_effect_layers_v2_driven(
                 &track_buf,
                 cw,

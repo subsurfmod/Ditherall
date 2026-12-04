@@ -1,5 +1,5 @@
--- Central Action Registry, Top Menu Bar, Shortcut Profiles & Command Palette (Ctrl+K)
--- Studio Redesign Part I §5 & §10 (ST-08, ST-10, UI-01)
+-- Central Action Registry, Measured Priority Topbar, Shortcut Profiles & Command Palette (Ctrl+K)
+-- Studio Redesign Part I §5 & §10 (ST-08, ST-10, UI-01, UX-25, UX-40, UX-41, UX-44)
 local UI = require("lib.ui")
 
 local Actions = {}
@@ -7,7 +7,10 @@ local Actions = {}
 Actions.palette_open = false
 Actions.palette_query = ""
 Actions.palette_sel = 1
-Actions.open_menu = nil -- nil | "file" | "edit" | "view" | "layer" | "sequence" | "effects" | "animation" | "help"
+Actions.palette_scroll = 0
+Actions._palette_max_scroll = 0
+Actions.open_menu = nil    -- nil | "__overflow__" | "file" | "edit" | "view" | "layer" | "sequence" | "effects" | "animation" | "help"
+Actions.overflow_sub = "file"
 
 Actions.MENUS = {
     {
@@ -59,6 +62,7 @@ Actions.MENUS = {
             { id = "layer.add_gradient",   label = "Add Gradient Layer",    shortcut = "" },
             { id = "layer.add_generator",  label = "Add Generator Layer",   shortcut = "" },
             { id = "layer.add_adjustment", label = "Add Adjustment Layer",  shortcut = "" },
+            { id = "layer.add_group",      label = "Add Group Layer",       shortcut = "" },
             { id = "layer.add_null",       label = "Add Null Control",      shortcut = "" },
             { sep = true },
             { id = "layer.precompose",     label = "Precompose Selected",   shortcut = "Ctrl+Shift+C" },
@@ -87,12 +91,16 @@ Actions.MENUS = {
         },
     },
     {
+        -- UX-25: Generic animation commands (no hardcoded effect presets)
         id = "animation", label = "Animation", items = {
-            { id = "comp.animate_artwork", label = "Animate Artwork (5s Loop)…", shortcut = "" },
-            { id = "motion.validate_loop", label = "Validate Seamless Loop",     shortcut = "" },
-            { id = "motion.preset_phosphor",label = "Apply Traveling Phosphor",  shortcut = "" },
-            { id = "motion.preset_rutt",   label = "Apply Scanline Travel",      shortcut = "" },
-            { id = "motion.preset_crt",    label = "Apply CRT Roll",             shortcut = "" },
+            { id = "anim.toggle_keyframe",  label = "Toggle Keyframe",         shortcut = "K" },
+            { id = "anim.open_driver",      label = "Open Property Driver…",   shortcut = "" },
+            { id = "anim.reveal_curves",    label = "Reveal Curves",           shortcut = "" },
+            { id = "anim.toggle_only_anim", label = "Toggle Animated Only",    shortcut = "U" },
+            { id = "anim.bake_channel",     label = "Bake Channel",            shortcut = "" },
+            { sep = true },
+            { id = "motion.validate_loop",  label = "Validate Seamless Loop",  shortcut = "" },
+            { id = "comp.animate_artwork",  label = "Animate Artwork in Video…", shortcut = "" },
         },
     },
     {
@@ -141,6 +149,7 @@ function Actions.open_command_palette()
     Actions.palette_open = true
     Actions.palette_query = ""
     Actions.palette_sel = 1
+    Actions.palette_scroll = 0
     Actions.open_menu = nil
     UI.focused_input_id = "cmd_palette_search"
 end
@@ -152,162 +161,302 @@ function Actions.close_command_palette()
     end
 end
 
--- Draw top menu bar + workspace tabs + dirty title + ONE unified [Export...] CTA
--- Returns menu_bar_height (36px), and invokes `dispatch(action_id)` on clicks.
+-- UX-40: Measured Priority Topbar
+-- Measures brand + menus + workspace tabs + right controls (Export / Ctrl+K / Offline / dirty `*`).
+-- When narrow (1040x660 or 150%/200% scale), collapses menus into a crisp `[Menu ▾]` overflow button
+-- so workspace tabs, Export CTA, and explicit unsaved `*` dirty badge NEVER collide or vanish!
 function Actions.draw_topbar(W, state, dispatch)
     local H = 36
-    local compact = (W < 1020)
+    local f_xs = UI.fonts.xs
+    local f_sm = UI.fonts.sm
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", 0, 0, W, H)
     UI.dotted_hline(0, H - 1, W)
 
-    local x = 8
-    -- Brand mark (compacts cleanly at 150%/200% UI scale so controls never clip — S04-014!)
-    love.graphics.setFont(compact and UI.fonts.xs or UI.fonts.sm)
-    UI.set_color(UI.theme.accent or UI.theme.text)
-    local brand = compact and "UND" or "UNDITHERED"
-    love.graphics.print(brand, x, compact and 11 or 10)
-    x = x + love.graphics.getFont():getWidth(brand) + (compact and 6 or 10)
-    UI.dotted_vline(x, 6, H - 12)
-    x = x + (compact and 4 or 6)
+    local st = (state and state.status) or {}
+    local is_dirty = (st.dirty == true)
+    local missing_n = tonumber(st.missing_media_count) or 0
+    local ultra = (W < 620)
+    local compact = (W < 1040)
 
-    -- Classic desktop menu bar triggers (File, Edit, View, Layer, Sequence, Effects, Animation, Help)
-    Actions._menu_rects = {}
-    love.graphics.setFont(UI.fonts.xs)
-    local mpad = compact and 4 or 6
-    local SHORT_MENU = { Sequence = "Seq", Effects = "FX", Animation = "Anim" }
-    for _, m in ipairs(Actions.MENUS) do
-        local mlbl = (W < 920) and (SHORT_MENU[m.label] or m.label) or m.label
-        local mw = UI.fonts.xs:getWidth(mlbl) + mpad * 2
-        local is_open = (Actions.open_menu == m.id)
-        local hov = UI.in_rect(x, 4, mw, H - 8) and UI.active_id == nil
-        if hov or is_open then
-            UI.set_color(is_open and UI.theme.surface_active or UI.theme.surface_hi)
-            love.graphics.rectangle("fill", x, 4, mw, H - 8)
-        end
-        if hov and UI.pressed then
-            Actions.open_menu = is_open and nil or m.id
-        elseif hov and Actions.open_menu ~= nil and not is_open then
-            Actions.open_menu = m.id
-        end
-        UI.set_color((hov or is_open) and UI.theme.text or UI.theme.text_dim)
-        love.graphics.print(mlbl, x + mpad, 11)
-        Actions._menu_rects[m.id] = { x = x, y = H, w = mw }
-        x = x + mw + (compact and 1 or 2)
-    end
+    -- 1. Measure RIGHT priority zone (always guaranteed non-overlapping!)
+    local exp_lbl = ultra and "Exp" or (compact and "Export" or "Export…")
+    local exp_w = math.max(ultra and 44 or 64, f_xs:getWidth(exp_lbl) + (ultra and 12 or 20))
+    local cmd_lbl = (compact or ultra) and "^K" or "Ctrl+K"
+    local cmd_w = math.max(ultra and 28 or 40, f_xs:getWidth(cmd_lbl) + 12)
+    local off_lbl = (missing_n > 0) and ("!" .. tostring(missing_n) .. ((compact or ultra) and "" or " Offline")) or nil
+    local off_w = off_lbl and (f_xs:getWidth(off_lbl) + 12) or 0
+    local dirty_pill_w = is_dirty and (f_xs:getWidth("*") + 12) or 0
 
-    -- Top-level workspace switcher: HOME | IMAGE | VIDEO | PRESETS (Animation integrated inside Video — A25!)
-    local tabs = {
+    local right_core_w = 6 + exp_w + 4 + cmd_w + (off_w > 0 and (4 + off_w) or 0) + 6
+
+    -- 2. Measure WORKSPACE TABS (priority zone — never vanishes!)
+    local tabs = ultra and {
+        { id = "home",       label = "HM" },
+        { id = "image",      label = "IMG" },
+        { id = "video",      label = "VID" },
+        { id = "preset_lab", label = "PRE" },
+    } or {
         { id = "home",       label = "HOME" },
         { id = "image",      label = "IMAGE" },
         { id = "video",      label = "VIDEO" },
         { id = "preset_lab", label = "PRESETS" },
     }
-    local tpad = compact and 10 or 16
-    local tab_total_w = 0
-    for _, t in ipairs(tabs) do tab_total_w = tab_total_w + UI.fonts.xs:getWidth(t.label) + tpad + 2 end
-    local right_reserve = compact and 126 or 170
-    local ideal_tx = math.floor((W - tab_total_w) * 0.5) - 20
-    local tx = math.max(x + 6, math.min(W - right_reserve - tab_total_w, ideal_tx))
-    for _, t in ipairs(tabs) do
-        local tw = UI.fonts.xs:getWidth(t.label) + tpad
+    local tpad = ultra and 8 or (compact and 10 or 16)
+    local tab_widths = {}
+    local tabs_total_w = 0
+    for i, t in ipairs(tabs) do
+        local tw = f_xs:getWidth(t.label) + tpad
+        tab_widths[i] = tw
+        tabs_total_w = tabs_total_w + tw + 2
+    end
+    tabs_total_w = tabs_total_w - 2
+
+    -- 3. Measure LEFT BRAND
+    local brand_font = compact and f_xs or f_sm
+    local brand_lbl = ultra and "U" or (compact and "UND" or "UNDITHERED")
+    local brand_x = ultra and 5 or 8
+    local brand_w = brand_font:getWidth(brand_lbl)
+    local sep_x = brand_x + brand_w + (ultra and 5 or (compact and 7 or 10))
+    local menu_start_x = sep_x + (ultra and 4 or 6)
+
+    -- 4. Measure FULL INLINE MENUS vs `[Menu ▾]` OVERFLOW
+    local mpad = compact and 4 or 6
+    local full_menus_w = 0
+    local menu_widths = {}
+    for i, m in ipairs(Actions.MENUS) do
+        local mw = f_xs:getWidth(m.label) + mpad * 2
+        menu_widths[i] = mw
+        full_menus_w = full_menus_w + mw + 2
+    end
+    local overflow_lbl = "Menu ▾"
+    local overflow_w = f_xs:getWidth(overflow_lbl) + 14
+
+    local needed_for_inline = menu_start_x + full_menus_w + 10 + tabs_total_w + 10 + (is_dirty and (dirty_pill_w + 6) or 0) + right_core_w
+    local use_overflow = (needed_for_inline > W)
+
+    -- Draw Left Brand
+    love.graphics.setFont(brand_font)
+    UI.set_color(UI.theme.accent or UI.theme.text)
+    love.graphics.print(brand_lbl, brand_x, compact and 11 or 10)
+    UI.dotted_vline(sep_x, 6, H - 12)
+
+    -- Draw Menus (inline OR crisp `[Menu ▾]` overflow button)
+    Actions._menu_rects = {}
+    love.graphics.setFont(f_xs)
+    local x = menu_start_x
+    if use_overflow then
+        local is_open = (Actions.open_menu == "__overflow__")
+        if UI.button("top_menu_overflow", overflow_lbl, x, 5, overflow_w, 26, { active = is_open, ghost = not is_open, font = f_xs, align = "center", tooltip = "Application Menus (File, Edit, View, Layer, Sequence, Effects, Animation, Help)" }) then
+            Actions.open_menu = is_open and nil or "__overflow__"
+        end
+        Actions._menu_rects["__overflow__"] = { x = x, y = H, w = overflow_w }
+        x = x + overflow_w + 6
+    else
+        for i, m in ipairs(Actions.MENUS) do
+            local mw = menu_widths[i]
+            local is_open = (Actions.open_menu == m.id)
+            local hov = UI.in_rect(x, 4, mw, H - 8) and UI.active_id == nil
+            if hov or is_open then
+                UI.set_color(is_open and UI.theme.surface_active or UI.theme.surface_hi)
+                love.graphics.rectangle("fill", x, 4, mw, H - 8)
+            end
+            if hov and UI.pressed then
+                Actions.open_menu = is_open and nil or m.id
+            elseif hov and Actions.open_menu ~= nil and Actions.open_menu ~= "__overflow__" and not is_open then
+                Actions.open_menu = m.id
+            end
+            UI.set_color((hov or is_open) and UI.theme.text or UI.theme.text_dim)
+            love.graphics.print(m.label, x + mpad, 11)
+            Actions._menu_rects[m.id] = { x = x, y = H, w = mw }
+            x = x + mw + 2
+        end
+        x = x + 4
+    end
+
+    -- Draw Right Priority Controls (anchored from right edge W)
+    local rx = W - 6
+    rx = rx - exp_w
+    if UI.button("top_export_cta", exp_lbl, rx, 5, exp_w, 26, { primary = true, font = f_xs, align = "center", tooltip = "Deliver / Export (Ctrl+E)" }) then
+        Actions.open_menu = nil
+        dispatch("delivery.open")
+    end
+
+    rx = rx - 4 - cmd_w
+    if UI.button("top_cmd_k", cmd_lbl, rx, 5, cmd_w, 26, { ghost = true, font = f_xs, align = "center", tooltip = "Command Palette (Ctrl+K)" }) then
+        Actions.open_command_palette()
+    end
+
+    if off_lbl then
+        rx = rx - 4 - off_w
+        if UI.button("top_relink", off_lbl, rx, 5, off_w, 26, { danger = true, font = f_xs, align = "center", tooltip = "Relink Missing Media" }) then
+            Actions.open_menu = nil
+            dispatch("media.relink")
+        end
+    end
+
+    -- Place Workspace Tabs cleanly between left `x` and right `rx - dirty_reserve`
+    local min_dirty_reserve = is_dirty and (dirty_pill_w + 8) or 4
+    local avail_mid = (rx - min_dirty_reserve) - x
+    local ideal_tx = math.floor((W - tabs_total_w) * 0.5) - 16
+    local tx = math.max(x, math.min((rx - min_dirty_reserve) - tabs_total_w, ideal_tx))
+    if avail_mid < tabs_total_w then
+        tx = x
+    end
+    for i, t in ipairs(tabs) do
+        local tw = tab_widths[i]
         local act = (state.workspace_tab == t.id)
-        if UI.button("ws_" .. t.id, t.label, tx, 5, tw, 26, { active = act, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("ws_" .. t.id, t.label, tx, 5, tw, 26, { active = act, font = f_xs, align = "center" }) then
             Actions.open_menu = nil
             dispatch("workspace." .. t.id)
         end
         tx = tx + tw + 2
     end
 
-    -- Right side: Project title + dirty dot + Missing Media badge + [Cmd K] + ONE [Export...] CTA
-    local rx = W - 6
-    local exp_w = compact and 68 or 96
-    rx = rx - exp_w
-    if UI.button("top_export_cta", compact and "Export" or "Export…", rx, 5, exp_w, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
-        Actions.open_menu = nil
-        dispatch("delivery.open")
-    end
-
-    local cmd_w = compact and 42 or 58
-    rx = rx - 4 - cmd_w
-    if UI.button("top_cmd_k", compact and "^K" or "Ctrl+K", rx, 5, cmd_w, 26, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-        Actions.open_command_palette()
-    end
-
-    if state.status and (state.status.missing_media_count or 0) > 0 then
-        local m_lbl = "!" .. tostring(state.status.missing_media_count) .. (compact and "" or " Offline")
-        local mw = UI.fonts.xs:getWidth(m_lbl) + 12
-        rx = rx - 4 - mw
-        if UI.button("top_relink", m_lbl, rx, 5, mw, 26, { danger = true, font = UI.fonts.xs, align = "center" }) then
-            dispatch("media.relink")
+    -- Project Title + Explicit Unsaved `*` Dirty Badge (NEVER vanishes when dirty!)
+    local gap_avail = rx - (tx + 6)
+    if gap_avail >= 58 then
+        local title = tostring(st.title or "Untitled")
+        local suffix = is_dirty and " *" or ""
+        love.graphics.setFont(f_xs)
+        local max_title_w = gap_avail - 6 - (is_dirty and f_xs:getWidth(suffix) or 0)
+        local shown = UI.truncate(f_xs, title, math.max(24, max_title_w)) .. suffix
+        local sw = f_xs:getWidth(shown)
+        UI.set_color(is_dirty and UI.theme.warn or UI.theme.text_dim)
+        love.graphics.print(shown, rx - sw - 6, 11)
+        if UI.in_rect(rx - sw - 8, 4, sw + 8, H - 8) then
+            UI.set_tooltip(title .. (is_dirty and " (Unsaved changes — Ctrl+S to save)" or " (Saved)"))
         end
-    end
-
-    -- Project title & dirty marker (`*`) in remaining center-right gap (hidden gracefully when tight)
-    local title_avail = rx - (tx + 10)
-    if title_avail > 64 then
-        local t_str = (state.status and state.status.title or "Untitled")
-        if state.status and state.status.dirty then t_str = t_str .. " *" end
-        love.graphics.setFont(UI.fonts.xs)
-        local shown = UI.truncate(UI.fonts.xs, t_str, title_avail - 6)
-        local sw = UI.fonts.xs:getWidth(shown)
-        UI.set_color((state.status and state.status.dirty) and UI.theme.warn or UI.theme.text_dim)
-        love.graphics.print(shown, rx - sw - 8, 11)
+    elseif is_dirty then
+        -- Explicit compact amber `*` dirty badge guaranteed visible even at 200% scale!
+        local bx = math.max(tx + 2, rx - dirty_pill_w - 4)
+        UI.set_color(UI.theme.warn_bg)
+        love.graphics.rectangle("fill", bx, 7, dirty_pill_w, 22)
+        UI.solid_rect_outline(bx, 7, dirty_pill_w, 22, UI.theme.warn)
+        love.graphics.setFont(f_xs)
+        UI.set_color(UI.theme.warn)
+        love.graphics.print("*", bx + math.floor((dirty_pill_w - f_xs:getWidth("*")) * 0.5), 11)
+        if UI.in_rect(bx, 7, dirty_pill_w, 22) then
+            UI.set_tooltip(tostring(st.title or "Untitled") .. " — Unsaved changes (Ctrl+S to save)")
+        end
     end
 
     return H
 end
 
--- Draw dropdown menu or Command Palette overlay ON TOP of workspace content (call last in love.draw!)
-function Actions.draw_overlays(W, H, state, dispatch)
-    -- 1. Open dropdown menu
-    if Actions.open_menu then
-        local menu_obj = nil
-        for _, m in ipairs(Actions.MENUS) do
-            if m.id == Actions.open_menu then menu_obj = m; break end
-        end
-        local anchor = Actions._menu_rects and Actions._menu_rects[Actions.open_menu]
-        if menu_obj and anchor then
-            local mw = 264
-            local row_h = 26
-            local mh = 8
-            for _, it in ipairs(menu_obj.items) do mh = mh + (it.sep and 9 or row_h) end
-            local mx = math.min(anchor.x, W - mw - 6)
-            local my = anchor.y
-            UI.set_color(UI.theme.surface)
-            love.graphics.rectangle("fill", mx, my, mw, mh)
-            UI.solid_rect_outline(mx, my, mw, mh, UI.theme.border_solid)
+local function draw_menu_items_panel(menu_obj, mx, my, mw, W, H, dispatch)
+    local row_h = 25
+    local mh = 8
+    for _, it in ipairs(menu_obj.items) do mh = mh + (it.sep and 9 or row_h) end
+    mx = math.max(4, math.min(mx, W - mw - 4))
+    my = math.max(4, math.min(my, H - mh - 4))
 
-            local iy = my + 4
-            local clicked_inside = false
-            for idx, it in ipairs(menu_obj.items) do
-                if it.sep then
-                    UI.dotted_hline(mx + 8, iy + 4, mw - 16)
-                    iy = iy + 9
-                else
-                    local hov = UI.in_rect(mx + 2, iy, mw - 4, row_h)
-                    if hov then
-                        UI.set_color(UI.theme.surface_hi)
-                        love.graphics.rectangle("fill", mx + 2, iy, mw - 4, row_h)
-                    end
-                    love.graphics.setFont(UI.fonts.xs)
-                    UI.set_color(hov and UI.theme.text or UI.theme.text_dim)
-                    love.graphics.print(it.label, mx + 10, iy + 6)
-                    if it.shortcut and it.shortcut ~= "" then
-                        local sw = UI.fonts.xs:getWidth(it.shortcut)
-                        UI.set_color(UI.theme.text_muted)
-                        love.graphics.print(it.shortcut, mx + mw - sw - 10, iy + 6)
-                    end
-                    if hov and UI.pressed then
-                        clicked_inside = true
-                        Actions.open_menu = nil
-                        dispatch(it.id)
-                    end
-                    iy = iy + row_h
-                end
+    UI.set_color(UI.theme.surface)
+    love.graphics.rectangle("fill", mx, my, mw, mh)
+    UI.solid_rect_outline(mx, my, mw, mh, UI.theme.border_solid)
+
+    local iy = my + 4
+    local clicked_inside = false
+    for _, it in ipairs(menu_obj.items) do
+        if it.sep then
+            UI.dotted_hline(mx + 8, iy + 4, mw - 16)
+            iy = iy + 9
+        else
+            local hov = UI.in_rect(mx + 2, iy, mw - 4, row_h)
+            if hov then
+                UI.set_color(UI.theme.surface_hi)
+                love.graphics.rectangle("fill", mx + 2, iy, mw - 4, row_h)
             end
-            if UI.pressed and not clicked_inside and not UI.in_rect(0, 0, W, 36) then
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(hov and UI.theme.text or UI.theme.text_dim)
+            local sw = (it.shortcut and it.shortcut ~= "") and (UI.fonts.xs:getWidth(it.shortcut) + 12) or 0
+            love.graphics.print(UI.truncate(UI.fonts.xs, it.label, math.max(40, mw - 20 - sw)), mx + 10, iy + 6)
+            if it.shortcut and it.shortcut ~= "" then
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print(it.shortcut, mx + mw - UI.fonts.xs:getWidth(it.shortcut) - 10, iy + 6)
+            end
+            if hov and UI.pressed then
+                clicked_inside = true
                 Actions.open_menu = nil
+                dispatch(it.id)
+            end
+            iy = iy + row_h
+        end
+    end
+    return mx, my, mw, mh, clicked_inside
+end
+
+-- Draw dropdown menu or Command Palette overlay ON TOP of workspace content
+function Actions.draw_overlays(W, H, state, dispatch)
+    -- 1. Open dropdown menu (single menu OR `[Menu ▾]` 2-level overflow menu)
+    if Actions.open_menu then
+        if Actions.open_menu == "__overflow__" then
+            local anchor = Actions._menu_rects and Actions._menu_rects["__overflow__"]
+            local ox = anchor and anchor.x or 8
+            local oy = anchor and anchor.y or 36
+            local cat_w = 136
+            local row_h = 25
+            local cat_h = #Actions.MENUS * row_h + 8
+            ox = math.max(4, math.min(ox, W - cat_w - 4))
+            oy = math.max(4, math.min(oy, H - cat_h - 4))
+
+            UI.register_scroll_region("menu_overflow_catch", 0, 0, W, H, 160, function() return true end)
+            UI.set_color(UI.theme.surface)
+            love.graphics.rectangle("fill", ox, oy, cat_w, cat_h)
+            UI.solid_rect_outline(ox, oy, cat_w, cat_h, UI.theme.border_solid)
+
+            local active_sub = nil
+            local active_sub_y = oy
+            local cy = oy + 4
+            local clicked_cat = false
+            for _, m in ipairs(Actions.MENUS) do
+                local is_sub = (Actions.overflow_sub == m.id)
+                local hov = UI.in_rect(ox + 2, cy, cat_w - 4, row_h)
+                if hov then
+                    Actions.overflow_sub = m.id
+                    is_sub = true
+                    if UI.pressed then clicked_cat = true end
+                end
+                if is_sub then
+                    active_sub = m
+                    active_sub_y = cy - 4
+                    UI.set_color(UI.theme.surface_active)
+                    love.graphics.rectangle("fill", ox + 2, cy, cat_w - 4, row_h)
+                end
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(is_sub and UI.theme.text or UI.theme.text_dim)
+                love.graphics.print(m.label, ox + 10, cy + 6)
+                love.graphics.print("›", ox + cat_w - 16, cy + 6)
+                cy = cy + row_h
+            end
+
+            local sub_clicked = false
+            local smx, smy, smw, smh = 0, 0, 0, 0
+            if active_sub then
+                smw = math.min(256, math.max(176, W - cat_w - 16))
+                local preferred_x = (ox + cat_w + smw + 4 <= W) and (ox + cat_w - 1) or math.max(4, ox - smw + 1)
+                smx, smy, smw, smh, sub_clicked = draw_menu_items_panel(active_sub, preferred_x, active_sub_y, smw, W, H, dispatch)
+            end
+
+            if UI.pressed and not clicked_cat and not sub_clicked
+                and not UI.in_rect(ox, oy, cat_w, cat_h)
+                and not UI.in_rect(smx, smy, smw, smh)
+                and not UI.in_rect(0, 0, W, 36)
+            then
+                Actions.open_menu = nil
+            end
+        else
+            local menu_obj = nil
+            for _, m in ipairs(Actions.MENUS) do
+                if m.id == Actions.open_menu then menu_obj = m; break end
+            end
+            local anchor = Actions._menu_rects and Actions._menu_rects[Actions.open_menu]
+            if menu_obj and anchor then
+                UI.register_scroll_region("menu_dropdown_catch", 0, 0, W, H, 160, function() return true end)
+                local mx, my, mw, mh, clicked_inside = draw_menu_items_panel(menu_obj, anchor.x, anchor.y, 268, W, H, dispatch)
+                if UI.pressed and not clicked_inside and not UI.in_rect(mx, my, mw, mh) and not UI.in_rect(0, 0, W, 36) then
+                    Actions.open_menu = nil
+                end
             end
         end
     end
@@ -316,11 +465,12 @@ function Actions.draw_overlays(W, H, state, dispatch)
     if Actions.palette_open then
         love.graphics.setColor(0, 0, 0, 0.55)
         love.graphics.rectangle("fill", 0, 0, W, H)
+        UI.register_scroll_region("cmd_palette_backdrop", 0, 0, W, H, 140, function() return true end)
 
-        local pw = math.min(540, W - 40)
-        local ph = math.min(410, H - 80)
+        local pw = math.min(540, math.max(280, W - 32))
+        local ph = math.min(410, math.max(200, H - 64))
         local px = math.floor((W - pw) * 0.5)
-        local py = math.max(54, math.floor((H - ph) * 0.25))
+        local py = math.max(44, math.floor((H - ph) * 0.24))
 
         UI.set_color(UI.theme.bg)
         love.graphics.rectangle("fill", px, py, pw, ph)
@@ -328,47 +478,88 @@ function Actions.draw_overlays(W, H, state, dispatch)
 
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_dim)
-        love.graphics.print("COMMAND PALETTE  (Enter to run · Esc to close)", px + 12, py + 10)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "COMMAND PALETTE  (Enter to run · Esc to close)", pw - 24), px + 12, py + 10)
 
-        UI.text_box("cmd_palette_search", Actions.palette_query, "Type a command, workspace, or effect…", px + 12, py + 28, pw - 24, 28)
+        local _, cleared = UI.text_box("cmd_palette_search", Actions.palette_query, "Type a command, workspace, or effect…", px + 12, py + 28, pw - 24, 28, {
+            on_change = function(nv)
+                Actions.palette_query = nv
+                Actions.palette_sel = 1
+                Actions.palette_scroll = 0
+            end,
+        })
+        if cleared then
+            Actions.palette_query = ""
+            Actions.palette_sel = 1
+            Actions.palette_scroll = 0
+        end
 
         local list = Actions.filtered_commands(Actions.palette_query)
         Actions.palette_sel = math.max(1, math.min(math.max(1, #list), Actions.palette_sel))
 
-        local ly = py + 64
-        local max_rows = math.floor((ph - 74) / 28)
-        for i = 1, math.min(#list, max_rows) do
-            local cmd = list[i]
-            local is_sel = (i == Actions.palette_sel)
-            local hov = UI.in_rect(px + 10, ly, pw - 20, 26)
-            if hov then Actions.palette_sel = i end
-            if is_sel or hov then
-                UI.set_color(is_sel and UI.theme.surface_active or UI.theme.surface_hi)
-                love.graphics.rectangle("fill", px + 10, ly, pw - 20, 26)
-            end
-            love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(UI.theme.text_muted)
-            love.graphics.print("[" .. cmd.category .. "]", px + 16, ly + 6)
-            UI.set_color(UI.theme.text)
-            love.graphics.print(cmd.label, px + 104, ly + 6)
-            if cmd.shortcut ~= "" then
-                local sw = UI.fonts.xs:getWidth(cmd.shortcut)
-                UI.set_color(UI.theme.text_dim)
-                love.graphics.print(cmd.shortcut, px + pw - sw - 18, ly + 6)
-            end
-            if hov and UI.pressed then
-                Actions.close_command_palette()
-                dispatch(cmd.id)
-                return true
-            end
-            ly = ly + 28
+        local list_x = px + 8
+        local list_y = py + 62
+        local list_w = pw - 16
+        local list_h = math.max(60, ph - 70)
+        local row_h = 28
+
+        -- Ensure keyboard selection stays scrolled into view
+        local sel_top = (Actions.palette_sel - 1) * row_h
+        if sel_top < (Actions.palette_scroll or 0) then
+            Actions.palette_scroll = sel_top
+        elseif sel_top + row_h > (Actions.palette_scroll or 0) + list_h then
+            Actions.palette_scroll = sel_top + row_h - list_h
         end
+
+        UI.register_scroll_region("cmd_palette_list", list_x, list_y, list_w, list_h, 150, function(dy)
+            Actions.palette_scroll = math.max(0, math.min(Actions._palette_max_scroll or 0, (Actions.palette_scroll or 0) - dy * 36))
+            return true
+        end)
+
+        UI.push_clip(list_x, list_y, list_w, list_h)
+        local inner_w = list_w - 10
+        local ly = list_y - (Actions.palette_scroll or 0)
 
         if #list == 0 then
             love.graphics.setFont(UI.fonts.sm)
             UI.set_color(UI.theme.text_muted)
-            love.graphics.print("No matching commands.", px + 16, ly + 10)
+            love.graphics.print("No matching commands.", list_x + 8, list_y + 10)
+        else
+            for i, cmd in ipairs(list) do
+                if ly + row_h >= list_y and ly <= list_y + list_h then
+                    local is_sel = (i == Actions.palette_sel)
+                    local hov = UI.in_rect(list_x + 2, ly, inner_w, 26)
+                    if hov then Actions.palette_sel = i end
+                    if is_sel or hov then
+                        UI.set_color(is_sel and UI.theme.surface_active or UI.theme.surface_hi)
+                        love.graphics.rectangle("fill", list_x + 2, ly, inner_w, 26)
+                    end
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.text_muted)
+                    love.graphics.print("[" .. cmd.category .. "]", list_x + 8, ly + 6)
+                    local sw = (cmd.shortcut ~= "") and (UI.fonts.xs:getWidth(cmd.shortcut) + 12) or 0
+                    UI.set_color(UI.theme.text)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, cmd.label, math.max(40, inner_w - 104 - sw)), list_x + 96, ly + 6)
+                    if cmd.shortcut ~= "" then
+                        UI.set_color(UI.theme.text_dim)
+                        love.graphics.print(cmd.shortcut, list_x + inner_w - UI.fonts.xs:getWidth(cmd.shortcut) - 6, ly + 6)
+                    end
+                    if hov and UI.pressed then
+                        UI.pop_clip()
+                        Actions.close_command_palette()
+                        dispatch(cmd.id)
+                        return true
+                    end
+                end
+                ly = ly + row_h
+            end
         end
+
+        local content_h = #list * row_h + 4
+        UI.pop_clip()
+
+        Actions._palette_max_scroll = math.max(0, content_h - list_h)
+        local ns = UI.draw_scrollbar("cmd_palette_sb", list_x, list_y, list_w, list_h, Actions.palette_scroll, content_h)
+        Actions.palette_scroll = math.max(0, math.min(Actions._palette_max_scroll, ns))
 
         if UI.pressed and not UI.in_rect(px, py, pw, ph) then
             Actions.close_command_palette()
@@ -383,10 +574,6 @@ function Actions.handle_palette_key(key, dispatch)
     if key == "escape" then
         Actions.close_command_palette()
         return true
-    elseif key == "backspace" then
-        Actions.palette_query = UI.utf8_pop(Actions.palette_query)
-        Actions.palette_sel = 1
-        return true
     elseif key == "up" then
         Actions.palette_sel = math.max(1, Actions.palette_sel - 1)
         return true
@@ -400,14 +587,23 @@ function Actions.handle_palette_key(key, dispatch)
         Actions.close_command_palette()
         if cmd then dispatch(cmd.id) end
         return true
+    else
+        local nq, handled = UI.text_edit_key("cmd_palette_search", Actions.palette_query, key)
+        if nq ~= Actions.palette_query then
+            Actions.palette_query = nq
+            Actions.palette_sel = 1
+            Actions.palette_scroll = 0
+        end
+        if handled then return true end
     end
     return true
 end
 
 function Actions.handle_palette_text(t)
     if not Actions.palette_open then return false end
-    Actions.palette_query = Actions.palette_query .. t
+    Actions.palette_query = UI.text_edit_insert("cmd_palette_search", Actions.palette_query, t)
     Actions.palette_sel = 1
+    Actions.palette_scroll = 0
     return true
 end
 

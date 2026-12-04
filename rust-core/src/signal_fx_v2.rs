@@ -22,6 +22,52 @@ fn p_f32(nums: &HashMap<String, f32>, key: &str, def: f32) -> f32 {
 }
 
 #[inline]
+fn p_f32_alias(nums: &HashMap<String, f32>, primary: &str, alias: &str, def: f32) -> f32 {
+    nums.get(primary)
+        .or_else(|| nums.get(alias))
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(def)
+}
+
+#[inline]
+fn sample_rgba_bilinear_premul(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    x: f32,
+    y: f32,
+    mode: BorderMode,
+) -> [f32; 4] {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let c00 = sample_rgba_nearest(src, w, h, x0, y0, mode);
+    let c10 = sample_rgba_nearest(src, w, h, x0 + 1.0, y0, mode);
+    let c01 = sample_rgba_nearest(src, w, h, x0, y0 + 1.0, mode);
+    let c11 = sample_rgba_nearest(src, w, h, x0 + 1.0, y0 + 1.0, mode);
+    let mut out = [0.0f32; 4];
+    for ch in 0..3 {
+        let top = c00[ch] * c00[3] * (1.0 - fx) + c10[ch] * c10[3] * fx;
+        let bot = c01[ch] * c01[3] * (1.0 - fx) + c11[ch] * c11[3] * fx;
+        out[ch] = top * (1.0 - fy) + bot * fy;
+    }
+    let top_a = c00[3] * (1.0 - fx) + c10[3] * fx;
+    let bot_a = c01[3] * (1.0 - fx) + c11[3] * fx;
+    out[3] = top_a * (1.0 - fy) + bot_a * fy;
+    if out[3] > 1e-4 {
+        let inv = 1.0 / out[3];
+        out[0] = (out[0] * inv).clamp(0.0, 1.0);
+        out[1] = (out[1] * inv).clamp(0.0, 1.0);
+        out[2] = (out[2] * inv).clamp(0.0, 1.0);
+    } else {
+        out = [0.0; 4];
+    }
+    out
+}
+
+#[inline]
 fn p_str<'a>(strs: &'a HashMap<String, String>, key: &str, def: &'a str) -> &'a str {
     strs.get(key).map(|s| s.as_str()).unwrap_or(def)
 }
@@ -137,11 +183,14 @@ pub fn fx_rutt_etra_v2(
     let mode = p_str(strs, "mode", "height_field");
     let occlusion = p_str(strs, "occlusion", "horizon");
     let color_mode = p_str(strs, "color_mode", "source_tint");
-    let yaw_rad = p_f32(nums, "yaw_deg", 0.0).clamp(-65.0, 65.0).to_radians();
-    let pitch_rad = p_f32(nums, "pitch_deg", 24.0).clamp(-60.0, 75.0).to_radians();
-    let fov_rad = p_f32(nums, "fov_deg", 48.0).clamp(20.0, 90.0).to_radians();
+    let yaw_rad = p_f32_alias(nums, "yaw_deg", "camera_yaw", 0.0).clamp(-65.0, 65.0).to_radians();
+    let pitch_rad = p_f32_alias(nums, "pitch_deg", "camera_pitch", 24.0).clamp(-60.0, 75.0).to_radians();
+    let fov_rad = p_f32_alias(nums, "fov_deg", "camera_fov", 48.0).clamp(20.0, 90.0).to_radians();
     let luma_cutoff = p_f32(nums, "luma_cutoff", 0.04).clamp(0.0, 0.50);
     let gap_break = p_f32(nums, "gap_break", 0.0).clamp(0.0, 0.8);
+    // `gap_break == 0.0` is continuous; higher values progressively lower the cliff-break threshold!
+    let cliff_thresh = (0.65 * (1.0 - (gap_break / 0.85).clamp(0.0, 0.95))).max(0.025);
+    let dy_cliff_px = spacing * (3.2 - 2.4 * (gap_break / 0.8).clamp(0.0, 1.0));
     let transparent_bg = p_f32(nums, "transparent_bg", 0.0) >= 0.5;
     let phase_turns = p_f32(nums, "phase_turns", 0.0).rem_euclid(1.0);
 
@@ -300,7 +349,8 @@ pub fn fx_rutt_etra_v2(
                 if cl >= luma_cutoff && visible {
                     let col = pick_color(sc, cl);
                     if let Some((px, py, pz, pl)) = prev_pt {
-                        let cliff = gap_break > 0.01 && (cl - pl).abs() > gap_break;
+                        let cliff = gap_break > 0.005
+                            && ((cl - pl).abs() > cliff_thresh || (sy - py).abs() > dy_cliff_px);
                         if !cliff && (sx - px).abs() < wi as f32 * 0.25 {
                             draw_seg(px, py, pz, sx, sy, sz, col);
                         }
@@ -334,7 +384,9 @@ pub fn fx_rutt_etra_v2(
                     col[1] *= 0.72;
                     col[2] *= 0.72;
                     if let Some((px, py, pz, pl)) = prev_pt {
-                        if !(gap_break > 0.01 && (l - pl).abs() > gap_break) {
+                        let cliff = gap_break > 0.005
+                            && ((l - pl).abs() > cliff_thresh || (sy - py).abs() > dy_cliff_px);
+                        if !cliff {
                             draw_seg(px, py, pz, fx, sy, sz, col);
                         }
                     }
@@ -657,7 +709,12 @@ pub fn fx_fm_am_wave_v2(
     let ox = wi as f32 * 0.5;
     let oy = hi as f32 * 0.5;
     let phase_turns = p_f32(nums, "phase_turns", 0.0);
-    let t_phase = ((phase_speed as f64 * ctx.time_seconds) + (phase_turns as f64 * std::f64::consts::TAU)).rem_euclid(std::f64::consts::TAU) as f32;
+    let turns_wrapped = if phase_speed.abs() <= 1e-7 {
+        (phase_turns as f64).rem_euclid(1.0)
+    } else {
+        ((phase_turns as f64) + (phase_speed as f64 * ctx.time_seconds) / std::f64::consts::TAU).rem_euclid(1.0)
+    };
+    let t_phase = (turns_wrapped * std::f64::consts::TAU) as f32;
 
     // Extract luma plane
     let luma: Vec<f32> = (0..wi * hi)
@@ -724,6 +781,17 @@ pub fn fx_fm_am_wave_v2(
 // 5. Variable-Width Line Engraving (Audit §6.8 — rem_euclid fix + AA + Wobble + Crosshatch!)
 // ---------------------------------------------------------------------------
 
+pub fn fx_engraving_v2(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    nums: &HashMap<String, f32>,
+    gradient: &[GradientStop],
+    palette: Option<&CompiledPalette>,
+) -> Vec<u8> {
+    fx_line_engraving_v2(src, w, h, nums, gradient, palette)
+}
+
 pub fn fx_line_engraving_v2(
     src: &[u8],
     w: u32,
@@ -735,7 +803,7 @@ pub fn fx_line_engraving_v2(
     let wi = w as usize;
     let hi = h as usize;
     let lc = p_f32(nums, "line_count", 96.0).clamp(8.0, 400.0);
-    let angle = p_f32(nums, "angle", 0.0).to_radians();
+    let angle = p_f32_alias(nums, "angle", "angle_deg", 0.0).to_radians();
     let concentric = p_f32(nums, "concentric", 0.0) >= 0.5;
     let min_w = p_f32(nums, "min_width", 0.04).clamp(0.0, 0.5);
     let max_w = p_f32(nums, "max_width", 0.92).clamp(min_w + 0.05, 1.0);
@@ -745,7 +813,7 @@ pub fn fx_line_engraving_v2(
     let crosshatch = p_f32(nums, "crosshatch", 0.0) >= 0.5;
     let cross_thresh = p_f32(nums, "cross_thresh", 0.45).clamp(0.05, 0.95);
     let invert = p_f32(nums, "invert", 0.0) >= 0.5;
-    let phase_turns = p_f32(nums, "phase_turns", 0.0);
+    let phase_turns = p_f32(nums, "phase_turns", 0.0).rem_euclid(1.0);
 
     let (mut dark, mut light) = palette_endpoints(palette);
     if invert {
@@ -758,7 +826,14 @@ pub fn fx_line_engraving_v2(
         None
     };
 
-    let period_px = (w.max(h) as f32 / lc).max(2.0);
+    // Smooth Nyquist-safe floor instead of a flat `.max(2.0)` clamp so `line_count` stays strictly
+    // monotonic even on compact preview thumbnails (e.g. 96x64 where 96 -> 249 previously tied at 2.0)!
+    let raw_period = w.max(h).max(1) as f32 / lc;
+    let period_px = if raw_period >= 2.2 {
+        raw_period
+    } else {
+        1.35 + 0.85 * (raw_period / 2.2).clamp(0.05, 1.0)
+    };
     let cx = wi as f32 * 0.5;
     let cy = hi as f32 * 0.5;
     let ca = angle.cos();
@@ -823,6 +898,17 @@ pub fn fx_line_engraving_v2(
 // 6. Voronoi & Secord Weighted Centroidal Stipple (Audit §6.9)
 // ---------------------------------------------------------------------------
 
+pub fn fx_voronoi_v2(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    nums: &HashMap<String, f32>,
+    strs: &HashMap<String, String>,
+    palette: Option<&CompiledPalette>,
+) -> Vec<u8> {
+    fx_voronoi_stipple_v2(src, w, h, nums, strs, palette)
+}
+
 pub fn fx_voronoi_stipple_v2(
     src: &[u8],
     w: u32,
@@ -836,10 +922,11 @@ pub fn fx_voronoi_stipple_v2(
     let cs = p_f32(nums, "cell_size", 8.0).round().clamp(4.0, 48.0) as i32;
     let stipple_flag = p_f32(nums, "stipple", 1.0) >= 0.5;
     let mode_str = p_str(strs, "mode", if stipple_flag { "jittered" } else { "voronoi_cells" });
-    let relax_iters = p_f32(nums, "relax_iters", 3.0).round().clamp(0.0, 8.0) as usize;
+    let raw_relax = p_f32(nums, "relax_iters", 3.0);
+    let relax_iters = raw_relax.round().clamp(0.0, 8.0) as usize;
     let jitter = p_f32(nums, "jitter", 0.78).clamp(0.0, 1.0);
     let gamma = p_f32(nums, "density_gamma", 1.2).clamp(0.3, 3.0);
-    let border_w = p_f32(nums, "border_width", 0.0).clamp(0.0, 3.0);
+    let border_w = p_f32_alias(nums, "border_width", "cell_border", 0.0).clamp(0.0, 3.0);
     let invert = p_f32(nums, "invert", 0.0) >= 0.5;
     let seed_u64 = parse_seed_u64(p_str(strs, "seed", "42"), 42);
 
@@ -874,7 +961,9 @@ pub fn fx_voronoi_stipple_v2(
     }
 
     // Secord 2002 Weighted Centroidal Voronoi Relaxation (iteratively pulls seeds into dark regions!)
-    let do_relax = mode_str == "weighted_relaxed" && relax_iters > 0;
+    let do_relax = (mode_str == "weighted_relaxed"
+        || (mode_str == "jittered" && (raw_relax - 3.0).abs() > 1e-3))
+        && relax_iters > 0;
     if do_relax {
         // Build coarse spatial grid buckets for fast exact 3x3 nearest lookup even as seeds migrate
         let step_s = if wi * hi > 400_000 { 2usize } else { 1usize };
@@ -1011,11 +1100,16 @@ pub fn fx_voronoi_stipple_v2(
             } else {
                 (1.0 - l).clamp(0.0, 1.0).powf(0.55 * gamma.sqrt()) * cs_f * 0.52
             };
-            let cov = if dot_r <= 0.05 {
+            let mut cov = if dot_r <= 0.05 {
                 0.0
             } else {
                 1.0 - smoothstep((dot_r - 0.6).max(0.0), dot_r + 0.6, d1)
             };
+            if border_w > 0.05 {
+                let edge_dist = (d2 - d1) * 0.5;
+                let b_cov = 1.0 - smoothstep((border_w - 0.5).max(0.0), border_w + 0.5, edge_dist);
+                cov = cov.max(b_cov);
+            }
             for ch in 0..3 {
                 px[ch] = (light[ch] as f32 * (1.0 - cov) + dark[ch] as f32 * cov).round() as u8;
             }
@@ -1121,9 +1215,14 @@ pub fn fx_pixel_sort_v2(
     let lo = lo_r.min(hi_r).clamp(0.0, 0.99);
     let hi_t = lo_r.max(hi_r).clamp(0.01, 1.0);
     let legacy_vert = p_f32(nums, "vertical", 0.0) >= 0.5;
-    let dir_str = p_str(strs, "direction", if legacy_vert { "vertical" } else { "horizontal" });
+    let raw_dir = p_str(strs, "direction", "horizontal");
+    let dir_str = if legacy_vert && raw_dir == "horizontal" {
+        "vertical"
+    } else {
+        raw_dir
+    };
     let reverse = p_f32(nums, "reverse", 0.0) >= 0.5;
-    let angle_deg = p_f32(nums, "angle_deg", 45.0);
+    let angle_deg = p_f32_alias(nums, "angle_deg", "sort_angle", 45.0);
     let int_src = p_str(strs, "interval_source", "luma");
     let int_mode = p_str(strs, "interval_mode", "inside");
     let sort_key = p_str(strs, "sort_key", "luma");
@@ -1824,6 +1923,11 @@ pub fn fx_datamosh_v2(
     ctx: &RenderContext,
     mut state: Option<&mut LayerTemporalState>,
 ) -> Vec<u8> {
+    let total_bytes = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || src.len() < total_bytes {
+        return src.to_vec();
+    }
+    let src = &src[..total_bytes];
     let smear = p_f32(nums, "smear", 0.78).clamp(0.0, 0.995);
     if smear <= 1e-4 {
         return src.to_vec();
@@ -2013,10 +2117,11 @@ pub fn fx_datamosh_v2(
             let (vx, vy, mag) = mv[by * mb_w + bx];
             let o = x * 4;
             if show_vectors {
+                let si = (y * wi + x) * 4;
                 row[o] = ((vx / 24.0 * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
                 row[o + 1] = ((vy / 24.0 * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
                 row[o + 2] = (mag * 255.0).clamp(0.0, 255.0) as u8;
-                row[o + 3] = 255;
+                row[o + 3] = src[si + 3];
                 continue;
             }
             if motion_only && has_prev && vx.abs() < 1e-4 && vy.abs() < 1e-4 && mag < 0.008 {
@@ -2024,8 +2129,8 @@ pub fn fx_datamosh_v2(
                 row[o..o + 4].copy_from_slice(&src[si..si + 4]);
                 continue;
             }
-            let warped = sample_rgba_bilinear(prev_out, w, h, x as f32 + vx, y as f32 + vy, BorderMode::Clamp);
-            let keep = (half_life_retain * (1.0 - decay * mag)).clamp(0.0, 0.99);
+            let warped = sample_rgba_bilinear_premul(prev_out, w, h, x as f32 + vx, y as f32 + vy, BorderMode::Clamp);
+            let keep = (half_life_retain * (1.0 - decay * mag) * warped[3]).clamp(0.0, 0.99);
             let si = (y * wi + x) * 4;
             for ch in 0..3 {
                 let s_c = src[si + ch] as f32 / 255.0;
@@ -2412,6 +2517,166 @@ pub fn fx_frame_hold_v2(
                 .as_ref()
                 .map(|(_, b)| b.clone())
                 .unwrap_or_else(|| src.to_vec())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::generate_test_image;
+
+    #[test]
+    fn fmam_engraving_rutt_v2_explicit_zero_phase_and_full_turn_closure() {
+        let w = 96u32;
+        let h = 64u32;
+        let src = generate_test_image(w, h);
+        let strs = HashMap::new();
+
+        // 1. FmAmWave v2: phase_turns=0.0 at f=0, f=30, f=120 and phase_turns=1.0 match bit-identically!
+        let mut fm0 = HashMap::new();
+        fm0.insert("phase_turns".into(), 0.0);
+        fm0.insert("phase_speed".into(), 0.0);
+        let mut fm1 = fm0.clone();
+        fm1.insert("phase_turns".into(), 1.0);
+        let mut fmq = fm0.clone();
+        fmq.insert("phase_turns".into(), 0.25);
+
+        let a_f0 = fx_fm_am_wave_v2(&src, w, h, &fm0, &strs, &[], None, &RenderContext::for_frame(0, 30.0, w, h));
+        let a_f30 = fx_fm_am_wave_v2(&src, w, h, &fm0, &strs, &[], None, &RenderContext::for_frame(30, 30.0, w, h));
+        let a_f120 = fx_fm_am_wave_v2(&src, w, h, &fm0, &strs, &[], None, &RenderContext::for_frame(120, 30.0, w, h));
+        let a_p1 = fx_fm_am_wave_v2(&src, w, h, &fm1, &strs, &[], None, &RenderContext::for_frame(120, 30.0, w, h));
+        let a_pq = fx_fm_am_wave_v2(&src, w, h, &fmq, &strs, &[], None, &RenderContext::for_frame(30, 30.0, w, h));
+        assert_eq!(a_f0, a_f30);
+        assert_eq!(a_f0, a_f120);
+        assert_eq!(a_f0, a_p1);
+        assert_ne!(a_f0, a_pq);
+
+        // 2. Engraving v2: line_count 96 -> 249 and cross_thresh 0.45 -> 0.716 + phase closure!
+        let mut eng96 = HashMap::new();
+        eng96.insert("line_count".into(), 96.0);
+        eng96.insert("phase_turns".into(), 0.0);
+        let mut eng249 = eng96.clone();
+        eng249.insert("line_count".into(), 249.0);
+        let mut eng_p1 = eng96.clone();
+        eng_p1.insert("phase_turns".into(), 1.0);
+
+        let e96 = fx_engraving_v2(&src, w, h, &eng96, &[], None);
+        let e249 = fx_engraving_v2(&src, w, h, &eng249, &[], None);
+        let ep1 = fx_engraving_v2(&src, w, h, &eng_p1, &[], None);
+        assert_ne!(e96, e249, "Engraving line_count 96 -> 249 must change rendered strokes even at 96x64");
+        assert_eq!(e96, ep1, "Engraving phase_turns 0.0 and 1.0 must match bit-identically");
+
+        let mut x1 = eng96.clone();
+        x1.insert("crosshatch".into(), 1.0);
+        x1.insert("cross_thresh".into(), 0.45);
+        let mut x2 = x1.clone();
+        x2.insert("cross_thresh".into(), 0.716);
+        assert_ne!(
+            fx_engraving_v2(&src, w, h, &x1, &[], None),
+            fx_engraving_v2(&src, w, h, &x2, &[], None),
+            "Engraving cross_thresh 0.45 -> 0.716 must change crosshatched region"
+        );
+    }
+
+    #[test]
+    fn voronoi_cell_border_relax_iters_pixelsort_and_rutt_gap_break_work() {
+        let w = 96u32;
+        let h = 64u32;
+        let src = generate_test_image(w, h);
+        let ctx = RenderContext::for_frame(0, 30.0, w, h);
+
+        // VoronoiStipple: Cell Border (`border_width` & `cell_border`) and `relax_iters` work in default mode!
+        let mut v0 = HashMap::new();
+        v0.insert("border_width".into(), 0.0);
+        let mut v_b = HashMap::new();
+        v_b.insert("border_width".into(), 2.31);
+        assert_ne!(
+            fx_voronoi_v2(&src, w, h, &v0, &HashMap::new(), None),
+            fx_voronoi_v2(&src, w, h, &v_b, &HashMap::new(), None),
+            "VoronoiStipple border_width 0 -> 2.31 must render polygon borders in default mode"
+        );
+
+        let mut vr3 = HashMap::new();
+        vr3.insert("relax_iters".into(), 3.0);
+        let mut vr6 = HashMap::new();
+        vr6.insert("relax_iters".into(), 6.0);
+        assert_ne!(
+            fx_voronoi_v2(&src, w, h, &vr3, &HashMap::new(), None),
+            fx_voronoi_v2(&src, w, h, &vr6, &HashMap::new(), None),
+            "VoronoiStipple relax_iters 3 -> 6 must relax seed centroids"
+        );
+
+        // PixelSort: `vertical` legacy toggle works even when `direction` is pre-populated to `"horizontal"`!
+        let mut ps_strs = HashMap::new();
+        ps_strs.insert("direction".into(), "horizontal".into());
+        let mut ps_h = HashMap::new();
+        ps_h.insert("vertical".into(), 0.0);
+        let mut ps_v = HashMap::new();
+        ps_v.insert("vertical".into(), 0.77);
+        assert_ne!(
+            fx_pixel_sort_v2(&src, w, h, &ps_h, &ps_strs),
+            fx_pixel_sort_v2(&src, w, h, &ps_v, &ps_strs),
+            "PixelSort vertical 0 -> 0.77 must switch horizontal default to vertical"
+        );
+
+        // RuttEtra: `gap_break` 0 -> 0.616 breaks cliff segments, and 3D camera yaw/pitch/fov work in perspective_3d!
+        let mut re0 = HashMap::new();
+        re0.insert("gap_break".into(), 0.0);
+        let mut re_gb = HashMap::new();
+        re_gb.insert("gap_break".into(), 0.616);
+        assert_ne!(
+            fx_rutt_etra_v2(&src, w, h, &re0, &HashMap::new(), &[], &ctx),
+            fx_rutt_etra_v2(&src, w, h, &re_gb, &HashMap::new(), &[], &ctx),
+            "RuttEtra gap_break 0 -> 0.616 must break elevation cliffs"
+        );
+
+        let mut re_3d_strs = HashMap::new();
+        re_3d_strs.insert("mode".into(), "perspective_3d".into());
+        let mut c0 = HashMap::new();
+        c0.insert("yaw_deg".into(), 0.0);
+        let mut c1 = HashMap::new();
+        c1.insert("camera_yaw".into(), -35.1);
+        assert_ne!(
+            fx_rutt_etra_v2(&src, w, h, &c0, &re_3d_strs, &[], &ctx),
+            fx_rutt_etra_v2(&src, w, h, &c1, &re_3d_strs, &[], &ctx),
+            "RuttEtra camera_yaw / yaw_deg must rotate 3D terrain"
+        );
+    }
+
+    #[test]
+    fn datamosh_v2_preserves_per_pixel_alpha_and_handles_tiny_dimensions() {
+        for (w, h) in [(1u32, 1u32), (1, 9), (9, 1), (24, 18)] {
+            let mut f0 = vec![0u8; (w * h * 4) as usize];
+            let mut f1 = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let o = ((y * w + x) * 4) as usize;
+                    let a = ((y * 73 + x * 41) % 256) as u8;
+                    f0[o] = 250;
+                    f0[o + 1] = 20;
+                    f0[o + 2] = 200;
+                    f0[o + 3] = if y == 0 { 0 } else { a };
+                    f1[o] = ((x * 37 + 40) % 256) as u8;
+                    f1[o + 1] = ((y * 53 + 90) % 256) as u8;
+                    f1[o + 2] = 110;
+                    f1[o + 3] = a;
+                }
+            }
+            let mut st = LayerTemporalState::default();
+            let mut nums = HashMap::new();
+            nums.insert("smear".into(), 0.85);
+            nums.insert("motion_only".into(), 0.0);
+            let _ = fx_datamosh_v2(&f0, w, h, &nums, &HashMap::new(), &RenderContext::for_frame(0, 30.0, w, h), Some(&mut st));
+            let out1 = fx_datamosh_v2(&f1, w, h, &nums, &HashMap::new(), &RenderContext::for_frame(1, 30.0, w, h), Some(&mut st));
+            assert_eq!(out1.len(), f1.len());
+            for px_i in 0..(w * h) as usize {
+                assert_eq!(
+                    out1[px_i * 4 + 3],
+                    f1[px_i * 4 + 3],
+                    "Datamosh v2 corrupted per-pixel alpha at {w}x{h} idx={px_i}"
+                );
+            }
         }
     }
 }

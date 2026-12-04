@@ -2,7 +2,6 @@
 //! Every parameter exposed in `registry.rs` is genuinely consumed here with exact
 //! identity bypasses, alpha awareness, FPS-independent timing, and deterministic seeds.
 
-use crate::adjust::separable_box_blur;
 use crate::color::luma_rec709;
 use crate::krita::{dither_factor_bayer_8, krita_noise_2d};
 use crate::render_core::{
@@ -314,7 +313,7 @@ pub fn fx_crt_v2(
     let conv_y = p_f32(nums, "convergence_y", 0.0).clamp(-8.0, 8.0);
     let corner_r = p_f32(nums, "corner_radius", 0.04).clamp(0.0, 0.25);
     let vignette = p_f32(nums, "vignette", 0.25).clamp(0.0, 1.0);
-    let phase_turns = p_f32(nums, "phase_turns", 0.0);
+    let phase_turns = p_f32(nums, "phase_turns", 0.0).rem_euclid(1.0);
 
     if scanlines < 1e-4 && curvature < 1e-4 && bloom < 1e-4 && (mask_type == "none" || mask_str < 1e-4)
         && conv_x.abs() < 1e-3 && conv_y.abs() < 1e-3 && corner_r < 1e-4 && vignette < 1e-4
@@ -467,25 +466,27 @@ pub fn fx_chromatic_v2(
         let yf = y as f32;
         for x in 0..wi {
             let xf = x as f32;
-            let (dx, dy) = match mode {
+            let (dx, dy, gdx, gdy) = match mode {
                 "radial" => {
                     let vx = xf - cx;
                     let vy = yf - cy;
                     let r_norm = (vx.hypot(vy) / max_r.max(1.0)).clamp(0.0, 1.5);
                     let len = vx.hypot(vy).max(1e-4);
-                    (vx / len * amount * r_norm * r_norm * 2.2, vy / len * amount * r_norm * r_norm * 2.2)
+                    let f_rb = amount * r_norm * r_norm * 2.2 / len;
+                    let f_g = g_off * r_norm * r_norm * 2.2 / len;
+                    (vx * f_rb, vy * f_rb, vx * f_g, vy * f_g)
                 }
                 "tangential" => {
                     let vx = xf - cx;
                     let vy = yf - cy;
                     let r_norm = (vx.hypot(vy) / max_r.max(1.0)).clamp(0.0, 1.5);
                     let len = vx.hypot(vy).max(1e-4);
-                    (-vy / len * amount * r_norm * 1.8, vx / len * amount * r_norm * 1.8)
+                    let f_rb = amount * r_norm * 1.8 / len;
+                    let f_g = g_off * r_norm * 1.8 / len;
+                    (-vy * f_rb, vx * f_rb, -vy * f_g, vx * f_g)
                 }
-                _ => (amount * ca, amount * sa),
+                _ => (amount * ca, amount * sa, g_off * ca, g_off * sa),
             };
-            let gdx = g_off * ca;
-            let gdy = g_off * sa;
             let cr = sample_rgba_bilinear(src, w, h, xf + dx, yf + dy, border);
             let cg = sample_rgba_bilinear(src, w, h, xf + gdx, yf + gdy, border);
             let cb = sample_rgba_bilinear(src, w, h, xf - dx, yf - dy, border);
@@ -519,12 +520,13 @@ pub fn fx_glitch_slice_v2(
     let rgb_split = p_f32(nums, "rgb_split", 6.0).clamp(0.0, 48.0);
     let direction = p_str(strs, "direction", "horizontal");
     let slice_op = p_str(strs, "slice_op", "shift");
-    let lock_seed = p_f32(nums, "lock_seed", 0.0) >= 0.5;
+    let lock_seed = p_f32(nums, "lock_seed", 0.0) >= 0.5
+        || p_f32(nums, "seed_lock", 0.0) >= 0.5;
     let base_seed = parse_seed_u64(p_str(strs, "seed", "77"), 77);
     let seed = if lock_seed {
         base_seed
     } else {
-        base_seed ^ (ctx.frame_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        base_seed ^ (ctx.frame_idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
     };
 
     let wi = w as usize;
@@ -768,6 +770,102 @@ pub fn fx_sobel_edge_v2(
 // 8. Blur & Unsharp Mask Sharpen V2 (Alpha-Premultiplied Gaussian — Audit §8.8)
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn sample_rgba_bilinear_premul(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    x: f32,
+    y: f32,
+    mode: BorderMode,
+) -> [f32; 4] {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let c00 = sample_rgba_nearest(src, w, h, x0, y0, mode);
+    let c10 = sample_rgba_nearest(src, w, h, x0 + 1.0, y0, mode);
+    let c01 = sample_rgba_nearest(src, w, h, x0, y0 + 1.0, mode);
+    let c11 = sample_rgba_nearest(src, w, h, x0 + 1.0, y0 + 1.0, mode);
+    let mut out = [0.0f32; 4];
+    for ch in 0..3 {
+        let top = c00[ch] * c00[3] * (1.0 - fx) + c10[ch] * c10[3] * fx;
+        let bot = c01[ch] * c01[3] * (1.0 - fx) + c11[ch] * c11[3] * fx;
+        out[ch] = top * (1.0 - fy) + bot * fy;
+    }
+    let top_a = c00[3] * (1.0 - fx) + c10[3] * fx;
+    let bot_a = c01[3] * (1.0 - fx) + c11[3] * fx;
+    out[3] = top_a * (1.0 - fy) + bot_a * fy;
+    out
+}
+
+fn separable_box_blur_premul(src: &[u8], w: u32, h: u32, radius: i32) -> Vec<u8> {
+    if w == 0 || h == 0 || src.len() < (w as usize) * (h as usize) * 4 {
+        return src.to_vec();
+    }
+    let wi = w as i32;
+    let hi = h as i32;
+    let r = radius.max(1);
+    let n = (w as usize) * (h as usize);
+    let mut tmp = vec![[0.0f32; 4]; n];
+
+    tmp.par_chunks_exact_mut(w as usize)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let row = &src[y * (w as usize) * 4..(y + 1) * (w as usize) * 4];
+            for x in 0..wi {
+                let x0 = (x - r).max(0);
+                let x1 = (x + r).min(wi - 1);
+                let inv = 1.0 / (x1 - x0 + 1) as f32;
+                let mut sum = [0.0f32; 4];
+                for sx in x0..=x1 {
+                    let o = (sx as usize) * 4;
+                    let a = row[o + 3] as f32 / 255.0;
+                    sum[0] += (row[o] as f32 / 255.0) * a;
+                    sum[1] += (row[o + 1] as f32 / 255.0) * a;
+                    sum[2] += (row[o + 2] as f32 / 255.0) * a;
+                    sum[3] += a;
+                }
+                out_row[x as usize] = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+            }
+        });
+
+    let mut out = vec![0u8; n * 4];
+    out.par_chunks_exact_mut((w as usize) * 4)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let yi = y as i32;
+            let y0 = (yi - r).max(0);
+            let y1 = (yi + r).min(hi - 1);
+            let inv_cnt = 1.0 / (y1 - y0 + 1) as f32;
+            for x in 0..w as usize {
+                let mut sum = [0.0f32; 4];
+                for sy in y0..=y1 {
+                    let c = tmp[(sy as usize) * (w as usize) + x];
+                    for ch in 0..4 {
+                        sum[ch] += c[ch];
+                    }
+                }
+                let a = (sum[3] * inv_cnt).clamp(0.0, 1.0);
+                let a_u8 = (a * 255.0).round() as u8;
+                let o = x * 4;
+                if a_u8 == 0 || a <= 1e-4 {
+                    out_row[o] = 0;
+                    out_row[o + 1] = 0;
+                    out_row[o + 2] = 0;
+                    out_row[o + 3] = 0;
+                } else {
+                    let inv_a = 1.0 / a;
+                    out_row[o] = (((sum[0] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    out_row[o + 1] = (((sum[1] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    out_row[o + 2] = (((sum[2] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    out_row[o + 3] = a_u8;
+                }
+            }
+        });
+    out
+}
+
 pub fn fx_blur_v2(
     src: &[u8],
     w: u32,
@@ -784,7 +882,7 @@ pub fn fx_blur_v2(
     let angle = p_f32(nums, "angle_deg", 0.0).to_radians();
 
     match kernel {
-        "box" => separable_box_blur(src, w, h, radius.round().clamp(1.0, 24.0) as i32),
+        "box" => separable_box_blur_premul(src, w, h, radius.round().clamp(1.0, 24.0) as i32),
         "motion" => {
             let wi = w as usize;
             let taps = (radius.round() as i32).clamp(2, 24);
@@ -793,14 +891,24 @@ pub fn fx_blur_v2(
             out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
                 for x in 0..wi {
                     let mut acc = [0.0f32; 4];
-                    let cnt = (taps * 2 + 1) as f32;
+                    let inv_cnt = 1.0 / (taps * 2 + 1) as f32;
                     for d in -taps..=taps {
                         let df = d as f32 * (radius / taps as f32);
-                        let c = sample_rgba_bilinear(src, w, h, x as f32 + df * ca, y as f32 + df * sa, BorderMode::Clamp);
+                        let c = sample_rgba_bilinear_premul(src, w, h, x as f32 + df * ca, y as f32 + df * sa, BorderMode::Clamp);
                         for ch in 0..4 { acc[ch] += c[ch]; }
                     }
+                    let a = (acc[3] * inv_cnt).clamp(0.0, 1.0);
+                    let a_u8 = (a * 255.0).round() as u8;
                     let o = x * 4;
-                    for ch in 0..4 { row[o + ch] = (acc[ch] / cnt * 255.0).round() as u8; }
+                    if a_u8 == 0 || a <= 1e-4 {
+                        row[o] = 0; row[o + 1] = 0; row[o + 2] = 0; row[o + 3] = 0;
+                    } else {
+                        let inv_a = 1.0 / a;
+                        row[o] = (((acc[0] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 1] = (((acc[1] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 2] = (((acc[2] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 3] = a_u8;
+                    }
                 }
             });
             out
@@ -811,6 +919,7 @@ pub fn fx_blur_v2(
             let cy = h as f32 * 0.5;
             let samples = 12usize;
             let step_str = (radius / 180.0).clamp(0.002, 0.25);
+            let inv_cnt = 1.0 / samples as f32;
             let mut out = vec![0u8; src.len()];
             out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
                 let dy = y as f32 - cy;
@@ -819,11 +928,21 @@ pub fn fx_blur_v2(
                     let mut acc = [0.0f32; 4];
                     for s in 0..samples {
                         let scale = 1.0 - step_str * (s as f32 / (samples - 1) as f32);
-                        let c = sample_rgba_bilinear(src, w, h, cx + dx * scale, cy + dy * scale, BorderMode::Clamp);
+                        let c = sample_rgba_bilinear_premul(src, w, h, cx + dx * scale, cy + dy * scale, BorderMode::Clamp);
                         for ch in 0..4 { acc[ch] += c[ch]; }
                     }
+                    let a = (acc[3] * inv_cnt).clamp(0.0, 1.0);
+                    let a_u8 = (a * 255.0).round() as u8;
                     let o = x * 4;
-                    for ch in 0..4 { row[o + ch] = (acc[ch] / samples as f32 * 255.0).round() as u8; }
+                    if a_u8 == 0 || a <= 1e-4 {
+                        row[o] = 0; row[o + 1] = 0; row[o + 2] = 0; row[o + 3] = 0;
+                    } else {
+                        let inv_a = 1.0 / a;
+                        row[o] = (((acc[0] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 1] = (((acc[1] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 2] = (((acc[2] * inv_cnt) * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        row[o + 3] = a_u8;
+                    }
                 }
             });
             out
@@ -832,7 +951,15 @@ pub fn fx_blur_v2(
             // Alpha-aware premultiplied separable Gaussian blur (Audit §8.8!)
             let sx = radius * aniso.sqrt();
             let sy = radius / aniso.sqrt();
-            separable_gaussian_rgba_premul(src, w, h, sx, sy)
+            let mut out = separable_gaussian_rgba_premul(src, w, h, sx, sy);
+            for px in out.chunks_exact_mut(4) {
+                if px[3] == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                }
+            }
+            out
         }
     }
 }
@@ -844,7 +971,10 @@ pub fn fx_sharpen_v2(src: &[u8], w: u32, h: u32, nums: &HashMap<String, f32>) ->
     }
     let radius = p_f32(nums, "radius", 1.2).clamp(0.3, 12.0);
     let thresh = p_f32(nums, "threshold", 0.02).clamp(0.0, 0.5);
-    let halo_lim = p_f32(nums, "halo_limit", 0.35).clamp(0.05, 1.0);
+    let halo_lim = p_f32(nums, "halo_limit", 0.35).clamp(0.01, 1.0);
+    // Scale normalized `[0..1]` halo limit to physical unsharp-mask edge overshoot range `[0..0.45]`
+    let limit = (halo_lim * 0.45).clamp(0.005, 1.0);
+    let gain = amount * 1.65;
     let luma_only = p_f32(nums, "luma_only", 1.0) >= 0.5;
 
     let blurred = separable_gaussian_rgba_premul(src, w, h, radius, radius);
@@ -857,7 +987,7 @@ pub fn fx_sharpen_v2(src: &[u8], w: u32, h: u32, nums: &HashMap<String, f32>) ->
                 let lb = luma_rec709(bl[0] as f32 / 255.0, bl[1] as f32 / 255.0, bl[2] as f32 / 255.0);
                 let diff = ls - lb;
                 if diff.abs() > thresh {
-                    let delta = (diff * amount).clamp(-halo_lim, halo_lim);
+                    let delta = (diff * gain).clamp(-limit, limit);
                     for ch in 0..3 {
                         let v = (px[ch] as f32 / 255.0 + delta).clamp(0.0, 1.0);
                         px[ch] = (v * 255.0).round() as u8;
@@ -869,7 +999,7 @@ pub fn fx_sharpen_v2(src: &[u8], w: u32, h: u32, nums: &HashMap<String, f32>) ->
                     let b = bl[ch] as f32 / 255.0;
                     let diff = s - b;
                     if diff.abs() > thresh {
-                        let delta = (diff * amount).clamp(-halo_lim, halo_lim);
+                        let delta = (diff * gain).clamp(-limit, limit);
                         px[ch] = ((s + delta).clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                 }
@@ -929,14 +1059,18 @@ pub fn fx_film_grain_v2(
     let size_px = p_f32(nums, "size_px", 1.2).clamp(0.5, 8.0);
     let chroma_mix = p_f32(nums, "chroma_mix", 0.15).clamp(0.0, 1.0);
     let shadow_guard = p_f32(nums, "shadow_protect", 0.25).clamp(0.0, 1.0);
-    let motion = p_str(strs, "motion", "cadence24");
+    let motion = strs
+        .get("cadence")
+        .or_else(|| strs.get("motion"))
+        .map(|s| s.as_str())
+        .unwrap_or("cadence24");
     let loop_period = p_f32(nums, "loop_period_frames", 150.0).round().clamp(2.0, 36000.0) as u64;
     let base_seed = parse_seed_u64(p_str(strs, "seed", "35"), 35);
     let tick: u64 = match motion {
         "locked" => 0,
         "periodic" => (ctx.frame_idx as u64) % loop_period,
         "every_frame" => ctx.frame_idx as u64,
-        _ => (ctx.time_seconds * 24.0).floor() as i64 as u64, // Authentic 24Hz film gate cadence!
+        _ => (ctx.time_seconds * 24.0 + 1e-6).floor() as i64 as u64, // Authentic 24Hz film gate cadence!
     };
     let seed = base_seed ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
@@ -1141,4 +1275,158 @@ pub fn fx_transform_v2(
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::generate_test_image;
+
+    #[test]
+    fn chromatic_aberration_green_offset_shifts_green_in_linear_and_radial_modes() {
+        let w = 64u32;
+        let h = 48u32;
+        let src = generate_test_image(w, h);
+
+        for mode in ["linear", "radial", "tangential"] {
+            let mut strs = HashMap::new();
+            strs.insert("mode".into(), mode.into());
+
+            let mut n0 = HashMap::new();
+            n0.insert("amount".into(), 4.0);
+            n0.insert("green_offset".into(), 0.0);
+
+            let mut n1 = n0.clone();
+            n1.insert("green_offset".into(), -8.64);
+
+            let out0 = fx_chromatic_v2(&src, w, h, &n0, &strs);
+            let out1 = fx_chromatic_v2(&src, w, h, &n1, &strs);
+            let g_changed = out0
+                .chunks_exact(4)
+                .zip(out1.chunks_exact(4))
+                .filter(|(a, b)| a[1] != b[1])
+                .count();
+            assert!(
+                g_changed > 200,
+                "ChromaticAberration green_offset in mode '{mode}' must shift green channel (changed {g_changed} px)"
+            );
+        }
+    }
+
+    #[test]
+    fn sharpen_halo_limit_clamps_overshoot_monotonically() {
+        let w = 64u32;
+        let h = 48u32;
+        // Mid-gray left half (70) to bright right half (190) step edge
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let o = (y * w as usize + x) * 4;
+                let v = if x < 32 { 70u8 } else { 190u8 };
+                src[o] = v;
+                src[o + 1] = v;
+                src[o + 2] = v;
+                src[o + 3] = 255;
+            }
+        }
+        let mut n_tight = HashMap::new();
+        n_tight.insert("amount".into(), 1.5);
+        n_tight.insert("radius".into(), 2.0);
+        n_tight.insert("halo_limit".into(), 0.10);
+
+        let mut n_mid = n_tight.clone();
+        n_mid.insert("halo_limit".into(), 0.35);
+
+        let mut n_wide = n_tight.clone();
+        n_wide.insert("halo_limit".into(), 0.7815);
+
+        let out_tight = fx_sharpen_v2(&src, w, h, &n_tight);
+        let out_mid = fx_sharpen_v2(&src, w, h, &n_mid);
+        let out_wide = fx_sharpen_v2(&src, w, h, &n_wide);
+
+        let edge_idx = (24 * w as usize + 32) * 4;
+        assert!(out_tight[edge_idx] < out_mid[edge_idx], "halo_limit 0.10 must clamp tighter than 0.35");
+        assert!(out_mid[edge_idx] < out_wide[edge_idx], "halo_limit 0.35 must clamp tighter than 0.7815");
+    }
+
+    #[test]
+    fn blur_all_kernels_premultiply_alpha_preventing_zero_alpha_rgb_bleed() {
+        let w = 32u32;
+        let h = 32u32;
+        // Left half: opaque neutral gray (120, 120, 120, 255)
+        // Right half: transparent with toxic neon magenta hidden RGB (255, 0, 255, 0)!
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let o = (y * w as usize + x) * 4;
+                if x < 16 {
+                    src[o] = 120;
+                    src[o + 1] = 120;
+                    src[o + 2] = 120;
+                    src[o + 3] = 255;
+                } else {
+                    src[o] = 255;
+                    src[o + 1] = 0;
+                    src[o + 2] = 255;
+                    src[o + 3] = 0;
+                }
+            }
+        }
+        let mut nums = HashMap::new();
+        nums.insert("radius".into(), 4.0);
+        nums.insert("angle_deg".into(), 0.0);
+
+        for kernel in ["gaussian", "box", "motion", "radial"] {
+            let mut strs = HashMap::new();
+            strs.insert("kernel".into(), kernel.into());
+            let out = fx_blur_v2(&src, w, h, &nums, &strs);
+            for px in out.chunks_exact(4) {
+                if px[3] > 0 {
+                    // Any visible/semitransparent pixel MUST stay neutral gray (R == G == B within ±2),
+                    // NEVER picking up R>>G magenta fringe from the alpha==0 region!
+                    assert!(
+                        (px[0] as i32 - px[1] as i32).abs() <= 2
+                            && (px[2] as i32 - px[1] as i32).abs() <= 2,
+                        "Blur kernel '{kernel}' leaked hidden RGB from alpha==0 pixel: {px:?}"
+                    );
+                } else {
+                    assert_eq!([px[0], px[1], px[2]], [0, 0, 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glitch_slice_lock_seed_and_film_grain_cadence_behave_distinctly() {
+        let w = 48u32;
+        let h = 36u32;
+        let src = generate_test_image(w, h);
+        let ctx0 = RenderContext::for_frame(0, 30.0, w, h);
+        let ctx1 = RenderContext::for_frame(1, 30.0, w, h);
+
+        let mut g_unlocked = HashMap::new();
+        g_unlocked.insert("intensity".into(), 0.6);
+        g_unlocked.insert("lock_seed".into(), 0.0);
+        let mut g_locked = g_unlocked.clone();
+        g_locked.insert("lock_seed".into(), 1.0);
+
+        let gu0 = fx_glitch_slice_v2(&src, w, h, &g_unlocked, &HashMap::new(), &ctx0);
+        let gu1 = fx_glitch_slice_v2(&src, w, h, &g_unlocked, &HashMap::new(), &ctx1);
+        let gl0 = fx_glitch_slice_v2(&src, w, h, &g_locked, &HashMap::new(), &ctx0);
+        let gl1 = fx_glitch_slice_v2(&src, w, h, &g_locked, &HashMap::new(), &ctx1);
+        assert_eq!(gl0, gl1, "GlitchSlice lock_seed=true must freeze pattern across frames");
+        assert_ne!(gu0, gu1, "GlitchSlice lock_seed=false must advance pattern per frame");
+        assert_ne!(gu0, gl0, "Toggling lock_seed must change output even on frame 0");
+
+        let mut fg_nums = HashMap::new();
+        fg_nums.insert("amount".into(), 0.25);
+        let mut s_24 = HashMap::new();
+        s_24.insert("motion".into(), "cadence24".into());
+        let mut s_every = HashMap::new();
+        s_every.insert("motion".into(), "every_frame".into());
+        // At frame 1 (30 fps, t = 0.0333s), 24Hz film gate holds tick 0 while every_frame advances to tick 1!
+        let f_24 = fx_film_grain_v2(&src, w, h, &fg_nums, &s_24, &ctx1);
+        let f_ev = fx_film_grain_v2(&src, w, h, &fg_nums, &s_every, &ctx1);
+        assert_ne!(f_24, f_ev, "FilmGrain cadence24 vs every_frame must differ at frame 1 (30fps)");
+    }
 }

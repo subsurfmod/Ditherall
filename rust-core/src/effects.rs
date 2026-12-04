@@ -15,7 +15,10 @@ pub fn apply_post_effects(
     cfg: &EffectsSettings,
     frame_idx: u32,
 ) -> Vec<u8> {
-    let mut buf = dithered_rgba.to_vec();
+    if w == 0 || h == 0 || dithered_rgba.len() < (w as usize) * (h as usize) * 4 {
+        return dithered_rgba.to_vec();
+    }
+    let mut buf = dithered_rgba[..(w as usize) * (h as usize) * 4].to_vec();
 
     // 1. Chromatic Aberration (horizontal R/B channel shift)
     if cfg.chromatic_aberration > 0.2 {
@@ -46,16 +49,17 @@ pub fn apply_post_effects(
             .par_chunks_exact_mut(4)
             .zip(buf.par_chunks_exact(4))
             .for_each(|(b, s)| {
-                let r = s[0] as f32 / 255.0;
-                let g = s[1] as f32 / 255.0;
-                let bl = s[2] as f32 / 255.0;
+                let af = s[3] as f32 / 255.0;
+                let r = (s[0] as f32 / 255.0) * af;
+                let g = (s[1] as f32 / 255.0) * af;
+                let bl = (s[2] as f32 / 255.0) * af;
                 let l = luma_rec709(r, g, bl);
                 if l > thresh {
-                    let gain = ((l - thresh) / (1.0 - thresh).max(0.01)).clamp(0.0, 1.0);
+                    let gain = ((l - thresh) / (1.0 - thresh).max(0.01)).clamp(0.0, 1.0) * af;
                     b[0] = (s[0] as f32 * gain) as u8;
                     b[1] = (s[1] as f32 * gain) as u8;
                     b[2] = (s[2] as f32 * gain) as u8;
-                    b[3] = 255;
+                    b[3] = s[3];
                 }
             });
         let rad = cfg.bloom_radius.clamp(1, 14) as i32;

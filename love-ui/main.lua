@@ -5,6 +5,7 @@
 local Bridge      = require("lib.ffi_bridge")
 local UI          = require("lib.ui")
 local Dialogs     = require("lib.dialogs")
+local json        = require("lib.json")
 local PresetLab   = require("lib.preset_lab")
 local Actions     = require("app.actions")
 local Welcome     = require("home.welcome")
@@ -13,6 +14,7 @@ local PrefsDialog = require("dialogs.preferences")
 local Deliver     = require("delivery.render_dialog")
 local Library     = require("widgets.library")
 local Inspector   = require("widgets.inspector")
+local Popovers    = require("widgets.popovers")
 local ImageWS     = require("image.workspace")
 local VideoWS     = require("editor.workspace")
 local KTimeline   = require("editor.timeline")
@@ -35,9 +37,16 @@ local state = {
 
     workspace_tab     = "home", -- "home" | "image" | "video" | "preset_lab"
     last_editor_tab   = "image",
+    nle_state_rev     = 0,
+    default_interp    = "EaseInOut",
+    default_loop_seconds = 5.0,
+    auto_key          = false,
+    preview_max_width = 960,
     selected_fx_id    = nil,
-    selected_anim_prop = nil, -- { scope, owner_id, effect_id, effect_name, path, label, min, max, default }
+    selected_fx_ref   = nil, -- canonical { comp_id, clip_id, scope, owner_id, effect_id }
+    selected_anim_prop = nil, -- { comp_id, clip_id, scope, owner_id, effect_id, effect_name, path, label, min, max, default }
     preset_target_snapshot = nil, -- S04-003: frozen explicit target when entering Preset Lab
+    resolve_fx_target = nil, -- bound to active_fx_target for widgets like Library
 
     -- Playback & shuttle (`J/K/L`, Space)
     playing           = false,
@@ -67,6 +76,7 @@ local function refresh_state(skip_nle)
     state.status = state.bridge:get_status() or {}
     if not skip_nle then
         state.nle = state.bridge:get_nle() or {}
+        state.nle_state_rev = (state.nle_state_rev or 0) + 1
     end
     state.missing_media = state.bridge:get_missing_media() or {}
     state.export_queue = state.bridge:get_export_queue() or {}
@@ -81,13 +91,85 @@ local function refresh_home_lists()
     state.recovery_sessions = state.bridge:scan_recovery() or {}
 end
 
+local function parse_fps_rational(raw)
+    local s = tostring(raw or "30/1"):gsub("^%s+", ""):gsub("%s+$", "")
+    local a, b = s:match("^(%d+)%s*/%s*(%d+)$")
+    if a and b then
+        local num, den = tonumber(a) or 30, tonumber(b) or 1
+        if num > 0 and den > 0 then
+            return num, den, num / den
+        end
+    end
+    local f = tonumber(s)
+    if f and f >= 1 and f <= 240 then
+        local num = math.floor(f + 0.5)
+        if math.abs(f - num) < 1e-4 then return num, 1, f end
+        return math.floor(f * 1000 + 0.5), 1000, f
+    end
+    return 30, 1, 30.0
+end
+
+local function resolve_sequence_fps_parts()
+    local nle = state.nle
+    if nle then
+        if type(nle.fps_rational) == "string" and nle.fps_rational ~= "" then
+            return parse_fps_rational(nle.fps_rational)
+        end
+        local f = tonumber(nle.fps)
+        if f and f > 0 then
+            return parse_fps_rational(tostring(f))
+        end
+    end
+    if state.status and tonumber(state.status.nle_fps) and tonumber(state.status.nle_fps) > 0 then
+        return parse_fps_rational(tostring(state.status.nle_fps))
+    end
+    local pref_rat = state.prefs and state.prefs.editor and state.prefs.editor.default_fps_rational
+    if pref_rat and pref_rat ~= "" then
+        return parse_fps_rational(pref_rat)
+    end
+    return 30, 1, 30.0
+end
+
 local function apply_prefs_live(prefs)
     if not prefs then return end
     state.prefs = prefs
+    if prefs.general then
+        UI.show_tips = (prefs.general.show_tips ~= false)
+        if prefs.general.tooltip_delay ~= nil then
+            UI.tooltip_delay = math.max(0.0, math.min(2.0, tonumber(prefs.general.tooltip_delay) or 0.45))
+        end
+    end
     if prefs.appearance then
         UI.apply_theme(prefs.appearance.theme or "dark", prefs.appearance.high_contrast == true)
-        if prefs.appearance.ui_scale and math.abs(prefs.appearance.ui_scale - UI.ui_scale) > 0.02 then
-            UI.init(prefs.appearance.ui_scale)
+        if prefs.appearance.ui_scale then
+            UI.set_scale(prefs.appearance.ui_scale)
+        end
+        UI.compact_spacing = (prefs.appearance.compact_spacing == true)
+        UI.reduce_motion = (prefs.appearance.reduce_motion == true)
+        if prefs.appearance.tooltip_delay ~= nil then
+            UI.tooltip_delay = math.max(0.0, math.min(2.0, tonumber(prefs.appearance.tooltip_delay) or 0.45))
+        end
+    end
+    if prefs.tooltip_delay ~= nil then
+        UI.tooltip_delay = math.max(0.0, math.min(2.0, tonumber(prefs.tooltip_delay) or 0.45))
+    end
+    if prefs.animation then
+        state.default_interp = prefs.animation.default_easing or prefs.animation.default_interp or "EaseInOut"
+        state.default_loop_seconds = tonumber(prefs.animation.default_loop_seconds) or 5.0
+        state.auto_key = (prefs.animation.auto_key_default == true)
+    end
+    if prefs.playback then
+        local q = prefs.playback.preview_quality or "auto"
+        local cap = tonumber(prefs.playback.preview_max_width)
+        if not cap then
+            if q == "full" then cap = 1920
+            elseif q == "half" then cap = 640
+            elseif q == "quarter" then cap = 360
+            else cap = 960 end
+        end
+        state.preview_max_width = cap
+        if state.bridge and state.bridge.set_preview_cap then
+            state.bridge:set_preview_cap(cap)
         end
     end
 end
@@ -108,6 +190,157 @@ local function active_fx_target()
         return tgt
     end
     return ImageWS.resolve_target(state)
+end
+state.resolve_fx_target = active_fx_target
+
+local function find_layer_recursive(layers, target_id)
+    if type(layers) ~= "table" then return nil end
+    for _, l in ipairs(layers) do
+        if l.id == target_id then return l end
+        if l.content and l.content.type == "group" and type(l.content.children) == "table" then
+            local hit = find_layer_recursive(l.content.children, target_id)
+            if hit then return hit end
+        end
+    end
+    return nil
+end
+
+local function find_comp_in_nle(nle, comp_id)
+    if not nle or not comp_id or comp_id == "" then return nil end
+    if type(nle.compositions) == "table" then
+        if nle.compositions[comp_id] and type(nle.compositions[comp_id]) == "table" then
+            return nle.compositions[comp_id]
+        end
+        for _, c in ipairs(nle.compositions) do
+            if type(c) == "table" and c.comp_id == comp_id then
+                return c
+            end
+        end
+    end
+    return nil
+end
+
+-- Strictly validates an explicit target `{ comp_id, clip_id, scope, owner_id, breadcrumb }` against live `state.nle`.
+-- Returns `{ primary_effects, mirror_effects, comp_id, clip_id, scope, owner_id, breadcrumb }` or `nil, error_msg`.
+local function resolve_canonical_target(nle, target)
+    if not nle then return nil, "No active project document." end
+    if type(target) ~= "table" or not target.scope or target.scope == "" then
+        return nil, "No explicit FX target selected."
+    end
+    local sc = target.scope
+    local oid = tonumber(target.owner_id) or 0
+
+    if sc == "master" or sc == "sequence_master" then
+        nle.effect_layers = nle.effect_layers or {}
+        return {
+            primary_effects = nle.effect_layers,
+            scope = "master",
+            owner_id = 0,
+            breadcrumb = target.breadcrumb or "Sequence > Master FX",
+        }
+    elseif sc == "track" then
+        for _, tr in ipairs(nle.tracks or {}) do
+            if tr.id == oid then
+                tr.effects = tr.effects or {}
+                return {
+                    primary_effects = tr.effects,
+                    scope = "track",
+                    owner_id = tr.id,
+                    breadcrumb = target.breadcrumb or ("Sequence > Track " .. tostring(tr.name or tr.id)),
+                }
+            end
+        end
+        return nil, "Target track (id=" .. tostring(oid) .. ") no longer exists."
+    elseif sc == "clip" or sc == "video_clip" then
+        local cid = tonumber(target.clip_id) or oid
+        for _, tr in ipairs(nle.tracks or {}) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if cl.id == cid then
+                    cl.effects = cl.effects or {}
+                    return {
+                        primary_effects = cl.effects,
+                        scope = "clip",
+                        owner_id = cl.id,
+                        clip_id = cl.id,
+                        breadcrumb = target.breadcrumb or ("Sequence > " .. tostring(tr.name or "V1") .. " > " .. tostring(cl.name or "Clip")),
+                    }
+                end
+            end
+        end
+        return nil, "Target clip (id=" .. tostring(cid) .. ") no longer exists."
+    elseif sc == "image_legacy" then
+        nle.image_effect_layers = nle.image_effect_layers or {}
+        return {
+            primary_effects = nle.image_effect_layers,
+            scope = "image_legacy",
+            owner_id = 0,
+            breadcrumb = target.breadcrumb or "Image Stack (Global)",
+        }
+    elseif sc == "image_master" or sc == "comp_master" or sc == "image_layer" or sc == "comp_layer" then
+        local req_cid = (target.comp_id and target.comp_id ~= "") and tostring(target.comp_id) or nil
+        local reg_comp = req_cid and find_comp_in_nle(nle, req_cid) or nil
+        local img_doc = nle.image_doc
+        local doc_matches = (img_doc ~= nil) and (not req_cid or img_doc.comp_id == req_cid or (not reg_comp and req_cid == nle.active_comp_id))
+
+        local primary_doc = reg_comp or (doc_matches and img_doc or nil)
+        if not primary_doc then
+            return nil, "Target composition '" .. tostring(req_cid or "active") .. "' no longer exists."
+        end
+        local resolved_cid = primary_doc.comp_id or req_cid
+        -- Mirror sibling copy if both `compositions[comp_id]` and `image_doc` represent the same composition
+        local mirror_doc = nil
+        if reg_comp and img_doc and img_doc ~= reg_comp and img_doc.comp_id == resolved_cid then
+            mirror_doc = img_doc
+        elseif (not reg_comp) and img_doc and resolved_cid then
+            local found_reg = find_comp_in_nle(nle, resolved_cid)
+            if found_reg and found_reg ~= img_doc then
+                mirror_doc = found_reg
+            end
+        end
+
+        if sc == "image_master" or sc == "comp_master" then
+            primary_doc.master_fx = primary_doc.master_fx or {}
+            local mir_fx = nil
+            if mirror_doc then
+                mirror_doc.master_fx = mirror_doc.master_fx or {}
+                mir_fx = mirror_doc.master_fx
+            end
+            return {
+                primary_effects = primary_doc.master_fx,
+                mirror_effects = mir_fx,
+                comp_id = resolved_cid,
+                clip_id = target.clip_id,
+                scope = "image_master",
+                owner_id = 0,
+                breadcrumb = target.breadcrumb or (tostring(primary_doc.name or "Composition") .. " > Master FX"),
+            }
+        else
+            local lyr = find_layer_recursive(primary_doc.layers, oid)
+            if not lyr then
+                return nil, "Target layer (id=" .. tostring(oid) .. ") no longer exists in '" .. tostring(primary_doc.name or resolved_cid or "composition") .. "'."
+            end
+            lyr.effects = lyr.effects or {}
+            local mir_fx = nil
+            if mirror_doc then
+                local mlyr = find_layer_recursive(mirror_doc.layers, oid)
+                if mlyr then
+                    mlyr.effects = mlyr.effects or {}
+                    mir_fx = mlyr.effects
+                end
+            end
+            return {
+                primary_effects = lyr.effects,
+                mirror_effects = mir_fx,
+                comp_id = resolved_cid,
+                clip_id = target.clip_id,
+                scope = "image_layer",
+                owner_id = lyr.id,
+                breadcrumb = target.breadcrumb or (tostring(primary_doc.name or "Composition") .. " > Layer: " .. tostring(lyr.name or "Layer")),
+            }
+        end
+    end
+
+    return nil, "Unsupported FX target scope '" .. tostring(sc) .. "'."
 end
 
 local function commit_nle_live(label)
@@ -244,10 +477,13 @@ local function apply_motion_preset_to_target(mp, explicit_fx)
         notify("Add and select a compatible effect first before applying '" .. tostring(mp.name or mp.id) .. "'", true)
         return
     end
+    local ref = state.selected_fx_ref
     local res = state.bridge:animation_command({
         op = "apply_recipe",
-        scope = tgt.scope,
-        owner_id = tgt.owner_id or 0,
+        comp_id = tgt.comp_id or (ref and ref.effect_id == fx.id and ref.comp_id) or nil,
+        clip_id = tgt.clip_id or (ref and ref.effect_id == fx.id and ref.clip_id) or nil,
+        scope = (ref and ref.effect_id == fx.id and ref.scope) or tgt.scope,
+        owner_id = (ref and ref.effect_id == fx.id and ref.owner_id) or tgt.owner_id or 0,
         effect_id = fx.id,
         recipe_id = mp.id,
         period_frames = math.max(2, dur),
@@ -256,7 +492,12 @@ local function apply_motion_preset_to_target(mp, explicit_fx)
     if res and res.ok then
         refresh_state(false)
         local fps = (state.workspace_tab == "video") and (st.nle_fps or 30.0) or (st.active_comp_fps or 30.0)
-        local rep = state.bridge:validate_loop(math.max(2, dur), fps)
+        local rep = state.bridge:validate_loop_range({
+            start_frame = (work_out > work_in) and work_in or 0,
+            period_frames = math.max(2, dur),
+            fps = fps,
+            full_resolution = false,
+        })
         state.loop_validation = rep
         Deliver.last_loop_report = rep
         notify("Applied " .. (mp.name or mp.id) .. " (" .. tostring(rep and rep.certification or "ready") .. ")")
@@ -272,7 +513,10 @@ local function do_save_project(force_as, after_cb)
     if path == "" then
         local def_name = ((state.status and state.status.title) or "Untitled") .. ".dith"
         local picked, err = Dialogs.save_file("Save Undithered Project", def_name, "Undithered Project", "*.dith")
-        if err then notify(err, true); return end
+        if err then
+            UI.show_error_dialog("Save Dialog Failed", err, { retry_action = force_as and "project.save_as" or "project.save" })
+            return
+        end
         if not picked then return end
         path = picked
     end
@@ -284,7 +528,7 @@ local function do_save_project(force_as, after_cb)
         notify("Saved " .. (res.path:match("([^/]+)$") or res.path))
         if after_cb then after_cb() end
     else
-        notify("Save failed: " .. tostring(res and res.error), true)
+        UI.show_error_dialog("Save Failed", tostring(res and res.error or "Unable to save project file."), { retry_action = force_as and "project.save_as" or "project.save" })
     end
 end
 
@@ -295,6 +539,7 @@ local function do_open_project_path(path)
         ImageWS.selected_layer_id = nil
         KTimeline.selected_clip_id = nil
         state.selected_fx_id = nil
+        state.selected_fx_ref = nil
         refresh_state(false)
         refresh_home_lists()
         switch_workspace(res.workspace_tab or "image")
@@ -307,7 +552,7 @@ local function do_open_project_path(path)
             Modals.open_relink(res.missing_media)
         end
     else
-        notify("Open failed: " .. tostring(res and res.error), true)
+        UI.show_error_dialog("Open Project Failed", "Could not open '" .. tostring(path) .. "':\n" .. tostring(res and res.error or "Unknown error"), { retry_action = "project.open_path", retry_payload = path })
     end
 end
 
@@ -332,7 +577,12 @@ dispatch = function(action, payload)
         switch_workspace("home")
     elseif action == "project.create_template" then
         Modals.request_dirty_guard(is_dirty, "Creating a new project will close the current project.", function()
-            local res = state.bridge:new_project_from_template(payload or { template = "blank" })
+            local req = {}
+            for k, v in pairs(payload or { template = "blank" }) do req[k] = v end
+            if not req.fps_rational and state.prefs and state.prefs.editor and state.prefs.editor.default_fps_rational then
+                req.fps_rational = state.prefs.editor.default_fps_rational
+            end
+            local res = state.bridge:new_project_from_template(req)
             if res and res.ok then
                 ImageWS.selected_layer_id = nil
                 KTimeline.selected_clip_id = res.clip_id or nil
@@ -341,6 +591,10 @@ dispatch = function(action, payload)
                 state.selected_anim_prop = nil
                 ImageWS.reset_view()
                 refresh_state(false)
+                if state.nle and state.prefs and state.prefs.animation and state.prefs.animation.loop_preview_default ~= nil then
+                    state.nle.loop_work_area = (state.prefs.animation.loop_preview_default ~= false)
+                    state.bridge:set_nle(state.nle)
+                end
                 switch_workspace(res.workspace or "image")
                 notify("Created " .. tostring(res.title or "Project"))
             else
@@ -350,7 +604,8 @@ dispatch = function(action, payload)
     elseif action == "project.open" then
         Modals.request_dirty_guard(is_dirty, "Opening another project will close the current project.", function()
             local path, err = Dialogs.open_file("Open Undithered Project", "Undithered Projects", "*.dith *.undither")
-            if err then notify(err, true) elseif path then do_open_project_path(path) end
+            if err then UI.show_error_dialog("Open Project Failed", err, { retry_action = "project.open" })
+            elseif path then do_open_project_path(path) end
         end)
     elseif action == "project.open_path" then
         Modals.request_dirty_guard(is_dirty, "Opening another project will close the current project.", function()
@@ -364,14 +619,14 @@ dispatch = function(action, payload)
         do_save_project(false, payload)
     elseif action == "project.collect" then
         local dir, err = Dialogs.select_directory("Choose Destination Folder for Collected Project")
-        if err then notify(err, true)
+        if err then UI.show_error_dialog("Collect Files Failed", err, { retry_action = "project.collect" })
         elseif dir then
             local ws = (state.workspace_tab == "home") and (state.last_editor_tab or "image") or state.workspace_tab
             local rep = state.bridge:collect_project(dir, ws)
             if rep and rep.ok then
                 notify(string.format("Collected %d file(s) -> %s", rep.copied_files or 0, rep.dest_project_path or dir))
             else
-                notify("Collect failed: " .. tostring(rep and rep.error), true)
+                UI.show_error_dialog("Collect Files Failed", tostring(rep and rep.error or "Failed to collect project files."), { retry_action = "project.collect" })
             end
         end
 
@@ -384,7 +639,7 @@ dispatch = function(action, payload)
             switch_workspace(res.workspace_tab or "image")
             notify("Recovered unsaved session: " .. tostring(res.title or "Untitled") .. " (save as .dith!)")
         else
-            notify("Recovery failed: " .. tostring(res and res.error), true)
+            UI.show_error_dialog("Recovery Failed", tostring(res and res.error or "Unable to restore session snapshot."), { retry_action = "recovery.restore", retry_payload = payload })
         end
     elseif action == "recovery.dismiss" and payload then
         state.bridge:dismiss_recovery(payload.project_id, payload.session_id)
@@ -397,92 +652,161 @@ dispatch = function(action, payload)
         state.bridge:recent_project_action("remove", payload)
         refresh_home_lists()
 
-    -- Media Open / Import / Relink
+    -- Media Open / Import / Relink (FU-08 / FU-T21: full readable copyable error dialog on failure!)
     elseif action == "media.open_image" then
         local path, err = Dialogs.open_file("Open Image", "Images", "*.png *.jpg *.jpeg *.webp *.bmp")
-        if err then notify(err, true)
+        if err then UI.show_error_dialog("Import Failed", err, { retry_action = "media.open_image" })
         elseif path then
             if state.bridge:load_image(path) then
                 ImageWS.selected_layer_id = nil
+                state.selected_fx_id = nil
+                state.selected_fx_ref = nil
                 ImageWS.reset_view()
                 refresh_state(false)
                 switch_workspace("image")
                 notify("Opened " .. (path:match("([^/]+)$") or path))
             else
                 refresh_state(true)
-                notify(state.status.last_error or "Failed to open image", true)
+                UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to open image: " .. tostring(path))), { retry_action = "media.open_image" })
             end
         end
     elseif action == "media.import_video" then
         local path, err = Dialogs.open_file("Import Video / Image to Timeline", "Media", "*.mp4 *.mkv *.mov *.webm *.avi *.gif *.png *.jpg *.jpeg *.webp")
-        if err then notify(err, true)
+        if err then UI.show_error_dialog("Import Failed", err, { retry_action = "media.import_video" })
         elseif path then
             local has_clips = false
             for _, tr in ipairs((state.nle and state.nle.tracks) or {}) do
                 if tr.clips and #tr.clips > 0 then has_clips = true; break end
             end
             local ok_add
+            local added_clip_id = nil
             if not has_clips and Dialogs.is_video_path(path) then
-                ok_add = state.bridge:load_video(path, 960)
+                ok_add = state.bridge:load_video(path, state.preview_max_width)
             else
                 local end_f = (state.status and has_clips and state.status.nle_total_frames) or 0
-                ok_add = state.bridge:nle_add_clip(0, path, end_f) > 0
+                added_clip_id = state.bridge:nle_add_clip(0, path, end_f)
+                ok_add = added_clip_id > 0
             end
             if ok_add then
                 refresh_state(false)
+                -- Honor `editor.link_audio_on_import == false` preference cleanly
+                if state.prefs and state.prefs.editor and state.prefs.editor.link_audio_on_import == false then
+                    local tr1 = state.nle and state.nle.tracks and state.nle.tracks[1]
+                    if tr1 and tr1.clips and #tr1.clips > 0 then
+                        local cid = added_clip_id or tr1.clips[#tr1.clips].id
+                        if cid then
+                            state.bridge:nle_command({ op = "unlink", track_id = tr1.id, clip_id = cid })
+                            refresh_state(false)
+                        end
+                    end
+                end
                 switch_workspace("video")
                 notify("Imported " .. (path:match("([^/]+)$") or path))
             else
                 refresh_state(true)
-                notify(state.status.last_error or "Failed to import media", true)
+                UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to import media: " .. tostring(path))), { retry_action = "media.import_video" })
             end
         end
     elseif action == "media.import_bin" then
         local path, err = Dialogs.open_file("Import Asset to Project Bin", "Media", "*.png *.jpg *.jpeg *.webp *.mp4 *.mkv *.mov *.webm *.wav *.mp3 *.flac")
-        if err then notify(err, true)
+        if err then UI.show_error_dialog("Import Failed", err, { retry_action = "media.import_bin" })
         elseif path then
             local res = state.bridge:composition_command({ op = "import_bin_asset", path = path })
             if res and res.ok then
                 refresh_state(false)
                 notify("Added to Project Bin: " .. (path:match("([^/]+)$") or path))
             else
-                notify("Import failed: " .. tostring(res and res.error), true)
+                UI.show_error_dialog("Import Failed", tostring(res and res.error or ("Failed to import asset into Project Bin: " .. tostring(path))), { retry_action = "media.import_bin" })
             end
         end
     elseif action == "media.relink" then
         Modals.open_relink(state.missing_media)
     elseif action == "media.relink_one" then
         local picked, err = Dialogs.open_file("Locate Missing File", "All Media", "*")
-        if err then notify(err, true)
+        if err then UI.show_error_dialog("Relink Failed", err, { retry_action = "media.relink_one", retry_payload = payload })
         elseif picked and payload then
             local res = state.bridge:relink_media({ [payload] = picked })
             if res and res.ok then
                 refresh_state(false)
                 Modals.relink_items = state.missing_media
                 notify("Relinked media (" .. tostring(res.updated or 0) .. " reference(s))")
+            else
+                UI.show_error_dialog("Relink Failed", tostring(res and res.error or "Failed to relink missing media."), { retry_action = "media.relink_one", retry_payload = payload })
             end
         end
 
-    -- Image Layers & Shared Compositions (ST-09 / ST-19)
+    -- Image Layers & Shared Compositions (All 9 Layer Types: image, text, shape, solid, gradient, generator, adjustment, group, null)
     elseif action == "layer.add_kind" or action == "layer.add_image" or action == "layer.add_text"
         or action == "layer.add_shape" or action == "layer.add_solid" or action == "layer.add_gradient"
-        or action == "layer.add_generator" or action == "layer.add_adjustment" or action == "layer.add_null"
+        or action == "layer.add_generator" or action == "layer.add_adjustment" or action == "layer.add_group"
+        or action == "layer.add_null"
     then
         local kind = payload or action:gsub("^layer%.add_", "")
         if kind == "image" or kind == "media" then
             local path, err = Dialogs.open_file("Add Image Layer", "Images", "*.png *.jpg *.jpeg *.webp *.bmp")
-            if err then notify(err, true)
+            if err then
+                UI.show_error_dialog("Import Failed", err, { retry_action = "layer.add_kind", retry_payload = "image" })
+                return { ok = false, error = err }
             elseif path then
                 local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = "media", path = path })
-                if res and res.ok then ImageWS.selected_layer_id = res.layer_id; refresh_state(false) end
+                if res and res.ok then
+                    ImageWS.selected_layer_id = res.layer_id
+                    refresh_state(false)
+                    notify("Added image layer: " .. (path:match("([^/]+)$") or path))
+                else
+                    UI.show_error_dialog("Import Failed", tostring(res and res.error or "Failed to add image layer."), { retry_action = "layer.add_kind", retry_payload = "image" })
+                end
+                return res
             end
+            return { ok = false, cancelled = true }
+        elseif kind == "group" then
+            -- Canonical ImageLayerContent::Group `{ type = "group", children = [] }`
+            if not state.nle or not state.nle.image_doc then
+                state.bridge:composition_command({ op = "add_image_layer", layer_kind = "null" })
+                refresh_state(false)
+                if state.nle and state.nle.image_doc and state.nle.image_doc.layers and #state.nle.image_doc.layers > 0 then
+                    table.remove(state.nle.image_doc.layers)
+                end
+            end
+            local doc = state.nle and state.nle.image_doc
+            if not doc then
+                return { ok = false, error = "No active image composition." }
+            end
+            doc.layers = doc.layers or {}
+            local lid = (doc.next_id or (state.nle and state.nle.next_id) or 100) + 1
+            doc.next_id = lid + 1
+            if state.nle then state.nle.next_id = math.max((state.nle.next_id or 100), lid + 1) end
+            local grp = {
+                id = lid,
+                name = "Group Layer",
+                visible = true,
+                locked = false,
+                guide_layer = false,
+                opacity = 1.0,
+                blend_mode = "Normal",
+                content = { type = "group", children = json.array({}) },
+                effects = json.array({}),
+            }
+            doc.layers[#doc.layers + 1] = grp
+            local reg_c = doc.comp_id and find_comp_in_nle(state.nle, doc.comp_id) or nil
+            if reg_c and reg_c ~= doc then
+                reg_c.layers = reg_c.layers or {}
+                reg_c.layers[#reg_c.layers + 1] = json.deep_copy(grp)
+            end
+            ImageWS.selected_layer_id = lid
+            commit_nle_live("Add Group Layer")
+            notify("Added group layer")
+            return { ok = true, layer_id = lid }
         else
             local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = kind })
             if res and res.ok then
                 ImageWS.selected_layer_id = res.layer_id
                 refresh_state(false)
-                notify("Added " .. kind .. " layer")
+                notify("Added " .. tostring(kind) .. " layer")
+            else
+                notify(tostring(res and res.error or ("Failed to add " .. tostring(kind) .. " layer")), true)
             end
+            return res
         end
     elseif action == "layer.add_media_path" and payload then
         local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = "media", path = payload })
@@ -513,32 +837,208 @@ dispatch = function(action, payload)
             refresh_state(false)
             switch_workspace("image")
         end
-    elseif action == "comp.add_editable" or action == "comp.add_original" or action == "comp.add_snapshot" or action == "comp.add_mode" then
-        local mode = (action == "comp.add_original" and "original")
+    elseif action == "comp.handoff_execute" or action == "comp.add_editable" or action == "comp.add_original"
+        or action == "comp.add_snapshot" or action == "comp.add_mode" or action == "comp.animate_artwork"
+    then
+        local opts = (type(payload) == "table") and payload or {}
+        local is_animate = (action == "comp.animate_artwork") or (opts.intent == "animate") or (opts.open_animation_dock == true)
+        local mode = opts.source_mode or opts.mode
+            or (action == "comp.add_original" and "original")
             or (action == "comp.add_snapshot" and "snapshot")
-            or (type(payload) == "table" and payload.mode)
             or "editable"
-        local cid = (type(payload) == "table" and payload.comp_id) or ""
-        local end_f = 0
-        for _, tr in ipairs((state.nle and state.nle.tracks) or {}) do
-            for _, cl in ipairs(tr.clips or {}) do
-                local e = (cl.timeline_start or 0) + math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
-                if e > end_f then end_f = e end
+        local cid = (opts.comp_id and opts.comp_id ~= "") and opts.comp_id
+            or (state.nle and state.nle.image_doc and state.nle.image_doc.comp_id)
+            or (state.nle and state.nle.active_comp_id)
+            or ""
+        local fps_num, fps_den, fps_f = resolve_sequence_fps_parts()
+        if opts.fps and tonumber(opts.fps) and tonumber(opts.fps) > 0 then
+            fps_num, fps_den, fps_f = parse_fps_rational(tostring(opts.fps))
+        end
+        local default_secs = is_animate
+            and ((state.prefs and state.prefs.animation and state.prefs.animation.default_loop_seconds) or state.default_loop_seconds or 5.0)
+            or ((state.prefs and state.prefs.editor and state.prefs.editor.default_still_seconds) or 5.0)
+        local dur_frames = math.max(2, math.floor(tonumber(opts.duration_frames) or ((tonumber(opts.duration_seconds) or default_secs) * fps_f + 0.5)))
+        local track_idx = math.max(0, math.floor(tonumber(opts.track_idx) or 0))
+        local destination = opts.destination or (is_animate and "playhead" or "append")
+
+        -- Preserve user's currently selected source FX reference BEFORE switching workspaces (FU-01, FU-07)
+        local preserved_ref = nil
+        if state.selected_fx_ref and state.selected_fx_ref.effect_id then
+            preserved_ref = {
+                comp_id = state.selected_fx_ref.comp_id or (cid ~= "" and cid or nil),
+                scope = state.selected_fx_ref.scope,
+                owner_id = state.selected_fx_ref.owner_id or 0,
+                effect_id = state.selected_fx_ref.effect_id,
+            }
+        elseif state.selected_fx_id then
+            local cur_tgt = ImageWS.resolve_target(state)
+            if cur_tgt and cur_tgt.valid then
+                preserved_ref = {
+                    comp_id = (cid ~= "" and cid) or (state.nle and state.nle.image_doc and state.nle.image_doc.comp_id) or nil,
+                    scope = cur_tgt.scope,
+                    owner_id = cur_tgt.owner_id or 0,
+                    effect_id = state.selected_fx_id,
+                }
             end
         end
-        local dur = math.floor(((state.prefs and state.prefs.editor and state.prefs.editor.default_still_seconds) or 5.0) * (state.nle and state.nle.fps or 30))
-        local res = state.bridge:composition_command({
-            op = "add_to_sequence", comp_id = cid, source_mode = mode,
-            track_idx = 0, timeline_start = end_f, duration_frames = dur,
-        })
-        if res and res.ok then
-            KTimeline.selected_clip_id = res.clip_id
+
+        -- Check for an existing linked clip when revealing or animating
+        local existing_clip_id = opts.existing_clip_id
+        local existing_track_idx = nil
+        if (not existing_clip_id) and cid ~= "" then
+            for ti, tr in ipairs((state.nle and state.nle.tracks) or {}) do
+                for _, cl in ipairs(tr.clips or {}) do
+                    if cl.source_comp_id == cid then
+                        existing_clip_id = cl.id
+                        existing_track_idx = ti - 1
+                        break
+                    end
+                end
+                if existing_clip_id then break end
+            end
+        end
+
+        local selected_clip_id = nil
+        local resolved_comp_id = cid
+        local ok_handoff = false
+        local err_handoff = nil
+
+        if destination == "reveal" and existing_clip_id then
+            selected_clip_id = existing_clip_id
+            track_idx = existing_track_idx or track_idx
+            ok_handoff = true
+            if is_animate then
+                local ares = state.bridge:composition_command({
+                    op = "animate_artwork",
+                    comp_id = cid,
+                    fps_num = fps_num,
+                    fps_den = fps_den,
+                    duration_frames = dur_frames,
+                    add_to_sequence = false,
+                })
+                if ares and ares.ok and ares.comp_id then resolved_comp_id = ares.comp_id end
+            end
+        elseif action == "comp.animate_artwork" and existing_clip_id and not opts.destination then
+            local ares = state.bridge:composition_command({
+                op = "animate_artwork",
+                comp_id = cid,
+                fps_num = fps_num,
+                fps_den = fps_den,
+                duration_frames = dur_frames,
+                add_to_sequence = false,
+            })
+            if ares and ares.ok then
+                ok_handoff = true
+                selected_clip_id = existing_clip_id
+                track_idx = existing_track_idx or track_idx
+                resolved_comp_id = ares.comp_id or cid
+            else
+                err_handoff = tostring(ares and ares.error or "Failed to animate artwork")
+            end
+        else
+            local start_f = 0
+            if destination == "playhead" then
+                start_f = math.max(0, math.floor((state.status and state.status.current_frame) or 0))
+            else
+                -- Append to end of target track (or sequence end if empty)
+                local tracks = (state.nle and state.nle.tracks) or {}
+                local target_tr = tracks[track_idx + 1]
+                local scan_tracks = target_tr and { target_tr } or tracks
+                for _, tr in ipairs(scan_tracks) do
+                    for _, cl in ipairs(tr.clips or {}) do
+                        local e = (cl.timeline_start or 0) + math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
+                        if e > start_f then start_f = e end
+                    end
+                end
+            end
+
+            -- Ensure destination track exists
+            local cur_tracks = (state.nle and state.nle.tracks and #state.nle.tracks) or 1
+            while cur_tracks <= track_idx do
+                state.bridge:nle_add_track()
+                cur_tracks = cur_tracks + 1
+            end
+
+            local res = state.bridge:composition_command({
+                op = "add_to_sequence",
+                comp_id = cid,
+                source_mode = mode,
+                track_idx = track_idx,
+                timeline_start = start_f,
+                duration_frames = dur_frames,
+            })
+            if res and res.ok then
+                ok_handoff = true
+                selected_clip_id = res.clip_id
+                resolved_comp_id = res.comp_id or cid
+                if is_animate then
+                    state.bridge:composition_command({
+                        op = "animate_artwork",
+                        comp_id = resolved_comp_id,
+                        fps_num = fps_num,
+                        fps_den = fps_den,
+                        duration_frames = dur_frames,
+                        add_to_sequence = false,
+                    })
+                end
+                -- Honor exact requested duration_frames even if shorter than 5*fps default
+                refresh_state(false)
+                if state.nle and selected_clip_id then
+                    local adjusted = false
+                    for _, tr in ipairs(state.nle.tracks or {}) do
+                        for _, cl in ipairs(tr.clips or {}) do
+                            if cl.id == selected_clip_id then
+                                local cur_dur = (cl.out_frame or 0) - (cl.in_frame or 0)
+                                if cur_dur ~= dur_frames then
+                                    cl.out_frame = (cl.in_frame or 0) + dur_frames
+                                    adjusted = true
+                                end
+                                break
+                            end
+                        end
+                    end
+                    if is_animate then
+                        state.nle.work_in = start_f
+                        state.nle.work_out = start_f + dur_frames
+                        if state.prefs and state.prefs.animation and state.prefs.animation.loop_preview_default ~= nil then
+                            state.nle.loop_work_area = (state.prefs.animation.loop_preview_default ~= false)
+                        else
+                            state.nle.loop_work_area = true
+                        end
+                        adjusted = true
+                    end
+                    if adjusted then
+                        state.bridge:set_nle(state.nle)
+                        state.bridge:render()
+                    end
+                end
+            else
+                err_handoff = tostring(res and res.error or "Failed to send artwork to video timeline")
+            end
+        end
+
+        if ok_handoff then
+            KTimeline.selected_clip_id = selected_clip_id
             KTimeline.selected_scope = "clip"
+            KTimeline.selected_track_idx = track_idx + 1
+            Inspector.tab = "fx"
+            Inspector.source_expanded = true
+            if is_animate then
+                VideoWS.bottom_tab = "drivers"
+            end
             refresh_state(false)
             switch_workspace("video")
-            notify("Added " .. mode .. " artwork to V1")
+            if preserved_ref and mode == "editable" then
+                preserved_ref.comp_id = preserved_ref.comp_id or (resolved_comp_id ~= "" and resolved_comp_id or nil)
+                preserved_ref.clip_id = selected_clip_id
+                state.selected_fx_ref = preserved_ref
+                state.selected_fx_id = preserved_ref.effect_id
+            end
+            notify(string.format("%s in Video (V%d · %df @ %.2ffps)", is_animate and "Animation ready" or ("Added " .. mode .. " artwork"), track_idx + 1, dur_frames, fps_f))
+            return { ok = true, clip_id = selected_clip_id, comp_id = resolved_comp_id }
         else
-            notify(tostring(res and res.error or "Failed to send to sequence"), true)
+            notify(err_handoff or "Handoff failed", true)
+            return { ok = false, error = err_handoff or "Handoff failed" }
         end
     elseif action == "comp.make_unique" and payload then
         local res = state.bridge:composition_command({ op = "make_unique", track_idx = payload.track_idx or 0, clip_id = payload.clip_id })
@@ -551,99 +1051,235 @@ dispatch = function(action, payload)
     elseif action == "workspace.video_anim" then
         VideoWS.bottom_tab = "drivers"
         switch_workspace("video")
-    elseif action == "comp.animate_artwork" then
-        local secs = (state.prefs and state.prefs.animation and state.prefs.animation.default_loop_seconds) or 5.0
-        local dur = math.max(30, math.floor(secs * 30 + 0.5))
-        -- Check whether active comp is already on the sequence so we don't duplicate it unnecessarily
-        local cur_cid = state.nle and state.nle.active_comp_id
-        local existing_clip_id = nil
-        if cur_cid then
-            for _, tr in ipairs((state.nle and state.nle.tracks) or {}) do
-                for _, cl in ipairs(tr.clips or {}) do
-                    if cl.source_comp_id == cur_cid then existing_clip_id = cl.id; break end
+
+    -- Canonical Effect Add & In-Place Dither Algorithm Switch (FU-01..05, UX-01..06)
+    elseif action == "fx.add_canonical" and type(payload) == "table" then
+        if payload.target and payload.target.scope == "preset_draft" then
+            if PresetLab.add_draft_stage then
+                local ok_d, err_d = PresetLab.add_draft_stage(payload.kind or "Dither", payload.algo_id, payload.label)
+                if ok_d == false then
+                    notify(err_d or "Could not add draft stage", true)
+                    return { ok = false, error = err_d or "Could not add draft stage" }
                 end
-                if existing_clip_id then break end
+                return { ok = true }
             end
+            return { ok = false, error = "Preset Lab draft editor inactive" }
         end
-        local res = state.bridge:composition_command({
-            op = "animate_artwork", fps_num = 30, fps_den = 1, duration_frames = dur,
-            add_to_sequence = (existing_clip_id == nil),
+        local resolved, err_msg = resolve_canonical_target(state.nle, payload.target)
+        if not resolved then
+            notify(err_msg or "Invalid FX target", true)
+            return { ok = false, error = err_msg or "Invalid FX target" }
+        end
+        local kind = payload.kind or (payload.algo_id and "Dither") or "Bloom"
+        local fx = make_default_effect(kind, payload.algo_id)
+        if payload.label and payload.label ~= "" and kind ~= "Dither" then
+            fx.name = payload.label
+        elseif payload.label and payload.label ~= "" and kind == "Dither" and payload.algo_id then
+            fx.name = (payload.algo_id == "SpectralPhosphor") and "Spectral Phosphor" or ("Dither · " .. tostring(payload.label))
+        end
+        resolved.primary_effects[#resolved.primary_effects + 1] = fx
+        if resolved.mirror_effects then
+            resolved.mirror_effects[#resolved.mirror_effects + 1] = json.deep_copy(fx)
+        end
+        state.selected_fx_id = fx.id
+        state.selected_fx_ref = {
+            comp_id = resolved.comp_id,
+            clip_id = resolved.clip_id,
+            scope = resolved.scope,
+            owner_id = resolved.owner_id or 0,
+            effect_id = fx.id,
+        }
+        Inspector.tab = "fx"
+        Inspector.scroll = 0
+        -- NEVER mutate ImageWS.left_tab or VideoWS.left_tab!
+        commit_nle_live("Add " .. (fx.name or fx.kind))
+        notify("Added " .. (fx.name or fx.kind) .. " to " .. (resolved.breadcrumb or "target"))
+        return { ok = true, effect_id = fx.id }
+    elseif action == "fx.change_algo" and type(payload) == "table" then
+        local t = payload.target or state.selected_fx_ref or {}
+        local algo = payload.algorithm or payload.algo_id
+        if t.scope == "preset_draft" then
+            if PresetLab.change_draft_stage_algo then
+                local ok_d, err_d = PresetLab.change_draft_stage_algo(t.owner_id, algo)
+                if ok_d == false then
+                    notify(err_d or "Could not switch draft algorithm", true)
+                    return { ok = false, error = err_d }
+                end
+                return { ok = true, algorithm = algo }
+            end
+            return { ok = false, error = "Preset Lab draft editor inactive" }
+        end
+        local res = state.bridge:change_dither_algorithm({
+            comp_id = t.comp_id,
+            clip_id = t.clip_id,
+            scope = t.scope,
+            owner_id = t.owner_id or 0,
+            effect_id = t.effect_id or state.selected_fx_id,
+            algorithm = algo,
         })
         if res and res.ok then
-            if res.clip_id then
-                KTimeline.selected_clip_id = res.clip_id
-                KTimeline.selected_scope = "clip"
-            elseif existing_clip_id then
-                KTimeline.selected_clip_id = existing_clip_id
-                KTimeline.selected_scope = "clip"
-            end
-            VideoWS.bottom_tab = "drivers"
             refresh_state(false)
-            switch_workspace("video")
-            notify(string.format("Animation ready in Video (%d frames @ 30fps)", dur))
+            if t.effect_id then
+                state.selected_fx_id = t.effect_id
+                state.selected_fx_ref = {
+                    comp_id = t.comp_id,
+                    clip_id = t.clip_id,
+                    scope = t.scope,
+                    owner_id = t.owner_id or 0,
+                    effect_id = t.effect_id,
+                }
+            end
+            if res.orphaned_channels and #res.orphaned_channels > 0 then
+                local paths = {}
+                for _, oc in ipairs(res.orphaned_channels) do
+                    paths[#paths + 1] = tostring(oc.path or "?")
+                end
+                notify("Switched to " .. tostring(res.algorithm or algo) .. " (warning: " .. #paths .. " orphaned channel(s): " .. table.concat(paths, ", ") .. ")", true)
+            else
+                notify("Switched algorithm -> " .. tostring(res.algorithm or algo))
+            end
+        else
+            notify(tostring(res and res.error or "Failed to switch dither algorithm"), true)
         end
+        return res
 
-    -- Effects & Presets (Explicit Target Scope, ZERO silent fallback!)
+    -- Legacy/Menu Effect Add Wrappers (routed cleanly through explicit target validation!)
     elseif action == "fx.add_kind" or action == "fx.add_dither" or action == "fx.add_spectral"
         or action == "fx.add_rutt_etra" or action == "fx.add_crt" or action == "fx.add_bloom"
         or action == "fx.add_grain" or action == "fx.add_grade" or action == "fx.add_dither_algo"
     then
         local tgt = active_fx_target()
         if not tgt or not tgt.valid or not tgt.effects then
-            notify(tgt and tgt.warning or "Select a valid layer, clip, or Master FX scope first", true)
-            return
+            local msg = (tgt and tgt.warning) or "Select a valid layer, clip, or Master FX scope first"
+            notify(msg, true)
+            return { ok = false, error = msg }
         end
-        local fx
-        if action == "fx.add_dither_algo" then
-            fx = make_default_effect("Dither", payload)
-        elseif action == "fx.add_spectral" then
-            fx = make_default_effect("Dither", "SpectralPhosphor")
-        elseif action == "fx.add_dither" then
-            fx = make_default_effect("Dither", "Bayer4")
-        elseif action == "fx.add_rutt_etra" then
-            fx = make_default_effect("RuttEtra")
-        elseif action == "fx.add_crt" then
-            fx = make_default_effect("CrtScanlines")
-        elseif action == "fx.add_bloom" then
-            fx = make_default_effect("Bloom")
-        elseif action == "fx.add_grain" then
-            fx = make_default_effect("FilmGrain")
-        elseif action == "fx.add_grade" then
-            fx = make_default_effect("ColorGrade")
-        else
-            fx = make_default_effect(payload or "Bloom")
-        end
-        tgt.effects[#tgt.effects + 1] = fx
-        state.selected_fx_id = fx.id
+        local kind, algo_id = "Bloom", nil
+        if action == "fx.add_dither_algo" then kind, algo_id = "Dither", payload
+        elseif action == "fx.add_spectral" then kind, algo_id = "Dither", "SpectralPhosphor"
+        elseif action == "fx.add_dither" then kind, algo_id = "Dither", "Bayer4"
+        elseif action == "fx.add_rutt_etra" then kind = "RuttEtra"
+        elseif action == "fx.add_crt" then kind = "CrtScanlines"
+        elseif action == "fx.add_bloom" then kind = "Bloom"
+        elseif action == "fx.add_grain" then kind = "FilmGrain"
+        elseif action == "fx.add_grade" then kind = "ColorGrade"
+        else kind = payload or "Bloom" end
+        return dispatch("fx.add_canonical", {
+            target = {
+                comp_id = tgt.comp_id or ((tgt.scope == "image_layer" or tgt.scope == "image_master") and state.nle and state.nle.image_doc and state.nle.image_doc.comp_id) or nil,
+                clip_id = tgt.clip_id,
+                scope = tgt.scope,
+                owner_id = tgt.owner_id or 0,
+                breadcrumb = tgt.breadcrumb,
+            },
+            kind = kind,
+            algo_id = algo_id,
+        })
+    elseif action == "fx.reveal_in_inspector" and type(payload) == "table" then
         Inspector.tab = "fx"
-        Inspector.scroll = 0
-        commit_nle_live("Add " .. (fx.name or fx.kind))
-        notify("Added " .. (fx.name or fx.kind) .. " to " .. (tgt.breadcrumb or "target"))
+        if payload.is_source or payload.scope == "comp_layer" or payload.scope == "comp_master" then
+            Inspector.source_expanded = true
+        end
+        state.selected_fx_id = payload.effect_id
+        state.selected_fx_ref = {
+            comp_id = payload.comp_id,
+            clip_id = payload.clip_id,
+            scope = payload.scope,
+            owner_id = payload.owner_id or 0,
+            effect_id = payload.effect_id,
+            owner_label = payload.owner_label,
+            effect_name = payload.effect_name,
+            is_source = payload.is_source,
+        }
     elseif action == "fx.remove" and payload then
+        local rm_scope = payload.scope
+        if rm_scope == "comp_layer" or rm_scope == "comp_master" then
+            local resolved = resolve_canonical_target(state.nle, payload)
+            if resolved and resolved.primary_effects then
+                local removed = false
+                for i = #resolved.primary_effects, 1, -1 do
+                    if resolved.primary_effects[i].id == payload.effect_id then
+                        table.remove(resolved.primary_effects, i)
+                        removed = true
+                        break
+                    end
+                end
+                if resolved.mirror_effects then
+                    for i = #resolved.mirror_effects, 1, -1 do
+                        if resolved.mirror_effects[i].id == payload.effect_id then
+                            table.remove(resolved.mirror_effects, i)
+                            break
+                        end
+                    end
+                end
+                if removed then
+                    if state.selected_fx_id == payload.effect_id then
+                        state.selected_fx_id = nil
+                        state.selected_fx_ref = nil
+                    end
+                    commit_nle_live("Remove Effect")
+                    notify("Removed source effect")
+                    return { ok = true }
+                end
+            end
+        end
         local res = state.bridge:composition_command({
-            op = "remove_effect", scope = payload.scope, owner_id = payload.owner_id or 0, effect_id = payload.effect_id,
+            op = "remove_effect", scope = rm_scope, owner_id = payload.owner_id or 0, effect_id = payload.effect_id,
         })
         if res and res.ok then
-            if state.selected_fx_id == payload.effect_id then state.selected_fx_id = nil end
+            if state.selected_fx_id == payload.effect_id then
+                state.selected_fx_id = nil
+                state.selected_fx_ref = nil
+            end
             refresh_state(false)
             notify("Removed effect")
         else
             notify(tostring(res and res.error or "Remove failed"), true)
         end
     elseif action == "preset.apply_v2" and payload then
-        local tgt = active_fx_target()
-        if not tgt or not tgt.valid or not tgt.effects then
-            notify(tgt and tgt.warning or "Select a valid FX target first", true)
-            return
+        local pr = (type(payload) == "table" and payload.preset) or payload
+        local mode = (type(payload) == "table" and payload.mode) or "append"
+        local explicit_tgt = (type(payload) == "table" and payload.target) or active_fx_target()
+        if not explicit_tgt or not explicit_tgt.valid then
+            notify((explicit_tgt and explicit_tgt.warning) or "Select a valid FX target first", true)
+            return { ok = false, error = "Invalid FX target" }
         end
-        local inst = state.bridge:instantiate_preset_v2(payload)
+        local resolved, err_msg = resolve_canonical_target(state.nle, {
+            comp_id = explicit_tgt.comp_id or ((explicit_tgt.scope == "image_layer" or explicit_tgt.scope == "image_master") and state.nle and state.nle.image_doc and state.nle.image_doc.comp_id) or nil,
+            clip_id = explicit_tgt.clip_id,
+            scope = explicit_tgt.scope,
+            owner_id = explicit_tgt.owner_id or 0,
+            breadcrumb = explicit_tgt.breadcrumb,
+        })
+        if not resolved then
+            notify(err_msg or "Select a valid FX target first", true)
+            return { ok = false, error = err_msg }
+        end
+        local inst = state.bridge:instantiate_preset_v2(pr)
         if inst and inst.ok and inst.layers then
-            for _, l in ipairs(inst.layers) do
-                tgt.effects[#tgt.effects + 1] = l
-                state.selected_fx_id = l.id
+            if mode == "replace" then
+                for i = #resolved.primary_effects, 1, -1 do resolved.primary_effects[i] = nil end
+                if resolved.mirror_effects then
+                    for i = #resolved.mirror_effects, 1, -1 do resolved.mirror_effects[i] = nil end
+                end
             end
-            commit_nle_live("Apply Preset: " .. (payload.name or "Preset"))
-            notify("Applied " .. (payload.name or "Preset") .. " -> " .. (tgt.breadcrumb or ""))
+            for _, l in ipairs(inst.layers) do
+                resolved.primary_effects[#resolved.primary_effects + 1] = l
+                if resolved.mirror_effects then
+                    resolved.mirror_effects[#resolved.mirror_effects + 1] = json.deep_copy(l)
+                end
+                state.selected_fx_id = l.id
+                state.selected_fx_ref = {
+                    comp_id = resolved.comp_id,
+                    clip_id = resolved.clip_id,
+                    scope = resolved.scope,
+                    owner_id = resolved.owner_id or 0,
+                    effect_id = l.id,
+                }
+            end
+            commit_nle_live((mode == "replace" and "Replace Preset: " or "Append Preset: ") .. (pr.name or "Preset"))
+            notify((mode == "replace" and "Replaced stack with " or "Appended ") .. (pr.name or "Preset") .. " -> " .. (resolved.breadcrumb or ""))
+            return { ok = true }
         end
     elseif action == "palette.extract_to_effect" and payload and payload.fx then
         -- UX-007: Non-mutating scoped palette extraction writing ONLY into this Dither effect!
@@ -659,7 +1295,7 @@ dispatch = function(action, payload)
             notify("Extracted " .. tostring(#res.colors) .. " colors into selected Dither effect")
         end
 
-    -- Authoritative Per-Property Animation, F-Curve Modifiers, Recipes & Loop Validation (ANI-02..10!)
+    -- Authoritative Per-Property Animation, F-Curve Modifiers, Recipes & Loop Validation (ANI-02..10, FU-02..06!)
     elseif action == "motion.select_property" and payload then
         state.selected_anim_prop = payload
         state.expr_result = nil
@@ -667,42 +1303,103 @@ dispatch = function(action, payload)
             if state.workspace_tab == "video" then
                 VideoWS.bottom_tab = "drivers"
             else
-                -- Open Video Animation dock when user clicks [f] in Image (or stay in Video)
                 dispatch("comp.animate_artwork")
                 state.selected_anim_prop = payload
             end
         end
+    elseif action == "anim.open_driver" then
+        local p = (type(payload) == "table") and payload or state.selected_anim_prop
+        if not p or not p.scope or not p.effect_id or not p.path then
+            notify("Select an animatable parameter first (click [f] on any slider)", true)
+        else
+            Popovers.open_prop_driver({ centered = true }, p, state)
+        end
+    elseif action == "anim.reveal_curves" then
+        VideoWS.bottom_tab = "curves"
+        if state.workspace_tab ~= "video" then
+            switch_workspace("video")
+        end
+    elseif action == "anim.toggle_only_anim" then
+        MotionWS.only_animated = not MotionWS.only_animated
+        if state.workspace_tab == "video" and VideoWS.bottom_tab == "timeline" then
+            VideoWS.bottom_tab = "keyframes"
+        end
+        notify(MotionWS.only_animated and "Showing animated properties only (U)" or "Showing all properties (U)")
+    elseif action == "anim.toggle_keyframe" or action == "anim.set_keyframe_at" then
+        local p = (type(payload) == "table") and payload or state.selected_anim_prop
+        if not p or not p.scope or not p.effect_id or not p.path then
+            notify("Select an animatable parameter first", true)
+        else
+            local action_op = (action == "anim.toggle_keyframe") and "toggle_keyframe" or "set_keyframe_at"
+            local res = state.bridge:animation_command({
+                op = action_op,
+                comp_id = p.comp_id,
+                clip_id = p.clip_id,
+                scope = p.scope,
+                owner_id = p.owner_id or 0,
+                effect_id = p.effect_id,
+                path = p.path,
+                value = (p.value ~= nil) and p.value or (p.default or 0.0),
+                frame = p.frame,
+                interp = p.interp or state.default_interp,
+            })
+            if res and res.ok then
+                state.nle = state.bridge:get_nle() or state.nle
+                state.nle_state_rev = (state.nle_state_rev or 0) + 1
+                state.bridge:sync_textures()
+                state.last_edit_time = love.timer.getTime()
+                state.loop_validation = nil
+                refresh_state(true)
+                local act_s = tostring(res.action or "updated")
+                local f_s = tostring(math.floor((res.frame or p.frame or (state.status and state.status.current_frame) or 0) + 0.5))
+                notify("Keyframe " .. act_s .. " on " .. tostring(res.path or p.path) .. " @ f" .. f_s)
+            else
+                notify(tostring(res and res.error or "Keyframe failed"), true)
+            end
+            return res
+        end
     elseif action == "anim.set_channel" and payload then
         local res = state.bridge:animation_command({
             op = "set_channel",
+            comp_id = payload.comp_id,
+            clip_id = payload.clip_id,
             scope = payload.scope,
             owner_id = payload.owner_id or 0,
             effect_id = payload.effect_id,
             channel = payload.channel,
         })
         if res and res.ok then
+            state.loop_validation = nil
+            state.last_edit_time = love.timer.getTime()
             refresh_state(false)
             notify("Updated animation on " .. tostring(res.path))
         else
             notify("Animation error: " .. tostring(res and res.error or "failed"), true)
         end
+        return res
     elseif action == "anim.remove_channel" and payload then
         local res = state.bridge:animation_command({
             op = "remove_channel",
+            comp_id = payload.comp_id,
+            clip_id = payload.clip_id,
             scope = payload.scope,
             owner_id = payload.owner_id or 0,
             effect_id = payload.effect_id,
             path = payload.path,
         })
         if res and res.ok then
+            state.loop_validation = nil
             refresh_state(false)
             notify("Cleared animation on " .. tostring(payload.path))
         else
             notify(tostring(res and res.error or "Remove channel failed"), true)
         end
+        return res
     elseif action == "anim.apply_recipe" and payload then
         local res = state.bridge:animation_command({
             op = "apply_recipe",
+            comp_id = payload.comp_id,
+            clip_id = payload.clip_id,
             scope = payload.scope,
             owner_id = payload.owner_id or 0,
             effect_id = payload.effect_id,
@@ -711,27 +1408,40 @@ dispatch = function(action, payload)
             cycles = payload.cycles or 1,
         })
         if res and res.ok then
+            state.loop_validation = nil
             refresh_state(false)
             notify("Applied recipe -> " .. table.concat(res.applied_paths or {}, ", "))
         else
             notify(tostring(res and res.error or "Recipe incompatible"), true)
         end
-    elseif action == "anim.bake_channel" and payload then
-        local res = state.bridge:animation_command({
-            op = "bake_channel",
-            scope = payload.scope,
-            owner_id = payload.owner_id or 0,
-            effect_id = payload.effect_id,
-            path = payload.path,
-            start_frame = payload.start_frame or 0,
-            end_frame = payload.end_frame or 149,
-            step = payload.step or 1,
-        })
-        if res and res.ok then
-            refresh_state(false)
-            notify("Baked " .. tostring(payload.path) .. " to keyframes")
+        return res
+    elseif action == "anim.bake_channel" then
+        local p = (type(payload) == "table") and payload or state.selected_anim_prop
+        if not p or not p.scope or not p.effect_id or not p.path then
+            notify("Select an animated property first to bake its channel", true)
         else
-            notify(tostring(res and res.error or "Bake failed"), true)
+            local wi = (state.nle and state.nle.work_in) or 0
+            local wo = (state.nle and state.nle.work_out) or (state.status and state.status.nle_total_frames) or 150
+            local res = state.bridge:animation_command({
+                op = "bake_channel",
+                comp_id = p.comp_id,
+                clip_id = p.clip_id,
+                scope = p.scope,
+                owner_id = p.owner_id or 0,
+                effect_id = p.effect_id,
+                path = p.path,
+                start_frame = p.start_frame or wi,
+                end_frame = p.end_frame or math.max(wi + 1, wo - 1),
+                step = p.step or 1,
+            })
+            if res and res.ok then
+                state.loop_validation = nil
+                refresh_state(false)
+                notify("Baked " .. tostring(p.path) .. " to keyframes")
+            else
+                notify(tostring(res and res.error or "Bake failed"), true)
+            end
+            return res
         end
     elseif action == "motion.apply_preset" and payload then
         apply_motion_preset_to_target(payload, nil)
@@ -754,19 +1464,30 @@ dispatch = function(action, payload)
         end
     elseif action == "motion.validate_loop" then
         local st = state.status or {}
+        local p = (type(payload) == "table") and payload or {}
         local work_in = (state.nle and state.nle.work_in) or 0
         local work_out = (state.nle and state.nle.work_out) or 0
-        local dur = (type(payload) == "table" and payload.period_frames)
-            or ((work_out > work_in) and (work_out - work_in))
-            or (state.workspace_tab == "video" and (st.nle_total_frames or 150))
-            or st.active_comp_frames or 150
-        local fps = (type(payload) == "table" and payload.fps)
+        local has_work = (work_out > work_in)
+        local start_f = (p.start_frame ~= nil) and math.max(0, math.floor(p.start_frame))
+            or (has_work and work_in or 0)
+        local period_f = (p.period_frames ~= nil) and math.max(2, math.floor(p.period_frames))
+            or (has_work and math.max(2, work_out - work_in))
+            or math.max(2, (state.workspace_tab == "video" and (st.nle_total_frames or 150)) or st.active_comp_frames or 150)
+        local fps = (p.fps ~= nil and tonumber(p.fps))
             or (state.workspace_tab == "video" and (st.nle_fps or 30.0))
             or st.active_comp_fps or 30.0
-        local rep = state.bridge:validate_loop(math.max(2, dur), fps)
+        local full_res = (p.full_resolution == true)
+        local rep = state.bridge:validate_loop_range({
+            start_frame = start_f,
+            period_frames = period_f,
+            fps = fps,
+            full_resolution = full_res,
+        })
         state.loop_validation = rep
         Deliver.last_loop_report = rep
-        notify("Loop check: " .. tostring(rep and rep.certification or "done"))
+        local cert = tostring(rep and rep.certification or "done")
+        notify(string.format("Loop check [%d..%d): %s", start_f, start_f + period_f, cert), cert == "not_certified")
+        return rep
     elseif action == "motion.eval_expression" then
         local st = state.status or {}
         local expr = (type(payload) == "table" and payload.expr) or tostring(payload or "")
@@ -786,6 +1507,8 @@ dispatch = function(action, payload)
         else
             local dur = (state.status and (state.status.nle_total_frames or state.status.active_comp_frames)) or 150
             dispatch("anim.set_channel", {
+                comp_id = sel.comp_id,
+                clip_id = sel.clip_id,
                 scope = sel.scope, owner_id = sel.owner_id or 0, effect_id = sel.effect_id,
                 channel = {
                     path = sel.path, enabled = true, domain = "clip_local", combine = "replace", ["repeat"] = "none",
@@ -798,13 +1521,89 @@ dispatch = function(action, payload)
     -- NLE Editorial Commands (Transactional Rust Commands -> Single Undo Step!)
     elseif action == "nle.commit_live" then
         commit_nle_live(nil)
+    elseif action == "nle.preview_live" then
+        -- Live interactive preview during canvas drags WITHOUT pushing 60 undo snapshots!
+        if state.bridge and state.nle then
+            local ok, err = state.bridge:set_nle(state.nle)
+            if ok then
+                state.bridge:render()
+                state.nle_state_rev = (state.nle_state_rev or 0) + 1
+                refresh_state(true)
+            elseif err then
+                notify(err, true)
+            end
+        end
+    elseif action == "nle.commit_transform_drag" and payload then
+        -- Push EXACTLY ONE undo snapshot capturing pre-drag position, then commit final position!
+        local doc = state.nle and state.nle.image_doc
+        local lyr = nil
+        if doc and doc.layers then
+            for _, l in ipairs(doc.layers) do
+                if l.id == payload.layer_id then lyr = l; break end
+            end
+        end
+        if lyr and state.bridge then
+            lyr.transform = lyr.transform or { pos_x = 0, pos_y = 0, scale_x = 1, scale_y = 1, rotation_deg = 0 }
+            lyr.transform.pos_x = payload.orig_x or 0
+            lyr.transform.pos_y = payload.orig_y or 0
+            state.bridge:set_nle(state.nle)
+            state.bridge:push_undo(payload.label or "Move Layer")
+            lyr.transform.pos_x = payload.final_x or 0
+            lyr.transform.pos_y = payload.final_y or 0
+            local ok, err = state.bridge:set_nle(state.nle)
+            if ok then
+                state.bridge:render()
+                state.last_edit_time = love.timer.getTime()
+                state.loop_validation = nil
+                refresh_state(false)
+            else
+                notify(err or "Move commit failed", true)
+            end
+        end
+    elseif action == "nle.commit_mask_drag" and payload then
+        -- Push EXACTLY ONE undo snapshot capturing pre-drag mask, then commit final mask!
+        local doc = state.nle and state.nle.image_doc
+        local lyr = nil
+        if doc and doc.layers then
+            for _, l in ipairs(doc.layers) do
+                if l.id == payload.layer_id then lyr = l; break end
+            end
+        end
+        if lyr and state.bridge then
+            lyr.mask = payload.orig_mask
+            state.bridge:set_nle(state.nle)
+            state.bridge:push_undo(payload.label or "Edit Layer Mask")
+            lyr.mask = payload.final_mask
+            local ok, err = state.bridge:set_nle(state.nle)
+            if ok then
+                state.bridge:render()
+                state.last_edit_time = love.timer.getTime()
+                state.loop_validation = nil
+                refresh_state(false)
+            else
+                notify(err or "Mask commit failed", true)
+            end
+        end
     elseif action == "nle.command" and payload then
         local res = state.bridge:nle_command(payload)
         if res and res.ok then
-            refresh_state(false)
+            state.nle = state.bridge:get_nle() or state.nle
+            state.nle_state_rev = (state.nle_state_rev or 0) + 1
+            state.last_edit_time = love.timer.getTime()
+            state.loop_validation = nil
+            refresh_state(true)
+            if res.warnings and #res.warnings > 0 then
+                notify(tostring(res.warnings[1]))
+            elseif (payload.op == "set_clip_speed" or payload.op == "set_speed"
+                or payload.op == "set_clip_reverse" or payload.op == "set_reverse")
+                and res.message and res.message ~= ""
+            then
+                notify(tostring(res.message))
+            end
         else
-            notify(tostring(res and res.message or "Edit rejected"), true)
+            notify(tostring(res and (res.message or res.error) or "Edit rejected"), true)
         end
+        return res
     elseif action == "nle.add_track" then
         state.bridge:nle_add_track()
         refresh_state(false)
@@ -843,26 +1642,69 @@ dispatch = function(action, payload)
         local tr = (state.nle and state.nle.tracks or {})[KTimeline.selected_track_idx] or (state.nle and state.nle.tracks and state.nle.tracks[1])
         if tr then
             local ph = (state.status and state.status.current_frame) or 0
+            -- S04-007: Resolve authoritative native source_fps & source_frames from asset / comp metadata!
+            local real_fps = tonumber(src.source_fps or src.fps)
+            local real_frames = tonumber(src.source_frames or src.duration)
+            local real_w = tonumber(src.width)
+            local real_h = tonumber(src.height)
+            if src.kind == "comp" then
+                for _, c in ipairs((state.nle and state.nle.compositions) or {}) do
+                    if c.comp_id == src.comp_id then
+                        if (not real_fps or real_fps <= 0) and c.timing and c.timing.fps_num and c.timing.fps_den and c.timing.fps_den > 0 then
+                            real_fps = c.timing.fps_num / c.timing.fps_den
+                        end
+                        if (not real_frames or real_frames <= 0) and c.timing and c.timing.duration_frames and c.timing.duration_frames > 0 then
+                            real_frames = c.timing.duration_frames
+                        end
+                        real_w = real_w or c.canvas_width
+                        real_h = real_h or c.canvas_height
+                        break
+                    end
+                end
+            else
+                local src_path = src.path or src.key
+                for _, a in ipairs((state.nle and state.nle.assets) or {}) do
+                    if a.path == src_path then
+                        if (not real_fps or real_fps <= 0) and a.fps and a.fps > 0 then real_fps = a.fps end
+                        if (not real_frames or real_frames <= 0) and a.duration_frames and a.duration_frames > 0 then real_frames = a.duration_frames end
+                        real_w = real_w or a.width
+                        real_h = real_h or a.height
+                        break
+                    end
+                end
+            end
+            if not real_fps or real_fps <= 0 then
+                real_fps = (state.nle and state.nle.fps and state.nle.fps > 0) and state.nle.fps or 30.0
+            end
             local in_f = math.max(0, math.floor(payload.in_f or 0))
-            local out_f = math.max(in_f + 1, math.floor(payload.out_f or (src.duration or 90)))
-            -- S04-007 / NLE-03: Both compositions AND media clips honor In/Out, playhead, and Insert vs Overwrite!
+            local is_img = (src.is_image == true)
+            local fallback_dur = math.max(1, math.floor(((state.prefs and state.prefs.editor and state.prefs.editor.default_still_seconds) or 5.0) * real_fps + 0.5))
+            local src_total_f = (real_frames and real_frames > 0) and math.floor(real_frames) or fallback_dur
+            local out_f = math.max(in_f + 1, math.floor(payload.out_f or src_total_f))
+            if not is_img and src.kind ~= "comp" and src_total_f > in_f then
+                out_f = math.min(src_total_f, out_f)
+            else
+                src_total_f = math.max(src_total_f, out_f)
+            end
             local clip
             if src.kind == "comp" then
                 clip = {
                     id = 0, name = src.name or "Composition", path = "",
                     is_image = false, clip_kind = "composition",
                     source_comp_id = src.comp_id,
-                    source_width = src.width or 1920, source_height = src.height or 1080,
-                    source_fps = state.nle.fps or 30, source_frames = math.max(src.duration or 150, out_f),
+                    source_width = real_w or (state.nle and state.nle.width or 1920),
+                    source_height = real_h or (state.nle and state.nle.height or 1080),
+                    source_fps = real_fps, source_frames = src_total_f,
                     timeline_start = ph, in_frame = in_f, out_frame = out_f,
                     speed = 1.0, opacity = 1.0, blend_mode = "Normal", effects = {},
                 }
             else
                 clip = {
                     id = 0, name = src.name or "Clip", path = src.path or src.key,
-                    is_image = src.is_image == true, clip_kind = "media",
-                    source_width = src.width or 1920, source_height = src.height or 1080,
-                    source_fps = state.nle.fps or 30, source_frames = math.max(src.duration or 150, out_f),
+                    is_image = is_img, clip_kind = "media",
+                    source_width = real_w or (state.nle and state.nle.width or 1920),
+                    source_height = real_h or (state.nle and state.nle.height or 1080),
+                    source_fps = real_fps, source_frames = src_total_f,
                     timeline_start = ph, in_frame = in_f, out_frame = out_f,
                     speed = 1.0, opacity = 1.0, blend_mode = "Normal", effects = {},
                 }
@@ -899,8 +1741,16 @@ dispatch = function(action, payload)
         ImageWS.show_scopes = not ImageWS.show_scopes
         VideoWS.show_scopes = not VideoWS.show_scopes
     elseif action == "ui.open_effects_tab" then
-        ImageWS.left_tab = "effects"
-        VideoWS.left_tab = "effects"
+        -- UX-01: Only switch the CURRENT workspace's left_tab (never clobber the inactive workspace!)
+        if state.workspace_tab == "video" then
+            VideoWS.left_tab = "effects"
+        elseif state.workspace_tab == "image" then
+            ImageWS.left_tab = "effects"
+        end
+    elseif action == "ui.notify" and payload then
+        notify(tostring(payload), false)
+    elseif action == "ui.notify_err" and payload then
+        notify(tostring(payload), true)
     elseif action == "palette.open" then
         Actions.open_command_palette()
     elseif action == "help.load_sample" then
@@ -932,12 +1782,26 @@ dispatch = function(action, payload)
 
     -- Unified Deliver / Export Screen (THE ONLY Export entrypoint!)
     elseif action == "delivery.open" then
+        if state.prefs and state.prefs.export then
+            if state.prefs.export.default_image_format and state.prefs.export.default_image_format ~= "" then
+                Deliver.img_fmt = state.prefs.export.default_image_format
+            end
+            if state.prefs.export.default_video_profile and state.prefs.export.default_video_profile ~= "" then
+                local vp = state.prefs.export.default_video_profile
+                if vp == "gif_loop" or vp == "webp_loop" then
+                    Deliver.loop_profile = vp
+                else
+                    Deliver.vid_profile = vp
+                end
+            end
+        end
         Deliver.show(state)
     elseif action == "delivery.export_image" and payload then
         local ext = (payload.format == "jpeg" and "jpg") or (payload.format or "png")
         local def = ((state.status and state.status.title) or "export") .. "." .. ext
         local path, err = Dialogs.save_file("Export Still Image", def, ext:upper() .. " Image", "*." .. ext)
-        if err then notify(err, true)
+        if err then
+            UI.show_error_dialog("Export Failed", err, { retry_action = "delivery.export_image", retry_payload = payload })
         elseif path then
             payload.output_path = path
             local res = state.bridge:export_image_spec(payload)
@@ -945,8 +1809,9 @@ dispatch = function(action, payload)
                 Deliver.last_export_msg = string.format("Exported %dx%d %s (%d KB) -> %s", res.width or 0, res.height or 0, (res.format or ext):upper(), math.floor((res.bytes or 0) / 1024), path)
                 notify("Exported " .. (path:match("([^/]+)$") or path))
             else
-                Deliver.last_export_msg = "Error: " .. tostring(res and res.error)
-                notify("Export failed: " .. tostring(res and res.error), true)
+                local emsg = tostring(res and res.error or "Failed to export image.")
+                Deliver.last_export_msg = "Error: " .. emsg
+                UI.show_error_dialog("Export Failed", emsg, { retry_action = "delivery.export_image", retry_payload = payload })
             end
         end
     elseif action == "delivery.enqueue_video" and payload then
@@ -954,16 +1819,46 @@ dispatch = function(action, payload)
         local ext = ext_map[payload.profile] or "mp4"
         local def = ((state.status and state.status.title) or "render") .. "." .. ext
         local path, err = Dialogs.save_file("Choose Export Output File", def, ext:upper() .. " File", "*." .. ext)
-        if err then notify(err, true)
+        if err then
+            UI.show_error_dialog("Export Failed", err, { retry_action = "delivery.enqueue_video", retry_payload = payload })
         elseif path then
             payload.output_path = path
+            if payload.hardware_encoder == nil and state.prefs and state.prefs.export and state.prefs.export.hardware_encoder then
+                payload.hardware_encoder = state.prefs.export.hardware_encoder
+            end
             local jid = state.bridge:enqueue_export(payload)
             if jid and jid > 0 then
+                Deliver.selected_job_id = jid
                 refresh_state(true)
                 Deliver.last_export_msg = "Queued Job #" .. tostring(jid) .. " -> " .. (path:match("([^/]+)$") or path)
                 notify("Added render job #" .. tostring(jid) .. " to queue")
             else
-                notify("Failed to queue render job", true)
+                UI.show_error_dialog("Export Failed", "Failed to enqueue render job for '" .. tostring(path) .. "'.", { retry_action = "delivery.enqueue_video", retry_payload = payload })
+            end
+        end
+    elseif action == "delivery.retry_job" and type(payload) == "table" then
+        local req = {
+            source_mode = (payload.profile == "gif_loop" or payload.profile == "webp_loop") and "loop" or "sequence",
+            profile = payload.profile or "web_h264",
+            output_path = payload.output_path,
+            start_frame = payload.start_frame or 0,
+            end_frame = payload.end_frame or 150,
+            fps = payload.fps or (select(3, resolve_sequence_fps_parts())),
+            crf = Deliver.crf or 18,
+            keep_audio = Deliver.keep_audio ~= false,
+            hardware_encoder = state.prefs and state.prefs.export and state.prefs.export.hardware_encoder or "auto",
+        }
+        if not req.output_path or req.output_path == "" then
+            dispatch("delivery.enqueue_video", req)
+        else
+            local jid = state.bridge:enqueue_export(req)
+            if jid and jid > 0 then
+                Deliver.selected_job_id = jid
+                refresh_state(true)
+                Deliver.last_export_msg = "Retried as Job #" .. tostring(jid)
+                notify("Re-queued render job as #" .. tostring(jid))
+            else
+                UI.show_error_dialog("Retry Failed", "Unable to re-queue render job for '" .. tostring(req.output_path) .. "'.")
             end
         end
     elseif action == "delivery.cancel_job" and payload then
@@ -1001,7 +1896,7 @@ function love.load(args)
         if Dialogs.is_project_path(arg_path) then
             do_open_project_path(arg_path)
         elseif Dialogs.is_video_path(arg_path) then
-            if state.bridge:load_video(arg_path, 960) then refresh_state(false); switch_workspace("video") end
+            if state.bridge:load_video(arg_path, state.preview_max_width) then refresh_state(false); switch_workspace("video") end
         elseif Dialogs.is_image_path(arg_path) then
             if state.bridge:load_image(arg_path) then refresh_state(false); switch_workspace("image") end
         end
@@ -1088,17 +1983,42 @@ function love.draw()
     UI.set_color(UI.theme.bg)
     love.graphics.rectangle("fill", 0, 0, W, H)
 
-    -- Modal & Dropdown Input Isolation: suppress background pointer events when a modal/menu is active!
-    local has_modal = Deliver.open or PrefsDialog.open or Modals.is_blocking() or Actions.palette_open
-    local has_menu = (Actions.open_menu ~= nil)
+    -- Topmost Modal & Popover Input Stack Isolation (UX-38, UX-45, FU-08)
+    -- Only the SINGLE topmost active layer receives live pointer events; lower layers draw passively!
+    local err_open   = UI.is_error_modal_open()
+    local pop_open   = Popovers.is_open()
+    local pal_open   = Actions.palette_open
+    local menu_open  = (Actions.open_menu ~= nil)
+    local mod_open   = Modals.is_blocking()
+    local prefs_open = PrefsDialog.open
+    local del_open   = Deliver.open
+    local top_layer = err_open and "error"
+        or (pop_open and "popover")
+        or (pal_open and "palette")
+        or (menu_open and "menu")
+        or (mod_open and "modals")
+        or (prefs_open and "prefs")
+        or (del_open and "deliver")
+        or "workspace"
+
     local saved_p, saved_d, saved_r = UI.pressed, UI.down, UI.released
+    local saved_rp, saved_rd, saved_rr = UI.r_pressed, UI.r_down, UI.r_released
+    local function set_pointer_live(live)
+        if live then
+            UI.pressed, UI.down, UI.released = saved_p, saved_d, saved_r
+            UI.r_pressed, UI.r_down, UI.r_released = saved_rp, saved_rd, saved_rr
+        else
+            UI.pressed, UI.down, UI.released = false, false, false
+            UI.r_pressed, UI.r_down, UI.r_released = false, false, false
+        end
+    end
 
     -- 1. Global Top Menu Bar + Workspace Switcher + ONE Unified [Export...] CTA
-    if has_modal then UI.pressed, UI.down, UI.released = false, false, false end
+    set_pointer_live(top_layer == "workspace" or top_layer == "menu")
     local top_h = Actions.draw_topbar(W, state, dispatch)
 
     -- 2. Active Workspace Body (FULL HEIGHT — ZERO sticky bottom footer!)
-    if has_modal or has_menu then UI.pressed, UI.down, UI.released = false, false, false end
+    set_pointer_live(top_layer == "workspace")
     local body_y = top_h
     local body_h = H - top_h
     if state.workspace_tab == "home" then
@@ -1129,37 +2049,49 @@ function love.draw()
                 }
             end,
             apply_preset_record = function(rec, mode)
-                local tgt = active_fx_target()
-                if not tgt or not tgt.valid or not tgt.effects then
-                    notify(tgt and tgt.warning or "Select a valid target before applying preset", true)
-                    return
-                end
-                local inst = state.bridge:instantiate_preset_v2(rec)
-                if inst and inst.ok and inst.layers then
-                    if mode == "replace" then
-                        for i = #tgt.effects, 1, -1 do tgt.effects[i] = nil end
-                    end
-                    for _, l in ipairs(inst.layers) do
-                        tgt.effects[#tgt.effects + 1] = l
-                        state.selected_fx_id = l.id
-                    end
-                    commit_nle_live("Apply Preset: " .. (rec.name or "Preset"))
-                    notify("Applied " .. (rec.name or "Preset") .. " -> " .. (tgt.breadcrumb or ""))
-                end
+                dispatch("preset.apply_v2", { preset = rec, mode = mode or "append" })
             end,
         })
     end
 
-    -- Restore live pointer events strictly for the topmost active modal / dropdown overlay!
-    UI.pressed, UI.down, UI.released = saved_p, saved_d, saved_r
-
-    -- 3. Floating Dialogs, Deliver Screen, Preferences, Command Palette & Menu Overlays
+    -- 3. Topmost Modal & Popover Stack: Deliver -> PrefsDialog -> Modals -> Actions -> Popovers -> Error Dialog -> Tooltip
+    set_pointer_live(top_layer == "deliver")
     Deliver.draw(W, H, state, dispatch)
+
+    set_pointer_live(top_layer == "prefs")
     PrefsDialog.draw(W, H, state, dispatch)
+
+    set_pointer_live(top_layer == "modals")
     Modals.draw(W, H, state, dispatch)
+
+    set_pointer_live(top_layer == "palette" or top_layer == "menu")
     Actions.draw_overlays(W, H, state, dispatch)
 
-    -- 4. Subtle Non-Blocking Toast Banner (Bottom-Right)
+    set_pointer_live(top_layer == "popover")
+    Popovers.draw(W, H, state, dispatch)
+
+    -- 4. Optional Render Performance HUD (`playback.show_perf_hud` preference — ENG-T25)
+    if state.prefs and state.prefs.playback and state.prefs.playback.show_perf_hud then
+        local st = state.status or {}
+        local hud = string.format("FPS:%d · %.1fms · %dx%d · cap:%dpx · rev:%d",
+            love.timer.getFPS(),
+            st.last_render_ms or 0,
+            st.out_w or 0,
+            st.out_h or 0,
+            state.preview_max_width or 960,
+            st.rendered_revision or 0
+        )
+        love.graphics.setFont(UI.fonts.xs)
+        local hw = math.min(W - 20, UI.fonts.xs:getWidth(hud) + 14)
+        local hx, hy = W - hw - 8, top_h + 6
+        UI.set_color(UI.theme.bg, 0.86)
+        love.graphics.rectangle("fill", hx, hy, hw, 20)
+        UI.solid_rect_outline(hx, hy, hw, 20, UI.theme.accent or UI.theme.border_dotted)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        love.graphics.print(UI.truncate(UI.fonts.xs, hud, hw - 10), hx + 6, hy + 3)
+    end
+
+    -- 5. Subtle Non-Blocking Toast Banner (Bottom-Right)
     if state.toast_msg then
         love.graphics.setFont(UI.fonts.xs)
         local tw = math.min(460, math.min(W - 40, UI.fonts.xs:getWidth(state.toast_msg) + 28))
@@ -1171,62 +2103,121 @@ function love.draw()
         love.graphics.print(UI.truncate(UI.fonts.xs, state.toast_msg, tw - 16), tx + 10, ty + 6)
     end
 
+    -- 6. Copyable Modal Error Dialog (FU-08 / FU-T21 — always above popovers & modals!)
+    set_pointer_live(top_layer == "error")
+    UI.draw_error_dialog(W, H, dispatch)
+
+    -- Restore pointer state before end_frame
+    set_pointer_live(true)
+
+    -- 7. Hover Tooltip Overlay (honors `general.show_tips` & `UI.tooltip_delay` — ENG-T25)
+    UI.draw_tooltip(W, H)
+
     love.graphics.pop()
     UI.end_frame()
 end
 
-function love.mousepressed(x, y, button) UI.on_mousepressed(x, y, button) end
-function love.mousereleased(x, y, button)
-    state.drag_undo_pushed = false
-    UI.on_mousereleased(x, y, button)
+function love.mousepressed(x, y, button)
+    if button == 1 or button == 2 then
+        UI.on_mousepressed(x, y, button)
+    end
 end
 
-function love.wheelmoved(wx, wy)
-    if Actions.palette_open or Deliver.open or PrefsDialog.open or Modals.is_blocking() then return end
-    if state.workspace_tab == "image" then ImageWS.on_wheel(wx, wy)
-    elseif state.workspace_tab == "video" then VideoWS.on_wheel(wx, wy)
-    elseif state.workspace_tab == "motion" then Inspector.on_wheel(wy)
+function love.mousereleased(x, y, button)
+    if button == 1 then
+        state.drag_undo_pushed = false
+    end
+    if button == 1 or button == 2 then
+        UI.on_mousereleased(x, y, button)
+    end
+end
+
+function love.wheelmoved(dx, dy)
+    -- UX-38 / UX-45: Route strictly via z-ordered visible scroll registry (modal/popover regions win automatically!)
+    if UI.dispatch_wheel(dx, dy) then return end
+    if UI.is_error_modal_open() or Popovers.is_open() or Actions.palette_open
+        or Deliver.open or PrefsDialog.open or Modals.is_blocking()
+    then
+        return
+    end
+    if state.workspace_tab == "image" then
+        ImageWS.on_wheel(dx, dy)
+    elseif state.workspace_tab == "video" then
+        VideoWS.on_wheel(dx, dy)
     end
 end
 
 function love.textinput(t)
+    if UI.is_error_modal_open() then return end
+    if UI.handle_numeric_text(t) then return end
+    if Popovers.handle_text(t) then return end
     if Actions.handle_palette_text(t) then return end
     if PrefsDialog.handle_text(t) then return end
+    if Deliver.open or Modals.is_blocking() then return end
     if Welcome.handle_text(t) then return end
+    if ImageWS.handle_text and ImageWS.handle_text(t) then return end
+    if VideoWS.handle_text and VideoWS.handle_text(t) then return end
     if Library.handle_text(t) then return end
     if MotionWS.handle_text(t) then return end
     if UI.focused_input_id == "layer_text_edit" then
         local tgt = active_fx_target()
         if tgt and tgt.layer and tgt.layer.content and tgt.layer.content.type == "text" then
-            tgt.layer.content.text = (tgt.layer.content.text or "") .. t
+            tgt.layer.content.text = UI.text_edit_insert("layer_text_edit", tgt.layer.content.text or "", t)
             commit_nle_live(nil)
         end
     end
 end
 
 function love.keypressed(key)
+    UI.on_keypressed(key)
     local ctrl = love.keyboard.isDown("lctrl") or love.keyboard.isDown("rctrl")
     local shift = love.keyboard.isDown("lshift") or love.keyboard.isDown("rshift")
     local alt = love.keyboard.isDown("lalt") or love.keyboard.isDown("ralt")
 
+    -- Strict Topmost Modal / Popover / Numeric / Text Focus Gate (UX-38, UX-41, UX-42, UX-44, FU-08)
+    if UI.handle_error_dialog_key(key) then return end
+    if UI.handle_numeric_key(key) then return end
+    if Popovers.handle_key(key) then return end
     if Actions.handle_palette_key(key, dispatch) then return end
     if PrefsDialog.handle_key(key, state.prefs) then return end
-    if Deliver.open and key == "escape" then Deliver.close(); return end
-    if Modals.relink_open and key == "escape" then Modals.relink_open = false; return end
+    if Deliver.open then
+        if key == "escape" then Deliver.close() end
+        return
+    end
+    if Modals.is_blocking() then
+        if key == "escape" then
+            Modals.dirty_guard = nil
+            Modals.relink_open = false
+        end
+        return
+    end
     if Welcome.handle_key(key) then return end
+    if ImageWS.handle_key and ImageWS.handle_key(key) then return end
+    if VideoWS.handle_key and VideoWS.handle_key(key) then return end
     if Library.handle_key(key) then return end
     if MotionWS.handle_key(key) then return end
 
     if UI.focused_input_id == "layer_text_edit" then
-        if key == "escape" or key == "return" then
-            UI.focused_input_id = nil
-        elseif key == "backspace" then
-            local tgt = active_fx_target()
-            if tgt and tgt.layer and tgt.layer.content and tgt.layer.content.type == "text" then
-                tgt.layer.content.text = UI.utf8_pop(tgt.layer.content.text or "")
+        local tgt = active_fx_target()
+        if tgt and tgt.layer and tgt.layer.content and tgt.layer.content.type == "text" then
+            local cur = tgt.layer.content.text or ""
+            local nt, _, submitted, cancelled = UI.text_edit_key("layer_text_edit", cur, key)
+            if nt ~= cur then
+                tgt.layer.content.text = nt
                 commit_nle_live(nil)
             end
+            if submitted or cancelled then
+                UI.focused_input_id = nil
+            end
+        elseif key == "escape" or key == "return" then
+            UI.focused_input_id = nil
         end
+        return
+    end
+
+    -- NEVER fire global, timeline, or destructive shortcuts while ANY text input is focused (UX-41!)
+    if UI.focused_input_id ~= nil then
+        if key == "escape" then UI.focused_input_id = nil end
         return
     end
 
@@ -1241,7 +2232,7 @@ function love.keypressed(key)
     if ctrl and key == "i" then dispatch("media.import_video"); return end
     if ctrl and key == "n" then dispatch("project.new"); return end
     if ctrl and shift and key == "c" then dispatch("layer.precompose"); return end
-    if ctrl and shift and key == "z" or (ctrl and key == "y") then dispatch("edit.redo"); return end
+    if (ctrl and shift and key == "z") or (ctrl and key == "y") then dispatch("edit.redo"); return end
     if ctrl and key == "z" then dispatch("edit.undo"); return end
 
     if alt and key == "1" then dispatch("workspace.image"); return end
@@ -1252,31 +2243,60 @@ function love.keypressed(key)
     if key == "escape" then
         Actions.open_menu = nil
         KTimeline.cancel_drag()
+        ImageWS.cancel_drag(state, dispatch)
         return
     end
 
-    -- Editorial & Motion Workspace Shortcuts (honor Kdenlive / After Effects / Default profiles!)
+    -- Editorial & Motion Workspace Shortcuts (honors `shortcuts.profile`: default | kdenlive | after_effects — ENG-T25!)
+    local sc_prof = (state.prefs and state.prefs.shortcuts and state.prefs.shortcuts.profile) or "default"
     if key == "space" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
         dispatch("playback.toggle")
     elseif key == "j" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
         state.playing = true; state.shuttle_speed = -1.0
     elseif key == "k" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
-        state.playing = false; state.shuttle_speed = 0.0
+        if state.playing or VideoWS.bottom_tab == "timeline" then
+            state.playing = false; state.shuttle_speed = 0.0
+        elseif state.selected_anim_prop then
+            dispatch("anim.toggle_keyframe")
+        else
+            state.playing = false; state.shuttle_speed = 0.0
+        end
+    elseif key == "k" and state.workspace_tab == "image" and state.selected_anim_prop then
+        dispatch("anim.toggle_keyframe")
     elseif key == "l" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
         state.playing = true; state.shuttle_speed = 1.0
     elseif key == "left" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
         dispatch("playback.seek", math.max(0, (state.status and state.status.current_frame or 0) - 1))
     elseif key == "right" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
         dispatch("playback.seek", (state.status and state.status.current_frame or 0) + 1)
+    elseif sc_prof == "after_effects" and ctrl and shift and key == "d" and state.workspace_tab == "video" then
+        dispatch("nle.split")
+    elseif sc_prof == "kdenlive" and shift and key == "r" and state.workspace_tab == "video" then
+        dispatch("nle.split")
+    elseif sc_prof == "kdenlive" and key == "s" and state.workspace_tab == "video" then
+        KTimeline.tool = "select"
     elseif key == "v" then
         KTimeline.tool = "select"; ImageWS.tool = "select"
-    elseif key == "x" or key == "c" then
+    elseif key == "x" or (sc_prof == "default" and key == "c") then
         if state.workspace_tab == "video" then KTimeline.tool = "razor" end
-    elseif key == "s" and state.workspace_tab == "video" then
+    elseif key == "s" and state.workspace_tab == "video" and sc_prof == "default" then
         dispatch("nle.split")
-    elseif key == "u" and state.workspace_tab == "video" then
+    elseif ((sc_prof == "after_effects" and key == "b") or (sc_prof ~= "after_effects" and key == "i")) and state.workspace_tab == "video" and state.nle then
+        local cf = (state.status and state.status.current_frame) or 0
+        state.nle.work_in = cf
+        if (state.nle.work_out or 0) <= cf then state.nle.work_out = cf + 30 end
+        commit_nle_live("Set Work Area In")
+    elseif ((sc_prof == "after_effects" and key == "n") or (sc_prof ~= "after_effects" and key == "o")) and state.workspace_tab == "video" and state.nle then
+        local cf = (state.status and state.status.current_frame) or 0
+        state.nle.work_out = math.max((state.nle.work_in or 0) + 1, cf)
+        commit_nle_live("Set Work Area Out")
+    elseif key == "u" then
+        -- UX-41: Toggle MotionWS.only_animated cleanly
         MotionWS.only_animated = not MotionWS.only_animated
-        VideoWS.bottom_tab = "keyframes"
+        if state.workspace_tab == "video" and VideoWS.bottom_tab == "timeline" then
+            VideoWS.bottom_tab = "keyframes"
+        end
+        notify(MotionWS.only_animated and "Animated properties only (U)" or "Showing all properties (U)")
     elseif key == "0" and state.workspace_tab == "image" then
         dispatch("view.fit")
     elseif key == "1" and state.workspace_tab == "image" then
@@ -1292,15 +2312,26 @@ function love.filedropped(file)
     if Dialogs.is_project_path(path) then
         dispatch("project.open_path", path)
     elseif Dialogs.is_video_path(path) then
-        local ok_add = state.bridge:load_video(path, 960)
-        if ok_add then refresh_state(false); switch_workspace("video"); notify("Loaded " .. (path:match("([^/]+)$") or path)) end
+        local ok_add = state.bridge:load_video(path, state.preview_max_width)
+        if ok_add then
+            refresh_state(false)
+            switch_workspace("video")
+            notify("Loaded " .. (path:match("([^/]+)$") or path))
+        else
+            refresh_state(true)
+            UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to load video: " .. path)))
+        end
     elseif Dialogs.is_image_path(path) then
         if state.workspace_tab == "video" then
             dispatch("nle.append_clip_path", path)
         else
             if state.bridge:load_image(path) then
-                ImageWS.selected_layer_id = nil; ImageWS.reset_view(); refresh_state(false); switch_workspace("image")
+                ImageWS.selected_layer_id = nil; state.selected_fx_id = nil; state.selected_fx_ref = nil
+                ImageWS.reset_view(); refresh_state(false); switch_workspace("image")
                 notify("Opened " .. (path:match("([^/]+)$") or path))
+            else
+                refresh_state(true)
+                UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to open image: " .. path)))
             end
         end
     end

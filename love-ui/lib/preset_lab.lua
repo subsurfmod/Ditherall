@@ -3,6 +3,7 @@
 
 local UI        = require("lib.ui")
 local Inspector = require("lib.inspector")
+local Popovers  = require("widgets.popovers")
 local Dialogs   = require("lib.dialogs")
 local json      = require("lib.json")
 
@@ -17,10 +18,20 @@ PresetLab.state = {
     draft_stage_idx = 1,
     draft_img = nil,
     draft_needs_render = true,
+    draft_sig = nil,
     use_current_image = true,
     last_preview_ctx = nil,
+    lib_preview_img = nil,
+    lib_preview_sig = nil,
+    confirm_replace_key = nil, -- ENG-T21 / UX-34: explicit two-step confirmation before Replace
     list_scroll = 0,
+    list_max_scroll = 0,
+    detail_scroll = 0,
+    detail_max_scroll = 0,
+    stages_scroll = 0,
+    stages_max_scroll = 0,
     insp_scroll = 0,
+    insp_max_scroll = 0,
     loaded = false,
 }
 
@@ -28,8 +39,61 @@ local function deep_copy(v)
     return json.deep_copy(v)
 end
 
-local function make_draft_inspector_callbacks(st)
+local function find_algo_info(catalog, algo_id)
+    if not catalog or not catalog.algorithms then return nil end
+    for _, a in ipairs(catalog.algorithms) do
+        if a.id == algo_id or a.name == algo_id then return a end
+    end
+    return nil
+end
+
+local function algo_cap(algo_info, key, fallback)
+    if not algo_info then return fallback == true end
+    if algo_info[key] ~= nil then return algo_info[key] == true end
+    if algo_info.capabilities and algo_info.capabilities[key] ~= nil then
+        return algo_info.capabilities[key] == true
+    end
+    return fallback == true
+end
+
+-- ENG-T21: Strict target validation before ANY preset Apply/Append/Replace (zero silent fallback to Master!)
+local function validate_preset_target(cb)
+    if not cb or not cb.get_fx_target then
+        return false, "No active FX target available; select a layer, clip, track, or Master FX first."
+    end
+    local tgt = cb.get_fx_target()
+    if type(tgt) ~= "table" or tgt.ok ~= true then
+        local reason = (type(tgt) == "table" and tgt.label and tgt.label ~= "")
+            and tostring(tgt.label)
+            or "Target is stale or missing. Re-select a valid layer, clip, track, or Master FX first."
+        return false, reason
+    end
+    if not tgt.label or tgt.label == "" or tgt.label == "No Target" then
+        return false, "Target is missing or invalid; refusing to apply preset."
+    end
+    return true, tgt
+end
+
+local function safe_apply_preset(st, cb, rec, mode)
+    local ok, tgt_or_err = validate_preset_target(cb)
+    if not ok then
+        st.confirm_replace_key = nil
+        if cb and cb.notify then
+            cb.notify("Cannot apply preset: " .. tostring(tgt_or_err), true)
+        end
+        return false
+    end
+    st.confirm_replace_key = nil
+    if cb and cb.apply_preset_record then
+        cb.apply_preset_record(rec, mode)
+        return true
+    end
+    return false
+end
+
+local function make_draft_inspector_callbacks(st, algo_info)
     return {
+        algo_info = algo_info,
         eval_param = function(layer, key, def)
             local v = layer.params and layer.params[key]
             if v == nil then return def end
@@ -42,6 +106,172 @@ local function make_draft_inspector_callbacks(st)
             st.draft_needs_render = true
         end,
     }
+end
+
+local function find_schema_in_catalog(catalog, kind)
+    if not catalog or not catalog.effect_schemas then return nil end
+    for _, sc in ipairs(catalog.effect_schemas) do
+        if sc.kind == kind then return sc end
+    end
+    return nil
+end
+
+local function make_default_stage_layer(kind, algo_id, catalog, cb)
+    if cb and cb.make_default_layer then
+        local nl = cb.make_default_layer(kind, algo_id)
+        if nl then return nl end
+    end
+    local sc = (cb and cb.find_effect_schema and cb.find_effect_schema(kind)) or find_schema_in_catalog(catalog, kind)
+    local fx = {
+        id = math.random(1000, 999999),
+        name = (sc and sc.label) or kind,
+        kind = kind,
+        enabled = true,
+        opacity = 1.0,
+        blend_mode = "Normal",
+        params = json.object({}),
+        string_params = json.object({}),
+        keyframes = json.array({}),
+        animated_channels = json.array({}),
+    }
+    if sc and sc.params then
+        for _, p in ipairs(sc.params) do
+            if p.default_num ~= nil then fx.params[p.id] = p.default_num end
+            if p.default_str ~= nil then fx.string_params[p.id] = p.default_str end
+        end
+    end
+    if kind == "Dither" then
+        local a = algo_id or "Bayer4"
+        fx.name = (a == "SpectralPhosphor") and "Spectral Phosphor" or ("Dither · " .. a)
+        fx.dither_config = {
+            dither = { algorithm = a, spread = 1.0, error_strength = 1.0, color_space = "OkLab", halftone_cell = 6.0, halftone_angle = 45.0 },
+            palette = { source = "Preset", preset_id = "pico8", custom_colors = json.array({}) },
+            adjust = { pixel_scale = 1, contrast = 0.0, brightness = 0.0, saturation = 0.0, gamma = 1.0, hue_shift = 0.0 },
+        }
+        if a == "SpectralPhosphor" then
+            fx.dither_config.dither.spectral = Inspector.default_spectral_settings()
+        end
+    end
+    return fx
+end
+
+local function compute_draft_sig(draft)
+    if not draft or not draft.stages then return "" end
+    local parts = { tostring(#draft.stages) }
+    for i, s in ipairs(draft.stages) do
+        local l = s.layer or {}
+        local alg = (l.dither_config and l.dither_config.dither and l.dither_config.dither.algorithm) or ""
+        parts[#parts + 1] = tostring(i) .. ":" .. tostring(l.kind) .. ":" .. tostring(alg) .. ":" .. tostring(l.enabled ~= false)
+    end
+    return table.concat(parts, "|")
+end
+
+-- Public helper invoked by Popovers -> dispatch("fx.add_canonical", { target = { scope = "preset_draft" }, ... })
+function PresetLab.add_draft_stage(kind, algo_id, catalog, cb)
+    local st = PresetLab.state
+    if not st.draft then return { ok = false, error = "No active Preset Lab draft" } end
+    st.draft.stages = st.draft.stages or {}
+    local nl = make_default_stage_layer(kind or "Bloom", algo_id, catalog, cb)
+    st.draft.stages[#st.draft.stages + 1] = {
+        local_id = "stage_" .. tostring(#st.draft.stages + 1) .. "_" .. tostring(os.time() % 9999),
+        layer = nl,
+    }
+    st.draft_stage_idx = #st.draft.stages
+    st.draft_dirty = true
+    st.draft_needs_render = true
+    return { ok = true, stage_idx = st.draft_stage_idx }
+end
+
+-- Public helper invoked by Popovers -> dispatch("fx.change_algo", { target = { scope = "preset_draft", owner_id = stage_idx }, ... })
+function PresetLab.change_draft_stage_algo(stage_idx, algo_id, catalog)
+    local st = PresetLab.state
+    if not st.draft or not st.draft.stages then return { ok = false, error = "No active Preset Lab draft" } end
+    local idx = tonumber(stage_idx) or st.draft_stage_idx or 1
+    local stage = st.draft.stages[idx]
+    if not stage or not stage.layer then return { ok = false, error = "Draft stage not found" } end
+    local l = stage.layer
+    l.dither_config = l.dither_config or {
+        dither = { algorithm = algo_id, spread = 1.0, error_strength = 1.0, color_space = "OkLab", halftone_cell = 6.0, halftone_angle = 45.0 },
+        palette = { source = "Preset", preset_id = "pico8", custom_colors = json.array({}) },
+        adjust = { pixel_scale = 1, contrast = 0.0, brightness = 0.0, saturation = 0.0, gamma = 1.0, hue_shift = 0.0 },
+    }
+    l.dither_config.dither = l.dither_config.dither or {}
+    l.dither_config.dither.algorithm = algo_id
+    if algo_id == "SpectralPhosphor" and not l.dither_config.dither.spectral then
+        l.dither_config.dither.spectral = Inspector.default_spectral_settings()
+    end
+    local ai = find_algo_info(catalog, algo_id)
+    l.name = (algo_id == "SpectralPhosphor") and "Spectral Phosphor" or ("Dither · " .. ((ai and ai.name) or algo_id))
+    st.draft_dirty = true
+    st.draft_needs_render = true
+    return { ok = true, algorithm = algo_id }
+end
+
+-- Consistent Apply Action Strip shared across Preset Library & Draft Editor (UX-34):
+--   1. Append to Stack
+--   2. Insert After Selected
+--   3. Replace Stack -> two-step `Confirm Replace N fx?` naming exact count of replaced effects!
+local function draw_apply_actions(id_prefix, st, cb, rec, x, y, w)
+    local cy = y
+    local tgt_ok, tgt_res = validate_preset_target(cb)
+    local tgt = tgt_ok and tgt_res or { ok = false, label = tostring(tgt_res or "No Target") }
+    local active_stack = (cb and cb.get_active_stack and cb.get_active_stack()) or {}
+    local cur_count = #active_stack
+    local rep_key = id_prefix .. ":" .. tostring(rec.preset_id or "draft") .. ":" .. tostring(tgt.label or "")
+
+    love.graphics.setFont(UI.fonts.xs)
+    UI.set_color(tgt.ok and UI.theme.text_dim or UI.theme.danger)
+    local t_line = (tgt.ok and "TARGET: " or "NO TARGET: ") .. tostring(tgt.label or "")
+    local _, tl_lines = UI.fonts.xs:getWrap(t_line, w)
+    love.graphics.printf(t_line, x, cy, w, "left")
+    cy = cy + math.max(1, #tl_lines) * (UI.fonts.xs:getHeight() + 2) + 5
+
+    if UI.button(id_prefix .. "_append", "Append to Stack", x, cy, w, 26, {
+        primary = tgt.ok, ghost = not tgt.ok, align = "center", font = UI.fonts.xs,
+        tooltip = "Append preset stages to the end of the active FX stack",
+    }) then
+        safe_apply_preset(st, cb, rec, "append")
+    end
+    cy = cy + 30
+
+    if UI.button(id_prefix .. "_ins_after", "Insert After Selected", x, cy, w, 24, {
+        ghost = true, align = "center", font = UI.fonts.xs,
+        tooltip = "Insert preset stages immediately after the currently selected effect",
+    }) then
+        safe_apply_preset(st, cb, rec, "insert_after")
+    end
+    cy = cy + 28
+
+    if st.confirm_replace_key == rep_key then
+        local conf_lbl = string.format("Confirm Replace %d fx?", cur_count)
+        local cw_ok = math.floor((w - 4) * 0.68)
+        if UI.button(id_prefix .. "_rep_ok", UI.truncate(UI.fonts.xs, conf_lbl, math.max(40, cw_ok - 6)), x, cy, cw_ok, 26, {
+            danger = true, align = "center", font = UI.fonts.xs,
+            tooltip = string.format("Click to replace %d existing effect(s) on %s", cur_count, tostring(tgt.label or "target")),
+        }) then
+            safe_apply_preset(st, cb, rec, "replace")
+        end
+        if UI.button(id_prefix .. "_rep_no", "Cancel", x + cw_ok + 4, cy, w - cw_ok - 4, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
+            st.confirm_replace_key = nil
+        end
+    else
+        local rep_lbl = string.format("Replace Stack (%d fx)", cur_count)
+        if UI.button(id_prefix .. "_rep", rep_lbl, x, cy, w, 26, {
+            ghost = true, align = "center", font = UI.fonts.xs,
+            tooltip = string.format("Replace all %d existing effect(s) on target (asks confirmation first)", cur_count),
+        }) then
+            local ok_v, err_v = validate_preset_target(cb)
+            if not ok_v then
+                st.confirm_replace_key = nil
+                if cb and cb.notify then cb.notify("Cannot replace stack: " .. tostring(err_v), true) end
+            else
+                st.confirm_replace_key = rep_key
+            end
+        end
+    end
+    cy = cy + 30
+
+    return cy - y
 end
 
 function PresetLab.reload(engine)
@@ -71,6 +301,10 @@ function PresetLab.open_draft_from_record(rec, fork_copy)
     st.draft_stage_idx = (#(d.stages or {}) > 0) and 1 or 0
     st.draft_dirty = fork_copy or false
     st.draft_needs_render = true
+    st.draft_sig = compute_draft_sig(d)
+    st.stages_scroll = 0
+    st.insp_scroll = 0
+    st.confirm_replace_key = nil
 end
 
 function PresetLab.create_draft_from_stack(name, stages)
@@ -102,6 +336,10 @@ function PresetLab.create_draft_from_stack(name, stages)
     st.draft_stage_idx = (#clean_stages > 0) and 1 or 0
     st.draft_dirty = true
     st.draft_needs_render = true
+    st.draft_sig = compute_draft_sig(st.draft)
+    st.stages_scroll = 0
+    st.insp_scroll = 0
+    st.confirm_replace_key = nil
 end
 
 function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
@@ -125,6 +363,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         if UI.button("pl_close_d", "Back to Library", bx - 122, gy + 9, 122, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
             st.draft = nil
             st.draft_dirty = false
+            st.confirm_replace_key = nil
         end
         bx = bx - 130
         if UI.button("pl_save_new", "Save Copy", bx - 84, gy + 9, 84, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
@@ -188,16 +427,35 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
     -- MODE A: DRAFT EDITOR (3 columns: Effect Stack | Isolated Preview | Inspector)
     -- =======================================================================
     if st.draft then
-        local col1_w = 240
-        local col3_w = 320
+        -- Detect external stage/algorithm mutations (e.g. Popovers -> dispatch("fx.add_canonical" / "fx.change_algo"))
+        local cur_sig = compute_draft_sig(st.draft)
+        if st.draft_sig ~= cur_sig then
+            st.draft_sig = cur_sig
+            st.draft_needs_render = true
+        end
+
+        local col1_w = 248
+        local col3_w = 326
         local col2_w = math.max(200, gw - col1_w - col3_w - 28)
         local c1x = gx + 10
         local c2x = c1x + col1_w + 8
         local c3x = c2x + col2_w + 8
 
-        -- Column 1: Recipe Stages + Macros + Apply
+        -- Column 1: Recipe Stages + Macros (scrollable above fixed Apply footer!)
         UI.dotted_rect(c1x, body_y, col1_w, body_h)
-        local cy = body_y + 10
+        local footer_h = 136
+        local c1_scroll_y = body_y + 4
+        local c1_scroll_h = math.max(80, body_h - footer_h - 8)
+        local c1_inner_w = col1_w - 22 -- leave 6px gutter for scrollbar
+
+        UI.register_scroll_region("preset_lab_stages", c1x, c1_scroll_y, col1_w, c1_scroll_h, 10, function(wdy)
+            st.stages_scroll = math.max(0, math.min(st.stages_max_scroll or 0, (st.stages_scroll or 0) - wdy * 34))
+            return true
+        end)
+
+        UI.push_clip(c1x + 1, c1_scroll_y, col1_w - 2, c1_scroll_h)
+        local c1_y0 = c1_scroll_y + 6 - (st.stages_scroll or 0)
+        local cy = c1_y0
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
         love.graphics.print("RECIPE STAGES (" .. tostring(#(st.draft.stages or {})) .. ")", c1x + 10, cy)
@@ -209,31 +467,31 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             local is_sel = (st.draft_stage_idx == i)
             local rh = 26
             UI.set_color(is_sel and UI.theme.surface_active or UI.theme.surface)
-            love.graphics.rectangle("fill", c1x + 8, cy, col1_w - 16, rh)
-            if is_sel then UI.solid_rect_outline(c1x + 8, cy, col1_w - 16, rh, UI.theme.kf_active)
-            else UI.dotted_rect(c1x + 8, cy, col1_w - 16, rh) end
+            love.graphics.rectangle("fill", c1x + 8, cy, c1_inner_w, rh)
+            if is_sel then UI.solid_rect_outline(c1x + 8, cy, c1_inner_w, rh, UI.theme.kf_active)
+            else UI.dotted_rect(c1x + 8, cy, c1_inner_w, rh) end
 
-            if UI.button("pl_en_" .. i, l.enabled and "*" or " ", c1x + 11, cy + 3, 18, 20, { ghost = true, active = l.enabled, font = UI.fonts.xs, align = "center" }) then
-                l.enabled = not l.enabled; st.draft_dirty = true; st.draft_needs_render = true
+            if UI.button("pl_en_" .. i, l.enabled ~= false and "*" or " ", c1x + 11, cy + 3, 18, 20, { ghost = true, active = l.enabled ~= false, font = UI.fonts.xs, align = "center" }) then
+                l.enabled = not (l.enabled ~= false); st.draft_dirty = true; st.draft_needs_render = true
             end
-            if UI.in_rect(c1x + 30, cy, col1_w - 86, rh) and UI.pressed then
+            if UI.in_rect(c1x + 30, cy, c1_inner_w - 78, rh) and UI.pressed then
                 st.draft_stage_idx = i
             end
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(is_sel and UI.theme.kf_active or UI.theme.text)
-            local lbl = UI.truncate(UI.fonts.xs, (l.name or l.kind or "stage"):lower(), math.max(24, col1_w - 96))
+            local lbl = UI.truncate(UI.fonts.xs, (l.name or l.kind or "stage"):lower(), math.max(24, c1_inner_w - 88))
             love.graphics.print(lbl, c1x + 33, cy + 6)
-            if UI.button("pl_up_" .. i, "^", c1x + col1_w - 60, cy + 3, 16, 20, { ghost = true, font = UI.fonts.xs, align = "center" }) and i > 1 then
+            if UI.button("pl_up_" .. i, "^", c1x + 8 + c1_inner_w - 52, cy + 3, 16, 20, { ghost = true, disabled = (i <= 1), font = UI.fonts.xs, align = "center" }) and i > 1 then
                 stages[i], stages[i - 1] = stages[i - 1], stages[i]
                 st.draft_stage_idx = i - 1; st.draft_dirty = true; st.draft_needs_render = true
             end
-            if UI.button("pl_dn_" .. i, "v", c1x + col1_w - 43, cy + 3, 16, 20, { ghost = true, font = UI.fonts.xs, align = "center" }) and i < #stages then
+            if UI.button("pl_dn_" .. i, "v", c1x + 8 + c1_inner_w - 35, cy + 3, 16, 20, { ghost = true, disabled = (i >= #stages), font = UI.fonts.xs, align = "center" }) and i < #stages then
                 stages[i], stages[i + 1] = stages[i + 1], stages[i]
                 st.draft_stage_idx = i + 1; st.draft_dirty = true; st.draft_needs_render = true
             end
-            if UI.button("pl_dl_" .. i, "x", c1x + col1_w - 26, cy + 3, 16, 20, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+            if UI.button("pl_dl_" .. i, "x", c1x + 8 + c1_inner_w - 18, cy + 3, 16, 20, { danger = true, font = UI.fonts.xs, align = "center" }) then
                 table.remove(stages, i)
-                st.draft_stage_idx = math.min(st.draft_stage_idx, #stages)
+                st.draft_stage_idx = math.max(0, math.min(st.draft_stage_idx, #stages))
                 st.draft_dirty = true; st.draft_needs_render = true
                 break
             end
@@ -241,30 +499,32 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         end
 
         cy = cy + 6
-        -- Quick add common recipe stages
-        local bw = math.floor((col1_w - 22) * 0.5)
-        for idx, k in ipairs({ "SpectralPhosphor", "Bloom", "ColorGrade", "FilmGrain", "CrtScanlines", "Dither" }) do
-            local col = (idx - 1) % 2
-            if UI.button("pl_add_" .. k, "+ " .. k:sub(1, 10):lower(), c1x + 8 + col * (bw + 6), cy, bw, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-                local nl = cb.make_default_layer(k)
-                stages[#stages + 1] = { local_id = "stage_" .. tostring(#stages + 1) .. "_" .. tostring(os.time() % 999), layer = nl }
-                st.draft.stages = stages
-                st.draft_stage_idx = #stages
-                st.draft_dirty = true; st.draft_needs_render = true
-            end
-            if col == 1 then cy = cy + 26 end
+        -- UX-33: Replace truncated 6-button quick-add grid with ONE [+ Add Stage…] button opening Popovers.open_effect_picker!
+        if UI.button("pl_add_stage", "+ Add Stage…", c1x + 8, cy, c1_inner_w, 26, {
+            primary = true, font = UI.fonts.xs, align = "center",
+            tooltip = "Search & add any of the 31 Effects or 53 Dither Algorithms as a recipe stage",
+        }) then
+            Popovers.open_effect_picker(
+                { x = c1x + 8, y = cy, w = c1_inner_w, h = 26 },
+                {
+                    scope = "preset_draft",
+                    owner_id = st.draft_stage_idx or 0,
+                    breadcrumb = "Preset Draft > " .. tostring(st.draft.name or "Draft"),
+                },
+                { catalog = catalog, bridge = engine }
+            )
         end
+        cy = cy + 32
 
         -- Macros section with interactive authoring (+ Add Macro / Delete — QA-014!)
-        cy = cy + 8
-        UI.dotted_hline(c1x + 8, cy, col1_w - 16); cy = cy + 8
+        UI.dotted_hline(c1x + 8, cy, c1_inner_w); cy = cy + 8
         love.graphics.setFont(UI.fonts.xs); UI.set_color(UI.theme.kf_active)
         love.graphics.print("MACRO KNOBS (" .. tostring(#(st.draft.macros or {})) .. ")", c1x + 10, cy)
-        if UI.button("pl_mac_add", "+ Macro", c1x + col1_w - 64, cy - 2, 56, 18, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("pl_mac_add", "+ Macro", c1x + 8 + c1_inner_w - 56, cy - 2, 56, 18, { ghost = true, font = UI.fonts.xs, align = "center" }) then
             st.draft.macros = st.draft.macros or json.array()
             local sel_s = stages[st.draft_stage_idx]
             if sel_s and sel_s.layer then
-                local sch = cb.find_effect_schema(sel_s.layer.kind)
+                local sch = (cb.find_effect_schema and cb.find_effect_schema(sel_s.layer.kind)) or find_schema_in_catalog(catalog, sel_s.layer.kind)
                 local target_p = nil
                 for _, ps in ipairs((sch and sch.params) or {}) do
                     if ps.kind == "float" or ps.kind == "int" then target_p = ps; break end
@@ -294,8 +554,8 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         end
         cy = cy + 20
         for mi, m in ipairs(st.draft.macros or {}) do
-            local nv, ch, sh = UI.slider("pl_mac_" .. mi, m.label or m.id, m.value ~= nil and m.value or (m.default or 0.5), m.min or 0, m.max or 1, c1x + 8, cy, col1_w - 36, { default = m.default or 0.5 })
-            if UI.button("pl_mac_d_" .. mi, "x", c1x + col1_w - 24, cy + 4, 16, 18, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+            local nv, ch, sh = UI.slider("pl_mac_" .. mi, m.label or m.id, m.value ~= nil and m.value or (m.default or 0.5), m.min or 0, m.max or 1, c1x + 8, cy, c1_inner_w - 22, { default = m.default or 0.5 })
+            if UI.button("pl_mac_d_" .. mi, "x", c1x + 8 + c1_inner_w - 18, cy + 4, 16, 18, { danger = true, font = UI.fonts.xs, align = "center" }) then
                 table.remove(st.draft.macros, mi)
                 st.draft_dirty = true; st.draft_needs_render = true
                 break
@@ -304,22 +564,19 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             cy = cy + sh
         end
 
-        -- Bottom Apply to Active Workspace buttons + Explicit Target Breadcrumb (QA-032!)
-        local tgt = (cb.get_fx_target and cb.get_fx_target()) or { ok = true, label = "Active FX Stack" }
-        local ab_y = body_y + body_h - 88
-        UI.dotted_hline(c1x + 8, ab_y - 4, col1_w - 16)
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(tgt.ok and UI.theme.text_dim or UI.theme.kf_active)
-        local t_lbl = UI.truncate(UI.fonts.xs, (tgt.ok and "TARGET: " or "NO TARGET: ") .. tostring(tgt.label or ""), math.max(24, col1_w - 20))
-        love.graphics.print(t_lbl, c1x + 10, ab_y)
-        if UI.button("pl_app_append", "Append to Active Stack", c1x + 8, ab_y + 20, col1_w - 16, 26, { primary = tgt.ok, ghost = not tgt.ok, align = "center", font = UI.fonts.xs }) then
-            cb.apply_preset_record(st.draft, "append")
-        end
-        if UI.button("pl_app_rep", "Replace Active Stack", c1x + 8, ab_y + 52, col1_w - 16, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
-            cb.apply_preset_record(st.draft, "replace")
-        end
+        local c1_content_h = (cy - c1_y0) + 16
+        UI.pop_clip()
+        st.stages_max_scroll = math.max(0, c1_content_h - c1_scroll_h)
+        st.stages_scroll = math.max(0, math.min(st.stages_max_scroll, st.stages_scroll or 0))
+        local nss, ssch = UI.draw_scrollbar("preset_lab_stages_sb", c1x, c1_scroll_y, col1_w, c1_scroll_h, st.stages_scroll, c1_content_h)
+        if ssch then st.stages_scroll = nss end
 
-        -- Column 2: Isolated Live Preview Canvas (Video-aware current frame or Image or Studio Chart — QA-031!)
+        -- Bottom Apply to Active Workspace buttons (Consistent Append / Insert After Selected / Replace with N-fx Confirm! UX-34)
+        local ab_y = body_y + body_h - footer_h
+        UI.dotted_hline(c1x + 8, ab_y - 4, col1_w - 16)
+        draw_apply_actions("pl_draft", st, cb, st.draft, c1x + 8, ab_y + 2, col1_w - 16)
+
+        -- Column 2: Isolated Live Preview Canvas (Current Frame vs Test Chart toggle — ENG-T21 / QA-031!)
         UI.dotted_rect(c2x, body_y, col2_w, body_h)
         local pctx = (cb.get_preview_context and cb.get_preview_context()) or { workspace = "image", frame = 0, source_name = "" }
         local is_vid_ws = (pctx.workspace == "video")
@@ -329,20 +586,25 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             st.draft_needs_render = true
         end
         local src_t_y = body_y + 8
-        local cur_src_lbl = is_vid_ws and ("Video Frame #" .. tostring(pctx.frame or 0)) or "Current Image"
-        local cur_btn_w = is_vid_ws and 136 or 110
-        if UI.button("pl_src_cur", cur_src_lbl, c2x + 10, src_t_y, cur_btn_w, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
+        local cur_btn_w = math.min(116, math.max(88, math.floor((col2_w - 30) * 0.34)))
+        local tst_btn_w = math.min(96, math.max(76, math.floor((col2_w - 30) * 0.28)))
+        if UI.button("pl_src_cur", "Current Frame", c2x + 10, src_t_y, cur_btn_w, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = true; st.draft_needs_render = true
         end
-        if UI.button("pl_src_tst", "Studio Test Chart", c2x + 10 + cur_btn_w + 6, src_t_y, 126, 22, { active = not st.use_current_image, ghost = st.use_current_image, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("pl_src_tst", "Test Chart", c2x + 10 + cur_btn_w + 5, src_t_y, tst_btn_w, 22, { active = not st.use_current_image, ghost = st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = false; st.draft_needs_render = true
         end
-        if UI.button("pl_exp_json", "Export .undither-preset.json", c2x + col2_w - 196, src_t_y, 186, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-            local p, dlg_err = Dialogs.save_file("Export Preset v2", "look.undither-preset.json", "Undithered Preset", "*.json")
-            if dlg_err then cb.notify(dlg_err, true)
-            elseif p then
-                local f = io.open(p, "w")
-                if f then f:write(json.encode(st.draft)); f:close(); cb.notify("exported preset json") end
+        local exp_x = c2x + 10 + cur_btn_w + 5 + tst_btn_w + 8
+        local exp_w = math.max(64, (c2x + col2_w - 10) - exp_x)
+        if exp_w >= 64 then
+            local exp_lbl = exp_w >= 176 and "Export .undither-preset.json" or "Export .json"
+            if UI.button("pl_exp_json", UI.truncate(UI.fonts.xs, exp_lbl, exp_w - 8), exp_x, src_t_y, exp_w, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                local p, dlg_err = Dialogs.save_file("Export Preset v2", "look.undither-preset.json", "Undithered Preset", "*.json")
+                if dlg_err then cb.notify(dlg_err, true)
+                elseif p then
+                    local f = io.open(p, "w")
+                    if f then f:write(json.encode(st.draft)); f:close(); cb.notify("exported preset json") end
+                end
             end
         end
 
@@ -366,77 +628,96 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         UI.set_color(UI.theme.text_muted)
         local src_base = (pctx.source_name and pctx.source_name:match("([^/]+)$")) or pctx.source_name or ""
         local src_note = st.use_current_image
-            and (is_vid_ws and ("PREVIEW SOURCE: Video Frame #" .. tostring(pctx.frame or 0) .. (src_base ~= "" and (" · " .. src_base) or "") .. " (480x320 draft)")
-                 or ("PREVIEW SOURCE: Current Image" .. (src_base ~= "" and (" · " .. src_base) or "") .. " (480x320 draft)"))
-            or "PREVIEW SOURCE: Studio Test Chart (480x320 draft)"
+            and (is_vid_ws and ("PREVIEW SOURCE: Current Frame #" .. tostring(pctx.frame or 0) .. (src_base ~= "" and (" · " .. src_base) or "") .. " (480x320 draft)")
+                 or ("PREVIEW SOURCE: Current Frame" .. (src_base ~= "" and (" · " .. src_base) or "") .. " (480x320 draft)"))
+            or "PREVIEW SOURCE: Test Chart (480x320 draft)"
         love.graphics.printf(src_note, c2x + 12, body_y + body_h - 22, col2_w - 24, "center")
 
-        -- Column 3: Schema-Driven Inspector for Selected Stage
+        -- Column 3: Schema-Driven Inspector for Selected Stage (Visible scroll region + scrollbar!)
         UI.dotted_rect(c3x, body_y, col3_w, body_h)
+        local c3_inner_w = col3_w - 26 -- reserve 6px gutter for visible scrollbar
+        UI.register_scroll_region("preset_lab_insp", c3x, body_y, col3_w, body_h, 10, function(wdy)
+            st.insp_scroll = math.max(0, math.min(st.insp_max_scroll or 0, (st.insp_scroll or 0) - wdy * 34))
+            return true
+        end)
         local sel_stage = stages[st.draft_stage_idx]
         if sel_stage and sel_stage.layer then
             local l = sel_stage.layer
-            local schema = cb.find_effect_schema(l.kind)
-            UI.set_clip(c3x + 2, body_y + 2, col3_w - 4, body_h - 4)
-            local iy = body_y + 10 - st.insp_scroll
+            local schema = (cb.find_effect_schema and cb.find_effect_schema(l.kind)) or find_schema_in_catalog(catalog, l.kind)
+            local dither_ai = (l.kind == "Dither" and l.dither_config and l.dither_config.dither)
+                and find_algo_info(catalog, l.dither_config.dither.algorithm)
+                or nil
+            local is_sp_dither = (l.kind == "Dither" and l.dither_config and l.dither_config.dither
+                and l.dither_config.dither.algorithm == "SpectralPhosphor")
+            UI.push_clip(c3x + 2, body_y + 2, col3_w - 4, body_h - 4)
+            local iy0 = body_y + 10 - (st.insp_scroll or 0)
+            local iy = iy0
             love.graphics.setFont(UI.fonts.sm); UI.set_color(UI.theme.kf_active)
-            love.graphics.print("STAGE: " .. (l.name or l.kind), c3x + 10, iy); iy = iy + 22
-            local op, cop, hop = UI.slider("pl_op", "stage opacity", l.opacity or 1.0, 0.0, 1.0, c3x + 10, iy, col3_w - 20, { default = 1.0 })
+            love.graphics.print(UI.truncate(UI.fonts.sm, "STAGE: " .. (l.name or l.kind), c3_inner_w), c3x + 10, iy); iy = iy + 22
+            local op, cop, hop = UI.slider("pl_op", "stage opacity", l.opacity or 1.0, 0.0, 1.0, c3x + 10, iy, c3_inner_w, { default = 1.0 })
             if cop then l.opacity = op; st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + hop
-            local chg, ph = Inspector.draw_layer_params(l, schema, c3x + 10, iy, col3_w - 20, make_draft_inspector_callbacks(st))
-            if chg then st.draft_dirty = true; st.draft_needs_render = true end
-            iy = iy + ph
-            -- Nested Dither Stage Controls right inside Preset Lab (QA-014!)
+            if not is_sp_dither and schema then
+                local chg, ph = Inspector.draw_layer_params(l, schema, c3x + 10, iy, c3_inner_w, make_draft_inspector_callbacks(st, dither_ai))
+                if chg then st.draft_dirty = true; st.draft_needs_render = true end
+                iy = iy + ph
+            end
+            -- Nested Dither Stage Controls right inside Preset Lab (UX-33: [Change Algorithm…] via Popovers.open_algo_picker!)
             if l.kind == "Dither" and l.dither_config and l.dither_config.dither then
                 local dc = l.dither_config
-                love.graphics.setFont(UI.fonts.xs); UI.set_color(UI.theme.text_muted)
-                love.graphics.print("── DITHER ENGINE (" .. tostring(dc.dither.algorithm) .. ")", c3x + 10, iy + 2); iy = iy + 18
-                local algos = (catalog and catalog.algorithms) or {}
-                if #algos > 0 then
-                    local cur_i = 1
-                    for ai, a in ipairs(algos) do if a.id == dc.dither.algorithm then cur_i = ai; break end end
-                    local abw = math.floor((col3_w - 26) * 0.5)
-                    if UI.button("pl_da_p", "< prev algo", c3x + 10, iy, abw, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-                        local ni = ((cur_i - 2) % #algos) + 1
-                        dc.dither.algorithm = algos[ni].id
-                        if dc.dither.algorithm == "SpectralPhosphor" and not dc.dither.spectral then
-                            dc.dither.spectral = Inspector.default_spectral_settings()
-                        end
-                        st.draft_dirty = true; st.draft_needs_render = true
-                    end
-                    if UI.button("pl_da_n", "next algo >", c3x + 10 + abw + 6, iy, col3_w - 20 - abw - 6, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-                        local ni = (cur_i % #algos) + 1
-                        dc.dither.algorithm = algos[ni].id
-                        if dc.dither.algorithm == "SpectralPhosphor" and not dc.dither.spectral then
-                            dc.dither.spectral = Inspector.default_spectral_settings()
-                        end
-                        st.draft_dirty = true; st.draft_needs_render = true
-                    end
-                    iy = iy + 28
+                local algo_id = dc.dither.algorithm or "Bayer4"
+                local algo_lbl = (dither_ai and dither_ai.name) or algo_id
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text_muted)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "ALGORITHM: " .. tostring(algo_lbl), c3_inner_w), c3x + 10, iy + 2)
+                iy = iy + 18
+                if UI.button("pl_da_chg", "Change Algorithm…", c3x + 10, iy, c3_inner_w, 24, {
+                    font = UI.fonts.xs, align = "center",
+                    tooltip = "Browse & search all 53 Dither Algorithms in-place",
+                }) then
+                    Popovers.open_algo_picker(
+                        { x = c3x + 10, y = iy, w = c3_inner_w, h = 24 },
+                        {
+                            scope = "preset_draft",
+                            owner_id = st.draft_stage_idx,
+                            effect_id = l.id or st.draft_stage_idx,
+                            breadcrumb = "Preset Draft > Stage #" .. tostring(st.draft_stage_idx) .. " (" .. tostring(l.name or l.kind) .. ")",
+                        },
+                        algo_id
+                    )
                 end
-                local spv, csp, hsp = UI.slider("pl_d_sp", "spread", dc.dither.spread or 0.45, 0.0, 2.0, c3x + 10, iy, col3_w - 20, { default = 0.45 })
-                if csp then dc.dither.spread = spv; st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + hsp
-                local tbv, ctb, htb = UI.slider("pl_d_tb", "threshold bias", dc.dither.threshold_bias or 0.0, -0.5, 0.5, c3x + 10, iy, col3_w - 20, { default = 0.0 })
-                if ctb then dc.dither.threshold_bias = tbv; st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + htb
-                if dc.dither.algorithm == "SpectralPhosphor" then
+                iy = iy + 30
+                if algo_id ~= "SpectralPhosphor" and algo_cap(dither_ai, "uses_spread", false) then
+                    local spv, csp, hsp = UI.slider("pl_d_sp", "spread", dc.dither.spread or 0.45, 0.0, 2.0, c3x + 10, iy, c3_inner_w, { default = 0.45 })
+                    if csp then dc.dither.spread = spv; st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + hsp
+                end
+                if algo_id ~= "SpectralPhosphor" and algo_cap(dither_ai, "uses_threshold_bias", false) then
+                    local tbv, ctb, htb = UI.slider("pl_d_tb", "threshold bias", dc.dither.threshold_bias or 0.0, -0.5, 0.5, c3x + 10, iy, c3_inner_w, { default = 0.0 })
+                    if ctb then dc.dither.threshold_bias = tbv; st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + htb
+                end
+                if algo_id == "SpectralPhosphor" then
                     dc.dither.spectral = dc.dither.spectral or Inspector.default_spectral_settings()
-                    local s_sch = cb.find_effect_schema("SpectralPhosphor")
-                    local schg, sph = Inspector.draw_spectral_dither(dc.dither.spectral, s_sch, c3x + 10, iy, col3_w - 20, nil)
+                    local s_sch = (cb.find_effect_schema and cb.find_effect_schema("SpectralPhosphor")) or find_schema_in_catalog(catalog, "SpectralPhosphor")
+                    local schg, sph = Inspector.draw_spectral_dither(dc.dither.spectral, s_sch, c3x + 10, iy, c3_inner_w, nil)
                     if schg then st.draft_dirty = true; st.draft_needs_render = true end
                     iy = iy + sph
                 end
             end
-            if schema.supports_gradient then
-                local ng, gchg, gh_ed = Inspector.draw_gradient_editor("pl_grad_" .. st.draft_stage_idx, l.gradient, c3x + 10, iy, col3_w - 20, nil)
+            if schema and schema.supports_gradient then
+                local ng, gchg, gh_ed = Inspector.draw_gradient_editor("pl_grad_" .. st.draft_stage_idx, l.gradient, c3x + 10, iy, c3_inner_w, nil)
                 if gchg then l.gradient = ng; st.draft_dirty = true; st.draft_needs_render = true end
                 iy = iy + gh_ed
             end
-            if schema.supports_mask then
-                local mchg, mh = Inspector.draw_mask_editor(l, c3x + 10, iy, col3_w - 20)
+            if schema and schema.supports_mask then
+                local mchg, mh = Inspector.draw_mask_editor(l, c3x + 10, iy, c3_inner_w)
                 if mchg then st.draft_dirty = true; st.draft_needs_render = true end
                 iy = iy + mh
             end
-            UI.set_clip(nil)
+            local insp_content_h = (iy - iy0) + 24
+            UI.pop_clip()
+            st.insp_max_scroll = math.max(0, insp_content_h - body_h)
+            st.insp_scroll = math.max(0, math.min(st.insp_max_scroll, st.insp_scroll or 0))
+            local nis, isch = UI.draw_scrollbar("preset_lab_insp_sb", c3x, body_y, col3_w, body_h, st.insp_scroll, insp_content_h)
+            if isch then st.insp_scroll = nis end
         else
             love.graphics.setFont(UI.fonts.xs); UI.set_color(UI.theme.text_muted)
             love.graphics.print("Select or add a stage on the left.", c3x + 12, body_y + 16)
@@ -451,7 +732,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
     local fx = gx + 14
     for _, ftab in ipairs({ { "all", "All" }, { "builtin", "Built-in" }, { "user", "My Presets" }, { "favorites", "Favorites" } }) do
         if UI.button("pl_f_" .. ftab[1], ftab[2], fx, fy, 88, 24, { active = st.filter == ftab[1], ghost = st.filter ~= ftab[1], align = "center", font = UI.fonts.xs }) then
-            st.filter = ftab[1]; st.list_scroll = 0
+            st.filter = ftab[1]; st.list_scroll = 0; st.confirm_replace_key = nil
         end
         fx = fx + 94
     end
@@ -467,14 +748,24 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
 
     local list_y = fy + 32
     local list_h = body_h - 40
-    local detail_w = 290
+    local detail_w = 298
     local grid_w = math.max(220, gw - detail_w - 32)
-    local cols = math.max(2, math.floor((grid_w - 16) / 210))
+    local grid_inner_w = grid_w - 10 -- reserve space for scrollbar
+    local cols = math.max(2, math.floor((grid_inner_w - 16) / 210))
     local gap = 10
-    local card_w = math.floor((grid_w - gap * (cols + 1)) / cols)
+    local card_w = math.floor((grid_inner_w - gap * (cols + 1)) / cols)
     local card_h = 98
+    local total_rows = math.ceil(#list / math.max(1, cols))
+    local grid_content_h = total_rows * (card_h + gap) + 16
+    st.list_max_scroll = math.max(0, grid_content_h - list_h)
+    st.list_scroll = math.max(0, math.min(st.list_max_scroll, st.list_scroll or 0))
 
-    UI.set_clip(gx + 10, list_y, grid_w, list_h)
+    UI.register_scroll_region("preset_lab_grid", gx + 10, list_y, grid_w, list_h, 10, function(wdy)
+        st.list_scroll = math.max(0, math.min(st.list_max_scroll or 0, (st.list_scroll or 0) - wdy * 44))
+        return true
+    end)
+
+    UI.push_clip(gx + 10, list_y, grid_w, list_h)
     local sel_rec = nil
     for i, rec in ipairs(list) do
         local r0 = math.floor((i - 1) / cols)
@@ -485,7 +776,14 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         if is_sel then sel_rec = rec end
         if cy + card_h >= list_y - 20 and cy <= list_y + list_h + 20 then
             local hov = UI.in_rect(cx, cy, card_w, card_h)
-            if hov and UI.pressed then st.selected_id = rec.preset_id; sel_rec = rec end
+            if hov and UI.pressed then
+                if st.selected_id ~= rec.preset_id then
+                    st.confirm_replace_key = nil
+                    st.detail_scroll = 0
+                end
+                st.selected_id = rec.preset_id
+                sel_rec = rec
+            end
             UI.set_color(is_sel and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.surface))
             love.graphics.rectangle("fill", cx, cy, card_w, card_h)
             if is_sel then UI.solid_rect_outline(cx, cy, card_w, card_h, UI.theme.kf_active) else UI.dotted_rect(cx, cy, card_w, card_h) end
@@ -501,76 +799,117 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             love.graphics.printf(desc, cx + 10, cy + 50, card_w - 20)
         end
     end
-    UI.set_clip(nil)
+    UI.pop_clip()
+    local nls, lsch = UI.draw_scrollbar("preset_lab_grid_sb", gx + 10, list_y, grid_w, list_h, st.list_scroll, grid_content_h)
+    if lsch then st.list_scroll = nls end
 
-    -- Right Details & Explicit Actions Pane (dynamic wrapped line heights -> zero overlap!)
+    -- Right Details, Live Preview & Explicit Actions Pane (Scrollable + Consistent Append / Insert After Selected / Replace!)
     local dx = gx + grid_w + 18
     UI.dotted_rect(dx, list_y, detail_w, list_h)
-    if not sel_rec and #list > 0 then sel_rec = list[1]; st.selected_id = sel_rec.preset_id end
+    UI.register_scroll_region("preset_lab_detail", dx, list_y, detail_w, list_h, 10, function(wdy)
+        st.detail_scroll = math.max(0, math.min(st.detail_max_scroll or 0, (st.detail_scroll or 0) - wdy * 34))
+        return true
+    end)
+
+    if not sel_rec and #list > 0 then
+        sel_rec = list[1]
+        st.selected_id = sel_rec.preset_id
+        st.confirm_replace_key = nil
+        st.detail_scroll = 0
+    end
     if sel_rec then
-        local dy = list_y + 12
-        local inner_w = detail_w - 24
+        UI.push_clip(dx + 1, list_y + 1, detail_w - 2, list_h - 2)
+        local dy0 = list_y + 10 - (st.detail_scroll or 0)
+        local dy = dy0
+        local inner_w = detail_w - 30 -- reserve 6px gutter for visible scrollbar
         love.graphics.setFont(UI.fonts.title); UI.set_color(UI.theme.text)
         local t_str = sel_rec.name or "Preset"
         local _, t_lines = UI.fonts.title:getWrap(t_str, inner_w)
         love.graphics.printf(t_str, dx + 12, dy, inner_w)
-        dy = dy + math.max(1, #t_lines) * UI.fonts.title:getHeight() + 8
+        dy = dy + math.max(1, #t_lines) * UI.fonts.title:getHeight() + 6
+
+        -- Preview source toggle (`Current Frame` vs `Test Chart`) + live cached thumbnail
+        local pctx = (cb.get_preview_context and cb.get_preview_context()) or { workspace = "image", frame = 0, source_name = "", state_rev = 0 }
+        local half_bw = math.floor((inner_w - 6) * 0.5)
+        if UI.button("pl_lib_src_cur", "Current Frame", dx + 12, dy, half_bw, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
+            st.use_current_image = true; st.lib_preview_sig = nil; st.draft_needs_render = true
+        end
+        if UI.button("pl_lib_src_tst", "Test Chart", dx + 12 + half_bw + 6, dy, inner_w - half_bw - 6, 22, { active = not st.use_current_image, ghost = st.use_current_image, font = UI.fonts.xs, align = "center" }) then
+            st.use_current_image = false; st.lib_preview_sig = nil; st.draft_needs_render = true
+        end
+        dy = dy + 26
+
+        local prev_w, prev_h = inner_w, 124
+        local lib_sig = tostring(sel_rec.preset_id) .. "|" .. tostring(sel_rec.revision or 1) .. "|" .. tostring(st.use_current_image) .. "|" .. tostring(pctx.workspace) .. "|" .. tostring(pctx.frame or 0) .. "|" .. tostring(pctx.state_rev or 0)
+        if st.lib_preview_sig ~= lib_sig and engine and engine.render_preset_draft then
+            st.lib_preview_img = engine:render_preset_draft(sel_rec, st.use_current_image, 264, 152)
+            st.lib_preview_sig = lib_sig
+        end
+        if st.lib_preview_img then
+            local pw, ph = st.lib_preview_img:getDimensions()
+            local sc = math.min(prev_w / pw, prev_h / ph)
+            local dw, dh = pw * sc, ph * sc
+            local px = math.floor(dx + 12 + (prev_w - dw) * 0.5)
+            local py = math.floor(dy + (prev_h - dh) * 0.5)
+            love.graphics.setColor(1, 1, 1, 1)
+            love.graphics.draw(st.lib_preview_img, px, py, 0, sc, sc)
+            UI.dotted_rect(dx + 12, dy, prev_w, prev_h)
+            dy = dy + prev_h + 8
+        end
 
         love.graphics.setFont(UI.fonts.xs); UI.set_color(UI.theme.text_dim)
         local d_str = sel_rec.description or ""
         local _, d_lines = UI.fonts.xs:getWrap(d_str, inner_w)
         love.graphics.printf(d_str, dx + 12, dy, inner_w)
-        dy = dy + math.max(1, #d_lines) * (UI.fonts.xs:getHeight() + 2) + 10
+        dy = dy + math.max(1, #d_lines) * (UI.fonts.xs:getHeight() + 2) + 8
 
         UI.set_color(UI.theme.text_muted)
         local id_str = "ID: " .. tostring(sel_rec.preset_id or "")
         local _, id_lines = UI.fonts.xs:getWrap(id_str, inner_w)
         love.graphics.printf(id_str, dx + 12, dy, inner_w)
         dy = dy + math.max(1, #id_lines) * (UI.fonts.xs:getHeight() + 1) + 4
-        love.graphics.print(string.format("Stages: %d | Temporal: %s", #(sel_rec.stages or {}), sel_rec.requires_temporal and "yes" or "no"), dx + 12, dy); dy = dy + 22
+        love.graphics.print(string.format("Stages: %d | Temporal: %s", #(sel_rec.stages or {}), sel_rec.requires_temporal and "yes" or "no"), dx + 12, dy); dy = dy + 20
 
         for idx, s in ipairs(sel_rec.stages or {}) do
             love.graphics.setColor(0.85, 0.85, 0.85, 1)
-            love.graphics.print(string.format("  %d. %s", idx, (s.layer and (s.layer.name or s.layer.kind)) or "?"), dx + 12, dy)
+            love.graphics.print(UI.truncate(UI.fonts.xs, string.format("  %d. %s", idx, (s.layer and (s.layer.name or s.layer.kind)) or "?"), inner_w), dx + 12, dy)
             dy = dy + 16
         end
-        dy = dy + 10
-        local tgt = (cb.get_fx_target and cb.get_fx_target()) or { ok = true, label = "Active FX Stack" }
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(tgt.ok and UI.theme.text_dim or UI.theme.kf_active)
-        local tline = (tgt.ok and "TARGET: " or "NO TARGET: ") .. tostring(tgt.label or "")
-        local _, tl_lines = UI.fonts.xs:getWrap(tline, inner_w)
-        love.graphics.printf(tline, dx + 12, dy, inner_w)
-        dy = dy + math.max(1, #tl_lines) * (UI.fonts.xs:getHeight() + 2) + 8
+        dy = dy + 8
 
-        if UI.button("pl_act_app", "Append to Active Workspace", dx + 12, dy, detail_w - 24, 28, { primary = tgt.ok, ghost = not tgt.ok, align = "center", font = UI.fonts.xs }) then
-            cb.apply_preset_record(sel_rec, "append")
-        end; dy = dy + 34
-        if UI.button("pl_act_rep", "Replace Active Stack", dx + 12, dy, detail_w - 24, 26, { ghost = true, align = "center", font = UI.fonts.xs }) then
-            cb.apply_preset_record(sel_rec, "replace")
-        end; dy = dy + 32
+        dy = dy + draw_apply_actions("pl_lib", st, cb, sel_rec, dx + 12, dy, inner_w) + 2
+
         local edit_lbl = sel_rec.builtin and "Fork & Edit Copy in Lab..." or "Edit in Preset Lab..."
-        if UI.button("pl_act_ed", edit_lbl, dx + 12, dy, detail_w - 24, 28, { align = "center", font = UI.fonts.xs }) then
+        if UI.button("pl_act_ed", edit_lbl, dx + 12, dy, inner_w, 28, { align = "center", font = UI.fonts.xs }) then
             PresetLab.open_draft_from_record(sel_rec, sel_rec.builtin)
         end; dy = dy + 34
         if not sel_rec.builtin then
-            if UI.button("pl_act_del", "Delete User Preset", dx + 12, dy, detail_w - 24, 24, { danger = true, align = "center", font = UI.fonts.xs }) then
+            if UI.button("pl_act_del", "Delete User Preset", dx + 12, dy, inner_w, 24, { danger = true, align = "center", font = UI.fonts.xs }) then
                 if engine:delete_preset_v2(sel_rec.preset_id) then
                     st.selected_id = nil
+                    st.confirm_replace_key = nil
                     PresetLab.reload(engine)
                     cb.notify("deleted user preset")
                 end
             end
+            dy = dy + 30
         end
+
+        local detail_content_h = (dy - dy0) + 20
+        UI.pop_clip()
+        st.detail_max_scroll = math.max(0, detail_content_h - list_h)
+        st.detail_scroll = math.max(0, math.min(st.detail_max_scroll, st.detail_scroll or 0))
+        local nds, dsch = UI.draw_scrollbar("preset_lab_detail_sb", dx, list_y, detail_w, list_h, st.detail_scroll, detail_content_h)
+        if dsch then st.detail_scroll = nds end
     end
 end
 
 function PresetLab.on_wheel(wy)
     local st = PresetLab.state
     if st.draft then
-        st.insp_scroll = math.max(0, st.insp_scroll - wy * 34)
+        st.insp_scroll = math.max(0, math.min(st.insp_max_scroll or 0, (st.insp_scroll or 0) - wy * 34))
     else
-        st.list_scroll = math.max(0, st.list_scroll - wy * 44)
+        st.list_scroll = math.max(0, math.min(st.list_max_scroll or 0, (st.list_scroll or 0) - wy * 44))
     end
 end
 

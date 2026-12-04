@@ -3,17 +3,20 @@
 
 use crate::compositor::{ImageDocument, ImageLayer, ImageLayerContent, ImageStackMode};
 use crate::config::RenderConfig;
-use crate::nle::{AssetRecord, ClipKind, NleProject};
+use crate::nle::{AssetRecord, ClipKind, EffectKind, EffectLayer, NleProject};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DITH_FORMAT_ID: &str = "undithered.project";
 pub const DITH_SCHEMA_VERSION: u32 = 3;
 pub const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,7 +82,8 @@ pub fn generate_project_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    format!("proj-{pid:x}-{nanos:x}")
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("proj-{pid:x}-{nanos:x}-{seq:x}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,14 +131,16 @@ pub fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-/// Atomic file write: exclusive sibling temp -> write_all -> fsync -> atomic rename -> parent dir sync.
-/// Guarantees existing file at `dest` is NEVER truncated or partially overwritten on crash/error.
-pub fn atomic_write_verified(dest: &Path, bytes: &[u8]) -> Result<String, String> {
+fn atomic_write_verified_with<F>(dest: &Path, bytes: &[u8], verify_fn: F) -> Result<String, String>
+where
+    F: FnOnce(&[u8]) -> Result<(), String>,
+{
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|e| format!("create parent dir '{}': {e}", parent.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create parent dir '{}': {e}", parent.display()))?;
 
     let fname = dest
         .file_name()
@@ -145,7 +151,8 @@ pub fn atomic_write_verified(dest: &Path, bytes: &[u8]) -> Result<String, String
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".{fname}.tmp.{pid}.{nanos}"));
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{fname}.tmp.{pid}.{nanos}.{seq}"));
 
     let write_res: Result<(), String> = (|| {
         let mut f = OpenOptions::new()
@@ -158,22 +165,23 @@ pub fn atomic_write_verified(dest: &Path, bytes: &[u8]) -> Result<String, String
         f.flush().map_err(|e| format!("flush temp file: {e}"))?;
         f.sync_all().map_err(|e| format!("fsync temp file: {e}"))?;
         drop(f);
-        // Verify temp file size & readability before atomic replacement
-        let meta = std::fs::metadata(&tmp_path)
-            .map_err(|e| format!("stat temp file: {e}"))?;
-        if meta.len() as usize != bytes.len() {
+
+        // Read back staged bytes from disk and verify exact byte & structural parity BEFORE rename!
+        let staged = std::fs::read(&tmp_path)
+            .map_err(|e| format!("read back staged temp file: {e}"))?;
+        if staged.len() != bytes.len() || staged.as_slice() != bytes {
             return Err(format!(
-                "short write verification failed (expected {} bytes, got {})",
+                "staged write verification failed (expected {} bytes, got {})",
                 bytes.len(),
-                meta.len()
+                staged.len()
             ));
         }
+        verify_fn(&staged)?;
+
         std::fs::rename(&tmp_path, dest)
             .map_err(|e| format!("atomic replace '{}': {e}", dest.display()))?;
         // Best-effort sync parent directory for power-loss durability
-        if let Ok(dir_f) = std::fs::File::open(parent) {
-            let _ = dir_f.sync_all();
-        }
+        let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
         Ok(())
     })();
 
@@ -184,6 +192,452 @@ pub fn atomic_write_verified(dest: &Path, bytes: &[u8]) -> Result<String, String
     Ok(fnv1a_hex(bytes))
 }
 
+/// Atomic file write: exclusive sibling temp -> write_all -> fsync -> read-back verify -> atomic rename -> parent dir sync.
+/// Guarantees existing file at `dest` is NEVER truncated or partially overwritten on crash/error.
+pub fn atomic_write_verified(dest: &Path, bytes: &[u8]) -> Result<String, String> {
+    atomic_write_verified_with(dest, bytes, |_| Ok(()))
+}
+
+fn validate_effect_stack(
+    slice: &[EffectLayer],
+    stack_label: &str,
+    warns: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut seen_fx_ids = HashSet::new();
+    for fx in slice {
+        if fx.id == 0 {
+            return Err(format!("Effect '{}' in {stack_label} has invalid id 0", fx.name));
+        }
+        if !seen_fx_ids.insert(fx.id) {
+            return Err(format!(
+                "Duplicate effect id {} in {stack_label} ('{}')",
+                fx.id, fx.name
+            ));
+        }
+        if !fx.opacity.is_finite() {
+            return Err(format!(
+                "Effect '{}' (id {}) in {stack_label} has non-finite opacity",
+                fx.name, fx.id
+            ));
+        }
+        for (k, &v) in &fx.params {
+            if !v.is_finite() {
+                return Err(format!(
+                    "Effect '{}' (id {}) in {stack_label} has non-finite parameter '{}'",
+                    fx.name, fx.id, k
+                ));
+            }
+        }
+        for (si, st) in fx.gradient.iter().enumerate() {
+            if !st.position.is_finite() {
+                return Err(format!(
+                    "Effect '{}' (id {}) gradient stop #{si} has non-finite position",
+                    fx.name, fx.id
+                ));
+            }
+        }
+        if fx.kind == EffectKind::Unknown {
+            let raw_k = fx.unknown_kind.as_deref().unwrap_or("Unknown");
+            warns.push(format!(
+                "Preserved unsupported effect '{}' (kind '{}') as disabled placeholder",
+                fx.name, raw_k
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_composition_doc(
+    doc: &ImageDocument,
+    comp_map: &HashMap<String, &ImageDocument>,
+    has_comp_ref: &dyn Fn(&str) -> bool,
+    warns: &mut Vec<String>,
+) -> Result<(), String> {
+    let comp_label = if doc.comp_id.is_empty() {
+        doc.name.as_str()
+    } else {
+        doc.comp_id.as_str()
+    };
+    if let Some(ref timing) = doc.timing {
+        if timing.fps_num == 0 || timing.fps_den == 0 || timing.duration_frames == 0 {
+            return Err(format!(
+                "Composition '{}' has invalid non-positive timing ({}/{}, {} frames)",
+                comp_label, timing.fps_num, timing.fps_den, timing.duration_frames
+            ));
+        }
+    }
+
+    let mut seen_layer_ids: HashSet<u64> = HashSet::new();
+    let mut flat_layers: HashMap<u64, &ImageLayer> = HashMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_layers<'a>(
+        layers: &'a [ImageLayer],
+        comp_label: &str,
+        seen: &mut HashSet<u64>,
+        flat: &mut HashMap<u64, &'a ImageLayer>,
+        has_comp_ref: &dyn Fn(&str) -> bool,
+        warns: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for l in layers {
+            if l.id == 0 {
+                return Err(format!(
+                    "Layer '{}' in composition '{}' has invalid id 0",
+                    l.name, comp_label
+                ));
+            }
+            if !seen.insert(l.id) {
+                return Err(format!(
+                    "Duplicate layer id {} ('{}') in composition '{}'",
+                    l.id, l.name, comp_label
+                ));
+            }
+            flat.insert(l.id, l);
+            if !l.opacity.is_finite() {
+                return Err(format!(
+                    "Layer '{}' (id {}) in composition '{}' has non-finite opacity",
+                    l.name, l.id, comp_label
+                ));
+            }
+            let t = &l.transform;
+            if !t.pos_x.is_finite()
+                || !t.pos_y.is_finite()
+                || !t.scale_x.is_finite()
+                || !t.scale_y.is_finite()
+                || !t.rotation_deg.is_finite()
+                || !t.anchor_x.is_finite()
+                || !t.anchor_y.is_finite()
+                || t.scale_x <= 0.0
+                || t.scale_y <= 0.0
+            {
+                return Err(format!(
+                    "Layer '{}' (id {}) in composition '{}' has invalid transform",
+                    l.name, l.id, comp_label
+                ));
+            }
+            validate_effect_stack(
+                &l.effects,
+                &format!("composition '{comp_label}' layer {}", l.id),
+                warns,
+            )?;
+            match &l.content {
+                ImageLayerContent::Composition { comp_id } => {
+                    if comp_id.trim().is_empty() || !has_comp_ref(comp_id) {
+                        return Err(format!(
+                            "Layer '{}' (id {}) in composition '{}' references missing or empty composition '{}'",
+                            l.name, l.id, comp_label, comp_id
+                        ));
+                    }
+                }
+                ImageLayerContent::Group { children } => {
+                    walk_layers(children, comp_label, seen, flat, has_comp_ref, warns)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    walk_layers(
+        &doc.layers,
+        comp_label,
+        &mut seen_layer_ids,
+        &mut flat_layers,
+        has_comp_ref,
+        warns,
+    )?;
+    validate_effect_stack(
+        &doc.master_fx,
+        &format!("composition '{comp_label}' master_fx"),
+        warns,
+    )?;
+
+    // Validate parent, track-matte, and nested-comp cycles via compositor + cross-edge cycle check
+    doc.validate_graph(comp_map)?;
+
+    for (&lid, layer) in &flat_layers {
+        if let Some(pid) = layer.parent_id {
+            if pid == 0 || !flat_layers.contains_key(&pid) {
+                return Err(format!(
+                    "Layer {} in composition '{}' has dangling parent_id {}",
+                    lid, comp_label, pid
+                ));
+            }
+            if pid == lid {
+                return Err(format!(
+                    "Self-parent cycle on layer {} in composition '{}'",
+                    lid, comp_label
+                ));
+            }
+        }
+        if let Some(ref tm) = layer.track_matte {
+            if tm.source_layer_id != 0 {
+                if tm.source_layer_id == lid {
+                    return Err(format!(
+                        "Self track-matte cycle on layer {} in composition '{}'",
+                        lid, comp_label
+                    ));
+                }
+                if !flat_layers.contains_key(&tm.source_layer_id) {
+                    return Err(format!(
+                        "Layer {} in composition '{}' references missing matte layer {}",
+                        lid, comp_label, tm.source_layer_id
+                    ));
+                }
+            }
+        }
+
+        // Combined parent + matte dependency traversal to reject cross-coupled parent/matte cycles
+        let mut stack = vec![lid];
+        let mut visited = HashSet::new();
+        visited.insert(lid);
+        while let Some(cur) = stack.pop() {
+            if let Some(cl) = flat_layers.get(&cur) {
+                let deps = [
+                    cl.parent_id,
+                    cl.track_matte
+                        .as_ref()
+                        .map(|m| m.source_layer_id)
+                        .filter(|&id| id != 0),
+                ];
+                for dep in deps.into_iter().flatten() {
+                    if dep == lid {
+                        return Err(format!(
+                            "Parent/matte dependency cycle detected involving layer {} in composition '{}'",
+                            lid, comp_label
+                        ));
+                    }
+                    if visited.insert(dep) {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Comprehensive structural graph validator for `NleProject` (`ENG-04` / `ENG-T16`).
+/// Callable both from `.dith` file load/save (`validate_dith_project`) and live FFI ingress (`ds_set_nle_json`).
+pub fn validate_nle_graph(
+    nle: &NleProject,
+    active_comp_view: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if nle.width == 0 || nle.height == 0 || nle.width > 65_536 || nle.height > 65_536 {
+        return Err(format!(
+            "Invalid project dimensions {}x{} (must be positive and <= 65536)",
+            nle.width, nle.height
+        ));
+    }
+    if !nle.fps.is_finite() || nle.fps <= 0.0 {
+        return Err(format!("Invalid project fps '{}' (must be finite and > 0)", nle.fps));
+    }
+    if !nle.fps_rational.trim().is_empty()
+        && crate::timecode::Rate::parse_rational(&nle.fps_rational).is_none()
+    {
+        return Err(format!(
+            "Invalid project fps_rational '{}' (expected positive num/den)",
+            nle.fps_rational
+        ));
+    }
+
+    let mut warns = Vec::new();
+
+    // 1. Composition registry & duplicate comp_id check
+    let mut comp_map: HashMap<String, &ImageDocument> = HashMap::new();
+    for c in &nle.compositions {
+        if c.comp_id.trim().is_empty() {
+            return Err("Composition has empty comp_id".into());
+        }
+        if comp_map.contains_key(&c.comp_id) {
+            return Err(format!("Duplicate composition id '{}'", c.comp_id));
+        }
+        comp_map.insert(c.comp_id.clone(), c);
+    }
+
+    let has_comp_ref = |cid: &str| -> bool {
+        comp_map.contains_key(cid)
+            || nle
+                .image_doc
+                .as_ref()
+                .map(|d| !d.comp_id.trim().is_empty() && d.comp_id == cid)
+                .unwrap_or(false)
+    };
+
+    if let Some(ref cid) = nle.active_comp_id {
+        if !cid.is_empty() && !has_comp_ref(cid) {
+            return Err(format!(
+                "Invalid project reference: nle.active_comp_id '{}' does not exist in compositions",
+                cid
+            ));
+        }
+    }
+    if let Some(cid) = active_comp_view {
+        if !cid.is_empty() && !has_comp_ref(cid) {
+            return Err(format!(
+                "Invalid project reference: view_state.active_composition '{}' does not exist in compositions",
+                cid
+            ));
+        }
+    }
+
+    // 2. Validate image_doc & all shared compositions (layer IDs, effect IDs, parent/matte/comp cycles)
+    if let Some(ref doc) = nle.image_doc {
+        validate_composition_doc(doc, &comp_map, &has_comp_ref, &mut warns)?;
+    }
+    for c in &nle.compositions {
+        // Avoid duplicating unknown-effect warnings when `image_doc` mirrors the active composition
+        let mut comp_warns = Vec::new();
+        validate_composition_doc(c, &comp_map, &has_comp_ref, &mut comp_warns)?;
+        let mirrors_image_doc = nle
+            .image_doc
+            .as_ref()
+            .map(|d| d.comp_id == c.comp_id)
+            .unwrap_or(false);
+        if !mirrors_image_doc {
+            warns.extend(comp_warns);
+        }
+    }
+
+    // 3. Validate Project Bin assets
+    let mut seen_asset_ids = HashSet::new();
+    for a in &nle.assets {
+        if a.id == 0 || !seen_asset_ids.insert(a.id) {
+            return Err(format!("Invalid or duplicate asset id {} ('{}')", a.id, a.name));
+        }
+        if !a.fps.is_finite() || a.fps < 0.0 {
+            return Err(format!("Asset '{}' (id {}) has invalid fps {}", a.name, a.id, a.fps));
+        }
+    }
+
+    // 4. Validate video tracks, clips, composition references, sync groups, and effect stacks
+    let mut seen_video_track_ids = HashSet::new();
+    let mut seen_video_clip_ids = HashSet::new();
+    for tr in &nle.tracks {
+        if tr.id == 0 || !seen_video_track_ids.insert(tr.id) {
+            return Err(format!("Invalid or duplicate video track id {}", tr.id));
+        }
+        if !tr.opacity.is_finite() {
+            return Err(format!("Video track '{}' (id {}) has non-finite opacity", tr.name, tr.id));
+        }
+        validate_effect_stack(&tr.effects, &format!("video track {}", tr.id), &mut warns)?;
+
+        for cl in &tr.clips {
+            if cl.id == 0 || !seen_video_clip_ids.insert(cl.id) {
+                return Err(format!(
+                    "Invalid or duplicate video clip id {} ('{}')",
+                    cl.id, cl.name
+                ));
+            }
+            if !cl.speed.is_finite() || cl.speed <= 0.0 {
+                return Err(format!(
+                    "Clip '{}' (id {}) has non-finite or non-positive speed {}",
+                    cl.name, cl.id, cl.speed
+                ));
+            }
+            if !cl.source_fps.is_finite() || cl.source_fps <= 0.0 {
+                return Err(format!(
+                    "Clip '{}' (id {}) has non-finite or non-positive source_fps {}",
+                    cl.name, cl.id, cl.source_fps
+                ));
+            }
+            if !cl.opacity.is_finite() {
+                return Err(format!(
+                    "Clip '{}' (id {}) has non-finite opacity",
+                    cl.name, cl.id
+                ));
+            }
+            if cl.out_frame <= cl.in_frame {
+                return Err(format!(
+                    "Clip '{}' (id {}) has empty or inverted frame range ({}..{})",
+                    cl.name, cl.id, cl.in_frame, cl.out_frame
+                ));
+            }
+            if cl.sync_group == Some(0) {
+                return Err(format!(
+                    "Clip '{}' (id {}) has corrupt zero sync_group",
+                    cl.name, cl.id
+                ));
+            }
+            if cl.clip_kind == ClipKind::Composition {
+                let Some(ref cid) = cl.source_comp_id else {
+                    return Err(format!(
+                        "Composition clip '{}' (id {}) is missing source_comp_id",
+                        cl.name, cl.id
+                    ));
+                };
+                if cid.trim().is_empty() || !has_comp_ref(cid) {
+                    return Err(format!(
+                        "Composition clip '{}' (id {}) references empty or missing composition '{}'",
+                        cl.name, cl.id, cid
+                    ));
+                }
+            }
+            validate_effect_stack(&cl.effects, &format!("video clip {}", cl.id), &mut warns)?;
+        }
+    }
+
+    // 5. Validate audio tracks, audio clips, and sync_group integrity
+    let mut seen_audio_track_ids = HashSet::new();
+    let mut seen_audio_clip_ids = HashSet::new();
+    for atr in &nle.audio_tracks {
+        if atr.id == 0 || !seen_audio_track_ids.insert(atr.id) {
+            return Err(format!("Invalid or duplicate audio track id {}", atr.id));
+        }
+        if !atr.gain_db.is_finite() || !atr.pan.is_finite() {
+            return Err(format!(
+                "Audio track '{}' (id {}) has non-finite gain/pan",
+                atr.name, atr.id
+            ));
+        }
+        for ac in &atr.clips {
+            if ac.id == 0 || !seen_audio_clip_ids.insert(ac.id) {
+                return Err(format!(
+                    "Invalid or duplicate audio clip id {} ('{}')",
+                    ac.id, ac.name
+                ));
+            }
+            if !ac.speed.is_finite() || ac.speed <= 0.0 {
+                return Err(format!(
+                    "Audio clip '{}' (id {}) has non-finite or non-positive speed {}",
+                    ac.name, ac.id, ac.speed
+                ));
+            }
+            if !ac.source_fps.is_finite() || ac.source_fps <= 0.0 {
+                return Err(format!(
+                    "Audio clip '{}' (id {}) has non-finite or non-positive source_fps {}",
+                    ac.name, ac.id, ac.source_fps
+                ));
+            }
+            if !ac.gain_db.is_finite() {
+                return Err(format!(
+                    "Audio clip '{}' (id {}) has non-finite gain_db",
+                    ac.name, ac.id
+                ));
+            }
+            if ac.out_frame <= ac.in_frame {
+                return Err(format!(
+                    "Audio clip '{}' (id {}) has empty or inverted frame range ({}..{})",
+                    ac.name, ac.id, ac.in_frame, ac.out_frame
+                ));
+            }
+            if ac.sync_group == Some(0) {
+                return Err(format!(
+                    "Audio clip '{}' (id {}) has corrupt zero sync_group",
+                    ac.name, ac.id
+                ));
+            }
+        }
+    }
+
+    // 6. Validate top-level effect stacks
+    validate_effect_stack(&nle.effect_layers, "video master effect_layers", &mut warns)?;
+    validate_effect_stack(&nle.image_effect_layers, "image_effect_layers", &mut warns)?;
+
+    Ok(warns)
+}
+
 /// Validate structural integrity of a `.dith` project before saving or swapping active session.
 pub fn validate_dith_project(proj: &DithProjectFile) -> Result<Vec<String>, String> {
     if proj.schema_version > DITH_SCHEMA_VERSION {
@@ -192,111 +646,10 @@ pub fn validate_dith_project(proj: &DithProjectFile) -> Result<Vec<String>, Stri
             proj.schema_version, DITH_SCHEMA_VERSION
         ));
     }
-    let mut warns = Vec::new();
-    // Validate image_doc & all shared compositions (parent cycles, matte cycles, nested comp cycles)
-    let mut comp_map: HashMap<String, &ImageDocument> = HashMap::new();
-    for c in &proj.nle.compositions {
-        if c.comp_id.is_empty() {
-            return Err("Composition has empty comp_id".into());
-        }
-        if comp_map.contains_key(&c.comp_id) {
-            return Err(format!("Duplicate composition id '{}'", c.comp_id));
-        }
-        comp_map.insert(c.comp_id.clone(), c);
-    }
-    if let Some(ref doc) = proj.nle.image_doc {
-        doc.validate_graph(&comp_map)?;
-    }
-    for c in &proj.nle.compositions {
-        c.validate_graph(&comp_map)?;
-    }
-    // S04-013 / SAVE-04: Validate `active_comp_id` and `view_state.active_composition` references!
-    let has_comp_ref = |cid: &str| -> bool {
-        comp_map.contains_key(cid)
-            || proj
-                .nle
-                .image_doc
-                .as_ref()
-                .map(|d| !d.comp_id.is_empty() && d.comp_id == cid)
-                .unwrap_or(false)
-    };
-    if let Some(ref cid) = proj.nle.active_comp_id {
-        if !cid.is_empty() && !has_comp_ref(cid) {
-            return Err(format!(
-                "Invalid project reference: nle.active_comp_id '{}' does not exist in compositions",
-                cid
-            ));
-        }
-    }
-    if let Some(ref cid) = proj.view_state.active_composition {
-        if !cid.is_empty() && !has_comp_ref(cid) {
-            return Err(format!(
-                "Invalid project reference: view_state.active_composition '{}' does not exist in compositions",
-                cid
-            ));
-        }
-    }
-    // Validate video tracks & clips
-    let mut seen_track_ids = HashSet::new();
-    for tr in &proj.nle.tracks {
-        if !seen_track_ids.insert(tr.id) {
-            return Err(format!("Duplicate video track id {}", tr.id));
-        }
-        for cl in &tr.clips {
-            if cl.out_frame < cl.in_frame {
-                return Err(format!(
-                    "Clip '{}' (id {}) has out_frame {} < in_frame {}",
-                    cl.name, cl.id, cl.out_frame, cl.in_frame
-                ));
-            }
-            if cl.clip_kind == ClipKind::Composition {
-                if let Some(ref cid) = cl.source_comp_id {
-                    if !cid.is_empty() && !has_comp_ref(cid) {
-                        return Err(format!(
-                            "Clip '{}' references missing composition '{}'",
-                            cl.name, cid
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    // Check for preserved unknown/future effects (SAVE-05) and emit explicit diagnostics
-    let check_fx_slice = |slice: &[crate::nle::EffectLayer], w: &mut Vec<String>| {
-        for fx in slice {
-            if fx.kind == crate::nle::EffectKind::Unknown {
-                let raw_k = fx.unknown_kind.as_deref().unwrap_or("Unknown");
-                w.push(format!(
-                    "Preserved unsupported effect '{}' (kind '{}') as disabled placeholder",
-                    fx.name, raw_k
-                ));
-            }
-        }
-    };
-    check_fx_slice(&proj.nle.effect_layers, &mut warns);
-    check_fx_slice(&proj.nle.image_effect_layers, &mut warns);
-    if let Some(ref doc) = proj.nle.image_doc {
-        check_fx_slice(&doc.master_fx, &mut warns);
-        for l in &doc.layers {
-            check_fx_slice(&l.effects, &mut warns);
-        }
-    }
-    for c in &proj.nle.compositions {
-        check_fx_slice(&c.master_fx, &mut warns);
-        for l in &c.layers {
-            check_fx_slice(&l.effects, &mut warns);
-        }
-    }
-    for tr in &proj.nle.tracks {
-        check_fx_slice(&tr.effects, &mut warns);
-        for cl in &tr.clips {
-            check_fx_slice(&cl.effects, &mut warns);
-        }
-    }
-    Ok(warns)
+    validate_nle_graph(&proj.nle, proj.view_state.active_composition.as_deref())
 }
 
-/// Save a `.dith` v3 project atomically after validation and temp roundtrip verification.
+/// Save a `.dith` v3 project atomically after validation and staged on-disk deserialize verification.
 pub fn save_dith_atomic(dest: &Path, proj: &DithProjectFile) -> Result<SaveReceipt, String> {
     let mut canon = proj.clone();
     canon.format = DITH_FORMAT_ID.into();
@@ -310,10 +663,15 @@ pub fn save_dith_atomic(dest: &Path, proj: &DithProjectFile) -> Result<SaveRecei
     validate_dith_project(&canon)?;
     let bytes = serde_json::to_vec_pretty(&canon)
         .map_err(|e| format!("serialize .dith project: {e}"))?;
-    // Verify canonical JSON parses cleanly before touching disk
-    let _: DithProjectFile = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("verify serialized .dith manifest: {e}"))?;
-    let hash = atomic_write_verified(dest, &bytes)?;
+
+    // Write staged `.tmp` in same target directory, fsync, read back & deserialize-verify BEFORE rename!
+    let hash = atomic_write_verified_with(dest, &bytes, |staged_bytes| {
+        let reparsed: DithProjectFile = serde_json::from_slice(staged_bytes)
+            .map_err(|e| format!("verify staged .dith manifest deserialize: {e}"))?;
+        validate_dith_project(&reparsed)?;
+        Ok(())
+    })?;
+
     Ok(SaveReceipt {
         path: dest.display().to_string(),
         revision: canon.revision,
@@ -503,7 +861,11 @@ pub fn parse_project_str_staged(
                 serde_json::Value::Object(map) => {
                     if let Some(kind_str) = map.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()) {
                         let is_fx_obj = map.contains_key("params") || map.contains_key("opacity") || map.contains_key("blend_mode");
-                        if is_fx_obj && serde_json::from_value::<crate::nle::EffectKind>(serde_json::Value::String(kind_str.clone())).map(|k| k == crate::nle::EffectKind::Unknown).unwrap_or(true) {
+                        if is_fx_obj
+                            && serde_json::from_value::<EffectKind>(serde_json::Value::String(kind_str.clone()))
+                                .map(|k| k == EffectKind::Unknown)
+                                .unwrap_or(true)
+                        {
                             map.insert("unknown_kind".into(), serde_json::Value::String(kind_str));
                             map.insert("enabled".into(), serde_json::Value::Bool(false));
                         }
@@ -524,7 +886,10 @@ pub fn parse_project_str_staged(
         let p: DithProjectFile = serde_json::from_value(val_mut)
             .map_err(|e| format!("Invalid .dith v3 manifest: {e}"))?;
         (p, None, "dith_v3".to_string())
-    } else if obj.contains_key("nle") || obj.contains_key("image_config") || obj.get("app").and_then(|v| v.as_str()) == Some("Undithered") {
+    } else if obj.contains_key("nle")
+        || obj.contains_key("image_config")
+        || obj.get("app").and_then(|v| v.as_str()) == Some("Undithered")
+    {
         // Legacy `.undither` v1 / v2 migration: preserve BOTH image AND video state cleanly!
         let ws = obj
             .get("workspace_tab")
@@ -561,7 +926,6 @@ pub fn parse_project_str_staged(
         if nle.title.is_empty() {
             nle.title = title.clone();
         }
-        // Populate shared AssetRecord for legacy primary image if not already registered
         if !img_src.is_empty() && !img_src.starts_with('<') && !nle.assets.iter().any(|a| a.path == img_src) {
             let aid = nle.alloc_id();
             let aname = Path::new(&img_src)
@@ -583,7 +947,6 @@ pub fn parse_project_str_staged(
                 ..AssetRecord::default()
             });
         }
-        // Populate shared composition from legacy image_doc if compositions empty
         if nle.compositions.is_empty() {
             if let Some(ref doc) = nle.image_doc {
                 let mut comp = doc.clone();
@@ -597,6 +960,10 @@ pub fn parse_project_str_staged(
                 nle.active_comp_id = Some("comp-main".into());
             }
         }
+        // Sanitize duplicate IDs only during legacy v1/v2 migration (ENG-04: never mask corrupt v3 IDs!)
+        let id_warns = crate::nle_edit::sanitize_project_unique_ids(&mut nle);
+        warnings.extend(id_warns);
+
         let p = DithProjectFile {
             format: DITH_FORMAT_ID.into(),
             schema_version: DITH_SCHEMA_VERSION,
@@ -615,15 +982,14 @@ pub fn parse_project_str_staged(
             },
             extra: HashMap::new(),
         };
-        warnings.push(format!("Migrated legacy .undither v{schema_ver} project into .dith v{DITH_SCHEMA_VERSION} in memory"));
+        warnings.push(format!(
+            "Migrated legacy .undither v{schema_ver} project into .dith v{DITH_SCHEMA_VERSION} in memory"
+        ));
         (p, Some(schema_ver), format!("undither_v{schema_ver}"))
     } else {
         return Err("Unrecognized file format: expected Undithered .dith or .undither project".into());
     };
 
-    // Sanitize duplicate IDs if any legacy save had collisions
-    let id_warns = crate::nle_edit::sanitize_project_unique_ids(&mut proj.nle);
-    warnings.extend(id_warns);
     if proj.nle.image_stack_mode == ImageStackMode::LegacySinglePipeline
         && (!proj.nle.image_effect_layers.is_empty() || proj.nle.image_doc.is_some())
     {
@@ -643,8 +1009,7 @@ pub fn parse_project_str_staged(
     })
 }
 
-/// Relink missing media in a project by mapping old_path -> new_path (or searching a directory by filename
-/// ONLY when explicitly requested by user, confirming existence).
+/// Relink missing media in a project by mapping old_path -> new_path.
 pub fn relink_project_media(proj: &mut DithProjectFile, mapping: &HashMap<String, String>) -> usize {
     let mut updated = 0usize;
     let try_remap = |p: &mut String, offline: Option<&mut bool>, cnt: &mut usize| {
@@ -808,4 +1173,142 @@ pub fn collect_project_to_dir(
         omitted_missing,
         warnings: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::AudioClip;
+    use crate::compositor::TrackMatte;
+    use crate::nle::VideoClip;
+
+    #[test]
+    fn validate_nle_graph_rejects_duplicate_ids_missing_comp_cycles_and_zero_clips() {
+        let base = NleProject::default();
+        assert!(validate_nle_graph(&base, None).is_ok());
+
+        // 1. Duplicate video clip IDs across tracks
+        let mut dup_clips = base.clone();
+        dup_clips.add_video_track();
+        dup_clips.tracks[0].clips.push(VideoClip { id: 42, in_frame: 0, out_frame: 10, ..VideoClip::default() });
+        dup_clips.tracks[1].clips.push(VideoClip { id: 42, in_frame: 0, out_frame: 10, ..VideoClip::default() });
+        assert!(validate_nle_graph(&dup_clips, None).is_err(), "Duplicate clip IDs across tracks must fail");
+
+        // 2. Duplicate audio clip IDs
+        let mut dup_audio = base.clone();
+        dup_audio.audio_tracks[0].clips.push(AudioClip { id: 77, in_frame: 0, out_frame: 10, ..AudioClip::default() });
+        dup_audio.audio_tracks[0].clips.push(AudioClip { id: 77, in_frame: 10, out_frame: 20, ..AudioClip::default() });
+        assert!(validate_nle_graph(&dup_audio, None).is_err(), "Duplicate audio clip IDs must fail");
+
+        // 3. Duplicate effect IDs within same stack
+        let mut dup_fx = base.clone();
+        dup_fx.effect_layers.push(EffectLayer::new(55, EffectKind::Blur));
+        dup_fx.effect_layers.push(EffectLayer::new(55, EffectKind::Sharpen));
+        assert!(validate_nle_graph(&dup_fx, None).is_err(), "Duplicate effect IDs in stack must fail");
+
+        // 4. Composition clip with None / empty / missing source_comp_id
+        for bad_ref in [None, Some(String::new()), Some("missing-comp".to_string())] {
+            let mut bad_comp_clip = base.clone();
+            bad_comp_clip.tracks[0].clips.push(VideoClip {
+                id: 88,
+                clip_kind: ClipKind::Composition,
+                source_comp_id: bad_ref,
+                in_frame: 0,
+                out_frame: 30,
+                ..VideoClip::default()
+            });
+            assert!(
+                validate_nle_graph(&bad_comp_clip, None).is_err(),
+                "Composition clip with invalid source_comp_id must be rejected"
+            );
+        }
+
+        // 5. Self-parent cycle & matte cycle & duplicate layer IDs in ImageDocument
+        let mut self_parent = base.clone();
+        let mut doc = ImageDocument::default();
+        doc.layers[0].id = 10;
+        doc.layers[0].parent_id = Some(10);
+        self_parent.image_doc = Some(doc);
+        assert!(validate_nle_graph(&self_parent, None).is_err(), "Self-parent cycle must fail");
+
+        let mut matte_cycle = base.clone();
+        let mut doc_m = ImageDocument::default();
+        doc_m.layers = vec![
+            ImageLayer {
+                id: 10,
+                parent_id: Some(11),
+                ..ImageLayer::default()
+            },
+            ImageLayer {
+                id: 11,
+                track_matte: Some(TrackMatte { source_layer_id: 10, ..TrackMatte::default() }),
+                ..ImageLayer::default()
+            },
+        ];
+        matte_cycle.image_doc = Some(doc_m);
+        assert!(validate_nle_graph(&matte_cycle, None).is_err(), "Cross parent+matte cycle must fail");
+
+        // 6. Zero-length clip (out_frame == in_frame) and non-positive speed/fps
+        let mut zero_clip = base.clone();
+        zero_clip.tracks[0].clips.push(VideoClip {
+            id: 91,
+            in_frame: 15,
+            out_frame: 15,
+            ..VideoClip::default()
+        });
+        assert!(validate_nle_graph(&zero_clip, None).is_err(), "Zero-length clip must fail");
+
+        let mut bad_speed = base.clone();
+        bad_speed.tracks[0].clips.push(VideoClip {
+            id: 92,
+            speed: 0.0,
+            ..VideoClip::default()
+        });
+        assert!(validate_nle_graph(&bad_speed, None).is_err(), "Zero speed must fail");
+
+        let mut zero_sg = base.clone();
+        zero_sg.tracks[0].clips.push(VideoClip {
+            id: 93,
+            sync_group: Some(0),
+            ..VideoClip::default()
+        });
+        assert!(validate_nle_graph(&zero_sg, None).is_err(), "Zero sync_group must fail");
+    }
+
+    #[test]
+    fn save_dith_atomic_preserves_existing_file_on_validation_or_path_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "undithered_proj_io_unit_{}_{}",
+            std::process::id(),
+            TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("important.dith");
+        let mut good = DithProjectFile::default();
+        good.title = "Original Intact".into();
+        save_dith_atomic(&dest, &good).unwrap();
+        let orig_bytes = std::fs::read(&dest).unwrap();
+
+        // Attempt to overwrite `dest` with an invalid graph -> existing `dest` MUST stay 100% untouched!
+        let mut corrupt = good.clone();
+        corrupt.nle.tracks[0].clips.push(VideoClip {
+            id: 500,
+            in_frame: 20,
+            out_frame: 20, // invalid zero-length clip
+            ..VideoClip::default()
+        });
+        assert!(save_dith_atomic(&dest, &corrupt).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), orig_bytes);
+
+        // Ensure zero `.tmp` leftovers in target directory
+        let tmp_leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(tmp_leftovers, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

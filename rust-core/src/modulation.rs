@@ -125,6 +125,207 @@ impl Default for SpectralDiagnostic {
     }
 }
 
+/// Keyed gradient stop with stable `id` (`1..=N` auto-assigned when `0`) so animated stop
+/// channels survive stop reordering and insertion (V1-001 / V1-002).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeyedGradientStop {
+    #[serde(default)]
+    pub id: u64,
+    pub position: f32,
+    pub srgb: [u8; 3],
+}
+
+impl Default for KeyedGradientStop {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            position: 0.0,
+            srgb: [255, 255, 255],
+        }
+    }
+}
+
+impl From<GradientStop> for KeyedGradientStop {
+    fn from(s: GradientStop) -> Self {
+        Self {
+            id: 0,
+            position: s.position,
+            srgb: s.srgb,
+        }
+    }
+}
+
+impl From<KeyedGradientStop> for GradientStop {
+    fn from(s: KeyedGradientStop) -> Self {
+        Self {
+            position: s.position,
+            srgb: s.srgb,
+        }
+    }
+}
+
+/// Ensure every stop in `0..stops_len` has a non-zero unique stable ID (`1..=N` auto-assigned when `0`).
+pub fn ensure_gradient_stop_ids(stops_len: usize, ids: &mut Vec<u64>) {
+    ids.truncate(stops_len);
+    while ids.len() < stops_len {
+        ids.push(0);
+    }
+    let mut used = std::collections::HashSet::with_capacity(stops_len);
+    for &id in ids.iter() {
+        if id != 0 {
+            used.insert(id);
+        }
+    }
+    let mut next_id = 1u64;
+    let mut seen = std::collections::HashSet::with_capacity(stops_len);
+    for slot in ids.iter_mut() {
+        if *slot == 0 || !seen.insert(*slot) {
+            while used.contains(&next_id) || seen.contains(&next_id) {
+                next_id += 1;
+            }
+            *slot = next_id;
+            used.insert(next_id);
+            seen.insert(next_id);
+            next_id += 1;
+        }
+    }
+}
+
+/// Sanitize and sort keyed stops while auto-assigning `1..=N` to any `id == 0` stops.
+pub fn sanitize_keyed_stops(stops: &[KeyedGradientStop]) -> Vec<KeyedGradientStop> {
+    if stops.is_empty() {
+        return floral_spectral_stops()
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| KeyedGradientStop {
+                id: (i + 1) as u64,
+                position: s.position,
+                srgb: s.srgb,
+            })
+            .collect();
+    }
+    let mut ids: Vec<u64> = stops.iter().map(|s| s.id).collect();
+    ensure_gradient_stop_ids(stops.len(), &mut ids);
+    let mut cleaned: Vec<KeyedGradientStop> = stops
+        .iter()
+        .zip(ids)
+        .map(|(s, id)| KeyedGradientStop {
+            id,
+            position: sanitize_f32(s.position, 0.0, 0.0, 1.0),
+            srgb: s.srgb,
+        })
+        .collect();
+    cleaned.sort_by(|a, b| a.position.total_cmp(&b.position));
+    cleaned
+}
+
+/// Canonical schema IDs for all 48 numeric Spectral Phosphor parameters (V1-001).
+pub const ALL_SPECTRAL_NUMERIC_IDS: [&str; 48] = [
+    "background_spacing_px",
+    "highlight_spacing_px",
+    "line_width_px",
+    "fine_width_px",
+    "angle_deg",
+    "coarse_phase_amplitude_rad",
+    "fine_phase_amplitude_rad",
+    "phase_amplitude_rad",
+    "fine_gate_low",
+    "fine_gate_high",
+    "density_gamma",
+    "density_mix",
+    "pulse_duty",
+    "edge_softness_px",
+    "phase_offset_rad",
+    "fine_phase_offset_rad",
+    "guide_black",
+    "guide_white",
+    "guide_gamma",
+    "guide_blur_px",
+    "edge_mix",
+    "background_trace_gain",
+    "emission_gain",
+    "core_whitening",
+    "color_gamma",
+    "jitter_px",
+    "wander_px",
+    "dropout",
+    "stipple_amount",
+    "stipple_density",
+    "stipple_radius_px",
+    "stipple_edge_mix",
+    "ambient_dust",
+    "jitter_scale_px",
+    "wander_scale_px",
+    "dropout_scale_px",
+    "glow_strength",
+    "glow_threshold",
+    "glow_knee",
+    "near_radius_px",
+    "medium_radius_px",
+    "wide_radius_px",
+    "near_weight",
+    "medium_weight",
+    "wide_weight",
+    "exposure_ev",
+    "phase_speed_rad_s",
+    "noise_speed_px_s",
+];
+
+/// Map any standalone or nested Spectral parameter alias to its canonical schema ID.
+pub fn normalize_spectral_param_id(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "background_spacing_px" => Some("background_spacing_px"),
+        "highlight_spacing_px" => Some("highlight_spacing_px"),
+        "line_width_px" => Some("line_width_px"),
+        "fine_width_px" => Some("fine_width_px"),
+        "angle_deg" => Some("angle_deg"),
+        "coarse_phase_amplitude_rad" => Some("coarse_phase_amplitude_rad"),
+        "fine_phase_amplitude_rad" => Some("fine_phase_amplitude_rad"),
+        "phase_amplitude_rad" => Some("phase_amplitude_rad"),
+        "fine_gate_low" => Some("fine_gate_low"),
+        "fine_gate_high" => Some("fine_gate_high"),
+        "density_gamma" => Some("density_gamma"),
+        "density_mix" => Some("density_mix"),
+        "pulse_duty" => Some("pulse_duty"),
+        "edge_softness_px" => Some("edge_softness_px"),
+        "phase_offset_rad" => Some("phase_offset_rad"),
+        "fine_phase_offset_rad" => Some("fine_phase_offset_rad"),
+        "guide_black" | "guide.black" => Some("guide_black"),
+        "guide_white" | "guide.white" => Some("guide_white"),
+        "guide_gamma" | "guide.gamma" => Some("guide_gamma"),
+        "guide_blur_px" | "guide.blur_px" => Some("guide_blur_px"),
+        "edge_mix" | "guide.edge_mix" => Some("edge_mix"),
+        "background_trace_gain" => Some("background_trace_gain"),
+        "emission_gain" => Some("emission_gain"),
+        "core_whitening" => Some("core_whitening"),
+        "color_gamma" => Some("color_gamma"),
+        "jitter_px" => Some("jitter_px"),
+        "wander_px" => Some("wander_px"),
+        "dropout" => Some("dropout"),
+        "stipple_amount" => Some("stipple_amount"),
+        "stipple_density" => Some("stipple_density"),
+        "stipple_radius_px" => Some("stipple_radius_px"),
+        "stipple_edge_mix" => Some("stipple_edge_mix"),
+        "ambient_dust" => Some("ambient_dust"),
+        "jitter_scale_px" => Some("jitter_scale_px"),
+        "wander_scale_px" => Some("wander_scale_px"),
+        "dropout_scale_px" => Some("dropout_scale_px"),
+        "glow_strength" | "glow.strength" => Some("glow_strength"),
+        "glow_threshold" | "glow.threshold" => Some("glow_threshold"),
+        "glow_knee" | "glow.knee" => Some("glow_knee"),
+        "near_radius_px" | "glow.near_radius_px" => Some("near_radius_px"),
+        "medium_radius_px" | "glow.medium_radius_px" => Some("medium_radius_px"),
+        "wide_radius_px" | "glow.wide_radius_px" => Some("wide_radius_px"),
+        "near_weight" | "glow.near_weight" => Some("near_weight"),
+        "medium_weight" | "glow.medium_weight" => Some("medium_weight"),
+        "wide_weight" | "glow.wide_weight" => Some("wide_weight"),
+        "exposure_ev" | "glow.exposure_ev" | "glow_exposure_ev" => Some("exposure_ev"),
+        "phase_speed_rad_s" => Some("phase_speed_rad_s"),
+        "noise_speed_px_s" => Some("noise_speed_px_s"),
+        _ => None,
+    }
+}
+
 /// Complete typed settings for Spectral Phosphor Modulation.
 /// Lengths are expressed in reference pixels (at 800 px height) unless `absolute_pixels` is true.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -178,6 +379,8 @@ pub struct SpectralSettings {
     pub color_mode: ColorMapMode,
     pub gradient_interp: GradientInterp,
     pub gradient: Vec<GradientStop>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gradient_stop_ids: Vec<u64>,
     pub background_rgb: [u8; 3],
     pub monochrome_rgb: [u8; 3],
     pub background_trace_gain: f32,
@@ -238,6 +441,7 @@ impl Default for SpectralSettings {
             color_mode: ColorMapMode::Gradient,
             gradient_interp: GradientInterp::LinearRgb,
             gradient: floral_spectral_stops(),
+            gradient_stop_ids: Vec::new(),
             background_rgb: [8, 4, 1],
             monochrome_rgb: [255, 173, 36],
             background_trace_gain: 0.65,
@@ -262,6 +466,7 @@ impl SpectralSettings {
             ("highlight_spacing_px", self.highlight_spacing_px),
             ("angle_deg", self.angle_deg),
             ("phase_offset_rad", self.phase_offset_rad),
+            ("fine_phase_offset_rad", self.fine_phase_offset_rad),
             ("phase_amplitude_rad", self.phase_amplitude_rad),
             ("coarse_phase_amplitude_rad", self.coarse_phase_amplitude_rad),
             ("fine_phase_amplitude_rad", self.fine_phase_amplitude_rad),
@@ -271,6 +476,7 @@ impl SpectralSettings {
             ("fine_gate_high", self.fine_gate_high),
             ("line_width_px", self.line_width_px),
             ("fine_width_px", self.fine_width_px),
+            ("pulse_duty", self.pulse_duty),
             ("edge_softness_px", self.edge_softness_px),
             ("jitter_px", self.jitter_px),
             ("jitter_scale_px", self.jitter_scale_px),
@@ -282,6 +488,7 @@ impl SpectralSettings {
             ("stipple_density", self.stipple_density),
             ("stipple_radius_px", self.stipple_radius_px),
             ("stipple_edge_mix", self.stipple_edge_mix),
+            ("ambient_dust", self.ambient_dust),
             ("background_trace_gain", self.background_trace_gain),
             ("emission_gain", self.emission_gain),
             ("core_whitening", self.core_whitening),
@@ -292,9 +499,16 @@ impl SpectralSettings {
             ("guide.white", self.guide.white),
             ("guide.gamma", self.guide.gamma),
             ("guide.blur_px", self.guide.blur_px),
+            ("guide.edge_mix", self.guide.edge_mix),
             ("glow.threshold", self.glow.threshold),
             ("glow.knee", self.glow.knee),
             ("glow.strength", self.glow.strength),
+            ("glow.near_radius_px", self.glow.near_radius_px),
+            ("glow.medium_radius_px", self.glow.medium_radius_px),
+            ("glow.wide_radius_px", self.glow.wide_radius_px),
+            ("glow.near_weight", self.glow.near_weight),
+            ("glow.medium_weight", self.glow.medium_weight),
+            ("glow.wide_weight", self.glow.wide_weight),
             ("glow.exposure_ev", self.glow.exposure_ev),
         ];
         for (name, val) in floats {
@@ -377,12 +591,166 @@ impl SpectralSettings {
         s.noise_speed_px_s = sanitize_f32(s.noise_speed_px_s, 0.0, -240.0, 240.0);
         if s.gradient.is_empty() {
             warnings.push("Empty spectral gradient replaced with default floral ramp".to_string());
+            s.gradient = floral_spectral_stops();
+            s.gradient_stop_ids.clear();
         }
-        s.gradient = sanitize_stops(&s.gradient);
+        if !s.gradient_stop_ids.is_empty() {
+            let mut ids = s.gradient_stop_ids.clone();
+            ensure_gradient_stop_ids(s.gradient.len(), &mut ids);
+            let mut paired: Vec<(GradientStop, u64)> = s
+                .gradient
+                .iter()
+                .zip(ids)
+                .map(|(st, id)| {
+                    (
+                        GradientStop {
+                            position: sanitize_f32(st.position, 0.0, 0.0, 1.0),
+                            srgb: st.srgb,
+                        },
+                        id,
+                    )
+                })
+                .collect();
+            paired.sort_by(|a, b| a.0.position.total_cmp(&b.0.position));
+            s.gradient = paired.iter().map(|(st, _)| st.clone()).collect();
+            s.gradient_stop_ids = paired.into_iter().map(|(_, id)| id).collect();
+        } else {
+            s.gradient = sanitize_stops(&s.gradient);
+        }
         if s.mode == SpectralMode::RgbSpectral {
             warnings.push("RGB Spectral evaluates 3 independent phase fields (higher cost & chromatic interference)".to_string());
         }
         (s, warnings)
+    }
+
+    /// Return resolved `1..=N` stable stop IDs for `self.gradient`.
+    pub fn resolved_stop_ids(&self) -> Vec<u64> {
+        let mut ids = self.gradient_stop_ids.clone();
+        ensure_gradient_stop_ids(self.gradient.len(), &mut ids);
+        ids
+    }
+
+    /// Ensure `self.gradient_stop_ids` is populated with `1..=N` stable IDs.
+    pub fn ensure_stop_ids(&mut self) {
+        ensure_gradient_stop_ids(self.gradient.len(), &mut self.gradient_stop_ids);
+    }
+
+    /// Read any of the 48 numeric Spectral parameters (plus aliases), returning `(value, min, max)`.
+    pub fn read_numeric_param(&self, raw_id: &str) -> Option<(f64, f64, f64)> {
+        let id = normalize_spectral_param_id(raw_id)?;
+        let out = match id {
+            "background_spacing_px" => (self.background_spacing_px as f64, 2.0, 256.0),
+            "highlight_spacing_px" => (self.highlight_spacing_px as f64, 1.5, 64.0),
+            "line_width_px" => (self.line_width_px as f64, 0.25, 16.0),
+            "fine_width_px" => (self.fine_width_px as f64, 0.25, 12.0),
+            "angle_deg" => (self.angle_deg as f64, 0.0, 360.0),
+            "coarse_phase_amplitude_rad" => (self.coarse_phase_amplitude_rad as f64, -150.0, 150.0),
+            "fine_phase_amplitude_rad" => (self.fine_phase_amplitude_rad as f64, -150.0, 150.0),
+            "phase_amplitude_rad" => (self.phase_amplitude_rad as f64, -150.0, 150.0),
+            "fine_gate_low" => (self.fine_gate_low as f64, 0.0, 0.98),
+            "fine_gate_high" => (self.fine_gate_high as f64, 0.01, 1.0),
+            "density_gamma" => (self.density_gamma as f64, 0.2, 4.0),
+            "density_mix" => (self.density_mix as f64, 0.0, 1.0),
+            "pulse_duty" => (self.pulse_duty as f64, 0.02, 0.98),
+            "edge_softness_px" => (self.edge_softness_px as f64, 0.05, 4.0),
+            "phase_offset_rad" => (self.phase_offset_rad as f64, -std::f64::consts::PI, std::f64::consts::PI),
+            "fine_phase_offset_rad" => (self.fine_phase_offset_rad as f64, -std::f64::consts::PI, std::f64::consts::PI),
+            "guide_black" => (self.guide.black as f64, 0.0, 0.98),
+            "guide_white" => (self.guide.white as f64, 0.01, 1.0),
+            "guide_gamma" => (self.guide.gamma as f64, 0.2, 4.0),
+            "guide_blur_px" => (self.guide.blur_px as f64, 0.0, 24.0),
+            "edge_mix" => (self.guide.edge_mix as f64, 0.0, 1.0),
+            "background_trace_gain" => (self.background_trace_gain as f64, 0.0, 6.0),
+            "emission_gain" => (self.emission_gain as f64, 0.0, 16.0),
+            "core_whitening" => (self.core_whitening as f64, 0.0, 1.0),
+            "color_gamma" => (self.color_gamma as f64, 0.2, 4.0),
+            "jitter_px" => (self.jitter_px as f64, 0.0, 16.0),
+            "wander_px" => (self.wander_px as f64, 0.0, 40.0),
+            "dropout" => (self.dropout as f64, 0.0, 1.0),
+            "stipple_amount" => (self.stipple_amount as f64, 0.0, 2.0),
+            "stipple_density" => (self.stipple_density as f64, 0.0, 0.25),
+            "stipple_radius_px" => (self.stipple_radius_px as f64, 0.15, 4.0),
+            "stipple_edge_mix" => (self.stipple_edge_mix as f64, 0.0, 1.0),
+            "ambient_dust" => (self.ambient_dust as f64, 0.0, 0.5),
+            "jitter_scale_px" => (self.jitter_scale_px as f64, 0.5, 64.0),
+            "wander_scale_px" => (self.wander_scale_px as f64, 4.0, 256.0),
+            "dropout_scale_px" => (self.dropout_scale_px as f64, 0.5, 64.0),
+            "glow_strength" => (self.glow.strength as f64, 0.0, 8.0),
+            "glow_threshold" => (self.glow.threshold as f64, 0.0, 4.0),
+            "glow_knee" => (self.glow.knee as f64, 0.0, 2.0),
+            "near_radius_px" => (self.glow.near_radius_px as f64, 0.25, 64.0),
+            "medium_radius_px" => (self.glow.medium_radius_px as f64, 0.25, 96.0),
+            "wide_radius_px" => (self.glow.wide_radius_px as f64, 0.25, 128.0),
+            "near_weight" => (self.glow.near_weight as f64, 0.0, 2.0),
+            "medium_weight" => (self.glow.medium_weight as f64, 0.0, 2.0),
+            "wide_weight" => (self.glow.wide_weight as f64, 0.0, 2.0),
+            "exposure_ev" => (self.glow.exposure_ev as f64, -4.0, 4.0),
+            "phase_speed_rad_s" => (self.phase_speed_rad_s as f64, -40.0, 40.0),
+            "noise_speed_px_s" => (self.noise_speed_px_s as f64, -240.0, 240.0),
+            _ => return None,
+        };
+        Some(out)
+    }
+
+    /// Write any of the 48 numeric Spectral parameters (plus aliases), returning the clamped `f32` stored.
+    pub fn write_numeric_param(&mut self, raw_id: &str, value: f64) -> Option<f32> {
+        if !value.is_finite() {
+            return None;
+        }
+        let id = normalize_spectral_param_id(raw_id)?;
+        let vf = value as f32;
+        let stored = match id {
+            "background_spacing_px" => { let c = vf.clamp(2.0, 256.0); self.background_spacing_px = c; c }
+            "highlight_spacing_px" => { let c = vf.clamp(1.5, 64.0); self.highlight_spacing_px = c; c }
+            "line_width_px" => { let c = vf.clamp(0.25, 16.0); self.line_width_px = c; c }
+            "fine_width_px" => { let c = vf.clamp(0.25, 12.0); self.fine_width_px = c; c }
+            "angle_deg" => { self.angle_deg = vf; vf }
+            "coarse_phase_amplitude_rad" => { let c = vf.clamp(-150.0, 150.0); self.coarse_phase_amplitude_rad = c; c }
+            "fine_phase_amplitude_rad" => { let c = vf.clamp(-150.0, 150.0); self.fine_phase_amplitude_rad = c; c }
+            "phase_amplitude_rad" => { let c = vf.clamp(-150.0, 150.0); self.phase_amplitude_rad = c; c }
+            "fine_gate_low" => { let c = vf.clamp(0.0, 0.98); self.fine_gate_low = c; c }
+            "fine_gate_high" => { let c = vf.clamp(0.01, 1.0); self.fine_gate_high = c; c }
+            "density_gamma" => { let c = vf.clamp(0.2, 4.0); self.density_gamma = c; c }
+            "density_mix" => { let c = vf.clamp(0.0, 1.0); self.density_mix = c; c }
+            "pulse_duty" => { let c = vf.clamp(0.02, 0.98); self.pulse_duty = c; c }
+            "edge_softness_px" => { let c = vf.clamp(0.05, 4.0); self.edge_softness_px = c; c }
+            "phase_offset_rad" => { self.phase_offset_rad = vf; vf }
+            "fine_phase_offset_rad" => { self.fine_phase_offset_rad = vf; vf }
+            "guide_black" => { let c = vf.clamp(0.0, 0.98); self.guide.black = c; c }
+            "guide_white" => { let c = vf.clamp(0.01, 1.0); self.guide.white = c; c }
+            "guide_gamma" => { let c = vf.clamp(0.2, 4.0); self.guide.gamma = c; c }
+            "guide_blur_px" => { let c = vf.clamp(0.0, 24.0); self.guide.blur_px = c; c }
+            "edge_mix" => { let c = vf.clamp(0.0, 1.0); self.guide.edge_mix = c; c }
+            "background_trace_gain" => { let c = vf.clamp(0.0, 6.0); self.background_trace_gain = c; c }
+            "emission_gain" => { let c = vf.clamp(0.0, 16.0); self.emission_gain = c; c }
+            "core_whitening" => { let c = vf.clamp(0.0, 1.0); self.core_whitening = c; c }
+            "color_gamma" => { let c = vf.clamp(0.2, 4.0); self.color_gamma = c; c }
+            "jitter_px" => { let c = vf.clamp(0.0, 16.0); self.jitter_px = c; c }
+            "wander_px" => { let c = vf.clamp(0.0, 40.0); self.wander_px = c; c }
+            "dropout" => { let c = vf.clamp(0.0, 1.0); self.dropout = c; c }
+            "stipple_amount" => { let c = vf.clamp(0.0, 2.0); self.stipple_amount = c; c }
+            "stipple_density" => { let c = vf.clamp(0.0, 0.25); self.stipple_density = c; c }
+            "stipple_radius_px" => { let c = vf.clamp(0.15, 4.0); self.stipple_radius_px = c; c }
+            "stipple_edge_mix" => { let c = vf.clamp(0.0, 1.0); self.stipple_edge_mix = c; c }
+            "ambient_dust" => { let c = vf.clamp(0.0, 0.5); self.ambient_dust = c; c }
+            "jitter_scale_px" => { let c = vf.clamp(0.5, 64.0); self.jitter_scale_px = c; c }
+            "wander_scale_px" => { let c = vf.clamp(4.0, 256.0); self.wander_scale_px = c; c }
+            "dropout_scale_px" => { let c = vf.clamp(0.5, 64.0); self.dropout_scale_px = c; c }
+            "glow_strength" => { let c = vf.clamp(0.0, 8.0); self.glow.strength = c; c }
+            "glow_threshold" => { let c = vf.clamp(0.0, 4.0); self.glow.threshold = c; c }
+            "glow_knee" => { let c = vf.clamp(0.0, 2.0); self.glow.knee = c; c }
+            "near_radius_px" => { let c = vf.clamp(0.25, 64.0); self.glow.near_radius_px = c; c }
+            "medium_radius_px" => { let c = vf.clamp(0.25, 96.0); self.glow.medium_radius_px = c; c }
+            "wide_radius_px" => { let c = vf.clamp(0.25, 128.0); self.glow.wide_radius_px = c; c }
+            "near_weight" => { let c = vf.clamp(0.0, 2.0); self.glow.near_weight = c; c }
+            "medium_weight" => { let c = vf.clamp(0.0, 2.0); self.glow.medium_weight = c; c }
+            "wide_weight" => { let c = vf.clamp(0.0, 2.0); self.glow.wide_weight = c; c }
+            "exposure_ev" => { let c = vf.clamp(-4.0, 4.0); self.glow.exposure_ev = c; c }
+            "phase_speed_rad_s" => { let c = vf.clamp(-40.0, 40.0); self.phase_speed_rad_s = c; c }
+            "noise_speed_px_s" => { let c = vf.clamp(-240.0, 240.0); self.noise_speed_px_s = c; c }
+            _ => return None,
+        };
+        Some(stored)
     }
 
     /// Overlay evaluated numeric keyframes and choice strings from an EffectLayer onto this typed config.
@@ -392,6 +760,7 @@ impl SpectralSettings {
         strs: &HashMap<String, String>,
     ) {
         let get_f = |k: &str| nums.get(k).copied();
+        let get_f2 = |k1: &str, k2: &str| nums.get(k1).or_else(|| nums.get(k2)).copied();
         if let Some(v) = get_f("background_spacing_px") { self.background_spacing_px = v; }
         if let Some(v) = get_f("highlight_spacing_px") { self.highlight_spacing_px = v; }
         if let Some(v) = get_f("angle_deg") { self.angle_deg = v; }
@@ -408,12 +777,12 @@ impl SpectralSettings {
         if let Some(v) = get_f("fine_width_px") { self.fine_width_px = v; }
         if let Some(v) = get_f("pulse_duty") { self.pulse_duty = v; }
         if let Some(v) = get_f("edge_softness_px") { self.edge_softness_px = v; }
-        if let Some(v) = get_f("guide_black") { self.guide.black = v; }
-        if let Some(v) = get_f("guide_white") { self.guide.white = v; }
-        if let Some(v) = get_f("guide_gamma") { self.guide.gamma = v; }
-        if let Some(v) = get_f("guide_blur_px") { self.guide.blur_px = v; }
+        if let Some(v) = get_f2("guide_black", "guide.black") { self.guide.black = v; }
+        if let Some(v) = get_f2("guide_white", "guide.white") { self.guide.white = v; }
+        if let Some(v) = get_f2("guide_gamma", "guide.gamma") { self.guide.gamma = v; }
+        if let Some(v) = get_f2("guide_blur_px", "guide.blur_px") { self.guide.blur_px = v; }
         if let Some(v) = get_f("invert_guide") { self.guide.invert = v >= 0.5; }
-        if let Some(v) = get_f("edge_mix") { self.guide.edge_mix = v; }
+        if let Some(v) = get_f2("edge_mix", "guide.edge_mix") { self.guide.edge_mix = v; }
         if let Some(v) = get_f("jitter_px") { self.jitter_px = v; }
         if let Some(v) = get_f("jitter_scale_px") { self.jitter_scale_px = v; }
         if let Some(v) = get_f("wander_px") { self.wander_px = v; }
@@ -430,16 +799,16 @@ impl SpectralSettings {
         if let Some(v) = get_f("core_whitening") { self.core_whitening = v; }
         if let Some(v) = get_f("color_gamma") { self.color_gamma = v; }
         if let Some(v) = get_f("glow_enabled") { self.glow.enabled = v >= 0.5; }
-        if let Some(v) = get_f("glow_threshold") { self.glow.threshold = v; }
-        if let Some(v) = get_f("glow_knee") { self.glow.knee = v; }
-        if let Some(v) = get_f("glow_strength") { self.glow.strength = v; }
-        if let Some(v) = get_f("near_radius_px") { self.glow.near_radius_px = v; }
-        if let Some(v) = get_f("medium_radius_px") { self.glow.medium_radius_px = v; }
-        if let Some(v) = get_f("wide_radius_px") { self.glow.wide_radius_px = v; }
-        if let Some(v) = get_f("near_weight") { self.glow.near_weight = v; }
-        if let Some(v) = get_f("medium_weight") { self.glow.medium_weight = v; }
-        if let Some(v) = get_f("wide_weight") { self.glow.wide_weight = v; }
-        if let Some(v) = get_f("exposure_ev") { self.glow.exposure_ev = v; }
+        if let Some(v) = get_f2("glow_threshold", "glow.threshold") { self.glow.threshold = v; }
+        if let Some(v) = get_f2("glow_knee", "glow.knee") { self.glow.knee = v; }
+        if let Some(v) = get_f2("glow_strength", "glow.strength") { self.glow.strength = v; }
+        if let Some(v) = get_f2("near_radius_px", "glow.near_radius_px") { self.glow.near_radius_px = v; }
+        if let Some(v) = get_f2("medium_radius_px", "glow.medium_radius_px") { self.glow.medium_radius_px = v; }
+        if let Some(v) = get_f2("wide_radius_px", "glow.wide_radius_px") { self.glow.wide_radius_px = v; }
+        if let Some(v) = get_f2("near_weight", "glow.near_weight") { self.glow.near_weight = v; }
+        if let Some(v) = get_f2("medium_weight", "glow.medium_weight") { self.glow.medium_weight = v; }
+        if let Some(v) = get_f2("wide_weight", "glow.wide_weight") { self.glow.wide_weight = v; }
+        if let Some(v) = get_f2("exposure_ev", "glow.exposure_ev").or_else(|| get_f("glow_exposure_ev")) { self.glow.exposure_ev = v; }
         if let Some(v) = get_f("phase_speed_rad_s") { self.phase_speed_rad_s = v; }
         if let Some(v) = get_f("noise_speed_px_s") { self.noise_speed_px_s = v; }
         if let Some(v) = get_f("absolute_pixels") { self.absolute_pixels = v >= 0.5; }

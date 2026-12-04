@@ -1069,7 +1069,12 @@ pub fn render_image_document_ex(
         return (canvas, cw, ch);
     }
 
-    let local_ctx = RenderContext::for_frame(ctx.frame_idx, ctx.fps, cw, ch);
+    let mut local_ctx = *ctx;
+    local_ctx.output_width = cw.max(1);
+    local_ctx.output_height = ch.max(1);
+    if local_ctx.comp_local_frame.is_none() {
+        local_ctx.comp_local_frame = Some(ctx.frame_idx as f64);
+    }
     let any_solo = doc.layers.iter().any(|l| l.solo && l.visible);
 
     fn missing_placeholder(cw: u32, ch: u32) -> Vec<u8> {
@@ -1178,7 +1183,13 @@ pub fn render_image_document_ex(
                 if let Some(child_doc) = comp_lookup.get(comp_id) {
                     let child_f = (ctx.frame_idx as i64 - layer.start_offset as i64).max(0) as u32;
                     let child_fps = child_doc.timing.as_ref().map(|t| t.fps()).unwrap_or(ctx.fps);
-                    let c_ctx = RenderContext::for_frame(child_f, child_fps, cw, ch);
+                    let mut c_ctx = RenderContext::for_frame(child_f, child_fps, cw, ch);
+                    c_ctx.sequence_frame = ctx.sequence_frame;
+                    c_ctx.clip_local_frame = ctx.clip_local_frame;
+                    c_ctx.source_frame = ctx.source_frame;
+                    c_ctx.comp_local_frame = Some(child_f as f64);
+                    c_ctx.loop_start_frame = ctx.loop_start_frame;
+                    c_ctx.loop_period_frames = ctx.loop_period_frames;
                     render_image_document_ex(
                         child_doc,
                         primary_rgba,

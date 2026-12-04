@@ -437,7 +437,7 @@ pub fn fx_modulation_wave_ex(
     let row_bytes = (w as usize) * 4;
     let (dark, light) = palette_dark_light(palette);
     let phase = match phase_turns {
-        Some(pt) => pt * std::f32::consts::TAU,
+        Some(pt) => pt.rem_euclid(1.0) * std::f32::consts::TAU,
         None => (frame_idx as f32) * 0.14,
     };
 
@@ -540,7 +540,7 @@ pub fn fx_rutt_etra_ex(
     elevation: f32,
     thickness: f32,
     glow: f32,
-    phase_turns: f32,
+    phase_turns: impl Into<Option<f32>>,
     palette: Option<&CompiledPalette>,
 ) -> Vec<u8> {
     let wi = w as usize;
@@ -556,7 +556,8 @@ pub fn fx_rutt_etra_ex(
 
     let step = line_spacing.round().clamp(2.0, 20.0) as usize;
     let step_f = line_spacing.clamp(2.0, 20.0);
-    let phase_px = (phase_turns.rem_euclid(1.0) * step_f).round() as i32;
+    let pt = phase_turns.into().unwrap_or(0.0).rem_euclid(1.0);
+    let phase_px = ((pt * step_f).round() as i32).rem_euclid(step as i32);
     let elev_px = elevation.clamp(0.0, 2.0) * (hi as f32) * 0.14;
     let half_t = (thickness.clamp(0.5, 4.0) * 0.5).max(0.5);
     let mut horizon = vec![hi as f32; wi];
@@ -744,7 +745,7 @@ pub fn fx_fm_am_wave_ex(
     let row_bytes = (w as usize) * 4;
     let (dark, light) = palette_dark_light(palette);
     let t_phase = match phase_turns {
-        Some(pt) => pt * std::f32::consts::TAU,
+        Some(pt) => pt.rem_euclid(1.0) * std::f32::consts::TAU,
         None => (frame_idx as f32) * 0.16,
     };
 
@@ -815,9 +816,10 @@ pub fn fx_line_engraving_ex(
     line_count: f32,
     angle_deg: f32,
     concentric: bool,
-    phase_turns: f32,
+    phase_turns: impl Into<Option<f32>>,
     palette: Option<&CompiledPalette>,
 ) -> Vec<u8> {
+    let pt = phase_turns.into().unwrap_or(0.0).rem_euclid(1.0);
     let mut out = vec![0u8; src.len()];
     let row_bytes = (w as usize) * 4;
     let (dark, light) = palette_dark_light(palette);
@@ -844,8 +846,8 @@ pub fn fx_line_engraving_ex(
                 } else {
                     ux * sa + uy * ca
                 };
-                // Banknote engraving: exact `(coord * lineCount + phase_turns).rem_euclid(1.0)` vs luma
-                let f = (coord * lc + phase_turns).rem_euclid(1.0);
+                // Banknote engraving: exact `(coord * lineCount + pt).rem_euclid(1.0)` vs luma
+                let f = (coord * lc + pt).rem_euclid(1.0);
                 let dist = (f - 0.5).abs() * 2.0; // 0 at line center, 1 at gap
                 // Darker luminance -> wider dark ink stroke (dist < 1 - l)
                 let ink_width = (1.0 - l).clamp(0.0, 1.0);
@@ -1460,9 +1462,11 @@ pub fn fx_datamosh(
     decay: f32,
     history: Option<&mut TemporalHistory>,
 ) -> Vec<u8> {
-    if w == 0 || h == 0 || src.len() < (w as usize) * (h as usize) * 4 {
+    let total_bytes = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || src.len() < total_bytes {
         return src.to_vec();
     }
+    let src = &src[..total_bytes];
     let wi = w as i32;
     let hi = h as i32;
     let row_bytes = (w as usize) * 4;
@@ -1472,7 +1476,7 @@ pub fn fx_datamosh(
 
     let (prev_ref, is_live_feedback): (&[u8], bool) = match history {
         Some(ref hst) => match hst.mosh_buf {
-            Some(ref b) if b.len() == src.len() => (b.as_slice(), true),
+            Some(ref b) if b.len() == total_bytes => (b.as_slice(), true),
             _ => (src, false),
         },
         None => (src, false),
@@ -1526,11 +1530,14 @@ pub fn fx_datamosh(
                 let (dx, dy, m_mag) = mv[by * mb_w + bx];
                 let o = (x as usize) * 4;
                 let smeared = sample_clamped(prev_ref, wi, hi, x - dx, yi - dy);
-                let keep_old = if is_live_feedback {
+                let sm_alpha = smeared[3] as f32 / 255.0;
+                let base_keep = if is_live_feedback {
                     (mix * (1.0 - refresh * m_mag)).clamp(0.0, 0.98)
                 } else {
                     mix
                 };
+                // Guard against hidden RGB under alpha == 0 bleeding from transparent regions
+                let keep_old = base_keep * sm_alpha;
                 for ch in 0..3 {
                     dst_row[o + ch] = (smeared[ch] as f32 * keep_old + src_row[o + ch] as f32 * (1.0 - keep_old)) as u8;
                 }

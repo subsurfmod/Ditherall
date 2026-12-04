@@ -46,7 +46,8 @@ pub fn sanitize_f32(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
-/// Shared frame evaluation context so time, scale, and FPS stay consistent across preview & export.
+/// Shared frame evaluation context so time, scale, FPS, and all 5 animation time domains
+/// stay consistent across preview, curve sampling, bake, loop validation, and export (V1-007).
 #[derive(Clone, Copy, Debug)]
 pub struct RenderContext {
     pub frame_idx: u32,
@@ -56,6 +57,12 @@ pub struct RenderContext {
     pub output_height: u32,
     pub reference_height: f32,
     pub preview_scale: f32,
+    pub sequence_frame: f64,
+    pub clip_local_frame: Option<f64>,
+    pub source_frame: Option<f64>,
+    pub comp_local_frame: Option<f64>,
+    pub loop_start_frame: u32,
+    pub loop_period_frames: Option<u32>,
 }
 
 impl RenderContext {
@@ -69,7 +76,31 @@ impl RenderContext {
             output_height: h.max(1),
             reference_height: 800.0,
             preview_scale: 1.0,
+            sequence_frame: frame_idx as f64,
+            clip_local_frame: None,
+            source_frame: None,
+            comp_local_frame: None,
+            loop_start_frame: 0,
+            loop_period_frames: None,
         }
+    }
+
+    pub fn with_domains(
+        mut self,
+        sequence_frame: f64,
+        clip_local_frame: Option<f64>,
+        source_frame: Option<f64>,
+        comp_local_frame: Option<f64>,
+        loop_start_frame: u32,
+        loop_period_frames: Option<u32>,
+    ) -> Self {
+        self.sequence_frame = sequence_frame;
+        self.clip_local_frame = clip_local_frame;
+        self.source_frame = source_frame;
+        self.comp_local_frame = comp_local_frame;
+        self.loop_start_frame = loop_start_frame;
+        self.loop_period_frames = loop_period_frames;
+        self
     }
 
     #[inline]

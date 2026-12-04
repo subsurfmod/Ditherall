@@ -16,13 +16,13 @@ Inspector.state = {
 }
 
 local FLORAL_STOPS = {
-    { position = 0.00, srgb = { 255, 173, 36 } },
-    { position = 0.18, srgb = { 255, 112, 32 } },
-    { position = 0.34, srgb = { 255, 75, 25 } },
-    { position = 0.48, srgb = { 255, 22, 141 } },
-    { position = 0.64, srgb = { 186, 64, 255 } },
-    { position = 0.82, srgb = { 80, 118, 255 } },
-    { position = 1.00, srgb = { 238, 230, 255 } },
+    { id = "stop_1", position = 0.00, srgb = { 255, 173, 36 } },
+    { id = "stop_2", position = 0.18, srgb = { 255, 112, 32 } },
+    { id = "stop_3", position = 0.34, srgb = { 255, 75, 25 } },
+    { id = "stop_4", position = 0.48, srgb = { 255, 22, 141 } },
+    { id = "stop_5", position = 0.64, srgb = { 186, 64, 255 } },
+    { id = "stop_6", position = 0.82, srgb = { 80, 118, 255 } },
+    { id = "stop_7", position = 1.00, srgb = { 238, 230, 255 } },
 }
 
 local PHOSPHOR_CHIPS = {
@@ -37,11 +37,104 @@ local PHOSPHOR_CHIPS = {
     { "blk", { 8, 4, 1 } },
 }
 
+local function extract_stop_num_id(stop, fallback_idx)
+    if type(stop) == "table" and stop.id ~= nil then
+        if type(stop.id) == "number" and stop.id >= 1 then
+            return math.floor(stop.id)
+        end
+        local s = tostring(stop.id)
+        local n = tonumber(s:match("(%d+)$"))
+        if n and n >= 1 then return math.floor(n) end
+    end
+    return math.max(1, math.floor(tonumber(fallback_idx) or 1))
+end
+
+local function ensure_stop_ids(stops, existing_num_ids)
+    if type(stops) ~= "table" then return end
+    local used = {}
+    -- First pass: record valid unique existing IDs
+    for i, s in ipairs(stops) do
+        if type(s) == "table" then
+            if (s.id == nil or s.id == "") and type(existing_num_ids) == "table" and existing_num_ids[i] and existing_num_ids[i] >= 1 then
+                s.id = "stop_" .. tostring(math.floor(existing_num_ids[i]))
+            end
+            if s.id ~= nil and s.id ~= "" then
+                local sid = tostring(s.id)
+                if not used[sid] then
+                    s.id = sid
+                    used[sid] = true
+                else
+                    s.id = nil -- duplicate; reassign below
+                end
+            end
+        end
+    end
+    -- Second pass: assign deterministic unique "stop_<n>" to any stop lacking an ID
+    local next_n = 1
+    for i, s in ipairs(stops) do
+        if type(s) == "table" and (s.id == nil or s.id == "") then
+            local cand = "stop_" .. tostring(i)
+            if not used[cand] then
+                s.id = cand
+                used[cand] = true
+            else
+                while used["stop_" .. tostring(next_n)] do
+                    next_n = next_n + 1
+                end
+                s.id = "stop_" .. tostring(next_n)
+                used[s.id] = true
+                next_n = next_n + 1
+            end
+        end
+    end
+end
+
+local function next_unique_stop_id(stops)
+    local used = {}
+    local max_n = 0
+    for i, s in ipairs(stops or {}) do
+        if type(s) == "table" and s.id ~= nil then
+            used[tostring(s.id)] = true
+            local n = extract_stop_num_id(s, i)
+            if n > max_n then max_n = n end
+        end
+    end
+    local n = math.max(max_n + 1, #(stops or {}) + 1)
+    while used["stop_" .. tostring(n)] do
+        n = n + 1
+    end
+    return "stop_" .. tostring(n)
+end
+
+function Inspector.sync_gradient_stop_ids(spec)
+    if type(spec) ~= "table" or type(spec.gradient) ~= "table" then return end
+    ensure_stop_ids(spec.gradient, spec.gradient_stop_ids)
+    local ids = {}
+    local used = {}
+    local next_n = 1
+    for i, s in ipairs(spec.gradient) do
+        local n = extract_stop_num_id(s, i)
+        if used[n] then
+            while used[next_n] do next_n = next_n + 1 end
+            n = next_n
+            s.id = "stop_" .. tostring(n)
+        end
+        used[n] = true
+        ids[i] = n
+    end
+    spec.gradient_stop_ids = json.array(ids)
+end
+
 local function copy_stops(src)
     local out = {}
-    for _, s in ipairs(src) do
-        out[#out + 1] = { position = s.position, srgb = { s.srgb[1], s.srgb[2], s.srgb[3] } }
+    for i, s in ipairs(src) do
+        out[#out + 1] = {
+            id = (s.id ~= nil and s.id ~= "") and tostring(s.id) or ("stop_" .. tostring(i)),
+            position = s.position,
+            srgb = { s.srgb[1], s.srgb[2], s.srgb[3] },
+        }
     end
+    ensure_stop_ids(out)
     return out
 end
 
@@ -59,6 +152,7 @@ function Inspector.default_spectral_settings()
         highlight_spacing_px = 4.5,
         angle_deg = 0.0,
         phase_offset_rad = 0.0,
+        fine_phase_offset_rad = 0.0,
         phase_amplitude_rad = 8.0,
         coarse_phase_amplitude_rad = 3.0,
         fine_phase_amplitude_rad = 8.0,
@@ -97,6 +191,7 @@ function Inspector.default_spectral_settings()
         color_mode = "gradient",
         gradient_interp = "linear_rgb",
         gradient = copy_stops(FLORAL_STOPS),
+        gradient_stop_ids = json.array({ 1, 2, 3, 4, 5, 6, 7 }),
         background_rgb = { 8, 4, 1 },
         monochrome_rgb = { 255, 173, 36 },
         background_trace_gain = 0.65,
@@ -136,9 +231,17 @@ end
 
 local function check_condition(cond, get_str)
     if not cond or not cond.key then return true end
-    local cur = tostring(get_str(cond.key) or "")
+    local raw = get_str(cond.key)
+    local cur
+    if type(raw) == "boolean" then
+        cur = raw and "true" or "false"
+    else
+        cur = tostring(raw or "")
+    end
+    local cur_lo = cur:lower()
     for _, v in ipairs(cond.values or {}) do
-        if cur == v then return true end
+        local vs = tostring(v)
+        if cur == vs or cur_lo == vs:lower() then return true end
     end
     return false
 end
@@ -171,17 +274,22 @@ local function sort_stops(stops)
     table.sort(stops, function(a, b) return a.position < b.position end)
 end
 
--- Interactive Multi-Stop Gradient Stop Editor (Modulation Spec §7.3 + Audit §8.10)
-function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_colors)
+-- Interactive Multi-Stop Gradient Stop Editor (Modulation Spec §7.3 + Audit §8.10 + ENG-T22)
+-- Preserves stable `stop.id` across reorders/insertions and exposes `[◇]` / `[f]` animation hooks.
+function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_colors, callbacks)
     local cy = y
     local changed = false
+    callbacks = callbacks or {}
     if not stops or #stops == 0 then
         stops = copy_stops(FLORAL_STOPS)
         changed = true
+    else
+        ensure_stop_ids(stops, callbacks.existing_stop_ids)
     end
     Inspector.state.selected_stop = math.max(1, math.min(#stops, Inspector.state.selected_stop or 1))
 
-    local exp, gh = UI.group_header(id_prefix .. "_gh", "gradient ramp (" .. #stops .. " stops)", Inspector.state.grad_open, x, cy, w)
+    local grad_title = callbacks.title or ("gradient ramp (" .. #stops .. " stops)")
+    local exp, gh = UI.group_header(id_prefix .. "_gh", grad_title, Inspector.state.grad_open, x, cy, w)
     Inspector.state.grad_open = exp
     cy = cy + gh
     if not exp then return stops, changed, cy - y end
@@ -216,9 +324,16 @@ function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_color
         local cur = stops[Inspector.state.selected_stop]
         local np = math.min(0.99, math.max(0.01, (cur.position + 0.5) * 0.5))
         local r, g, b = sample_stops_rgb(stops, np)
-        stops[#stops + 1] = { position = np, srgb = { math.floor(r * 255), math.floor(g * 255), math.floor(b * 255) } }
+        local new_stop = {
+            id = next_unique_stop_id(stops),
+            position = np,
+            srgb = { math.floor(r * 255), math.floor(g * 255), math.floor(b * 255) },
+        }
+        stops[#stops + 1] = new_stop
         sort_stops(stops)
-        Inspector.state.selected_stop = #stops
+        for i, s in ipairs(stops) do
+            if s == new_stop then Inspector.state.selected_stop = i; break end
+        end
         changed = true
     end
     if UI.button(id_prefix .. "_del", "- del", x + (b4 + 3), cy, b4, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) and #stops > 2 then
@@ -237,7 +352,11 @@ function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_color
             local n = math.min(#palette_colors, 12)
             for i = 1, n do
                 local c = palette_colors[i]
-                ns[#ns + 1] = { position = (i - 1) / math.max(1, n - 1), srgb = { c[1], c[2], c[3] } }
+                ns[#ns + 1] = {
+                    id = "stop_" .. tostring(i),
+                    position = (i - 1) / math.max(1, n - 1),
+                    srgb = { c[1], c[2], c[3] },
+                }
             end
             stops = ns
             Inspector.state.selected_stop = 1
@@ -246,10 +365,54 @@ function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_color
     end
     cy = cy + 28
 
-    -- Selected stop position + RGB + quick chips
-    local cur = stops[Inspector.state.selected_stop]
+    -- Selected stop position + RGB + quick chips (with optional [◇] keyframe & [f] driver triggers!)
+    local sel_idx = Inspector.state.selected_stop
+    local cur = stops[sel_idx]
     if cur then
-        local np, cp, hp = UI.slider(id_prefix .. "_pos", "stop #" .. Inspector.state.selected_stop .. " pos", cur.position, 0.0, 1.0, x, cy, w, { default = cur.position })
+        local stop_tok = (cur.id ~= nil and cur.id ~= "") and tostring(cur.id) or ("stop_" .. tostring(sel_idx))
+        local gpref = callbacks.gradient_prefix or "gradient"
+        local has_anim_cb = (callbacks.toggle_kf ~= nil) or (callbacks.open_driver ~= nil) or (callbacks.kf_state ~= nil)
+
+        local function stop_slider(sub_id, lbl, comp, base_val, min_v, max_v, def_v, is_int)
+            local path = gpref .. "." .. stop_tok .. "." .. comp
+            local idx_path = gpref .. "." .. tostring(sel_idx - 1) .. "." .. (comp == "pos" and "position" or comp)
+            local opts = {
+                default = def_v,
+                int = is_int,
+                help = "Gradient " .. stop_tok .. " (" .. path .. ")",
+            }
+            local kf_val = base_val
+            if has_anim_cb then
+                if callbacks.kf_state then
+                    opts.kf_state = callbacks.kf_state(path, idx_path)
+                end
+                if callbacks.drv_state then
+                    opts.drv_state = callbacks.drv_state(path, idx_path)
+                end
+                if callbacks.eval_info then
+                    local ev_txt, ev_num = callbacks.eval_info(path, base_val, is_int, idx_path)
+                    if ev_txt then opts.eval_text = ev_txt end
+                    if type(ev_num) == "number" then
+                        opts.eval_value = ev_num
+                        kf_val = ev_num
+                    end
+                end
+            end
+            local nv, chg, hh, kfc, drvc = UI.slider(id_prefix .. "_" .. sub_id, lbl, base_val, min_v, max_v, x, cy, w, opts)
+            if drvc and callbacks.open_driver then
+                callbacks.open_driver(path, lbl, min_v, max_v, def_v, { x = x + w - 22, y = cy, w = 22, h = 22 }, "")
+                return base_val, false, hh
+            elseif kfc and callbacks.toggle_kf then
+                callbacks.toggle_kf(path, kf_val)
+                if not callbacks.authoritative_kf then
+                    changed = true
+                end
+                return base_val, false, hh
+            end
+            return nv, chg, hh
+        end
+
+        local np, cp, hp = stop_slider("pos", "stop #" .. sel_idx .. " pos", "pos", cur.position, 0.0, 1.0, cur.position, false)
         if cp then
             cur.position = np
             sort_stops(stops)
@@ -260,12 +423,12 @@ function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_color
         end
         cy = cy + hp
 
-        local sr, cr, hr = UI.slider(id_prefix .. "_r", "stop red", cur.srgb[1], 0, 255, x, cy, w, { int = true })
-        if cr then cur.srgb[1] = sr; changed = true end; cy = cy + hr
-        local sg, cg, hg = UI.slider(id_prefix .. "_g", "stop green", cur.srgb[2], 0, 255, x, cy, w, { int = true })
-        if cg then cur.srgb[2] = sg; changed = true end; cy = cy + hg
-        local sb, cb, hb = UI.slider(id_prefix .. "_b", "stop blue", cur.srgb[3], 0, 255, x, cy, w, { int = true })
-        if cb then cur.srgb[3] = sb; changed = true end; cy = cy + hb
+        local sr, cr, hr = stop_slider("r", "stop red", "r", cur.srgb[1], 0, 255, cur.srgb[1], true)
+        if cr then cur.srgb[1] = math.floor(sr + 0.5); changed = true end; cy = cy + hr
+        local sg, cg, hg = stop_slider("g", "stop green", "g", cur.srgb[2], 0, 255, cur.srgb[2], true)
+        if cg then cur.srgb[2] = math.floor(sg + 0.5); changed = true end; cy = cy + hg
+        local sb, cb, hb = stop_slider("b", "stop blue", "b", cur.srgb[3], 0, 255, cur.srgb[3], true)
+        if cb then cur.srgb[3] = math.floor(sb + 0.5); changed = true end; cy = cy + hb
 
         local cw = math.floor((w - (#PHOSPHOR_CHIPS - 1) * 3) / #PHOSPHOR_CHIPS)
         for i, ch in ipairs(PHOSPHOR_CHIPS) do
@@ -342,6 +505,7 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
         if v == nil then return def end
         return v
     end
+    local eval_info_fn = callbacks.eval_info
     local kf_state_fn = callbacks.kf_state or function() return nil end
     local toggle_kf_fn = callbacks.toggle_kf or function() end
     local drv_state_fn = callbacks.drv_state
@@ -351,12 +515,30 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
     layer.params = json.object(layer.params or {})
     layer.string_params = json.object(layer.string_params or {})
 
+    -- Appendix B / V1-012: Capability-driven gating for Dither schema params (`spread_mul`, `bias_add`)
+    local function param_allowed(p)
+        if layer.kind == "Dither" and callbacks.algo_info then
+            local ai = callbacks.algo_info
+            local caps = ai.capabilities or ai
+            if p.id == "spread_mul" and not (ai.uses_spread or caps.uses_spread) then
+                return false
+            end
+            if p.id == "bias_add" and not (ai.uses_threshold_bias or caps.uses_threshold_bias) then
+                return false
+            end
+        end
+        if callbacks.skip_param and callbacks.skip_param(p) then
+            return false
+        end
+        return true
+    end
+
     -- Index schema defaults so `show_when` evaluates accurately even before defaults are explicitly stored
     local default_strs = {}
     local adv_count = 0
     for _, p in ipairs(schema.params) do
         if p.default_str ~= nil then default_strs[p.id] = p.default_str end
-        if p.advanced and not (p.show_when and p.show_when.values and p.show_when.values[1] == "__legacy__") then
+        if p.advanced and param_allowed(p) and not (p.show_when and p.show_when.values and p.show_when.values[1] == "__legacy__") then
             adv_count = adv_count + 1
         end
     end
@@ -387,7 +569,7 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
 
     local cur_group = nil
     for _, p in ipairs(schema.params) do
-        if (show_adv or not p.advanced) and check_condition(p.show_when, get_str) then
+        if param_allowed(p) and (show_adv or not p.advanced) and check_condition(p.show_when, get_str) then
             if p.group and p.group ~= cur_group then
                 cur_group = p.group
                 love.graphics.setFont(UI.fonts.xs)
@@ -437,23 +619,33 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 cy = cy + 28
             else
                 local def = p.default_num or 0.0
+                local is_int = (p.kind == "int")
                 local shown = eval_param(layer, p.id, def)
                 local kstate = kf_state_fn(layer, p.id)
                 local dstate = drv_state_fn and drv_state_fn(layer, p.id) or nil
+                local ev_txt, ev_num = nil, nil
+                if eval_info_fn then
+                    ev_txt, ev_num = eval_info_fn(layer, p.id, shown, is_int)
+                end
                 local nv, c, h, kfc, drvc = UI.slider(uid, p.label, shown, p.min, p.max, x, cy, w, {
                     default = def,
-                    int = (p.kind == "int"),
+                    int = is_int,
                     log = (p.scale == "log"),
                     suffix = format_unit_suffix(p.unit),
                     kf_state = kstate,
                     drv_state = dstate,
+                    eval_text = ev_txt,
+                    eval_value = ev_num,
                     help = p.help,
                 })
                 if drvc and open_drv_fn then
-                    open_drv_fn(layer, p.id, p.label, p.min, p.max, def)
+                    open_drv_fn(layer, p.id, p.label, p.min, p.max, def, { x = x + w - 22, y = cy, w = 22, h = 22 }, format_unit_suffix(p.unit))
                 elseif kfc then
-                    toggle_kf_fn(layer, p.id, shown)
-                    changed = true
+                    local kf_val = (type(ev_num) == "number") and ev_num or shown
+                    toggle_kf_fn(layer, p.id, kf_val)
+                    if not callbacks.authoritative_kf then
+                        changed = true
+                    end
                 elseif c then
                     if callbacks.on_param_edit then
                         callbacks.on_param_edit(layer, p.id, nv, kstate)
@@ -533,6 +725,7 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
     local drv_state_fn = callbacks.drv_state
     local open_drv_fn = callbacks.open_driver
     local eval_sp_fn = callbacks.eval_param
+    local eval_info_fn = callbacks.eval_info
 
     local default_strs = {}
     local adv_count = 0
@@ -600,24 +793,34 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
                 cy = cy + 28
             else
                 local def = p.default_num or 0.0
+                local is_int = (p.kind == "int")
                 local base_v = tonumber(read_spectral_field(spec, p.id, def, nil)) or def
                 local cur_v = eval_sp_fn and eval_sp_fn(p.id, base_v) or base_v
                 local kstate = kf_state_fn(p.id)
                 local dstate = drv_state_fn and drv_state_fn(p.id) or nil
+                local ev_txt, ev_num = nil, nil
+                if eval_info_fn then
+                    ev_txt, ev_num = eval_info_fn(p.id, base_v, is_int)
+                end
                 local nv, c, h, kfc, drvc = UI.slider(uid, p.label, cur_v, p.min, p.max, x, cy, w, {
                     default = def,
-                    int = (p.kind == "int"),
+                    int = is_int,
                     log = (p.scale == "log"),
                     suffix = format_unit_suffix(p.unit),
                     kf_state = kstate,
                     drv_state = dstate,
+                    eval_text = ev_txt,
+                    eval_value = ev_num,
                     help = p.help,
                 })
                 if drvc and open_drv_fn then
-                    open_drv_fn(p.id, p.label, p.min, p.max, def)
+                    open_drv_fn(p.id, p.label, p.min, p.max, def, { x = x + w - 22, y = cy, w = 22, h = 22 }, format_unit_suffix(p.unit))
                 elseif kfc then
-                    toggle_kf_fn(p.id, cur_v)
-                    changed = true
+                    local kf_val = (type(ev_num) == "number") and ev_num or cur_v
+                    toggle_kf_fn(p.id, kf_val)
+                    if not callbacks.authoritative_kf then
+                        changed = true
+                    end
                 elseif c then
                     if callbacks.on_param_edit then
                         local handled = callbacks.on_param_edit(p.id, nv, kstate)
@@ -632,10 +835,30 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
         end
     end
 
-    -- Multi-stop emission gradient editor right inside Spectral Phosphor inspector!
-    local new_stops, gchg, gh = Inspector.draw_gradient_editor(id_tag .. "_grad", spec.gradient, x, cy + 4, w, palette_colors)
+    -- Multi-stop emission gradient editor right inside Spectral Phosphor inspector (with stable stop IDs & [◇]/[f]!)
+    local grad_cb = callbacks.gradient_callbacks
+    if not grad_cb and (callbacks.toggle_kf or callbacks.open_driver) then
+        grad_cb = {
+            title = "emission gradient (" .. tostring(#(spec.gradient or {})) .. " stops)",
+            gradient_prefix = "dither.spectral.gradient",
+            existing_stop_ids = spec.gradient_stop_ids,
+            authoritative_kf = callbacks.authoritative_kf,
+            kf_state = callbacks.grad_kf_state,
+            drv_state = callbacks.grad_drv_state,
+            eval_info = callbacks.grad_eval_info,
+            toggle_kf = callbacks.grad_toggle_kf,
+            open_driver = callbacks.grad_open_driver,
+        }
+    else
+        grad_cb = grad_cb or {
+            title = "emission gradient (" .. tostring(#(spec.gradient or {})) .. " stops)",
+            existing_stop_ids = spec.gradient_stop_ids,
+        }
+    end
+    local new_stops, gchg, gh = Inspector.draw_gradient_editor(id_tag .. "_grad", spec.gradient, x, cy + 4, w, palette_colors, grad_cb)
     if gchg then
         spec.gradient = new_stops
+        Inspector.sync_gradient_stop_ids(spec)
         changed = true
     end
     cy = cy + gh + 6

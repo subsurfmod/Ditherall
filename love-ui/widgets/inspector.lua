@@ -7,11 +7,20 @@
 --   * Quick Motion & Seamless Loop validation
 local UI = require("lib.ui")
 local SchemaInsp = require("lib.inspector")
+local Popovers = require("widgets.popovers")
+local json = require("lib.json")
 
 local Inspector = {}
 
 Inspector.tab = "fx" -- "props" | "fx" | "mask" | "motion"
 Inspector.scroll = 0
+Inspector.source_expanded = true
+Inspector.comp_master_expanded = true
+Inspector.clip_fx_expanded = true
+Inspector._layer_expanded = {}
+Inspector._scale_linked = {}
+Inspector._eval_cache = { key = nil, values = {}, base_values = {}, domain_frames = {}, mapped_source_frame = nil }
+Inspector._speed_drag = nil
 
 local BLEND_MODES = {
     { value = "Normal",     label = "Normal" },
@@ -52,9 +61,18 @@ end
 local function find_algo_info(catalog, algo_id)
     if not catalog or not catalog.algorithms then return nil end
     for _, al in ipairs(catalog.algorithms) do
-        if al.id == algo_id then return al end
+        if al.id == algo_id or al.name == algo_id then return al end
     end
     return nil
+end
+
+local function algo_cap(algo_info, key, fallback)
+    if not algo_info then return fallback == true end
+    if algo_info[key] ~= nil then return algo_info[key] == true end
+    if algo_info.capabilities and algo_info.capabilities[key] ~= nil then
+        return algo_info.capabilities[key] == true
+    end
+    return fallback == true
 end
 
 local COLOR_SPACES = {
@@ -122,26 +140,36 @@ local GRAYSCALE_MODES = {
     { value = "Desaturate", label = "Desat" },
 }
 
-local function count_dither_advanced(algo_info, consumer)
-    local n = 10 -- Noise Jitter + 9 Pre-Dither Adjust controls (always real in Rust!)
+local function count_dither_advanced(algo_info, consumer, d)
+    local n = 15 -- 13 numeric Pre-Dither Adjust sliders + Grayscale + Invert (always real in Rust!)
     if consumer == "discrete_palette" then n = n + 1 end
     if algo_info then
         if algo_info.supports_krita_mode then n = n + 1 end
         if algo_info.supports_exact_quant then n = n + 1 end
-        if algo_info.supports_error_strength then n = n + 2 end
+        if algo_cap(algo_info, "uses_error_strength", algo_info.supports_error_strength) then n = n + 1 end
+        if algo_cap(algo_info, "uses_error_clamp", algo_info.supports_serpentine) then n = n + 1 end
         if algo_info.supports_serpentine then n = n + 3 end
-        if algo_info.supports_halftone then n = n + 6 end
-        if algo_info.supports_cmyk then n = n + 3 end
+        if algo_cap(algo_info, "uses_halftone", algo_info.supports_halftone) then n = n + 6 end
+        if algo_cap(algo_info, "uses_cmyk", algo_info.supports_cmyk) then n = n + 3 end
         if algo_info.supports_ascii then n = n + 3 end
-        if algo_info.supports_pattern then n = n + 5 end
-        if algo_info.supports_riemersma then n = n + 2 end
-        if algo_info.supports_temporal then n = n + 2 end
-        if algo_info.supports_alpha_mode then n = n + 2 end
+        if algo_cap(algo_info, "uses_pattern_offset", algo_info.supports_pattern) then n = n + 3 end
+        if algo_info.supports_pattern then n = n + 2 end
+        if algo_cap(algo_info, "uses_riemersma", algo_info.supports_riemersma) then n = n + 2 end
+        if algo_cap(algo_info, "uses_jitter", false) then n = n + 1 end
+        if algo_cap(algo_info, "uses_temporal", algo_info.supports_temporal) then
+            n = n + 1
+            if d and (d.temporal_mode or "Locked") ~= "Locked" then n = n + 1 end
+        end
+        if algo_info.supports_alpha_mode then
+            n = n + 1
+            local am = d and (d.alpha_mode or "Preserve") or "Preserve"
+            if am == "Clip" or am == "Threshold" then n = n + 1 end
+        end
     end
     return n
 end
 
-local function draw_dither_advanced(fx, dc, algo_info, consumer, x, cy, w)
+local function draw_dither_advanced(fx, dc, algo_info, consumer, x, cy, w, anim_slider)
     local d = dc.dither
     local adj = dc.adjust
     local dirty = false
@@ -150,9 +178,22 @@ local function draw_dither_advanced(fx, dc, algo_info, consumer, x, cy, w)
     local function hdr(title)
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
-        love.graphics.print("-- " .. title, x, cy + 2)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "-- " .. title, w), x, cy + 2)
         cy = cy + 16
     end
+
+    local u_err_s = algo_cap(algo_info, "uses_error_strength", algo_info and algo_info.supports_error_strength)
+    local u_err_c = algo_cap(algo_info, "uses_error_clamp", algo_info and algo_info.supports_serpentine)
+    local u_half  = algo_cap(algo_info, "uses_halftone", algo_info and algo_info.supports_halftone)
+    local u_cmyk  = algo_cap(algo_info, "uses_cmyk", algo_info and algo_info.supports_cmyk)
+    local u_pat_o = algo_cap(algo_info, "uses_pattern_offset", algo_info and algo_info.supports_pattern)
+    local u_riem  = algo_cap(algo_info, "uses_riemersma", algo_info and algo_info.supports_riemersma)
+    local u_jit   = algo_cap(algo_info, "uses_jitter", false)
+    local u_temp  = algo_cap(algo_info, "uses_temporal", algo_info and algo_info.supports_temporal)
+    local s_serp  = algo_info and algo_info.supports_serpentine == true
+    local s_pat   = algo_info and algo_info.supports_pattern == true
+    local s_ascii = algo_info and algo_info.supports_ascii == true
+    local s_alpha = algo_info and algo_info.supports_alpha_mode == true
 
     -- Quantization & Color Space
     if consumer == "discrete_palette" or (algo_info and (algo_info.supports_krita_mode or algo_info.supports_exact_quant)) then
@@ -171,16 +212,18 @@ local function draw_dither_advanced(fx, dc, algo_info, consumer, x, cy, w)
         end
     end
 
-    -- Error Diffusion controls
-    if algo_info and (algo_info.supports_error_strength or algo_info.supports_serpentine) then
+    -- Error Diffusion controls (strictly gated on uses_error_strength / uses_error_clamp / supports_serpentine)
+    if u_err_s or u_err_c or s_serp then
         hdr("ERROR DIFFUSION")
-        if algo_info.supports_error_strength then
-            local es, ch, hh = UI.slider(uid .. "es", "Error Strength", d.error_strength ~= nil and d.error_strength or 1.0, 0.0, 1.5, x, cy, w, { default = 1.0 })
+        if u_err_s then
+            local es, ch, hh = anim_slider(uid .. "es", "Error Strength", "dither.error_strength", d.error_strength ~= nil and d.error_strength or 1.0, 0.0, 1.5, x, cy, w, { default = 1.0 })
             if ch then d.error_strength = es; dirty = true end; cy = cy + hh
-            local el, ch2, hh2 = UI.slider(uid .. "el", "Error Limit", d.error_limit ~= nil and d.error_limit or 1.5, 0.2, 4.0, x, cy, w, { default = 1.5 })
+        end
+        if u_err_c then
+            local el, ch2, hh2 = anim_slider(uid .. "el", "Error Limit", "dither.error_limit", d.error_limit ~= nil and d.error_limit or 1.5, 0.2, 4.0, x, cy, w, { default = 1.5 })
             if ch2 then d.error_limit = el; dirty = true end; cy = cy + hh2
         end
-        if algo_info.supports_serpentine then
+        if s_serp then
             local sp, ch, hh = UI.toggle(uid .. "serp", "Serpentine Scan", d.serpentine ~= false, x, cy, w)
             if ch then d.serpentine = sp; dirty = true end; cy = cy + hh
             local so, ch2, hh2 = UI.switcher(uid .. "so", "Scan Order", SCAN_ORDERS, d.scan_order or "Serpentine", x, cy, w)
@@ -190,260 +233,379 @@ local function draw_dither_advanced(fx, dc, algo_info, consumer, x, cy, w)
         end
     end
 
-    -- Halftone Screen controls
-    if algo_info and algo_info.supports_halftone then
+    -- Halftone Screen controls (strictly gated on uses_halftone)
+    if u_half then
         hdr("HALFTONE SCREEN")
-        local hc, ch, hh = UI.slider(uid .. "hc", "Cell Size", d.halftone_cell or 6.0, 2.0, 64.0, x, cy, w, { default = 6.0, suffix = " px" })
+        local hc, ch, hh = anim_slider(uid .. "hc", "Cell Size", "dither.halftone_cell", d.halftone_cell or 6.0, 2.0, 64.0, x, cy, w, { default = 6.0, suffix = " px" })
         if ch then d.halftone_cell = hc; dirty = true end; cy = cy + hh
-        local ha, ch2, hh2 = UI.slider(uid .. "ha", "Screen Angle", d.halftone_angle or 45.0, 0.0, 360.0, x, cy, w, { default = 45.0, suffix = "°" })
+        local ha, ch2, hh2 = anim_slider(uid .. "ha", "Screen Angle", "dither.halftone_angle", d.halftone_angle or 45.0, 0.0, 360.0, x, cy, w, { default = 45.0, suffix = "°" })
         if ch2 then d.halftone_angle = ha; dirty = true end; cy = cy + hh2
         local hs, ch3, hh3 = UI.switcher(uid .. "hs", "Dot Shape", HALFTONE_SHAPES, d.halftone_shape or "Circle", x, cy, w)
         if ch3 then d.halftone_shape = hs; dirty = true end; cy = cy + hh3
-        local hsf, ch4, hh4 = UI.slider(uid .. "hsf", "Dot Softness", d.halftone_softness or 0.0, 0.0, 1.0, x, cy, w, { default = 0.0 })
+        local hsf, ch4, hh4 = anim_slider(uid .. "hsf", "Dot Softness", "dither.halftone_softness", d.halftone_softness or 0.0, 0.0, 1.0, x, cy, w, { default = 0.0 })
         if ch4 then d.halftone_softness = hsf; dirty = true end; cy = cy + hh4
-        local hdg, ch5, hh5 = UI.slider(uid .. "hdg", "Dot Gain", d.halftone_dot_gain or 0.0, -0.5, 0.5, x, cy, w, { default = 0.0 })
+        local hdg, ch5, hh5 = anim_slider(uid .. "hdg", "Dot Gain", "dither.halftone_dot_gain", d.halftone_dot_gain or 0.0, -0.5, 0.5, x, cy, w, { default = 0.0 })
         if ch5 then d.halftone_dot_gain = hdg; dirty = true end; cy = cy + hh5
-        local has, ch6, hh6 = UI.slider(uid .. "has", "Dot Aspect", d.halftone_aspect or 1.0, 0.25, 4.0, x, cy, w, { default = 1.0 })
+        local has, ch6, hh6 = anim_slider(uid .. "has", "Dot Aspect", "dither.halftone_aspect", d.halftone_aspect or 1.0, 0.25, 4.0, x, cy, w, { default = 1.0 })
         if ch6 then d.halftone_aspect = has; dirty = true end; cy = cy + hh6
     end
 
-    -- CMYK 4-Plate controls
-    if algo_info and algo_info.supports_cmyk then
+    -- CMYK 4-Plate controls (strictly gated on uses_cmyk)
+    if u_cmyk then
         hdr("CMYK 4-PLATE")
         local cp, ch, hh = UI.switcher(uid .. "cp", "Plate Preview", CMYK_PREVIEWS, d.cmyk_plate_preview or "Composite", x, cy, w)
         if ch then d.cmyk_plate_preview = cp; dirty = true end; cy = cy + hh
-        local cg, ch2, hh2 = UI.slider(uid .. "cg", "GCR (Black Gen)", d.cmyk_gcr ~= nil and d.cmyk_gcr or 0.75, 0.0, 1.0, x, cy, w, { default = 0.75 })
+        local cg, ch2, hh2 = anim_slider(uid .. "cg", "GCR (Black Gen)", "dither.cmyk_gcr", d.cmyk_gcr ~= nil and d.cmyk_gcr or 0.75, 0.0, 1.0, x, cy, w, { default = 0.75 })
         if ch2 then d.cmyk_gcr = cg; dirty = true end; cy = cy + hh2
-        local ci, ch3, hh3 = UI.slider(uid .. "ci", "Total Ink Limit", d.cmyk_ink_limit or 3.0, 1.5, 4.0, x, cy, w, { default = 3.0 })
+        local ci, ch3, hh3 = anim_slider(uid .. "ci", "Total Ink Limit", "dither.cmyk_ink_limit", d.cmyk_ink_limit or 3.0, 1.5, 4.0, x, cy, w, { default = 3.0 })
         if ch3 then d.cmyk_ink_limit = ci; dirty = true end; cy = cy + hh3
     end
 
-    -- ASCII Mosaic controls
-    if algo_info and algo_info.supports_ascii then
+    -- ASCII Mosaic controls (strictly gated on supports_ascii)
+    if s_ascii then
         hdr("ASCII MOSAIC")
         local ac, ch, hh = UI.switcher(uid .. "ac", "Charset", ASCII_CHARSETS, d.ascii_charset or "Classic10", x, cy, w)
         if ch then d.ascii_charset = ac; dirty = true end; cy = cy + hh
-        local asz, ch2, hh2 = UI.slider(uid .. "asz", "Cell Size", d.ascii_cell_size or 8, 4, 24, x, cy, w, { int = true, default = 8, suffix = " px" })
+        local asz, ch2, hh2 = anim_slider(uid .. "asz", "Cell Size", "dither.ascii_cell_size", d.ascii_cell_size or 8, 4, 24, x, cy, w, { int = true, default = 8, suffix = " px" })
         if ch2 then d.ascii_cell_size = math.floor(asz); dirty = true end; cy = cy + hh2
         local am, ch3, hh3 = UI.switcher(uid .. "am", "Color Mode", ASCII_COLORS, d.ascii_color_mode or "Palette", x, cy, w)
         if ch3 then d.ascii_color_mode = am; dirty = true end; cy = cy + hh3
     end
 
-    -- Pattern & Riemersma controls
-    if algo_info and algo_info.supports_pattern then
+    -- Pattern & Riemersma controls (strictly gated on uses_pattern_offset / supports_pattern / uses_riemersma)
+    if u_pat_o or s_pat then
         hdr("ORDERED PATTERN")
-        local psc, ch, hh = UI.slider(uid .. "psc", "Pattern Scale", d.pattern_scale or 1, 1, 8, x, cy, w, { int = true, default = 1, suffix = "x" })
-        if ch then d.pattern_scale = math.floor(psc); dirty = true end; cy = cy + hh
-        local pox, ch_ox, h_ox = UI.slider(uid .. "pox", "Pattern Origin X", d.pattern_offset_x or 0, -64, 64, x, cy, w, { int = true, default = 0, suffix = " px" })
-        if ch_ox then d.pattern_offset_x = math.floor(pox); dirty = true end; cy = cy + h_ox
-        local poy, ch_oy, h_oy = UI.slider(uid .. "poy", "Pattern Origin Y", d.pattern_offset_y or 0, -64, 64, x, cy, w, { int = true, default = 0, suffix = " px" })
-        if ch_oy then d.pattern_offset_y = math.floor(poy); dirty = true end; cy = cy + h_oy
-        local pinv, ch2, hh2 = UI.toggle(uid .. "pinv", "Invert Pattern", d.pattern_invert == true, x, cy, w)
-        if ch2 then d.pattern_invert = pinv; dirty = true end; cy = cy + hh2
-        local pdec, ch3, hh3 = UI.toggle(uid .. "pdec", "Decorrelate RGB", d.channel_decorrelate == true, x, cy, w)
-        if ch3 then d.channel_decorrelate = pdec; dirty = true end; cy = cy + hh3
+        if u_pat_o then
+            local psc, ch, hh = anim_slider(uid .. "psc", "Pattern Scale", "dither.pattern_scale", d.pattern_scale or 1, 1, 8, x, cy, w, { int = true, default = 1, suffix = "x" })
+            if ch then d.pattern_scale = math.floor(psc); dirty = true end; cy = cy + hh
+            local pox, ch_ox, h_ox = anim_slider(uid .. "pox", "Pattern Origin X", "dither.pattern_offset_x", d.pattern_offset_x or 0, -64, 64, x, cy, w, { int = true, default = 0, suffix = " px" })
+            if ch_ox then d.pattern_offset_x = math.floor(pox); dirty = true end; cy = cy + h_ox
+            local poy, ch_oy, h_oy = anim_slider(uid .. "poy", "Pattern Origin Y", "dither.pattern_offset_y", d.pattern_offset_y or 0, -64, 64, x, cy, w, { int = true, default = 0, suffix = " px" })
+            if ch_oy then d.pattern_offset_y = math.floor(poy); dirty = true end; cy = cy + h_oy
+        end
+        if s_pat then
+            local pinv, ch2, hh2 = UI.toggle(uid .. "pinv", "Invert Pattern", d.pattern_invert == true, x, cy, w)
+            if ch2 then d.pattern_invert = pinv; dirty = true end; cy = cy + hh2
+            local pdec, ch3, hh3 = UI.toggle(uid .. "pdec", "Decorrelate RGB", d.channel_decorrelate == true, x, cy, w)
+            if ch3 then d.channel_decorrelate = pdec; dirty = true end; cy = cy + hh3
+        end
     end
-    if algo_info and algo_info.supports_riemersma then
+    if u_riem then
         hdr("RIEMERSMA CURVE")
-        local rq, ch, hh = UI.slider(uid .. "rq", "Queue Size", d.riemersma_queue or 16, 2, 128, x, cy, w, { int = true, default = 16 })
+        local rq, ch, hh = anim_slider(uid .. "rq", "Queue Size", "dither.riemersma_queue", d.riemersma_queue or 16, 2, 128, x, cy, w, { int = true, default = 16 })
         if ch then d.riemersma_queue = math.floor(rq); dirty = true end; cy = cy + hh
-        local rr, ch2, hh2 = UI.slider(uid .. "rr", "Decay Ratio", d.riemersma_ratio or 0.125, 0.01, 0.99, x, cy, w, { default = 0.125 })
+        local rr, ch2, hh2 = anim_slider(uid .. "rr", "Decay Ratio", "dither.riemersma_ratio", d.riemersma_ratio or 0.125, 0.01, 0.99, x, cy, w, { default = 0.125 })
         if ch2 then d.riemersma_ratio = rr; dirty = true end; cy = cy + hh2
     end
 
-    -- Noise, Temporal & Alpha
-    hdr("NOISE, TEMPORAL & ALPHA")
-    local nj, nj_ch, nj_h = UI.slider(uid .. "nj", "Noise Jitter", d.noise_jitter or 0.0, 0.0, 0.5, x, cy, w, { default = 0.0 })
-    if nj_ch then d.noise_jitter = nj; dirty = true end; cy = cy + nj_h
-    if algo_info and algo_info.supports_temporal then
-        local tm, ch, hh = UI.switcher(uid .. "tm", "Temporal Mode", TEMPORAL_MODES, d.temporal_mode or "Locked", x, cy, w)
-        if ch then d.temporal_mode = tm; dirty = true end; cy = cy + hh
-        local ts, ch2, hh2 = UI.slider(uid .. "ts", "Temporal Stability", d.temporal_stability or 0.0, 0.0, 0.8, x, cy, w, { default = 0.0 })
-        if ch2 then d.temporal_stability = ts; dirty = true end; cy = cy + hh2
-    end
-    if algo_info and algo_info.supports_alpha_mode then
-        local am, ch, hh = UI.switcher(uid .. "alm", "Alpha Mode", ALPHA_MODES, d.alpha_mode or "Preserve", x, cy, w)
-        if ch then d.alpha_mode = am; dirty = true end; cy = cy + hh
-        local ac, ch2, hh2 = UI.slider(uid .. "alc", "Alpha Clip", d.alpha_clip ~= nil and d.alpha_clip or 0.5, 0.0, 1.0, x, cy, w, { default = 0.5 })
-        if ch2 then d.alpha_clip = ac; dirty = true end; cy = cy + hh2
+    -- Noise, Temporal & Alpha (strictly capability- & mode-gated!)
+    if u_jit or u_temp or s_alpha then
+        hdr("NOISE, TEMPORAL & ALPHA")
+        if u_jit then
+            local nj, nj_ch, nj_h = anim_slider(uid .. "nj", "Noise Jitter", "dither.noise_jitter", d.noise_jitter or 0.0, 0.0, 0.5, x, cy, w, { default = 0.0 })
+            if nj_ch then d.noise_jitter = nj; dirty = true end; cy = cy + nj_h
+        end
+        if u_temp then
+            local tm, ch, hh = UI.switcher(uid .. "tm", "Temporal Mode", TEMPORAL_MODES, d.temporal_mode or "Locked", x, cy, w)
+            if ch then d.temporal_mode = tm; dirty = true end; cy = cy + hh
+            if (d.temporal_mode or "Locked") ~= "Locked" then
+                local ts, ch2, hh2 = anim_slider(uid .. "ts", "Temporal Stability", "dither.temporal_stability", d.temporal_stability or 0.0, 0.0, 0.8, x, cy, w, { default = 0.0 })
+                if ch2 then d.temporal_stability = ts; dirty = true end; cy = cy + hh2
+            end
+        end
+        if s_alpha then
+            local am, ch, hh = UI.switcher(uid .. "alm", "Alpha Mode", ALPHA_MODES, d.alpha_mode or "Preserve", x, cy, w)
+            if ch then d.alpha_mode = am; dirty = true end; cy = cy + hh
+            local cur_am = d.alpha_mode or "Preserve"
+            if cur_am == "Clip" or cur_am == "Threshold" then
+                local ac, ch2, hh2 = anim_slider(uid .. "alc", "Alpha Clip", "dither.alpha_clip", d.alpha_clip ~= nil and d.alpha_clip or 0.5, 0.0, 1.0, x, cy, w, { default = 0.5 })
+                if ch2 then d.alpha_clip = ac; dirty = true end; cy = cy + hh2
+            end
+        end
     end
 
     -- Pre-Dither Adjustments (executed by `preprocess_image_only` in Rust on ALL algorithms!)
     hdr("PRE-DITHER ADJUSTMENTS")
-    local ct, ch1, h1 = UI.slider(uid .. "ct", "Contrast", adj.contrast or 0.0, -1.0, 1.0, x, cy, w, { default = 0.0 })
+    local ex, chex, hex = anim_slider(uid .. "ex", "Exposure", "dither.adjust.exposure", adj.exposure or 0.0, -3.0, 3.0, x, cy, w, { default = 0.0, suffix = " ev" })
+    if chex then adj.exposure = ex; dirty = true end; cy = cy + hex
+    local ct, ch1, h1 = anim_slider(uid .. "ct", "Contrast", "dither.adjust.contrast", adj.contrast or 0.0, -1.0, 1.0, x, cy, w, { default = 0.0 })
     if ch1 then adj.contrast = ct; dirty = true end; cy = cy + h1
-    local br, ch2, h2 = UI.slider(uid .. "br", "Brightness", adj.brightness or 0.0, -1.0, 1.0, x, cy, w, { default = 0.0 })
+    local br, ch2, h2 = anim_slider(uid .. "br", "Brightness", "dither.adjust.brightness", adj.brightness or 0.0, -1.0, 1.0, x, cy, w, { default = 0.0 })
     if ch2 then adj.brightness = br; dirty = true end; cy = cy + h2
-    local gm, ch3, h3 = UI.slider(uid .. "gm", "Gamma", adj.gamma or 1.0, 0.2, 3.0, x, cy, w, { default = 1.0 })
+    local gm, ch3, h3 = anim_slider(uid .. "gm", "Gamma", "dither.adjust.gamma", adj.gamma or 1.0, 0.2, 3.0, x, cy, w, { default = 1.0 })
     if ch3 then adj.gamma = gm; dirty = true end; cy = cy + h3
-    local sa, ch4, h4 = UI.slider(uid .. "sa", "Saturation", adj.saturation or 0.0, -1.0, 2.0, x, cy, w, { default = 0.0 })
+    local hl, chhl, hhl = anim_slider(uid .. "hl", "Highlights", "dither.adjust.highlights", adj.highlights or 0.0, -1.0, 1.0, x, cy, w, { default = 0.0 })
+    if chhl then adj.highlights = hl; dirty = true end; cy = cy + hhl
+    local sd, chsd, hsd = anim_slider(uid .. "sd", "Shadows", "dither.adjust.shadows", adj.shadows or 0.0, -1.0, 1.0, x, cy, w, { default = 0.0 })
+    if chsd then adj.shadows = sd; dirty = true end; cy = cy + hsd
+    local sa, ch4, h4 = anim_slider(uid .. "sa", "Saturation", "dither.adjust.saturation", adj.saturation or 0.0, -1.0, 2.0, x, cy, w, { default = 0.0 })
     if ch4 then adj.saturation = sa; dirty = true end; cy = cy + h4
+    local hu, chhu, hhu = anim_slider(uid .. "hu", "Hue Shift", "dither.adjust.hue_shift", adj.hue_shift or 0.0, -180.0, 180.0, x, cy, w, { default = 0.0, suffix = "°" })
+    if chhu then adj.hue_shift = hu; dirty = true end; cy = cy + hhu
+    local tp, chtp, htp = anim_slider(uid .. "tp", "Temperature", "dither.adjust.temperature", adj.temperature or 0.0, -1.0, 1.0, x, cy, w, { default = 0.0 })
+    if chtp then adj.temperature = tp; dirty = true end; cy = cy + htp
+    local tn, chtn, htn = anim_slider(uid .. "tn", "Tint", "dither.adjust.tint", adj.tint or 0.0, -1.0, 1.0, x, cy, w, { default = 0.0 })
+    if chtn then adj.tint = tn; dirty = true end; cy = cy + htn
     local gs, ch5, h5 = UI.switcher(uid .. "gs", "Grayscale", GRAYSCALE_MODES, adj.grayscale or "None", x, cy, w)
     if ch5 then adj.grayscale = gs; dirty = true end; cy = cy + h5
     local inv, ch6, h6 = UI.toggle(uid .. "inv", "Invert Source", adj.invert == true, x, cy, w)
     if ch6 then adj.invert = inv; dirty = true end; cy = cy + h6
-    local sh, ch7, h7 = UI.slider(uid .. "sh", "Pre-Sharpen", adj.sharpen or 0.0, 0.0, 2.0, x, cy, w, { default = 0.0 })
+    local sh, ch7, h7 = anim_slider(uid .. "sh", "Pre-Sharpen", "dither.adjust.sharpen", adj.sharpen or 0.0, 0.0, 2.0, x, cy, w, { default = 0.0 })
     if ch7 then adj.sharpen = sh; dirty = true end; cy = cy + h7
-    local bl, ch8, h8 = UI.slider(uid .. "bl", "Pre-Blur", adj.blur or 0.0, 0.0, 8.0, x, cy, w, { default = 0.0, suffix = " px" })
+    local bl, ch8, h8 = anim_slider(uid .. "bl", "Pre-Blur", "dither.adjust.blur", adj.blur or 0.0, 0.0, 8.0, x, cy, w, { default = 0.0, suffix = " px" })
     if ch8 then adj.blur = bl; dirty = true end; cy = cy + h8
-    local sb, ch9, h9 = UI.slider(uid .. "sb", "Sobel Ink Edge", adj.sobel_edge_mix or 0.0, 0.0, 1.0, x, cy, w, { default = 0.0 })
+    local sb, ch9, h9 = anim_slider(uid .. "sb", "Sobel Ink Edge", "dither.adjust.sobel_edge_mix", adj.sobel_edge_mix or 0.0, 0.0, 1.0, x, cy, w, { default = 0.0 })
     if ch9 then adj.sobel_edge_mix = sb; dirty = true end; cy = cy + h9
 
     return cy, dirty
 end
 
-local function find_channel(fx, path)
+local function path_matches(ch_path, path, alt_path)
+    if not ch_path then return false end
+    if ch_path == path or (alt_path and ch_path == alt_path) then return true end
+    -- Handle `.pos` <-> `.position` gradient aliases seamlessly
+    if path and path:sub(-4) == ".pos" and ch_path == (path:sub(1, -5) .. ".position") then return true end
+    if path and path:sub(-9) == ".position" and ch_path == (path:sub(1, -10) .. ".pos") then return true end
+    return false
+end
+
+local function find_channel(fx, path, alt_path)
     if not fx or not fx.animated_channels then return nil end
     for _, ch in ipairs(fx.animated_channels) do
-        if ch.path == path then return ch end
+        if path_matches(ch.path, path, alt_path) then return ch end
     end
     return nil
 end
 
-local function kf_state_for(fx, path, frame)
-    local ch = find_channel(fx, path)
-    if not ch then return "none", false end
+local function format_eval_text(ev, is_int)
+    if type(ev) ~= "number" or ev ~= ev then return nil end
+    if math.abs(ev) < 1e-9 then ev = 0 end
+    if is_int then
+        return string.format("eval %d", math.floor(ev + 0.5))
+    end
+    return string.format("eval %.3g", ev)
+end
+
+-- Cache authoritative Rust `eval_effect_channels` at most once per (rev, frame, comp_id, clip_id, scope, owner_id, effect_id) (V1-005 / ENG-T10 / FU-02)
+local function get_effect_eval_cache(state, fx_ctx, fx, cur_f)
+    local has_ch = fx and fx.animated_channels and #fx.animated_channels > 0
+    if not fx or (not has_ch and not (fx_ctx and fx_ctx.is_source)) then
+        return { values = {}, base_values = {}, domain_frames = {}, mapped_source_frame = nil }
+    end
+    local owner_scope = fx_ctx and fx_ctx.scope or ""
+    local owner_id = (fx_ctx and fx_ctx.owner_id) or 0
+    local comp_id = fx_ctx and fx_ctx.comp_id or nil
+    local clip_id = fx_ctx and fx_ctx.clip_id or nil
+    local rev_a = (state and state.nle_state_rev) or 0
+    local rev_b = (state and state.status and state.status.state_revision) or 0
+    local key = string.format("%s:%s|%s|%s|%s|%s|%s|%s",
+        tostring(rev_a), tostring(rev_b), tostring(cur_f),
+        tostring(comp_id or ""), tostring(clip_id or 0),
+        tostring(owner_scope), tostring(owner_id), tostring(fx.id))
+    local c = Inspector._eval_cache
+    if c and c.key == key then
+        return c
+    end
+    local entry = { key = key, values = {}, base_values = {}, domain_frames = {}, mapped_source_frame = nil }
+    if state and state.bridge and state.bridge.animation_command then
+        local res = state.bridge:animation_command({
+            op = "eval_effect_channels",
+            comp_id = comp_id,
+            clip_id = clip_id,
+            scope = owner_scope,
+            owner_id = owner_id,
+            effect_id = fx.id,
+            frame = cur_f,
+        })
+        if res and res.ok then
+            entry.values = res.values or {}
+            entry.base_values = res.base_values or {}
+            entry.domain_frames = res.domain_frames or {}
+            entry.mapped_source_frame = res.mapped_source_frame
+        end
+    end
+    Inspector._eval_cache = entry
+    return entry
+end
+
+local function format_source_frame(f)
+    if type(f) ~= "number" or f ~= f then return "--" end
+    if math.abs(f - math.floor(f + 0.5)) < 1e-3 then
+        return string.format("%d", math.floor(f + 0.5))
+    end
+    return string.format("%.2f", f)
+end
+
+local function kf_state_for(fx, path, frame, eval_cache, alt_path)
+    local ch = find_channel(fx, path, alt_path)
+    if not ch or ch.orphan_reason ~= nil then return "none", false, nil end
     local has_drv = (ch.driver ~= nil) or (ch.modifiers and #ch.modifiers > 0)
+    local cmp_f = (eval_cache and eval_cache.domain_frames and eval_cache.domain_frames[ch.path]) or frame
     if ch.keys and #ch.keys > 0 then
         for _, k in ipairs(ch.keys) do
-            if math.abs((k.frame or 0) - frame) < 0.5 then
-                return "key", has_drv
+            if math.abs((k.frame or 0) - cmp_f) < 0.5 then
+                return "key", has_drv, ch
             end
         end
-        return "track", has_drv
+        return "track", has_drv, ch
     end
-    return has_drv and "track" or "none", has_drv
+    return has_drv and "track" or "none", has_drv, ch
 end
 
--- Live preview value of a channel at `frame` so sliders reflect the resolved playhead value (ANI-09 / A08!)
-local function eval_channel_at_frame(fx, path, base_v, frame)
-    local ch = find_channel(fx, path)
-    if not ch or ch.enabled == false then return base_v end
-    local keys = ch.keys
-    if keys and #keys > 0 then
-        if #keys == 1 then return keys[1].value or base_v end
-        local f0, f1 = keys[1].frame or 0, keys[#keys].frame or 1
-        local span = math.max(1e-4, f1 - f0)
-        local rep = ch["repeat"] or ch.repeat_mode or "none"
-        local eff, off = frame, 0
-        if frame < f0 or frame > f1 then
-            if rep == "cycle" then eff = f0 + ((frame - f0) % span)
-            elseif rep == "cycle_offset" then
-                local cyc = math.floor((frame - f0) / span)
-                eff = f0 + ((frame - f0) - cyc * span)
-                off = cyc * ((keys[#keys].value or 0) - (keys[1].value or 0))
-            elseif rep == "ping_pong" then
-                local r = (frame - f0) % (2 * span)
-                eff = (r <= span) and (f0 + r) or (f0 + (2 * span - r))
-            else eff = math.max(f0, math.min(f1, frame)) end
-        end
-        if eff <= f0 then return (keys[1].value or base_v) + off end
-        if eff >= f1 then return (keys[#keys].value or base_v) + off end
-        for i = 1, #keys - 1 do
-            local a, b = keys[i], keys[i + 1]
-            if eff >= (a.frame or 0) and eff <= (b.frame or 0) then
-                local dt = math.max(1e-6, (b.frame or 0) - (a.frame or 0))
-                local u = (eff - (a.frame or 0)) / dt
-                local e = (a.interp == "hold") and 0 or ((a.interp == "ease_in_out" or a.interp == "bezier") and (u * u * (3 - 2 * u)) or u)
-                return (a.value or 0) + ((b.value or 0) - (a.value or 0)) * e + off
-            end
-        end
+local function eval_info_for(fx, path, is_int, eval_cache, alt_path)
+    local ch = find_channel(fx, path, alt_path)
+    if not ch or ch.enabled == false or ch.orphan_reason ~= nil then
+        return nil, nil
     end
-    return base_v
-end
-
--- When dragging a slider that has an existing keyframe at playhead (or active key track),
--- update/insert the keyframe at playhead without clobbering earlier keys (ANI-09 / A08!).
-local function update_key_if_animated(fx, path, frame, nv)
-    local ch = find_channel(fx, path)
-    if not ch or not ch.keys or #ch.keys == 0 then return false end
-    for _, k in ipairs(ch.keys) do
-        if math.abs((k.frame or 0) - frame) < 0.5 then
-            k.value = nv
-            return true
-        end
+    local vals = eval_cache and eval_cache.values
+    if not vals then return nil, nil end
+    local ev = vals[ch.path]
+    if ev == nil then ev = vals[path] end
+    if ev == nil and alt_path then ev = vals[alt_path] end
+    if type(ev) == "number" and ev == ev then
+        return format_eval_text(ev, is_int), ev
     end
-    ch.keys[#ch.keys + 1] = {
-        frame = frame, value = nv, interp = "ease_in_out",
-        out_tx = 0.42, out_ty = 0.0, in_tx = 0.58, in_ty = 1.0,
-    }
-    table.sort(ch.keys, function(a, b) return (a.frame or 0) < (b.frame or 0) end)
-    return true
-end
-
-local function toggle_keyframe_on(fx, path, frame, val)
-    fx.animated_channels = fx.animated_channels or {}
-    local ch = find_channel(fx, path)
-    if not ch then
-        ch = { path = path, enabled = true, combine = "replace", ["repeat"] = "none", keys = {}, modifiers = {} }
-        fx.animated_channels[#fx.animated_channels + 1] = ch
-    end
-    ch.keys = ch.keys or {}
-    for i, k in ipairs(ch.keys) do
-        if math.abs((k.frame or 0) - frame) < 0.5 then
-            table.remove(ch.keys, i)
-            return
-        end
-    end
-    ch.keys[#ch.keys + 1] = {
-        frame = frame,
-        value = val,
-        interp = "ease_in_out",
-        out_tx = 0.42, out_ty = 0.0,
-        in_tx = 0.58, in_ty = 1.0,
-    }
-    table.sort(ch.keys, function(a, b) return (a.frame or 0) < (b.frame or 0) end)
+    return nil, nil
 end
 
 -- Draw schema-driven controls + STRICT contextual color consumer UI for a selected EffectLayer
-local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dispatch)
+-- `fx_ctx` = { comp_id, clip_id, scope, owner_id, owner_label, breadcrumb, is_source, fx_list }
+local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
     local cy = y
     local catalog = state.catalog
     local sc = find_schema(catalog, fx.kind)
     local cur_f = (state.status and state.status.current_frame) or 0
     local dirty_fx = false
+    local owner_scope = fx_ctx.scope
+    local owner_id = fx_ctx.owner_id or 0
+    local comp_id = fx_ctx.comp_id
+    local clip_id = fx_ctx.clip_id
+    local eval_cache = get_effect_eval_cache(state, fx_ctx, fx, cur_f)
+
+    local frozen_fx_target = {
+        comp_id = comp_id,
+        clip_id = clip_id,
+        scope = owner_scope,
+        owner_id = owner_id,
+        effect_id = fx.id,
+        breadcrumb = tostring(fx_ctx.breadcrumb or fx_ctx.owner_label or "Effect") .. " > " .. tostring(fx.name or fx.kind),
+    }
 
     -- Header bar for selected effect
     UI.set_color(UI.theme.surface_hi)
     love.graphics.rectangle("fill", x, cy, w, 28)
-    UI.dotted_rect(x, cy, w, 28)
+    if fx_ctx.is_source then
+        UI.solid_rect_outline(x, cy, w, 28, UI.theme.accent or UI.theme.border_solid)
+    else
+        UI.dotted_rect(x, cy, w, 28)
+    end
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.text)
-    love.graphics.print(UI.truncate(UI.fonts.xs, (sc and sc.label or fx.kind), w - 122), x + 8, cy + 7)
+    love.graphics.print(UI.truncate(UI.fonts.xs, (sc and sc.label or fx.kind), math.max(24, w - 122)), x + 8, cy + 7)
     if UI.button("fx_en_" .. tostring(fx.id), fx.enabled ~= false and "ON" or "OFF", x + w - 114, cy + 4, 42, 20, { active = fx.enabled ~= false, font = UI.fonts.xs, align = "center" }) then
         fx.enabled = not (fx.enabled ~= false)
         dirty_fx = true
     end
     if UI.button("fx_rm_" .. tostring(fx.id), "Remove", x + w - 68, cy + 4, 64, 20, { danger = true, font = UI.fonts.xs, align = "center" }) then
-        dispatch("fx.remove", { scope = owner_scope, owner_id = owner_id, effect_id = fx.id })
+        if (owner_scope == "comp_layer" or owner_scope == "comp_master") and fx_ctx.fx_list then
+            for i = #fx_ctx.fx_list, 1, -1 do
+                if fx_ctx.fx_list[i].id == fx.id then
+                    table.remove(fx_ctx.fx_list, i)
+                    break
+                end
+            end
+            if state.selected_fx_id == fx.id then state.selected_fx_id = nil end
+            if state.selected_fx_ref and state.selected_fx_ref.effect_id == fx.id then state.selected_fx_ref = nil end
+            return cy + 32, true
+        end
+        dispatch("fx.remove", { comp_id = comp_id, clip_id = clip_id, scope = owner_scope, owner_id = owner_id, effect_id = fx.id })
         return cy + 32, false
     end
-    cy = cy + 34
+    cy = cy + 31
 
-    local function open_prop_driver(path, label, min_v, max_v, def_v)
-        dispatch("motion.select_property", {
+    -- Explicit Source Artwork time-mapping status banner when inspecting a linked comp effect inside Video (FU-02)
+    if fx_ctx.is_source then
+        UI.set_color(UI.theme.accent_bg)
+        love.graphics.rectangle("fill", x, cy, w, 20)
+        UI.dotted_rect(x, cy, w, 20, UI.theme.accent)
+        love.graphics.setFont(UI.fonts.xs)
+        local src_f_txt = "Source f=" .. format_source_frame(eval_cache.mapped_source_frame)
+        local sf_w = UI.fonts.xs:getWidth(src_f_txt) + 8
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "[Source] " .. tostring(fx_ctx.owner_label or "Artwork"), math.max(24, w - sf_w - 8)), x + 6, cy + 3)
+        love.graphics.print(src_f_txt, x + w - sf_w + 2, cy + 3)
+        cy = cy + 24
+    else
+        cy = cy + 3
+    end
+
+    -- UX-28 / FU-02: Local anchored [f] property driver popover directly beside the slider (never hijacks workspace!)
+    local function open_prop_driver(path, label, min_v, max_v, def_v, anchor, unit)
+        local a = anchor or { x = x + w - 22, y = cy, w = 22, h = 22 }
+        Popovers.open_prop_driver(a, {
+            comp_id = comp_id,
+            clip_id = clip_id,
             scope = owner_scope,
             owner_id = owner_id,
             effect_id = fx.id,
             effect_name = fx.name or fx.kind,
+            owner_label = fx_ctx.owner_label or fx_ctx.breadcrumb or "",
             path = path,
-            label = label,
+            label = label or path,
             min = min_v,
             max = max_v,
             default = def_v,
+            unit = unit or "",
+        }, state)
+    end
+
+    local function toggle_kf_authoritative(path, val)
+        dispatch("anim.toggle_keyframe", {
+            comp_id = comp_id,
+            clip_id = clip_id,
+            scope = owner_scope,
+            owner_id = owner_id,
+            effect_id = fx.id,
+            path = path,
+            value = val,
+            frame = cur_f,
         })
     end
 
-    -- Common Mix & Blend Mode (with ◇ keyframe + f driver!)
-    local mix_kf, mix_drv = kf_state_for(fx, "opacity", cur_f)
-    local mix_shown = eval_channel_at_frame(fx, "opacity", fx.opacity or 1.0, cur_f)
-    local op_v, op_ch, op_h, op_kfc, op_drvc = UI.slider("fx_op_" .. tostring(fx.id), "Mix / Opacity", mix_shown, 0.0, 1.0, x, cy, w, {
-        default = 1.0, kf_state = mix_kf, drv_state = mix_drv and "active" or "none",
+    -- Unified animatable slider helper (V1-001, V1-002, V1-005, UX-28):
+    -- Renders base value + authoritative Rust `[eval X]` badge + `[◇]` authoritative keyframe toggle + `[f]` local driver popover!
+    local function anim_slider(uid, label, path, base_v, min_v, max_v, sx, sy, sw, opts)
+        opts = opts or {}
+        local kf_st, has_drv = kf_state_for(fx, path, cur_f, eval_cache)
+        local ev_txt, ev_num = eval_info_for(fx, path, opts.int, eval_cache)
+        local s_opts = {}
+        for k, v in pairs(opts) do s_opts[k] = v end
+        s_opts.kf_state = kf_st
+        s_opts.drv_state = has_drv and "active" or "none"
+        if ev_txt then s_opts.eval_text = ev_txt end
+        if type(ev_num) == "number" then s_opts.eval_value = ev_num end
+
+        local nv, chg, h, kfc, drvc = UI.slider(uid, label, base_v, min_v, max_v, sx, sy, sw, s_opts)
+        if drvc then
+            open_prop_driver(path, label, min_v, max_v, opts.default, { x = sx + sw - 22, y = sy, w = 22, h = 22 }, opts.suffix or opts.unit or "")
+            return base_v, false, h
+        elseif kfc then
+            local kf_val = (type(ev_num) == "number") and ev_num or base_v
+            toggle_kf_authoritative(path, kf_val)
+            return base_v, false, h
+        elseif chg then
+            if opts.int then nv = math.floor(nv + 0.5) end
+            return nv, true, h
+        end
+        return base_v, false, h
+    end
+
+    -- Common Mix & Blend Mode (with ◇ keyframe + f driver + live eval readout!)
+    local op_v, op_ch, op_h = anim_slider("fx_op_" .. tostring(fx.id), "Mix / Opacity", "opacity", fx.opacity or 1.0, 0.0, 1.0, x, cy, w, {
+        default = 1.0,
     })
-    if op_drvc then open_prop_driver("opacity", "Mix / Opacity", 0.0, 1.0, 1.0)
-    elseif op_kfc then toggle_keyframe_on(fx, "opacity", cur_f, mix_shown); dirty_fx = true
-    elseif op_ch then
-        if not update_key_if_animated(fx, "opacity", cur_f, op_v) then fx.opacity = op_v end
+    if op_ch then
+        fx.opacity = op_v
         dirty_fx = true
     end
     cy = cy + op_h
@@ -452,8 +614,9 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
     if bm_ch then fx.blend_mode = bm; dirty_fx = true end
     cy = cy + bm_h + 4
 
-    -- Special Dither Engine Inspector + Strict Palette vs Gradient Separation (UX-007/008, IMG-02/03!)
+    -- Special Dither Engine Inspector + Strict Palette vs Gradient Separation (UX-007/008, IMG-02/03, V1-012, FU-05, UX-35!)
     local is_spectral_dither = false
+    local dither_algo_info = nil
     if fx.kind == "Dither" then
         fx.dither_config = fx.dither_config or {
             dither = { algorithm = "Bayer4", spread = 1.0, error_strength = 1.0, color_space = "OkLab", halftone_cell = 6.0, halftone_angle = 45.0 },
@@ -467,14 +630,26 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
 
         local algo_id = dc.dither.algorithm or "Bayer4"
         local algo_info = find_algo_info(catalog, algo_id)
+        dither_algo_info = algo_info
         local consumer = (algo_info and algo_info.color_consumer) or "discrete_palette"
         is_spectral_dither = (algo_id == "SpectralPhosphor" or consumer == "emission_gradient")
 
-        -- Algorithm header + quick switch
+        -- FU-05 / FU-T09: Algorithm header + explicit [Change Algorithm…] button opening in-place Popover (ZERO duplicate pass!)
         love.graphics.setFont(UI.fonts.xs)
+        local chg_lbl = (w < 210) and "Change…" or "Change Algorithm…"
+        local chg_w = math.min(math.floor(w * 0.56), UI.fonts.xs:getWidth(chg_lbl) + 14)
+        local chg_x = x + w - chg_w
         UI.set_color(UI.theme.accent or UI.theme.text)
-        love.graphics.print(UI.truncate(UI.fonts.xs, "ALGORITHM: " .. (algo_info and algo_info.name or algo_id), w), x, cy)
-        cy = cy + 18
+        love.graphics.print(UI.truncate(UI.fonts.xs, "ALGORITHM: " .. (algo_info and algo_info.name or algo_id), math.max(30, w - chg_w - 6)), x, cy + 4)
+        if UI.button("d_chg_alg_" .. tostring(fx.id), chg_lbl, chg_x, cy, chg_w, 22, {
+            primary = false,
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = "Switch Dither Algorithm in-place (all 53 algorithms, no duplicate pass)",
+        }) then
+            Popovers.open_algo_picker({ x = chg_x, y = cy, w = chg_w, h = 22 }, frozen_fx_target, algo_id)
+        end
+        cy = cy + 26
 
         local quick_algos = {
             { value = "Bayer4", label = "Bayer4" },
@@ -486,67 +661,51 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
             { value = "RuttEtraScanline", label = "Rutt/Etra" },
             { value = "LineEngraving", label = "Engrave" },
         }
-        local na, ach, ah = UI.switcher("d_alg_" .. tostring(fx.id), "Quick Switch (all 53 in Effects)", quick_algos, algo_id, x, cy, w)
+        local na, ach, ah = UI.switcher("d_alg_" .. tostring(fx.id), "Quick Switch (all 53 via Change Algorithm…)", quick_algos, algo_id, x, cy, w)
         if ach then
-            dc.dither.algorithm = na
-            if na == "SpectralPhosphor" and not dc.dither.spectral then
-                dc.dither.spectral = SchemaInsp.default_spectral_settings()
-            end
-            algo_id = na
-            algo_info = find_algo_info(catalog, algo_id)
-            consumer = (algo_info and algo_info.color_consumer) or "discrete_palette"
-            is_spectral_dither = (algo_id == "SpectralPhosphor" or consumer == "emission_gradient")
-            dirty_fx = true
+            dispatch("fx.change_algo", { target = frozen_fx_target, algorithm = na })
         end
         cy = cy + ah + 4
 
-        local ps_kf, ps_drv = kf_state_for(fx, "dither.adjust.pixel_scale", cur_f)
-        local ps, ps_ch, ps_h, ps_kfc, ps_drvc = UI.slider("d_ps_" .. tostring(fx.id), "Pixel Scale", dc.adjust.pixel_scale or 1, 1, 12, x, cy, w, {
-            int = true, default = 1, suffix = "x", kf_state = ps_kf, drv_state = ps_drv and "active" or "none",
+        local ps, ps_ch, ps_h = anim_slider("d_ps_" .. tostring(fx.id), "Pixel Scale", "dither.adjust.pixel_scale", dc.adjust.pixel_scale or 1, 1, 12, x, cy, w, {
+            int = true, default = 1, suffix = "x",
         })
-        if ps_drvc then open_prop_driver("dither.adjust.pixel_scale", "Pixel Scale", 1, 12, 1)
-        elseif ps_kfc then toggle_keyframe_on(fx, "dither.adjust.pixel_scale", cur_f, dc.adjust.pixel_scale or 1); dirty_fx = true
-        elseif ps_ch then dc.adjust.pixel_scale = math.floor(ps); dirty_fx = true end
+        if ps_ch then dc.adjust.pixel_scale = math.floor(ps); dirty_fx = true end
         cy = cy + ps_h
 
-        if not is_spectral_dither and algo_id ~= "Bypass" and algo_id ~= "None" then
-            local sp_kf, sp_drv = kf_state_for(fx, "dither.spread", cur_f)
-            local sp_shown = eval_channel_at_frame(fx, "dither.spread", dc.dither.spread or 1.0, cur_f)
-            local sp, sp_ch, sp_h, sp_kfc, sp_drvc = UI.slider("d_sp_" .. tostring(fx.id), "Dither Spread", sp_shown, 0.0, 2.5, x, cy, w, {
-                default = 1.0, kf_state = sp_kf, drv_state = sp_drv and "active" or "none",
+        -- Appendix B / V1-012: Dither Spread strictly gated on `algo_info.uses_spread`
+        if not is_spectral_dither and algo_cap(algo_info, "uses_spread", false) then
+            local sp, sp_ch, sp_h = anim_slider("d_sp_" .. tostring(fx.id), "Dither Spread", "dither.spread", dc.dither.spread or 1.0, 0.0, 2.5, x, cy, w, {
+                default = 1.0,
             })
-            if sp_drvc then open_prop_driver("dither.spread", "Dither Spread", 0.0, 2.5, 1.0)
-            elseif sp_kfc then toggle_keyframe_on(fx, "dither.spread", cur_f, sp_shown); dirty_fx = true
-            elseif sp_ch then
-                if not update_key_if_animated(fx, "dither.spread", cur_f, sp) then dc.dither.spread = sp end
+            if sp_ch then
+                dc.dither.spread = sp
                 dirty_fx = true
             end
             cy = cy + sp_h
         end
 
-        -- Manual & Animatable Carrier / Scanline Phase for Signal Dither Engine algorithms (A01/A04/A05!)
-        if algo_id == "RuttEtraScanline" or algo_id == "LineEngraving" or algo_id == "FmAmWaveform" or algo_id == "ModulationWave" then
-            local pt_kf, pt_drv = kf_state_for(fx, "dither.phase_turns", cur_f)
-            local pt_shown = eval_channel_at_frame(fx, "dither.phase_turns", dc.dither.phase_turns or 0.0, cur_f)
-            local pt, pt_ch, pt_h, pt_kfc, pt_drvc = UI.slider("d_pt_" .. tostring(fx.id), "Wave / Scan Phase", pt_shown, -2.0, 2.0, x, cy, w, {
-                default = 0.0, suffix = " turns", kf_state = pt_kf, drv_state = pt_drv and "active" or "none",
+        -- Manual & Animatable Carrier / Scanline Phase strictly gated on `algo_info.uses_wave_phase` (V1-008 / V1-012!)
+        if algo_cap(algo_info, "uses_wave_phase", false) then
+            local pt, pt_ch, pt_h = anim_slider("d_pt_" .. tostring(fx.id), "Wave / Scan Phase", "dither.phase_turns", dc.dither.phase_turns or 0.0, -2.0, 2.0, x, cy, w, {
+                default = 0.0, suffix = " turns",
             })
-            if pt_drvc then open_prop_driver("dither.phase_turns", "Wave / Scan Phase", -2.0, 2.0, 0.0)
-            elseif pt_kfc then toggle_keyframe_on(fx, "dither.phase_turns", cur_f, pt_shown); dirty_fx = true
-            elseif pt_ch then
-                if not update_key_if_animated(fx, "dither.phase_turns", cur_f, pt) then dc.dither.phase_turns = pt end
+            if pt_ch then
+                dc.dither.phase_turns = pt
+                -- V1-008: Explicit manual phase override so `phase_turns = 0.0` holds phase 0 instead of auto-drifting!
+                dc.dither.phase_override = true
                 dirty_fx = true
             end
             cy = cy + pt_h
         end
 
-        -- CONTEXTUAL COLOR SECTION: Strictly driven by `algo_info.color_consumer`!
+        -- CONTEXTUAL COLOR SECTION: Strictly driven by `algo_info.color_consumer`! (UX-35)
         if consumer == "discrete_palette" then
             UI.dotted_hline(x, cy + 2, w)
             cy = cy + 8
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.accent or UI.theme.text)
-            love.graphics.print(UI.truncate(UI.fonts.xs, "DISCRETE PALETTE (" .. (algo_info and algo_info.name or algo_id) .. ")", w), x, cy)
+            love.graphics.print(UI.truncate(UI.fonts.xs, "QUANTIZATION PALETTE (Discrete Colors)", w), x, cy)
             cy = cy + 18
 
             local p_opts = {}
@@ -560,7 +719,8 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
             cy = cy + ph + 2
 
             -- Scoped Extract Palette (UX-007: writes ONLY into THIS Dither effect, NEVER global config!)
-            if UI.button("d_ext_pal_" .. tostring(fx.id), "Extract 8 Colors from Frame -> This Effect", x, cy, w, 24, { font = UI.fonts.xs, align = "center" }) then
+            local ext_lbl = UI.truncate(UI.fonts.xs, "Extract 8 Colors from Frame -> This Effect", math.max(40, w - 16))
+            if UI.button("d_ext_pal_" .. tostring(fx.id), ext_lbl, x, cy, w, 24, { font = UI.fonts.xs, align = "center" }) then
                 dispatch("palette.extract_to_effect", { fx = fx, count = 8 })
                 dirty_fx = true
             end
@@ -577,7 +737,7 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
             end
             if swatches and #swatches > 0 then
                 local sx = x
-                local sw_sz = math.min(20, math.floor((w - 8) / math.min(16, #swatches)) - 2)
+                local sw_sz = math.max(6, math.min(20, math.floor((w - 8) / math.min(16, #swatches)) - 2))
                 for i = 1, math.min(16, #swatches) do
                     local c = swatches[i]
                     if type(c) == "table" and #c >= 3 then
@@ -594,7 +754,7 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
             cy = cy + 8
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.accent or UI.theme.text)
-            love.graphics.print(UI.truncate(UI.fonts.xs, "SPECTRAL EMISSION (Continuous Gradient)", w), x, cy)
+            love.graphics.print(UI.truncate(UI.fonts.xs, "EMISSION GRADIENT (Continuous Phosphor)", w), x, cy)
             cy = cy + 18
 
             if not dc.dither.spectral or not dc.dither.spectral.glow then
@@ -608,38 +768,66 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
                 dc.dither.spectral = base
             end
 
-            if UI.button("sp_loop_1click_" .. tostring(fx.id), "+ Attach Seamless Traveling Phosphor Loop", x, cy, w, 24, { primary = true, font = UI.fonts.xs, align = "center" }) then
+            local loop_lbl = UI.truncate(UI.fonts.xs, "+ Attach Seamless Traveling Phosphor Loop", math.max(40, w - 16))
+            if UI.button("sp_loop_1click_" .. tostring(fx.id), loop_lbl, x, cy, w, 24, { primary = true, font = UI.fonts.xs, align = "center" }) then
                 dispatch("motion.apply_preset_by_id", { id = "traveling_phosphor", fx = fx })
             end
             cy = cy + 30
 
-            -- Reuse authoritative 19 Basic + 45 Advanced Spectral Phosphor schema + Gradient Editor with ◇ & f!
+            -- Reuse authoritative 48-parameter Spectral Phosphor schema + Gradient Editor with ◇, f, and live Rust eval!
             local sp_sc = find_schema(catalog, "SpectralPhosphor")
             local sp_path = function(pid)
-                local glow_map = { glow_strength = "glow.strength", glow_threshold = "glow.threshold", glow_knee = "glow.knee", exposure_ev = "glow.exposure_ev" }
+                local glow_map = {
+                    glow_strength = "glow.strength",
+                    glow_threshold = "glow.threshold",
+                    glow_knee = "glow.knee",
+                    exposure_ev = "glow.exposure_ev",
+                }
                 return "dither.spectral." .. (glow_map[pid] or pid)
+            end
+            local sp_alt_path = function(pid)
+                return "dither.spectral." .. tostring(pid)
             end
             local sp_ch, sp_h = SchemaInsp.draw_spectral_dither(dc.dither.spectral, sp_sc, x, cy, w, nil, {
                 id_prefix = "dsp_" .. tostring(fx.id),
-                eval_param = function(pid, base_v)
-                    return eval_channel_at_frame(fx, sp_path(pid), base_v, cur_f)
+                authoritative_kf = true,
+                eval_param = function(_, base_v)
+                    -- Always show base value on slider track; live evaluated value appears in `[eval X]` badge + marker!
+                    return base_v
+                end,
+                eval_info = function(pid, _, is_int)
+                    return eval_info_for(fx, sp_path(pid), is_int, eval_cache, sp_alt_path(pid))
                 end,
                 kf_state = function(pid)
-                    local st_kf = kf_state_for(fx, sp_path(pid), cur_f)
+                    local st_kf = kf_state_for(fx, sp_path(pid), cur_f, eval_cache, sp_alt_path(pid))
                     return st_kf
                 end,
                 drv_state = function(pid)
-                    local _, has_d = kf_state_for(fx, sp_path(pid), cur_f)
+                    local _, has_d = kf_state_for(fx, sp_path(pid), cur_f, eval_cache, sp_alt_path(pid))
                     return has_d and "active" or "none"
                 end,
                 toggle_kf = function(pid, cur_v)
-                    toggle_keyframe_on(fx, sp_path(pid), cur_f, cur_v)
+                    toggle_kf_authoritative(sp_path(pid), cur_v)
                 end,
-                open_driver = function(pid, lbl, mn, mx, def)
-                    open_prop_driver(sp_path(pid), lbl, mn, mx, def)
+                open_driver = function(pid, lbl, mn, mx, def, anchor, unit)
+                    open_prop_driver(sp_path(pid), lbl, mn, mx, def, anchor, unit)
                 end,
-                on_param_edit = function(pid, nv)
-                    return update_key_if_animated(fx, sp_path(pid), cur_f, nv)
+                grad_kf_state = function(gpath, idx_path)
+                    local st_kf = kf_state_for(fx, gpath, cur_f, eval_cache, idx_path)
+                    return st_kf
+                end,
+                grad_drv_state = function(gpath, idx_path)
+                    local _, has_d = kf_state_for(fx, gpath, cur_f, eval_cache, idx_path)
+                    return has_d and "active" or "none"
+                end,
+                grad_eval_info = function(gpath, _, is_int, idx_path)
+                    return eval_info_for(fx, gpath, is_int, eval_cache, idx_path)
+                end,
+                grad_toggle_kf = function(gpath, cur_v)
+                    toggle_kf_authoritative(gpath, cur_v)
+                end,
+                grad_open_driver = function(gpath, lbl, mn, mx, def, anchor, unit)
+                    open_prop_driver(gpath, lbl, mn, mx, def, anchor, unit)
                 end,
             })
             if sp_ch then dirty_fx = true end
@@ -661,7 +849,7 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
             local px = x
             local pw = math.floor((w - 9) / 4)
             for idx, pr in ipairs(pairs_list) do
-                if UI.button("fgbg_" .. tostring(fx.id) .. "_" .. idx, pr.label, px, cy, pw, 22, { font = UI.fonts.xs, align = "center" }) then
+                if UI.button("fgbg_" .. tostring(fx.id) .. "_" .. idx, UI.truncate(UI.fonts.xs, pr.label, math.max(20, pw - 6)), px, cy, pw, 22, { font = UI.fonts.xs, align = "center" }) then
                     dc.palette.source = "Custom"
                     dc.palette.custom_colors = { pr.bg, pr.fg }
                     dirty_fx = true
@@ -677,7 +865,7 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
             cy = cy + 8
             local adv_key = "dither_adv_" .. tostring(fx.id)
             local show_adv = SchemaInsp.state.advanced_by_key[adv_key] == true
-            local adv_n = count_dither_advanced(algo_info, consumer)
+            local adv_n = count_dither_advanced(algo_info, consumer, dc.dither)
             local bw = math.floor((w - 6) * 0.44)
             if UI.button(adv_key .. "_bas", "Basic", x, cy, bw, 22, { active = not show_adv, ghost = show_adv, font = UI.fonts.xs, align = "center" }) then
                 SchemaInsp.state.advanced_by_key[adv_key] = false
@@ -689,39 +877,48 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
             end
             cy = cy + 28
             if show_adv then
-                local ny, d_ch = draw_dither_advanced(fx, dc, algo_info, consumer, x, cy, w)
+                local ny, d_ch = draw_dither_advanced(fx, dc, algo_info, consumer, x, cy, w, anim_slider)
                 cy = ny
                 if d_ch then dirty_fx = true end
             end
         end
     end
 
-    -- Authoritative Schema-Driven Parameters for ALL Effects (reuses `lib/inspector.lua` — Basic|Advanced at top, seed, ◇ & f!)
+    -- Authoritative Schema-Driven Parameters for ALL Effects (reuses `lib/inspector.lua` — Basic|Advanced, show_when, ◇, f & live eval!)
     if sc and sc.params and #sc.params > 0 and not is_spectral_dither then
+        local schema_path = function(pid)
+            if fx.kind == "Dither" and (pid == "spread_mul" or pid == "bias_add") then
+                return "dither." .. pid
+            end
+            return pid
+        end
         local p_ch, p_h = SchemaInsp.draw_layer_params(fx, sc, x, cy, w, {
+            algo_info = dither_algo_info,
+            authoritative_kf = true,
             eval_param = function(layer, pid, def)
                 local base_v = (layer.params and layer.params[pid])
                 if base_v == nil then base_v = def end
-                return eval_channel_at_frame(layer, pid, base_v, cur_f)
+                return base_v
             end,
-            kf_state = function(layer, pid)
-                local st_kf = kf_state_for(layer, pid, cur_f)
+            eval_info = function(_, pid, _, is_int)
+                return eval_info_for(fx, schema_path(pid), is_int, eval_cache, pid)
+            end,
+            kf_state = function(_, pid)
+                local st_kf = kf_state_for(fx, schema_path(pid), cur_f, eval_cache, pid)
                 return st_kf
             end,
-            drv_state = function(layer, pid)
-                local _, has_d = kf_state_for(layer, pid, cur_f)
+            drv_state = function(_, pid)
+                local _, has_d = kf_state_for(fx, schema_path(pid), cur_f, eval_cache, pid)
                 return has_d and "active" or "none"
             end,
-            toggle_kf = function(layer, pid, cur_v)
-                toggle_keyframe_on(layer, pid, cur_f, cur_v)
+            toggle_kf = function(_, pid, cur_v)
+                toggle_kf_authoritative(schema_path(pid), cur_v)
             end,
-            open_driver = function(layer, pid, lbl, mn, mx, def)
-                open_prop_driver(pid, lbl, mn, mx, def)
+            open_driver = function(_, pid, lbl, mn, mx, def, anchor, unit)
+                open_prop_driver(schema_path(pid), lbl, mn, mx, def, anchor, unit)
             end,
             on_param_edit = function(layer, pid, nv)
-                if not update_key_if_animated(layer, pid, cur_f, nv) then
-                    layer.params[pid] = nv
-                end
+                layer.params[pid] = nv
             end,
         })
         if p_ch then dirty_fx = true end
@@ -732,7 +929,35 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
     if sc and sc.supports_gradient and fx.kind ~= "Dither" then
         UI.dotted_hline(x, cy + 2, w)
         cy = cy + 8
-        local new_stops, g_ch, g_h = SchemaInsp.draw_gradient_editor("fx_grad_" .. tostring(fx.id), fx.gradient, x, cy, w)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        local g_hdr = (fx.kind == "SpectralPhosphor")
+            and "EMISSION GRADIENT (Continuous Phosphor)"
+            or "EMISSION GRADIENT (Continuous Color Map)"
+        love.graphics.print(UI.truncate(UI.fonts.xs, g_hdr, w), x, cy)
+        cy = cy + 16
+        local new_stops, g_ch, g_h = SchemaInsp.draw_gradient_editor("fx_grad_" .. tostring(fx.id), fx.gradient, x, cy, w, nil, {
+            title = "emission gradient (" .. tostring(#(fx.gradient or {})) .. " stops)",
+            gradient_prefix = "gradient",
+            authoritative_kf = true,
+            kf_state = function(gpath, idx_path)
+                local st_kf = kf_state_for(fx, gpath, cur_f, eval_cache, idx_path)
+                return st_kf
+            end,
+            drv_state = function(gpath, idx_path)
+                local _, has_d = kf_state_for(fx, gpath, cur_f, eval_cache, idx_path)
+                return has_d and "active" or "none"
+            end,
+            eval_info = function(gpath, _, is_int, idx_path)
+                return eval_info_for(fx, gpath, is_int, eval_cache, idx_path)
+            end,
+            toggle_kf = function(gpath, cur_v)
+                toggle_kf_authoritative(gpath, cur_v)
+            end,
+            open_driver = function(gpath, lbl, mn, mx, def, anchor, unit)
+                open_prop_driver(gpath, lbl, mn, mx, def, anchor, unit)
+            end,
+        })
         if g_ch then
             fx.gradient = new_stops
             dirty_fx = true
@@ -746,19 +971,25 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
         cy = cy + 8
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.kf_active)
-        love.graphics.print("ACTIVE MOTION CHANNELS (" .. tostring(#fx.animated_channels) .. ")", x, cy)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "ACTIVE MOTION CHANNELS (" .. tostring(#fx.animated_channels) .. ")", w), x, cy)
         cy = cy + 18
         for idx, ch in ipairs(fx.animated_channels) do
             local mod_cnt = (ch.modifiers and #ch.modifiers or 0)
             local dkind = (ch.driver and ch.driver.kind)
                 or (mod_cnt > 0 and (mod_cnt .. " mod") or ((ch.keys and #ch.keys > 0) and (#ch.keys .. " keys") or "manual"))
             local row_lbl = "f() " .. tostring(ch.path) .. " [" .. tostring(dkind) .. "]"
-            if UI.button("ed_ch_" .. tostring(fx.id) .. "_" .. idx, UI.truncate(UI.fonts.xs, row_lbl, w - 36), x, cy, w - 28, 20, { ghost = true, font = UI.fonts.xs }) then
-                open_prop_driver(ch.path, ch.path, nil, nil, nil)
+            if UI.button("ed_ch_" .. tostring(fx.id) .. "_" .. idx, UI.truncate(UI.fonts.xs, row_lbl, math.max(24, w - 36)), x, cy, w - 28, 20, { ghost = true, font = UI.fonts.xs }) then
+                open_prop_driver(ch.path, ch.path, nil, nil, nil, { x = x, y = cy, w = w - 28, h = 20 }, "")
             end
             if UI.button("rm_ch_" .. tostring(fx.id) .. "_" .. idx, "×", x + w - 24, cy, 22, 20, { danger = true, font = UI.fonts.xs, align = "center" }) then
-                table.remove(fx.animated_channels, idx)
-                dirty_fx = true
+                dispatch("anim.remove_channel", {
+                    comp_id = comp_id,
+                    clip_id = clip_id,
+                    scope = owner_scope,
+                    owner_id = owner_id,
+                    effect_id = fx.id,
+                    path = ch.path,
+                })
                 break
             end
             cy = cy + 23
@@ -768,8 +999,430 @@ local function draw_effect_detail(fx, owner_scope, owner_id, x, y, w, state, dis
     return cy, dirty_fx
 end
 
+local function resolve_clip_track_id(target, state, clip_id)
+    if target and target.track_id and target.track_id > 0 then
+        return target.track_id
+    end
+    local tracks = state and state.nle and state.nle.tracks
+    if tracks then
+        if target and target.track_idx ~= nil then
+            local tr = tracks[target.track_idx + 1]
+            if tr and tr.id then return tr.id end
+        end
+        for _, tr in ipairs(tracks) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if cl.id == clip_id then return tr.id end
+            end
+        end
+    end
+    return 0
+end
+
+local function find_comp_by_id(state, comp_id)
+    if not state or not state.nle or not comp_id or comp_id == "" then return nil end
+    for _, c in ipairs(state.nle.compositions or {}) do
+        if c.comp_id == comp_id then return c end
+    end
+    local d = state.nle.image_doc
+    if d and (d.comp_id == comp_id or comp_id == "comp-main") then return d end
+    return nil
+end
+
+local function count_linked_clips_for_comp(state, comp_id)
+    if not state or not state.nle or not comp_id or comp_id == "" then return 0 end
+    local n = 0
+    for _, tr in ipairs(state.nle.tracks or {}) do
+        for _, cl in ipairs(tr.clips or {}) do
+            if cl.clip_kind == "composition" and cl.source_comp_id == comp_id then
+                n = n + 1
+            end
+        end
+    end
+    return n
+end
+
+local function resolve_source_comp_info(target, state)
+    if not target then return nil, 0, false end
+    local comp = target.source_comp
+    if not comp and target.clip and target.clip.clip_kind == "composition" and target.clip.source_comp_id then
+        comp = find_comp_by_id(state, target.clip.source_comp_id)
+    end
+    if comp then
+        local cnt = math.max(1, count_linked_clips_for_comp(state, comp.comp_id))
+        return comp, cnt, false
+    end
+    if target.is_original_or_snapshot ~= nil then
+        return nil, 0, target.is_original_or_snapshot == true
+    end
+    if target.clip ~= nil then
+        return nil, 0, true
+    end
+    return nil, 0, false
+end
+
+-- Cycle-safe recursive layer walk including `Group` children (FU-01 / FU-03)
+local function collect_comp_layers_flat(layers, depth, visited, out)
+    depth = depth or 0
+    visited = visited or {}
+    out = out or {}
+    if type(layers) ~= "table" or depth > 32 then return out end
+    for _, l in ipairs(layers) do
+        if type(l) == "table" and not visited[l] then
+            local id_key = (l.id ~= nil) and ("id:" .. tostring(l.id)) or nil
+            if not (id_key and visited[id_key]) then
+                visited[l] = true
+                if id_key then visited[id_key] = true end
+                local is_group = (l.content and l.content.type == "group" and type(l.content.children) == "table")
+                out[#out + 1] = { layer = l, depth = depth, is_group = is_group }
+                if is_group then
+                    collect_comp_layers_flat(l.content.children, depth + 1, visited, out)
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- Scan all effects across `state.nle` to allocate a strictly unique fresh effect ID for `Dup` (UX-08)
+local function next_unique_fx_id(state)
+    local nle = state and state.nle
+    local max_id = (nle and tonumber(nle.next_id)) or 100
+    local function scan_fx(list)
+        for _, fx in ipairs(list or {}) do
+            local fid = tonumber(fx and fx.id)
+            if fid and fid > max_id then max_id = fid end
+        end
+    end
+    local function scan_layers(layers, vis, depth)
+        if type(layers) ~= "table" or (depth or 0) > 32 then return end
+        vis = vis or {}
+        for _, l in ipairs(layers) do
+            if type(l) == "table" and not vis[l] then
+                vis[l] = true
+                scan_fx(l.effects)
+                if l.content and l.content.type == "group" then
+                    scan_layers(l.content.children, vis, (depth or 0) + 1)
+                end
+            end
+        end
+    end
+    if nle then
+        scan_fx(nle.effect_layers)
+        scan_fx(nle.image_effect_layers)
+        for _, tr in ipairs(nle.tracks or {}) do
+            scan_fx(tr.effects)
+            for _, cl in ipairs(tr.clips or {}) do
+                scan_fx(cl.effects)
+            end
+        end
+        if nle.image_doc then
+            scan_layers(nle.image_doc.layers)
+            scan_fx(nle.image_doc.master_fx)
+        end
+        for _, comp in ipairs(nle.compositions or {}) do
+            scan_layers(comp.layers)
+            scan_fx(comp.master_fx)
+        end
+        local new_id = math.floor(max_id) + 1
+        nle.next_id = new_id + 1
+        return new_id
+    end
+    return math.floor(max_id) + math.random(1, 999)
+end
+
+-- Reset effect parameters to schema/engine defaults while preserving algorithm & effect ID (UX-08)
+local function reset_effect_to_defaults(fx, catalog)
+    if not fx then return end
+    fx.opacity = 1.0
+    fx.blend_mode = "Normal"
+    fx.params = json.object({})
+    fx.string_params = json.object({})
+    local sc = find_schema(catalog, fx.kind)
+    if sc and sc.params then
+        for _, p in ipairs(sc.params) do
+            if p.default_num ~= nil then fx.params[p.id] = p.default_num end
+            if p.default_str ~= nil then fx.string_params[p.id] = p.default_str end
+        end
+    end
+    if fx.kind == "Dither" then
+        local algo = (fx.dither_config and fx.dither_config.dither and fx.dither_config.dither.algorithm) or "Bayer4"
+        fx.dither_config = {
+            dither = {
+                algorithm = algo,
+                spread = 1.0,
+                threshold_bias = 0.0,
+                phase_turns = 0.0,
+                phase_override = false,
+                error_strength = 1.0,
+                error_limit = 1.5,
+                serpentine = true,
+                scan_order = "Serpentine",
+                border_policy = "Discard",
+                color_space = "OkLab",
+                halftone_cell = 6.0,
+                halftone_angle = 45.0,
+                halftone_shape = "Circle",
+                halftone_softness = 0.0,
+                halftone_dot_gain = 0.0,
+                halftone_aspect = 1.0,
+                cmyk_plate_preview = "Composite",
+                cmyk_gcr = 0.75,
+                cmyk_ink_limit = 3.0,
+                ascii_charset = "Classic10",
+                ascii_cell_size = 8,
+                ascii_color_mode = "Palette",
+                pattern_scale = 1,
+                pattern_offset_x = 0,
+                pattern_offset_y = 0,
+                pattern_invert = false,
+                channel_decorrelate = false,
+                riemersma_queue = 16,
+                riemersma_ratio = 0.125,
+                noise_jitter = 0.0,
+                temporal_mode = "Locked",
+                temporal_stability = 0.0,
+                alpha_mode = "Preserve",
+                alpha_clip = 0.5,
+            },
+            palette = (fx.dither_config and fx.dither_config.palette) or { source = "Preset", preset_id = "pico8", custom_colors = {} },
+            adjust = {
+                pixel_scale = 1, exposure = 0.0, contrast = 0.0, brightness = 0.0,
+                gamma = 1.0, highlights = 0.0, shadows = 0.0, saturation = 0.0,
+                hue_shift = 0.0, temperature = 0.0, tint = 0.0, grayscale = "None",
+                invert = false, sharpen = 0.0, blur = 0.0, sobel_edge_mix = 0.0,
+            },
+        }
+        if algo == "SpectralPhosphor" then
+            fx.dither_config.dither.spectral = SchemaInsp.default_spectral_settings()
+        end
+    end
+end
+
+local function make_fx_ref(fx, fx_ctx)
+    return {
+        comp_id = fx_ctx.comp_id,
+        clip_id = fx_ctx.clip_id,
+        scope = fx_ctx.scope,
+        owner_id = fx_ctx.owner_id or 0,
+        effect_id = fx.id,
+        owner_label = fx_ctx.owner_label or fx_ctx.breadcrumb or "",
+        effect_name = fx.name or fx.kind,
+        is_source = fx_ctx.is_source == true,
+    }
+end
+
+local function fx_matches_ref(fx, fx_ctx, ref)
+    if not fx or not ref or ref.effect_id ~= fx.id then return false end
+    if ref.scope and fx_ctx.scope and ref.scope ~= fx_ctx.scope then return false end
+    if (ref.owner_id or 0) ~= (fx_ctx.owner_id or 0) then return false end
+    if (ref.comp_id or "") ~= (fx_ctx.comp_id or "") then return false end
+    return true
+end
+
+local function split_breadcrumb(bc)
+    local raw = tostring(bc or "No Selection")
+    local parts = {}
+    for seg in raw:gmatch("[^>]+") do
+        local trimmed = seg:match("^%s*(.-)%s*$")
+        if trimmed and trimmed ~= "" then
+            parts[#parts + 1] = trimmed
+        end
+    end
+    if #parts <= 1 then
+        return nil, raw
+    end
+    local last = parts[#parts]
+    table.remove(parts)
+    return table.concat(parts, " > "), last
+end
+
+-- Check track lock and linked audio sync status for Clip Speed & Reverse consequence note (UX-23)
+local function check_clip_speed_status(target, state)
+    local out = { locked = false, lock_reason = nil, has_linked_audio = false }
+    local nle = state and state.nle
+    local c = target and target.clip
+    if not nle or not c then return out end
+    for _, tr in ipairs(nle.tracks or {}) do
+        for _, cl in ipairs(tr.clips or {}) do
+            if cl.id == c.id then
+                if tr.locked then
+                    out.locked = true
+                    out.lock_reason = "Track " .. tostring(tr.name or "V1") .. " is locked; unlock before changing speed or reverse."
+                end
+                break
+            end
+        end
+    end
+    if c.sync_group ~= nil then
+        for _, atr in ipairs(nle.audio_tracks or {}) do
+            for _, acl in ipairs(atr.clips or {}) do
+                if acl.sync_group == c.sync_group then
+                    out.has_linked_audio = true
+                    if atr.locked and not out.locked then
+                        out.locked = true
+                        out.lock_reason = "Linked audio track " .. tostring(atr.name or "A1") .. " is locked; unlock before changing speed or reverse."
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function layer_kind_tag(layer)
+    local ct = layer and layer.content and layer.content.type
+    if ct == "group" then return "GRP"
+    elseif ct == "text" then return "TXT"
+    elseif ct == "shape" then return "SHP"
+    elseif ct == "solid" then return "SOL"
+    elseif ct == "gradient" then return "GRD"
+    elseif ct == "generator" then return "GEN"
+    elseif ct == "adjustment" then return "ADJ"
+    elseif ct == "null" then return "NUL"
+    elseif ct == "composition" then return "CMP"
+    else return "IMG" end
+end
+
+-- Per-effect compact 2-line card row with ON/OFF, Dup, Rst, ↑, ↓, × (UX-08) — preserves Inspector.scroll on select!
+-- Returns: row_advance_h, selected_now, mutated_nle, removed_from_list
+local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix, state, dispatch)
+    local row_h = 44
+    local uid = uid_prefix .. "_" .. tostring(fx.id) .. "_" .. tostring(idx)
+    local top_hov = UI.in_rect(rx, ry, rw, 21) and UI.active_id == nil
+    local card_hov = UI.in_rect(rx, ry, rw, row_h) and UI.active_id == nil
+    local enabled = (fx.enabled ~= false)
+
+    UI.set_color(is_sel and UI.theme.surface_active or (card_hov and UI.theme.surface_hi or UI.theme.bg))
+    love.graphics.rectangle("fill", rx, ry, rw, row_h)
+    if is_sel then
+        UI.solid_rect_outline(rx, ry, rw, row_h, UI.theme.accent or UI.theme.border_solid)
+    else
+        UI.dotted_rect(rx, ry, rw, row_h)
+    end
+
+    -- Line 1: Effect Title + Algorithm + optional animation badge
+    love.graphics.setFont(UI.fonts.xs)
+    local right_x = rx + rw - 6
+    local ch_count = (fx.animated_channels and #fx.animated_channels) or 0
+    if ch_count > 0 then
+        local badge = "f·" .. tostring(ch_count)
+        local bw = UI.fonts.xs:getWidth(badge) + 8
+        local bx = right_x - bw
+        UI.set_color(UI.theme.accent_bg)
+        love.graphics.rectangle("fill", bx, ry + 3, bw, 15)
+        UI.solid_rect_outline(bx, ry + 3, bw, 15, UI.theme.kf_active)
+        UI.set_color(UI.theme.kf_active)
+        love.graphics.print(badge, bx + 4, ry + 3)
+        right_x = bx - 4
+    end
+
+    local lbl = (enabled and "[*] " or "[ ] ") .. tostring(fx.name or fx.kind)
+    if fx.kind == "Dither" and fx.dither_config and fx.dither_config.dither then
+        local al_id = tostring(fx.dither_config.dither.algorithm or "Bayer4")
+        local al_info = find_algo_info(state.catalog, al_id)
+        local al_name = (al_info and al_info.name) or al_id
+        if not lbl:lower():find(al_name:lower(), 1, true) and not lbl:lower():find(al_id:lower(), 1, true) then
+            lbl = lbl .. " · " .. al_name
+        end
+    end
+    UI.set_color(enabled and UI.theme.text or UI.theme.text_muted)
+    love.graphics.print(UI.truncate(UI.fonts.xs, lbl, math.max(24, right_x - (rx + 6))), rx + 6, ry + 4)
+
+    -- Line 2: Row actions [ON/OFF] [Dup] [Rst] [↑] [↓] [×]
+    local ay = ry + 22
+    local ah = 18
+    local gap = 3
+    local compact_row = (rw < 200)
+    local w_on  = compact_row and 26 or 32
+    local w_dup = compact_row and 26 or 30
+    local w_rst = compact_row and 26 or 30
+    local w_mv  = 19
+    local w_rm  = 19
+    local bx = rx + 6
+
+    local selected_now = false
+    local mutated = false
+    local removed = false
+
+    if UI.button(uid .. "_en", enabled and "ON" or "OFF", bx, ay, w_on, ah, {
+        ghost = not enabled, active = enabled, font = UI.fonts.xs, align = "center", tooltip = "Toggle Effect On/Off",
+    }) then
+        fx.enabled = not enabled
+        mutated = true
+    end
+    bx = bx + w_on + gap
+
+    if UI.button(uid .. "_dup", "Dup", bx, ay, w_dup, ah, {
+        ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Duplicate Effect (fresh unique ID)",
+    }) then
+        local copy = json.deep_copy(fx)
+        copy.id = next_unique_fx_id(state)
+        copy.name = tostring(fx.name or fx.kind) .. " Copy"
+        table.insert(list, idx + 1, copy)
+        state.selected_fx_id = copy.id
+        state.selected_fx_ref = make_fx_ref(copy, fx_ctx)
+        selected_now = true
+        mutated = true
+    end
+    bx = bx + w_dup + gap
+
+    if UI.button(uid .. "_rst", "Rst", bx, ay, w_rst, ah, {
+        ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Reset Effect Parameters to Defaults",
+    }) then
+        reset_effect_to_defaults(fx, state.catalog)
+        mutated = true
+    end
+
+    -- Right-aligned reorder & delete controls: [↑] [↓] [×]
+    local rm_x = rx + rw - w_rm - 5
+    local dn_x = rm_x - w_mv - gap
+    local up_x = dn_x - w_mv - gap
+
+    if UI.button(uid .. "_up", "↑", up_x, ay, w_mv, ah, {
+        ghost = true, disabled = (idx <= 1), font = UI.fonts.xs, align = "center", tooltip = "Move Effect Up",
+    }) and idx > 1 then
+        list[idx], list[idx - 1] = list[idx - 1], list[idx]
+        mutated = true
+    end
+    if UI.button(uid .. "_dn", "↓", dn_x, ay, w_mv, ah, {
+        ghost = true, disabled = (idx >= #list), font = UI.fonts.xs, align = "center", tooltip = "Move Effect Down",
+    }) and idx < #list then
+        list[idx], list[idx + 1] = list[idx + 1], list[idx]
+        mutated = true
+    end
+    if UI.button(uid .. "_rm", "×", rm_x, ay, w_rm, ah, {
+        danger = true, font = UI.fonts.xs, align = "center", tooltip = "Remove Effect",
+    }) then
+        if fx_ctx.scope == "comp_layer" or fx_ctx.scope == "comp_master" then
+            table.remove(list, idx)
+            if state.selected_fx_id == fx.id then state.selected_fx_id = nil end
+            if state.selected_fx_ref and state.selected_fx_ref.effect_id == fx.id then state.selected_fx_ref = nil end
+            mutated = true
+            removed = true
+        else
+            dispatch("fx.remove", {
+                comp_id = fx_ctx.comp_id,
+                clip_id = fx_ctx.clip_id,
+                scope = fx_ctx.scope,
+                owner_id = fx_ctx.owner_id or 0,
+                effect_id = fx.id,
+            })
+            removed = true
+        end
+    end
+
+    -- Clicking Line 1 selects this effect WITHOUT resetting Inspector.scroll (UX-08)!
+    if top_hov and UI.pressed and not removed then
+        state.selected_fx_id = fx.id
+        state.selected_fx_ref = make_fx_ref(fx, fx_ctx)
+        selected_now = true
+    end
+
+    return row_h + 3, selected_now, mutated, removed
+end
+
 -- Draw full contextual inspector inside `(x, y, w, h)`.
--- `target` = { scope, owner_id, breadcrumb, effects, layer, clip, audio_clip, valid, warning }
+-- `target` = { scope, owner_id, breadcrumb, effects, layer, clip, audio_clip, source_comp, is_original_or_snapshot, valid, warning }
 function Inspector.draw(x, y, w, h, target, state, dispatch)
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", x, y, w, h)
@@ -777,25 +1430,51 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
 
     local pad = 10
     local ix = x + pad
-    local iw = w - pad * 2
+    local iw = math.max(60, w - pad * 2 - 6) -- leave 6px gutter for visible scrollbar
     local cy = y + 8
 
-    -- Explicit Owner Breadcrumb (QA-032: never ambiguous, never silent fallback!)
+    -- Explicit Owner Breadcrumb: prominent last segment + full breadcrumb tooltip (QA-032 / UX-36!)
+    local bc = (target and target.breadcrumb) or "No Selection"
+    local parent_bc, last_bc = split_breadcrumb(bc)
+    local bc_start_y = cy
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.text_muted)
-    love.graphics.print("INSPECTING", ix, cy)
-    cy = cy + 15
+    if parent_bc then
+        love.graphics.print(UI.truncate(UI.fonts.xs, "INSPECTING · " .. parent_bc .. " >", iw), ix, cy)
+    else
+        love.graphics.print("INSPECTING", ix, cy)
+    end
+    cy = cy + 14
+    love.graphics.setFont(UI.fonts.sm)
     UI.set_color((target and target.valid) and (UI.theme.accent or UI.theme.text) or UI.theme.warn)
-    local bc = (target and target.breadcrumb) or "No Selection"
-    love.graphics.print(UI.truncate(UI.fonts.xs, bc, iw), ix, cy)
-    cy = cy + 18
+    love.graphics.print(UI.truncate(UI.fonts.sm, last_bc, iw), ix, cy)
+    cy = cy + 19
+    if UI.in_rect(ix, bc_start_y, iw, cy - bc_start_y) then
+        UI.set_tooltip(bc)
+    end
     UI.dotted_hline(x, cy, w)
     cy = cy + 6
 
-    -- Tabs
-    local tabs = (state.workspace_tab == "video")
-        and { { id = "props", label = "Clip" }, { id = "fx", label = "FX Stack" }, { id = "motion", label = "Motion" } }
-        or  { { id = "props", label = "Props" }, { id = "fx", label = "FX Stack" }, { id = "mask", label = "Mask" }, { id = "motion", label = "Motion" } }
+    -- Tabs (UX-25: Image Inspector has Props | FX Stack | Mask ONLY — no duplicate Motion tab!)
+    local narrow_insp = iw < 220
+    local is_video_ws = (state.workspace_tab == "video")
+    if is_video_ws and Inspector.tab == "mask" then
+        Inspector.tab = "fx"
+    elseif (not is_video_ws) and Inspector.tab == "motion" then
+        Inspector.tab = "fx"
+    end
+
+    local tabs = is_video_ws
+        and {
+            { id = "props", label = "Clip" },
+            { id = "fx", label = narrow_insp and "FX" or "FX Stack" },
+            { id = "motion", label = narrow_insp and "Mot" or "Motion" },
+        }
+        or  {
+            { id = "props", label = narrow_insp and "Prp" or "Props" },
+            { id = "fx", label = narrow_insp and "FX" or "FX Stack" },
+            { id = "mask", label = narrow_insp and "Msk" or "Mask" },
+        }
 
     local tw = math.floor((iw - (#tabs - 1) * 3) / #tabs)
     for i, t in ipairs(tabs) do
@@ -809,7 +1488,14 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
 
     local body_y = cy
     local body_h = math.max(60, (y + h) - body_y - 4)
-    UI.set_clip(x, body_y, w, body_h)
+
+    -- UX-45: Register visible scroll region for inspector body (z=10; popovers use z=200)
+    UI.register_scroll_region("inspector_body", x, body_y, w, body_h, 10, function(wdy)
+        Inspector.scroll = math.max(0, math.min(Inspector._max_scroll or 0, (Inspector.scroll or 0) - wdy * 36))
+        return true
+    end)
+
+    UI.push_clip(x, body_y, w, body_h)
     local y0 = body_y - Inspector.scroll
     local dy = y0
     local changed = false
@@ -838,26 +1524,79 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             l.transform = l.transform or { pos_x = 0, pos_y = 0, scale_x = 1, scale_y = 1, rotation_deg = 0, flip_h = false, flip_v = false }
             local tf = l.transform
 
-            local ov, och, oh = UI.slider("lp_op", "Layer Opacity", l.opacity or 1.0, 0.0, 1.0, ix, dy, iw, { default = 1.0 })
-            if och then l.opacity = ov; changed = true end
+            local ov, och, oh = UI.slider("lp_op", "Layer Opacity", (l.opacity or 1.0) * 100.0, 0.0, 100.0, ix, dy, iw, { default = 100.0, suffix = "%" })
+            if och then l.opacity = ov / 100.0; changed = true end
             dy = dy + oh
 
             local bm, bmch, bmh = UI.switcher("lp_bm", "Layer Blend Mode", BLEND_MODES, l.blend_mode or "Normal", ix, dy, iw)
             if bmch then l.blend_mode = bm; changed = true end
             dy = dy + bmh + 4
 
-            local px, pxch, pxh = UI.slider("lp_px", "Position X", tf.pos_x or 0, -1.0, 1.0, ix, dy, iw, { default = 0.0 })
-            if pxch then tf.pos_x = px; changed = true end
+            -- UX-14: Layer Transform section with Link Scale X/Y toggle, explicit units (%, °), and [Reset Transform]
+            UI.dotted_hline(ix, dy, iw); dy = dy + 6
+            if Inspector._scale_linked[l.id] == nil then
+                Inspector._scale_linked[l.id] = math.abs((tf.scale_x or 1.0) - (tf.scale_y or 1.0)) < 1e-4
+            end
+            local is_linked = Inspector._scale_linked[l.id] == true
+
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text_dim)
+            love.graphics.print("TRANSFORM", ix, dy + 4)
+            local lnk_lbl = is_linked and "[Linked]" or "[Free]"
+            local lnk_w = math.max(58, UI.fonts.xs:getWidth(lnk_lbl) + 12)
+            if UI.button("lp_scl_lnk_" .. tostring(l.id), lnk_lbl, ix + iw - lnk_w, dy, lnk_w, 20, {
+                active = is_linked, ghost = not is_linked, font = UI.fonts.xs, align = "center",
+                tooltip = is_linked and "Scale X/Y Linked (click for independent X & Y)" or "Scale X/Y Unlinked (click to lock uniform scale)",
+            }) then
+                is_linked = not is_linked
+                Inspector._scale_linked[l.id] = is_linked
+                if is_linked then
+                    tf.scale_y = tf.scale_x or 1.0
+                    changed = true
+                end
+            end
+            dy = dy + 24
+
+            local px, pxch, pxh = UI.slider("lp_px", "Position X", (tf.pos_x or 0) * 100.0, -100.0, 100.0, ix, dy, iw, { default = 0.0, suffix = "%" })
+            if pxch then tf.pos_x = px / 100.0; changed = true end
             dy = dy + pxh
-            local py, pych, pyh = UI.slider("lp_py", "Position Y", tf.pos_y or 0, -1.0, 1.0, ix, dy, iw, { default = 0.0 })
-            if pych then tf.pos_y = py; changed = true end
+            local py, pych, pyh = UI.slider("lp_py", "Position Y", (tf.pos_y or 0) * 100.0, -100.0, 100.0, ix, dy, iw, { default = 0.0, suffix = "%" })
+            if pych then tf.pos_y = py / 100.0; changed = true end
             dy = dy + pyh
-            local sx, sxch, sxh = UI.slider("lp_sx", "Scale", tf.scale_x or 1.0, 0.05, 4.0, ix, dy, iw, { default = 1.0, suffix = "x" })
-            if sxch then tf.scale_x = sx; tf.scale_y = sx; changed = true end
-            dy = dy + sxh
+
+            if is_linked then
+                local sx, sxch, sxh = UI.slider("lp_sx", "Scale (X/Y Linked)", (tf.scale_x or 1.0) * 100.0, 5.0, 400.0, ix, dy, iw, { default = 100.0, suffix = "%" })
+                if sxch then
+                    tf.scale_x = sx / 100.0
+                    tf.scale_y = sx / 100.0
+                    changed = true
+                end
+                dy = dy + sxh
+            else
+                local sx, sxch, sxh = UI.slider("lp_sx", "Scale X", (tf.scale_x or 1.0) * 100.0, 5.0, 400.0, ix, dy, iw, { default = 100.0, suffix = "%" })
+                if sxch then tf.scale_x = sx / 100.0; changed = true end
+                dy = dy + sxh
+                local sy, sych, syh = UI.slider("lp_sy", "Scale Y", (tf.scale_y or 1.0) * 100.0, 5.0, 400.0, ix, dy, iw, { default = 100.0, suffix = "%" })
+                if sych then tf.scale_y = sy / 100.0; changed = true end
+                dy = dy + syh
+            end
+
             local rt, rtch, rth = UI.slider("lp_rt", "Rotation", tf.rotation_deg or 0.0, -180.0, 180.0, ix, dy, iw, { default = 0.0, suffix = "°" })
             if rtch then tf.rotation_deg = rt; changed = true end
             dy = dy + rth
+
+            if UI.button("lp_rst_tf_" .. tostring(l.id), "Reset Transform", ix, dy, iw, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Reset Position (0%), Scale (100%), Rotation (0°) and Flips" }) then
+                tf.pos_x = 0.0
+                tf.pos_y = 0.0
+                tf.scale_x = 1.0
+                tf.scale_y = 1.0
+                tf.rotation_deg = 0.0
+                tf.flip_h = false
+                tf.flip_v = false
+                Inspector._scale_linked[l.id] = true
+                changed = true
+            end
+            dy = dy + 28
 
             local gl, glch, glh = UI.toggle("lp_guide", "Guide Layer (Omit on Export)", l.guide_layer == true, ix, dy, iw)
             if glch then l.guide_layer = gl; changed = true end
@@ -878,15 +1617,78 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             end
         elseif target.clip then
             local c = target.clip
+            local clip_tid = resolve_clip_track_id(target, state, c.id)
+            local speed_st = check_clip_speed_status(target, state)
+
             local ov, och, oh = UI.slider("cp_op", "Clip Opacity", c.opacity or 1.0, 0.0, 1.0, ix, dy, iw, { default = 1.0 })
             if och then c.opacity = ov; changed = true end
             dy = dy + oh
-            local sp, spch, sph = UI.slider("cp_sp", "Playback Speed", c.speed or 1.0, 0.25, 4.0, ix, dy, iw, { default = 1.0, suffix = "x" })
-            if spch then c.speed = sp; changed = true end
+
+            -- V1-010: Route Playback Speed & Reverse through authoritative Rust NLE commands (syncs linked audio + checks locks!)
+            local drag = Inspector._speed_drag
+            if drag and drag.clip_id ~= c.id then
+                Inspector._speed_drag = nil
+                drag = nil
+            end
+            local shown_sp = (drag and drag.value) or (c.speed or 1.0)
+            local sp, spch, sph = UI.slider("cp_sp", "Playback Speed", shown_sp, 0.25, 4.0, ix, dy, iw, { default = 1.0, suffix = "x", disabled = speed_st.locked })
+            if spch then
+                if UI.active_id == "cp_sp" and UI.down and not UI.released then
+                    Inspector._speed_drag = { clip_id = c.id, track_id = clip_tid, value = sp }
+                else
+                    Inspector._speed_drag = nil
+                    dispatch("nle.command", {
+                        op = "set_clip_speed",
+                        track_id = clip_tid,
+                        clip_id = c.id,
+                        speed = sp,
+                    })
+                end
+            elseif Inspector._speed_drag and Inspector._speed_drag.clip_id == c.id and (UI.released or (not UI.down and UI.active_id ~= "cp_sp")) then
+                local final_sp = Inspector._speed_drag.value
+                local final_tid = Inspector._speed_drag.track_id
+                Inspector._speed_drag = nil
+                if math.abs(final_sp - (c.speed or 1.0)) > 1e-4 then
+                    dispatch("nle.command", {
+                        op = "set_clip_speed",
+                        track_id = final_tid,
+                        clip_id = c.id,
+                        speed = final_sp,
+                    })
+                end
+            end
             dy = dy + sph
-            local rv, rvch, rvh = UI.toggle("cp_rev", "Reverse Clip", c.reverse == true, ix, dy, iw)
-            if rvch then c.reverse = rv; changed = true end
-            dy = dy + rvh + 6
+
+            local rv, rvch, rvh = UI.toggle("cp_rev", "Reverse Clip", c.reverse == true, ix, dy, iw, { disabled = speed_st.locked })
+            if rvch then
+                dispatch("nle.command", {
+                    op = "set_clip_reverse",
+                    track_id = clip_tid,
+                    clip_id = c.id,
+                    reverse = rv,
+                })
+            end
+            dy = dy + rvh + 2
+
+            -- UX-23: Explicit status / consequence note for Playback Speed & Reverse
+            local sp_note = speed_st.locked and speed_st.lock_reason
+                or (speed_st.has_linked_audio
+                    and "Linked audio synced atomically; timeline duration scales inversely with speed."
+                    or "Timeline duration scales inversely with speed; linked audio syncs atomically when present.")
+            love.graphics.setFont(UI.fonts.xs)
+            local _, sp_lines = UI.fonts.xs:getWrap(sp_note, iw - 10)
+            local sp_nh = math.max(20, #sp_lines * (UI.fonts.xs:getHeight() + 2) + 8)
+            UI.set_color(speed_st.locked and UI.theme.warn_bg or UI.theme.bg)
+            love.graphics.rectangle("fill", ix, dy, iw, sp_nh)
+            if speed_st.locked then
+                UI.solid_rect_outline(ix, dy, iw, sp_nh, UI.theme.warn)
+            else
+                UI.dotted_rect(ix, dy, iw, sp_nh)
+            end
+            UI.set_color(speed_st.locked and UI.theme.warn or UI.theme.text_muted)
+            love.graphics.printf(sp_note, ix + 5, dy + 4, iw - 10, "left")
+            dy = dy + sp_nh + 8
+
             if c.clip_kind == "composition" and c.source_comp_id then
                 if UI.button("cp_edit_src", "Edit Source Composition in Image…", ix, dy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
                     dispatch("comp.edit_source", c.source_comp_id)
@@ -940,7 +1742,7 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
         end
 
     elseif Inspector.tab == "motion" then
-        -- Quick Motion & Seamless Loop Panel (ST-18, MOT-01..06!)
+        -- Quick Motion & Seamless Loop Panel (Video Workspace only — UX-25)
         local st = state.status or {}
         local dur = st.active_comp_frames or 150
         local fps = st.active_comp_fps or 30
@@ -948,11 +1750,6 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
         UI.set_color(UI.theme.text)
         love.graphics.print(string.format("LOOP TIMELINE: %d frames @ %.2f fps (%.2fs)", dur, fps, dur / math.max(1, fps)), ix, dy)
         dy = dy + 22
-
-        if UI.button("qm_animate", "Enable 5s @ 30fps Motion Timeline", ix, dy, iw, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
-            dispatch("comp.animate_artwork")
-        end
-        dy = dy + 34
 
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_dim)
@@ -999,89 +1796,415 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
         end
 
     else -- "fx" (Default Effect Stack Tab)
-        local list = target.effects or {}
-        -- Quick Add Row
-        local qbw = math.floor((iw - 6) / 3)
-        if UI.button("insp_add_dith", "+ Dither", ix, dy, qbw, 24, { primary = true, font = UI.fonts.xs, align = "center" }) then
-            dispatch("fx.add_kind", "Dither")
+        local source_comp, linked_count, is_orig_or_snap = nil, 0, false
+        if is_video_ws then
+            source_comp, linked_count, is_orig_or_snap = resolve_source_comp_info(target, state)
         end
-        if UI.button("insp_add_sp", "+ Spectral", ix + qbw + 3, dy, qbw, 24, { font = UI.fonts.xs, align = "center" }) then
-            dispatch("fx.add_spectral")
-        end
-        if UI.button("insp_add_more", "+ More…", ix + (qbw + 3) * 2, dy, iw - (qbw + 3) * 2, 24, { font = UI.fonts.xs, align = "center" }) then
-            dispatch("ui.open_effects_tab")
-        end
-        dy = dy + 30
 
-        if #list == 0 then
-            love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(UI.theme.text_muted)
-            love.graphics.printf("Effect stack is empty (exact identity).\nAdd a Dither pass, Spectral Phosphor, or any of the 31 effects from the Effects library.", ix, dy + 6, iw, "left")
-            dy = dy + 54
-        else
-            -- Compact Effect Stack list with reorder + select
-            state.selected_fx_id = state.selected_fx_id or list[1].id
+        -- =====================================================================
+        -- FU-01 / FU-02 / FU-03 / FU-07: Linked Source Artwork Hierarchy in Video!
+        -- =====================================================================
+        if is_video_ws and source_comp then
+            local clip_id = target.clip_id or (target.clip and target.clip.id) or target.owner_id or 0
+            local comp_name = source_comp.name or source_comp.comp_id or "Artwork"
+            source_comp.layers = source_comp.layers or {}
+            source_comp.master_fx = source_comp.master_fx or {}
+            local clip_list = target.effects or {}
+            local flat_layers = collect_comp_layers_flat(source_comp.layers, 0, {}, {})
+
             local active_fx = nil
-            for idx, fx in ipairs(list) do
-                local is_sel = (fx.id == state.selected_fx_id)
-                if is_sel then active_fx = fx end
-                local row_h = 26
-                local hov = UI.in_rect(ix, dy, iw - 54, row_h) and UI.active_id == nil
-                UI.set_color(is_sel and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.bg))
-                love.graphics.rectangle("fill", ix, dy, iw, row_h)
-                if is_sel then UI.solid_rect_outline(ix, dy, iw, row_h, UI.theme.accent or UI.theme.border_solid) else UI.dotted_rect(ix, dy, iw, row_h) end
+            local active_ctx = nil
+            local first_fx, first_ctx = nil, nil
 
+            local function consider_candidate(fx, ctx)
+                if not first_fx then
+                    first_fx, first_ctx = fx, ctx
+                end
+                if state.selected_fx_ref and fx_matches_ref(fx, ctx, state.selected_fx_ref) then
+                    active_fx, active_ctx = fx, ctx
+                elseif (not active_fx) and state.selected_fx_id and fx.id == state.selected_fx_id then
+                    active_fx, active_ctx = fx, ctx
+                end
+            end
+
+            -- Pre-scan so active_fx is deterministic even if a section is collapsed
+            for _, item in ipairs(flat_layers) do
+                local l = item.layer
+                l.effects = l.effects or {}
+                local lctx = {
+                    comp_id = source_comp.comp_id,
+                    clip_id = clip_id,
+                    scope = "comp_layer",
+                    owner_id = l.id,
+                    owner_label = l.name or "Layer",
+                    breadcrumb = comp_name .. " > " .. (l.name or "Layer"),
+                    is_source = true,
+                    fx_list = l.effects,
+                }
+                for _, fx in ipairs(l.effects) do consider_candidate(fx, lctx) end
+            end
+            local mctx = {
+                comp_id = source_comp.comp_id,
+                clip_id = clip_id,
+                scope = "comp_master",
+                owner_id = 0,
+                owner_label = "Comp Master FX",
+                breadcrumb = comp_name .. " > Master FX",
+                is_source = true,
+                fx_list = source_comp.master_fx,
+            }
+            for _, fx in ipairs(source_comp.master_fx) do consider_candidate(fx, mctx) end
+
+            local cctx = {
+                comp_id = nil,
+                clip_id = clip_id,
+                scope = "clip",
+                owner_id = clip_id,
+                owner_label = (target.clip and target.clip.name) or "Clip",
+                breadcrumb = target.breadcrumb or "Clip",
+                is_source = false,
+                fx_list = clip_list,
+            }
+            for _, fx in ipairs(clip_list) do consider_candidate(fx, cctx) end
+
+            if not active_fx and first_fx then
+                active_fx, active_ctx = first_fx, first_ctx
+                state.selected_fx_id = first_fx.id
+                state.selected_fx_ref = make_fx_ref(first_fx, first_ctx)
+            end
+
+            -- SECTION 1: SOURCE ARTWORK · <comp.name> [linked: N clip(s)]
+            local link_badge = string.format("[linked: %d clip%s]", linked_count, linked_count == 1 and "" or "s")
+            local hdr_h = 26
+            UI.set_color(UI.theme.accent_bg)
+            love.graphics.rectangle("fill", ix, dy, iw, hdr_h)
+            UI.solid_rect_outline(ix, dy, iw, hdr_h, UI.theme.accent or UI.theme.border_solid)
+            local src_hov = UI.in_rect(ix, dy, iw, hdr_h) and UI.active_id == nil
+            if src_hov then
+                UI.set_tooltip("Linked Source Artwork (" .. comp_name .. "). Edits here mutate the canonical composition and sync across all " .. tostring(linked_count) .. " linked clip(s).")
+            end
+            if src_hov and UI.pressed then
+                Inspector.source_expanded = not Inspector.source_expanded
+            end
+            love.graphics.setFont(UI.fonts.xs)
+            local lb_w = UI.fonts.xs:getWidth(link_badge) + 8
+            UI.set_color(UI.theme.text_dim)
+            love.graphics.print(link_badge, ix + iw - lb_w + 2, dy + 6)
+            UI.set_color(UI.theme.accent or UI.theme.text)
+            local src_prefix = Inspector.source_expanded and "[-] " or "[+] "
+            love.graphics.print(UI.truncate(UI.fonts.xs, src_prefix .. "SOURCE ARTWORK · " .. comp_name, math.max(30, iw - lb_w - 8)), ix + 6, dy + 6)
+            dy = dy + hdr_h + 5
+
+            if Inspector.source_expanded then
+                -- Every layer recursively (including Group children, cycle-safe!)
+                for li, item in ipairs(flat_layers) do
+                    local l = item.layer
+                    l.effects = l.effects or {}
+                    local indent = math.min(36, item.depth * 10)
+                    local lx = ix + indent
+                    local lw = math.max(80, iw - indent)
+                    local lkey = tostring(source_comp.comp_id) .. ":" .. tostring(l.id or li)
+                    if Inspector._layer_expanded[lkey] == nil then
+                        Inspector._layer_expanded[lkey] = true
+                    end
+                    local lexp = Inspector._layer_expanded[lkey]
+
+                    local add_lbl = (lw < 210) and "+ FX…" or "+ Add Effect…"
+                    local add_w = math.min(math.floor(lw * 0.48), UI.fonts.xs:getWidth(add_lbl) + 12)
+                    local lhdr_h = 22
+
+                    UI.set_color(UI.theme.surface_hi)
+                    love.graphics.rectangle("fill", lx, dy, lw, lhdr_h)
+                    UI.dotted_rect(lx, dy, lw, lhdr_h)
+
+                    local lhov = UI.in_rect(lx, dy, lw - add_w - 4, lhdr_h) and UI.active_id == nil
+                    if lhov and UI.pressed then
+                        Inspector._layer_expanded[lkey] = not lexp
+                        lexp = not lexp
+                    end
+
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(l.visible ~= false and UI.theme.text or UI.theme.text_muted)
+                    local l_title = string.format("%s[%s] %s (%d)", lexp and "▾ " or "▸ ", layer_kind_tag(l), tostring(l.name or "Layer"), #l.effects)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, l_title, math.max(24, lw - add_w - 10)), lx + 5, dy + 4)
+
+                    local add_x = lx + lw - add_w - 2
+                    if UI.button("src_addl_" .. lkey, add_lbl, add_x, dy + 2, add_w, 18, {
+                        ghost = true, font = UI.fonts.xs, align = "center",
+                        tooltip = "Add Effect or Dither Algorithm to source layer '" .. tostring(l.name or "Layer") .. "'",
+                    }) then
+                        local frozen_layer_target = {
+                            comp_id = source_comp.comp_id,
+                            clip_id = clip_id,
+                            scope = "comp_layer",
+                            owner_id = l.id,
+                            breadcrumb = comp_name .. " > Layer: " .. tostring(l.name or "Layer"),
+                        }
+                        Popovers.open_effect_picker({ x = add_x, y = dy + 2, w = add_w, h = 18 }, frozen_layer_target, state)
+                    end
+                    dy = dy + lhdr_h + 3
+
+                    if lexp then
+                        local lctx = {
+                            comp_id = source_comp.comp_id,
+                            clip_id = clip_id,
+                            scope = "comp_layer",
+                            owner_id = l.id,
+                            owner_label = l.name or "Layer",
+                            breadcrumb = comp_name .. " > Layer: " .. tostring(l.name or "Layer"),
+                            is_source = true,
+                            fx_list = l.effects,
+                        }
+                        if #l.effects == 0 then
+                            love.graphics.setFont(UI.fonts.xs)
+                            UI.set_color(UI.theme.text_muted)
+                            love.graphics.print("  (no effects on this layer)", lx + 6, dy + 1)
+                            dy = dy + 17
+                        else
+                            for eidx, fx in ipairs(l.effects) do
+                                local is_sel = (active_fx == fx) and (active_ctx and active_ctx.scope == "comp_layer" and active_ctx.owner_id == l.id)
+                                local rh, sel_now, mut, rem = draw_fx_row(fx, eidx, l.effects, lctx, lx + 4, dy, lw - 4, is_sel, "sfx_" .. tostring(l.id), state, dispatch)
+                                if sel_now then
+                                    active_fx = (l.effects[eidx] and state.selected_fx_id == l.effects[eidx].id) and l.effects[eidx] or l.effects[eidx + 1] or fx
+                                    active_ctx = lctx
+                                end
+                                if mut then changed = true end
+                                dy = dy + rh
+                                if rem then break end
+                            end
+                        end
+                    end
+                end
+
+                -- Composition Master FX (N) (expandable, with its own [+ Add Effect…])
+                local cm_add_lbl = (iw < 210) and "+ FX…" or "+ Add Effect…"
+                local cm_add_w = math.min(math.floor(iw * 0.48), UI.fonts.xs:getWidth(cm_add_lbl) + 12)
+                local cm_h = 22
+                UI.set_color(UI.theme.surface_hi)
+                love.graphics.rectangle("fill", ix, dy, iw, cm_h)
+                UI.dotted_rect(ix, dy, iw, cm_h)
+                local cm_hov = UI.in_rect(ix, dy, iw - cm_add_w - 4, cm_h) and UI.active_id == nil
+                if cm_hov and UI.pressed then
+                    Inspector.comp_master_expanded = not Inspector.comp_master_expanded
+                end
                 love.graphics.setFont(UI.fonts.xs)
-                UI.set_color(fx.enabled ~= false and UI.theme.text or UI.theme.text_muted)
-                local lbl = (fx.enabled ~= false and "[*] " or "[ ] ") .. (fx.name or fx.kind)
-                if fx.kind == "Dither" and fx.dither_config and fx.dither_config.dither then
-                    lbl = lbl .. " (" .. tostring(fx.dither_config.dither.algorithm) .. ")"
+                UI.set_color(UI.theme.text)
+                local cm_title = string.format("%sComposition Master FX (%d)", Inspector.comp_master_expanded and "▾ " or "▸ ", #source_comp.master_fx)
+                love.graphics.print(UI.truncate(UI.fonts.xs, cm_title, math.max(24, iw - cm_add_w - 10)), ix + 5, dy + 4)
+                local cm_add_x = ix + iw - cm_add_w - 2
+                if UI.button("src_add_cm_" .. tostring(source_comp.comp_id), cm_add_lbl, cm_add_x, dy + 2, cm_add_w, 18, {
+                    ghost = true, font = UI.fonts.xs, align = "center",
+                    tooltip = "Add Effect to Composition Master FX (" .. comp_name .. ")",
+                }) then
+                    local frozen_master_target = {
+                        comp_id = source_comp.comp_id,
+                        clip_id = clip_id,
+                        scope = "comp_master",
+                        owner_id = 0,
+                        breadcrumb = comp_name .. " > Master FX",
+                    }
+                    Popovers.open_effect_picker({ x = cm_add_x, y = dy + 2, w = cm_add_w, h = 18 }, frozen_master_target, state)
                 end
-                love.graphics.print(UI.truncate(UI.fonts.xs, lbl, iw - 60), ix + 6, dy + 6)
-                if hov and UI.pressed then
-                    if state.selected_fx_id ~= fx.id then Inspector.scroll = 0 end
-                    state.selected_fx_id = fx.id
-                    active_fx = fx
+                dy = dy + cm_h + 3
+
+                if Inspector.comp_master_expanded then
+                    if #source_comp.master_fx == 0 then
+                        love.graphics.setFont(UI.fonts.xs)
+                        UI.set_color(UI.theme.text_muted)
+                        love.graphics.print("  (no Composition Master FX)", ix + 6, dy + 1)
+                        dy = dy + 17
+                    else
+                        for eidx, fx in ipairs(source_comp.master_fx) do
+                            local is_sel = (active_fx == fx) and (active_ctx and active_ctx.scope == "comp_master")
+                            local rh, sel_now, mut, rem = draw_fx_row(fx, eidx, source_comp.master_fx, mctx, ix + 4, dy, iw - 4, is_sel, "cmfx", state, dispatch)
+                            if sel_now then
+                                active_fx = (source_comp.master_fx[eidx] and state.selected_fx_id == source_comp.master_fx[eidx].id) and source_comp.master_fx[eidx] or source_comp.master_fx[eidx + 1] or fx
+                                active_ctx = mctx
+                            end
+                            if mut then changed = true end
+                            dy = dy + rh
+                            if rem then break end
+                        end
+                    end
                 end
-                if UI.button("fx_up_" .. tostring(fx.id), "↑", ix + iw - 50, dy + 3, 22, 20, { ghost = true, font = UI.fonts.xs, align = "center" }) and idx > 1 then
-                    list[idx], list[idx - 1] = list[idx - 1], list[idx]
-                    changed = true
-                end
-                if UI.button("fx_dn_" .. tostring(fx.id), "↓", ix + iw - 25, dy + 3, 22, 20, { ghost = true, font = UI.fonts.xs, align = "center" }) and idx < #list then
-                    list[idx], list[idx + 1] = list[idx + 1], list[idx]
-                    changed = true
-                end
-                dy = dy + row_h + 3
             end
-            if not active_fx and list[1] then
-                state.selected_fx_id = list[1].id
-                active_fx = list[1]
+
+            -- Dotted separation rule between Source Artwork & Clip FX
+            dy = dy + 4
+            UI.dotted_hline(ix, dy, iw)
+            dy = dy + 8
+
+            -- SECTION 2: CLIP FX (N) — additional processing after source
+            local cf_hdr_h = 24
+            UI.set_color(UI.theme.surface_hi)
+            love.graphics.rectangle("fill", ix, dy, iw, cf_hdr_h)
+            UI.dotted_rect(ix, dy, iw, cf_hdr_h)
+            local cf_hov = UI.in_rect(ix, dy, iw, cf_hdr_h) and UI.active_id == nil
+            if cf_hov and UI.pressed then
+                Inspector.clip_fx_expanded = not Inspector.clip_fx_expanded
             end
-            dy = dy + 6
-            if active_fx then
-                local next_y, fx_ch = draw_effect_detail(active_fx, target.scope, target.owner_id or 0, ix, dy, iw, state, dispatch)
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text)
+            local cf_prefix = Inspector.clip_fx_expanded and "[-] " or "[+] "
+            local cf_title = cf_prefix .. string.format("CLIP FX (%d) — additional processing after source", #clip_list)
+            love.graphics.print(UI.truncate(UI.fonts.xs, cf_title, iw - 10), ix + 6, dy + 5)
+            dy = dy + cf_hdr_h + 5
+
+            if Inspector.clip_fx_expanded then
+                if UI.button("insp_add_clip_fx", "+ Add Effect… (to clip)", ix, dy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Add an additional effect on top of the source composition for this clip only" }) then
+                    local frozen_clip_target = {
+                        comp_id = nil,
+                        clip_id = clip_id,
+                        scope = "clip",
+                        owner_id = clip_id,
+                        breadcrumb = target.breadcrumb or "Clip",
+                    }
+                    Popovers.open_effect_picker({ x = ix, y = dy, w = iw, h = 26 }, frozen_clip_target, state)
+                end
+                dy = dy + 31
+
+                if #clip_list == 0 then
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.text_muted)
+                    love.graphics.printf("No additional Clip FX. Source artwork effects above already render live.", ix + 2, dy, iw - 4, "left")
+                    local _, cl_w = UI.fonts.xs:getWrap("No additional Clip FX. Source artwork effects above already render live.", iw - 4)
+                    dy = dy + #cl_w * (UI.fonts.xs:getHeight() + 2) + 6
+                else
+                    for eidx, fx in ipairs(clip_list) do
+                        local is_sel = (active_fx == fx) and (active_ctx and active_ctx.scope == "clip")
+                        local rh, sel_now, mut, rem = draw_fx_row(fx, eidx, clip_list, cctx, ix, dy, iw, is_sel, "cfx", state, dispatch)
+                        if sel_now then
+                            active_fx = (clip_list[eidx] and state.selected_fx_id == clip_list[eidx].id) and clip_list[eidx] or clip_list[eidx + 1] or fx
+                            active_ctx = cctx
+                        end
+                        if mut then changed = true end
+                        dy = dy + rh
+                        if rem then break end
+                    end
+                end
+            end
+
+            -- Shared FULL Effect Detail card for whichever Source or Clip effect is selected!
+            if active_fx and active_ctx then
+                dy = dy + 4
+                UI.dotted_hline(ix, dy, iw)
+                dy = dy + 8
+                local next_y, fx_ch = draw_effect_detail(active_fx, active_ctx, ix, dy, iw, state, dispatch)
                 dy = next_y
                 if fx_ch then changed = true end
+            end
+
+        else
+            -- =================================================================
+            -- Standard FX Stack (Image Workspace, Video Original/Snapshot Clip, Track, Master)
+            -- =================================================================
+            local list = target.effects or {}
+            local comp_id_std = (not is_video_ws) and state.nle and state.nle.active_comp_id or nil
+            if target.scope == "image_legacy" then comp_id_std = nil end
+            local clip_id_std = (target.scope == "clip") and (target.clip_id or target.owner_id) or nil
+            local std_ctx = {
+                comp_id = comp_id_std,
+                clip_id = clip_id_std,
+                scope = target.scope,
+                owner_id = target.owner_id or 0,
+                owner_label = (target.layer and target.layer.name)
+                    or (target.clip and target.clip.name)
+                    or target.breadcrumb
+                    or "Target",
+                breadcrumb = target.breadcrumb or "Target",
+                is_source = false,
+                fx_list = list,
+            }
+
+            -- FU-T16: Clear 1-line note when a Video media clip has no linked editable artwork (Original / Snapshot)
+            if is_video_ws and is_orig_or_snap then
+                local note_txt = "No linked editable artwork (Original / Snapshot clip). Clip FX below apply on top of media."
+                love.graphics.setFont(UI.fonts.xs)
+                local _, nw = UI.fonts.xs:getWrap(note_txt, iw - 12)
+                local nh = math.max(22, #nw * (UI.fonts.xs:getHeight() + 2) + 8)
+                UI.set_color(UI.theme.bg)
+                love.graphics.rectangle("fill", ix, dy, iw, nh)
+                UI.dotted_rect(ix, dy, iw, nh)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.printf(note_txt, ix + 6, dy + 4, iw - 12, "left")
+                dy = dy + nh + 6
+            end
+
+            -- UX-01 / FU-17: ONE local primary [+ Add Effect…] button opening anchored Popover (NEVER hijacks left dock!)
+            if UI.button("insp_add_fx", "+ Add Effect…", ix, dy, iw, 26, {
+                primary = true, font = UI.fonts.xs, align = "center",
+                tooltip = "Browse & search all 31 Effects and 53 Dither Algorithms (anchored beside Inspector)",
+            }) then
+                local frozen_target = {
+                    comp_id = comp_id_std,
+                    clip_id = clip_id_std,
+                    scope = target.scope,
+                    owner_id = target.owner_id or 0,
+                    breadcrumb = target.breadcrumb or "Active Target",
+                }
+                Popovers.open_effect_picker({ x = ix, y = dy, w = iw, h = 26 }, frozen_target, state)
+            end
+            dy = dy + 32
+
+            if #list == 0 then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.printf("Effect stack is empty (exact identity).\nClick + Add Effect… above to add any Dither algorithm or post-processing effect.", ix, dy + 4, iw, "left")
+                dy = dy + 52
+            else
+                local active_fx = nil
+                for _, fx in ipairs(list) do
+                    if state.selected_fx_ref and fx_matches_ref(fx, std_ctx, state.selected_fx_ref) then
+                        active_fx = fx
+                        break
+                    end
+                end
+                if not active_fx and state.selected_fx_id then
+                    for _, fx in ipairs(list) do
+                        if fx.id == state.selected_fx_id then
+                            active_fx = fx
+                            state.selected_fx_ref = make_fx_ref(fx, std_ctx)
+                            break
+                        end
+                    end
+                end
+                if not active_fx and list[1] then
+                    active_fx = list[1]
+                    state.selected_fx_id = active_fx.id
+                    state.selected_fx_ref = make_fx_ref(active_fx, std_ctx)
+                end
+
+                for idx, fx in ipairs(list) do
+                    local is_sel = (active_fx == fx)
+                    local rh, sel_now, mut, rem = draw_fx_row(fx, idx, list, std_ctx, ix, dy, iw, is_sel, "stdfx", state, dispatch)
+                    if sel_now then
+                        active_fx = (list[idx] and state.selected_fx_id == list[idx].id) and list[idx] or list[idx + 1] or fx
+                    end
+                    if mut then changed = true end
+                    dy = dy + rh
+                    if rem then break end
+                end
+
+                if active_fx then
+                    dy = dy + 6
+                    local next_y, fx_ch = draw_effect_detail(active_fx, std_ctx, ix, dy, iw, state, dispatch)
+                    dy = next_y
+                    if fx_ch then changed = true end
+                end
             end
         end
     end
 
-    UI.set_clip()
+    UI.pop_clip()
     local total_h = (dy - y0) + 24
     Inspector._max_scroll = math.max(0, total_h - body_h)
     Inspector.scroll = math.max(0, math.min(Inspector._max_scroll, Inspector.scroll))
     Inspector._rect = { x = x, y = body_y, w = w, h = body_h }
 
-    -- Subtle vertical scrollbar thumb whenever content overflows the inspector viewport
-    if Inspector._max_scroll > 0 then
-        local track_x = math.floor(x + w - 5)
-        local thumb_h = math.max(24, math.floor(body_h * (body_h / math.max(body_h, total_h))))
-        local frac = Inspector.scroll / math.max(1, Inspector._max_scroll)
-        local thumb_y = math.floor(body_y + frac * (body_h - thumb_h))
-        UI.set_color(UI.theme.border_dotted, 0.35)
-        love.graphics.rectangle("fill", track_x, body_y, 3, body_h)
-        UI.set_color(UI.theme.text_dim, 0.85)
-        love.graphics.rectangle("fill", track_x, thumb_y, 3, thumb_h)
+    -- UX-45: Interactive monochrome scrollbar
+    local ns, sb_chg = UI.draw_scrollbar("inspector_body_sb", x, body_y, w, body_h, Inspector.scroll, total_h)
+    if sb_chg then
+        Inspector.scroll = ns
     end
 
     if changed then

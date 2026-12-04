@@ -1,6 +1,7 @@
--- Unified Deliver / Export Screen + Live Snapshot Render Queue (Studio Redesign Part I §11, ST-11, UI-01, DEL-01)
+-- Unified Deliver / Export Screen + Live Snapshot Render Queue (UX-37, UX-38, UX-47, ST-11, DEL-01)
 -- Opened ONLY by the single top-bar [Export...] button or File > Export (Ctrl+E).
--- Eliminates all duplicate export controls across Image, Video, and Timeline!
+-- Both Left Export Spec & Right Render Queue panes are independently scrollable (z=120) so nothing
+-- clips at 1040x660 or 200% UI scale and 30+ render jobs remain fully reachable & inspectable.
 local UI = require("lib.ui")
 
 local Deliver = {}
@@ -11,7 +12,7 @@ Deliver.img_fmt = "png" -- "png" | "jpeg" | "webp"
 Deliver.img_quality = 92
 Deliver.img_flatten = false
 Deliver.img_bg = { 0, 0, 0 }
-Deliver.loop_profile = "gif_loop" -- "gif_loop" | "webp_loop" | "web_h264" | "png_sequence"
+Deliver.loop_profile = "gif_loop" -- "gif_loop" | "webp_loop" | "web_h264" | "high444_h264" | "png_sequence"
 Deliver.vid_profile = "web_h264"  -- "web_h264" | "high444_h264" | "pixel_perfect_master_ffv1" | "png_sequence" | "audio_wav_only"
 Deliver.crf = 18
 Deliver.keep_audio = true
@@ -19,11 +20,22 @@ Deliver.use_work_area = false
 Deliver.last_loop_report = nil
 Deliver.last_export_msg = nil
 
+-- Scroll & Queue inspection state (UX-37, UX-38)
+Deliver.spec_scroll = 0
+Deliver._spec_max_scroll = 0
+Deliver.queue_scroll = 0
+Deliver._queue_max_scroll = 0
+Deliver.detail_scroll = 0
+Deliver._detail_max_scroll = 0
+Deliver.queue_filter = "all" -- "all" | "active" | "failed" | "done"
+Deliver.selected_job_id = nil
+Deliver._copied_until = 0
+
 local LOOP_PROFILES = {
-    { value = "gif_loop",     label = "Animated GIF",   ext = "gif" },
-    { value = "webp_loop",    label = "Animated WebP",  ext = "webp" },
-    { value = "web_h264",     label = "MP4 H.264 Loop", ext = "mp4" },
-    { value = "high444_h264", label = "MP4 4:4:4 Sharp",ext = "mp4" },
+    { value = "gif_loop",     label = "Animated GIF",    ext = "gif" },
+    { value = "webp_loop",    label = "Animated WebP",   ext = "webp" },
+    { value = "web_h264",     label = "MP4 H.264 Loop",  ext = "mp4" },
+    { value = "high444_h264", label = "MP4 4:4:4 Sharp", ext = "mp4" },
     { value = "png_sequence", label = "PNG Seq (0..N-1)",ext = "png" },
 }
 
@@ -35,9 +47,67 @@ local VID_PROFILES = {
     { value = "audio_wav_only",            label = "Audio Mixdown WAV",  ext = "wav" },
 }
 
+local PROFILE_CHROMA_NOTE = {
+    png                       = "RGBA Lossless · Full alpha preserved (unless flattened)",
+    jpeg                      = "YUV 4:2:0 Lossy · Flattened matte, fine 1px dither may soften",
+    webp                      = "WebP Lossy/Lossless · Supports alpha channel",
+    gif_loop                  = "PAL8 256-color palette · Animated loop",
+    webp_loop                 = "YUVA 4:2:0 · High-color animated WebP loop",
+    web_h264                  = "H.264 yuv420p (4:2:0) · Subsampled chroma (fine 1px dither may soften)",
+    high444_h264              = "H.264 yuv444p (4:4:4) · Full chroma resolution for crisp 1px lines",
+    pixel_perfect_master_ffv1 = "FFV1 BGR0 Bit-Exact Lossless · Zero chroma subsampling",
+    png_sequence              = "PNG RGBA Sequence · Bit-exact lossless per frame",
+    audio_wav_only            = "PCM S16LE 48 kHz Stereo · Lossless audio mixdown",
+}
+
+local function format_job_log(j)
+    local lines = {
+        "Job #" .. tostring(j.job_id or "?") .. " — " .. tostring(j.label or "Export"),
+        "Status: " .. tostring(j.status or "unknown") .. " (Phase: " .. tostring(j.phase or "") .. ")",
+        "Profile: " .. tostring(j.profile or "unknown"),
+        "Output Path: " .. tostring(j.output_path or ""),
+        string.format("Dimensions: %dx%d @ %.2f fps · Range [%d..%d] · Elapsed %.2fs",
+            tonumber(j.width) or 0, tonumber(j.height) or 0, tonumber(j.fps) or 0,
+            tonumber(j.start_frame) or 0, tonumber(j.end_frame) or 0, tonumber(j.elapsed_sec) or 0),
+    }
+    if j.verification then
+        local v = j.verification
+        lines[#lines + 1] = string.format(
+            "Verification: %s | codec=%s | pix_fmt=%s | frames=%d | %dx%d | %.2fs | audio=%s",
+            tostring(v.status or (v.verified and "verified" or "unverified")),
+            tostring(v.codec or "?"),
+            tostring(v.pix_fmt or "?"),
+            tonumber(v.frame_count) or 0,
+            tonumber(v.width) or 0,
+            tonumber(v.height) or 0,
+            tonumber(v.duration_sec) or 0,
+            v.has_audio and "yes" or "no"
+        )
+        if v.notes and #v.notes > 0 then
+            lines[#lines + 1] = "Notes: " .. table.concat(v.notes, "; ")
+        end
+    end
+    if j.error and j.error ~= "" then
+        lines[#lines + 1] = "Error: " .. tostring(j.error)
+    end
+    return table.concat(lines, "\n")
+end
+
+local function job_matches_filter(j, flt)
+    if flt == "all" then return true end
+    local st = tostring(j.status or ""):lower()
+    if flt == "active" then return st == "queued" or st == "running" end
+    if flt == "failed" then return st == "failed" or st == "cancelled" end
+    if flt == "done" then return st == "done" end
+    return true
+end
+
 function Deliver.show(state)
     Deliver.open = true
     Deliver.last_export_msg = nil
+    Deliver.spec_scroll = 0
+    Deliver.queue_scroll = 0
+    Deliver.detail_scroll = 0
     if state.workspace_tab == "video" and state.nle and state.nle.tracks then
         local has_clips = false
         for _, tr in ipairs(state.nle.tracks) do
@@ -57,14 +127,58 @@ function Deliver.close()
     Deliver.open = false
 end
 
+local function draw_preflight_summary(x, y, w, info)
+    local f = UI.fonts.xs
+    love.graphics.setFont(f)
+    local lh = f:getHeight() + 3
+
+    local rows = {
+        { k = "Source: ",   v = info.source,  col = UI.theme.text },
+        { k = "Range: ",    v = info.range,   col = UI.theme.text },
+        { k = "Frames: ",   v = info.frames,  col = UI.theme.text },
+        { k = "Format: ",   v = info.chroma,  col = info.chroma_warn and UI.theme.warn or UI.theme.text_dim },
+        { k = "Media: ",    v = info.media,   col = info.media_err and UI.theme.danger or UI.theme.accent },
+        { k = "Loop Cert: ",v = info.loop,    col = info.loop_col or UI.theme.text_dim },
+    }
+
+    local box_h = 24
+    local measured = {}
+    for _, r in ipairs(rows) do
+        local line = r.k .. tostring(r.v or "")
+        local _, wrapped = f:getWrap(line, math.max(60, w - 16))
+        local rh = math.max(1, #wrapped) * lh
+        measured[#measured + 1] = { text = line, col = r.col, h = rh }
+        box_h = box_h + rh + 2
+    end
+    box_h = box_h + 6
+
+    UI.set_color(UI.theme.surface)
+    love.graphics.rectangle("fill", x, y, w, box_h)
+    UI.solid_rect_outline(x, y, w, box_h, info.media_err and UI.theme.danger or UI.theme.border_dotted)
+
+    UI.set_color(UI.theme.accent or UI.theme.text)
+    love.graphics.print("PREFLIGHT SUMMARY", x + 8, y + 6)
+    UI.dotted_hline(x + 6, y + 21, w - 12)
+
+    local cy = y + 25
+    for _, m in ipairs(measured) do
+        UI.set_color(m.col)
+        love.graphics.printf(m.text, x + 8, cy, math.max(60, w - 16), "left")
+        cy = cy + m.h + 2
+    end
+    return box_h
+end
+
 function Deliver.draw(W, H, state, dispatch)
     if not Deliver.open then return false end
 
+    -- Modal backdrop dim & scroll blocker (z = 110) so background workspace NEVER scrolls
     love.graphics.setColor(0, 0, 0, 0.62)
     love.graphics.rectangle("fill", 0, 0, W, H)
+    UI.register_scroll_region("deliver_backdrop", 0, 0, W, H, 110, function() return true end)
 
-    local mw = math.min(860, W - 36)
-    local mh = math.min(580, H - 48)
+    local mw = math.min(920, math.max(320, W - 28))
+    local mh = math.min(620, math.max(260, H - 32))
     local mx = math.floor((W - mw) * 0.5)
     local my = math.floor((H - mh) * 0.5)
 
@@ -75,40 +189,79 @@ function Deliver.draw(W, H, state, dispatch)
     -- Header
     love.graphics.setFont(UI.fonts.md)
     UI.set_color(UI.theme.text)
-    love.graphics.print("DELIVER / EXPORT", mx + 16, my + 12)
-    if UI.button("del_close_x", "Close [Esc]", mx + mw - 104, my + 8, 90, 26, { font = UI.fonts.xs, align = "center" }) then
+    love.graphics.print(UI.truncate(UI.fonts.md, "DELIVER / EXPORT", math.max(80, mw - 120)), mx + 14, my + 11)
+    if UI.button("del_close_x", "Close [Esc]", mx + mw - 100, my + 7, 88, 26, { font = UI.fonts.xs, align = "center" }) then
         Deliver.close()
+        return true
     end
-    UI.dotted_hline(mx, my + 42, mw)
+    UI.dotted_hline(mx, my + 40, mw)
 
-    -- Mode selector tabs
-    local tx = mx + 16
-    for _, tab in ipairs({
-        { id = "image", label = "Image Still (PNG / JPEG / WebP)" },
-        { id = "loop",  label = "Seamless Loop (0..N-1)" },
-        { id = "video", label = "Video Sequence (Multi-Track)" },
-    }) do
-        local tw = UI.fonts.xs:getWidth(tab.label) + 22
-        if UI.button("del_mode_" .. tab.id, tab.label, tx, my + 50, tw, 28, { active = Deliver.mode == tab.id, font = UI.fonts.xs, align = "center" }) then
+    -- Mode selector tabs (wraps cleanly at 200% scale / narrow windows)
+    local mode_tabs = {
+        { id = "image", label = (mw < 620) and "Still Image" or "Image Still (PNG / JPEG / WebP)" },
+        { id = "loop",  label = (mw < 620) and "Seamless Loop" or "Seamless Loop (0..N-1)" },
+        { id = "video", label = (mw < 620) and "Video Sequence" or "Video Sequence (Multi-Track)" },
+    }
+    local tx = mx + 14
+    local ty = my + 47
+    local tab_h = 26
+    for _, tab in ipairs(mode_tabs) do
+        local tw = math.min(mw - 28, UI.fonts.xs:getWidth(tab.label) + 18)
+        if tx > mx + 14 and (tx + tw) > (mx + mw - 14) then
+            tx = mx + 14
+            ty = ty + tab_h + 4
+        end
+        if UI.button("del_mode_" .. tab.id, tab.label, tx, ty, tw, tab_h, { active = Deliver.mode == tab.id, font = UI.fonts.xs, align = "center" }) then
             Deliver.mode = tab.id
+            Deliver.spec_scroll = 0
         end
         tx = tx + tw + 6
     end
-    UI.dotted_hline(mx, my + 86, mw)
+    local body_top = ty + tab_h + 8
+    UI.dotted_hline(mx, body_top, mw)
 
-    -- Split Left: Export Spec (54%) | Right: Preflight & Render Queue (46%)
-    local left_w = math.floor(mw * 0.54)
-    local lx = mx + 16
-    local ly = my + 98
-    local lw = left_w - 28
+    local pane_y = body_top + 6
+    local pane_h = math.max(100, (my + mh) - pane_y - 8)
+    local left_w = math.floor(mw * 0.52)
+    local right_w = mw - left_w - 2
 
-    local rx = mx + left_w + 12
-    local rw = mw - left_w - 26
-    UI.dotted_vline(mx + left_w, my + 88, mh - 94)
+    UI.dotted_vline(mx + left_w, body_top + 2, mh - (body_top - my) - 4)
 
     local st = state.status or {}
+    local nle = state.nle or {}
     local comp_frames = st.active_comp_frames or 150
-    local comp_fps = st.active_comp_fps or (state.nle and state.nle.fps or 30)
+    local comp_fps = st.active_comp_fps or nle.fps or 30
+    local seq_fps = st.nle_fps or nle.fps or 30
+    local missing_n = tonumber(st.missing_media_count) or 0
+    local rep = state.loop_validation or Deliver.last_loop_report
+
+    -- =========================================================================
+    -- LEFT PANE: Scrollable Export Spec + Explicit Preflight Summary (UX-38, UX-47)
+    -- =========================================================================
+    local lx_box = mx + 6
+    local lw_box = math.max(120, left_w - 10)
+    UI.register_scroll_region("deliver_spec", lx_box, pane_y, lw_box, pane_h, 120, function(dy)
+        Deliver.spec_scroll = math.max(0, math.min(Deliver._spec_max_scroll or 0, (Deliver.spec_scroll or 0) - dy * 36))
+        return true
+    end)
+
+    UI.push_clip(lx_box, pane_y, lw_box, pane_h)
+    local lx = lx_box + 8
+    local lw = math.max(96, lw_box - 22)
+    local ly0 = pane_y + 4
+    local ly = ly0 - (Deliver.spec_scroll or 0)
+
+    local preflight = {
+        source = "",
+        range = "",
+        frames = "",
+        chroma = "",
+        chroma_warn = false,
+        media = (missing_n > 0) and (tostring(missing_n) .. " offline file(s) — Relink before export!") or "All media online (0 missing)",
+        media_err = (missing_n > 0),
+        loop = "N/A (Still/Sequence)",
+        loop_col = UI.theme.text_muted,
+    }
 
     if Deliver.mode == "image" then
         local v, ch, hh = UI.switcher("del_ifmt", "Still Image Format", {
@@ -117,7 +270,7 @@ function Deliver.draw(W, H, state, dispatch)
             { value = "webp", label = "WebP" },
         }, Deliver.img_fmt, lx, ly, lw)
         if ch then Deliver.img_fmt = v end
-        ly = ly + hh + 8
+        ly = ly + hh + 6
 
         if Deliver.img_fmt == "jpeg" then
             local qv, qch, qhh = UI.slider("del_jq", "JPEG Quality", Deliver.img_quality, 40, 100, lx, ly, lw, { int = true, default = 92, suffix = "%" })
@@ -131,8 +284,8 @@ function Deliver.draw(W, H, state, dispatch)
             if Deliver.img_flatten or Deliver.img_fmt == "jpeg" then
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_dim)
-                love.graphics.print("Flatten Background:", lx, ly + 4)
-                local sx = lx + 148
+                love.graphics.print("Matte BG:", lx, ly + 4)
+                local sx = lx + 78
                 for idx, bg in ipairs({ { 0, 0, 0 }, { 255, 255, 255 }, { 18, 20, 26 }, { 244, 238, 224 } }) do
                     local sel = (Deliver.img_bg[1] == bg[1] and Deliver.img_bg[2] == bg[2] and Deliver.img_bg[3] == bg[3])
                     if UI.color_swatch("del_bg_" .. idx, bg, sx, ly, 24, 22, sel) then
@@ -144,15 +297,16 @@ function Deliver.draw(W, H, state, dispatch)
             end
         end
 
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(UI.theme.text_muted)
-        love.graphics.printf(
-            string.format("Output: %dx%d · Guide layers automatically excluded during export.", st.out_w or 0, st.out_h or 0),
-            lx, ly + 6, lw, "left"
-        )
-        ly = ly + 42
+        preflight.source = string.format("Active Canvas (%dx%d · Guide layers excluded)", st.out_w or 0, st.out_h or 0)
+        preflight.range = string.format("Current Frame #%d", tonumber(st.current_frame) or 0)
+        preflight.frames = "1 still frame"
+        preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.img_fmt] or Deliver.img_fmt:upper()
+        preflight.chroma_warn = (Deliver.img_fmt == "jpeg")
 
-        if UI.button("del_export_still", "Export Still Image…", lx, ly, lw, 34, { primary = true, font = UI.fonts.sm, align = "center" }) then
+        ly = ly + 4
+        ly = ly + draw_preflight_summary(lx, ly, lw, preflight) + 10
+
+        if UI.button("del_export_still", "Export Still Image…", lx, ly, lw, 32, { primary = true, font = UI.fonts.sm, align = "center" }) then
             dispatch("delivery.export_image", {
                 format = Deliver.img_fmt,
                 quality = Deliver.img_quality,
@@ -160,57 +314,67 @@ function Deliver.draw(W, H, state, dispatch)
                 flatten_bg = Deliver.img_bg,
             })
         end
+        ly = ly + 38
 
     elseif Deliver.mode == "loop" then
         local v, ch, hh = UI.switcher("del_lprof", "Loop Delivery Format", LOOP_PROFILES, Deliver.loop_profile, lx, ly, lw)
         if ch then Deliver.loop_profile = v end
-        ly = ly + hh + 8
+        ly = ly + hh + 6
 
         local cv, cch, chh = UI.slider("del_lcrf", "Quality (CRF — lower is sharper)", Deliver.crf, 8, 32, lx, ly, lw, { int = true, default = 18 })
         if cch then Deliver.crf = math.floor(cv) end
         ly = ly + chh + 6
 
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(UI.theme.text_dim)
-        love.graphics.print(string.format("Exact Loop Range: frames 0 .. %d (%d frames @ %.2f fps · %.2fs)", math.max(0, comp_frames - 1), comp_frames, comp_fps, comp_frames / math.max(1, comp_fps)), lx, ly)
-        ly = ly + 22
-
-        if UI.button("del_val_loop", "Validate Seamless Loop Seam", lx, ly, lw, 28, { font = UI.fonts.xs, align = "center" }) then
+        if UI.button("del_val_loop", "Validate Seamless Loop Seam", lx, ly, lw, 26, { font = UI.fonts.xs, align = "center" }) then
             dispatch("motion.validate_loop")
         end
-        ly = ly + 34
+        ly = ly + 32
 
-        local rep = state.loop_validation or Deliver.last_loop_report
+        local loop_cert = "Not validated yet (click Validate above)"
+        local loop_col = UI.theme.warn
         if rep then
             local ok_seam = (rep.certification == "exact_seamless")
-            UI.set_color(ok_seam and UI.theme.accent_bg or UI.theme.warn_bg)
-            love.graphics.rectangle("fill", lx, ly, lw, 46)
-            UI.solid_rect_outline(lx, ly, lw, 46, ok_seam and UI.theme.accent or UI.theme.warn)
-            love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(ok_seam and UI.theme.accent or UI.theme.warn)
-            love.graphics.print("LOOP STATUS: " .. tostring(rep.certification or "unknown"):upper(), lx + 8, ly + 6)
-            UI.set_color(UI.theme.text)
-            local note = (rep.notes and rep.notes[1]) or ""
-            love.graphics.print(UI.truncate(UI.fonts.xs, note, lw - 16), lx + 8, ly + 24)
-            ly = ly + 54
+            loop_cert = tostring(rep.certification or "unknown"):upper()
+            if rep.notes and rep.notes[1] and rep.notes[1] ~= "" then
+                loop_cert = loop_cert .. " · " .. tostring(rep.notes[1])
+            end
+            loop_col = ok_seam and UI.theme.accent or UI.theme.warn
         end
 
-        if UI.button("del_enqueue_loop", "Add Seamless Loop to Render Queue…", lx, ly + 4, lw, 34, { primary = true, font = UI.fonts.sm, align = "center" }) then
+        local work_in = nle.work_in or 0
+        local work_out = nle.work_out or 0
+        local use_wa = (work_out > work_in)
+        local sf = use_wa and work_in or 0
+        local ef = use_wa and work_out or comp_frames
+        local est_f = math.max(1, ef - sf)
+
+        preflight.source = string.format("Seamless Loop (%dx%d @ %.2f fps)", nle.width or st.out_w or 1920, nle.height or st.out_h or 1080, comp_fps)
+        preflight.range = string.format("[%d .. %d) (%.2fs)", sf, ef, est_f / math.max(1, comp_fps))
+        preflight.frames = string.format("%d frames", est_f)
+        preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.loop_profile] or Deliver.loop_profile
+        preflight.chroma_warn = (Deliver.loop_profile == "web_h264")
+        preflight.loop = loop_cert
+        preflight.loop_col = loop_col
+
+        ly = ly + draw_preflight_summary(lx, ly, lw, preflight) + 10
+
+        if UI.button("del_enqueue_loop", "Add Seamless Loop to Render Queue…", lx, ly, lw, 32, { primary = true, font = UI.fonts.sm, align = "center" }) then
             dispatch("delivery.enqueue_video", {
                 source_mode = "loop",
                 profile = Deliver.loop_profile,
                 crf = Deliver.crf,
-                start_frame = 0,
-                end_frame = comp_frames,
+                start_frame = sf,
+                end_frame = ef,
                 fps = comp_fps,
                 keep_audio = false,
             })
         end
+        ly = ly + 38
 
     else -- "video"
         local v, ch, hh = UI.switcher("del_vprof", "Video Delivery Profile", VID_PROFILES, Deliver.vid_profile, lx, ly, lw)
         if ch then Deliver.vid_profile = v end
-        ly = ly + hh + 8
+        ly = ly + hh + 6
 
         if Deliver.vid_profile == "web_h264" or Deliver.vid_profile == "high444_h264" then
             local cv, cch, chh = UI.slider("del_vcrf", "Encoder Quality (CRF)", Deliver.crf, 8, 34, lx, ly, lw, { int = true, default = 18 })
@@ -222,96 +386,310 @@ function Deliver.draw(W, H, state, dispatch)
         ly = ly + khh + 2
         local wa, wch, whh = UI.toggle("del_wa", "Render Work Area (In / Out) Only", Deliver.use_work_area, lx, ly, lw)
         if wch then Deliver.use_work_area = wa end
-        ly = ly + whh + 10
+        ly = ly + whh + 6
 
         local total_f = st.nle_total_frames or 150
-        local sf = (Deliver.use_work_area and state.nle and state.nle.work_in) or 0
-        local ef = (Deliver.use_work_area and state.nle and state.nle.work_out) or total_f
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(UI.theme.text_dim)
-        love.graphics.print(string.format("Sequence: %dx%d @ %.2f fps · Frames %d..%d", state.nle and state.nle.width or 1920, state.nle and state.nle.height or 1080, state.nle and state.nle.fps or 30, sf, ef), lx, ly)
-        ly = ly + 26
+        local sf = (Deliver.use_work_area and nle.work_in) or 0
+        local ef = (Deliver.use_work_area and nle.work_out) or total_f
+        local est_f = math.max(1, ef - sf)
 
-        if UI.button("del_enqueue_vid", "Add Video Sequence to Render Queue…", lx, ly, lw, 34, { primary = true, font = UI.fonts.sm, align = "center" }) then
+        preflight.source = string.format("Video Sequence (%dx%d @ %.2f fps)", nle.width or 1920, nle.height or 1080, seq_fps)
+        preflight.range = string.format("[%d .. %d) (%.2fs · %s)", sf, ef, est_f / math.max(1, seq_fps), Deliver.use_work_area and "Work Area" or "Full Sequence")
+        preflight.frames = string.format("%d frames", est_f)
+        preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.vid_profile] or Deliver.vid_profile
+        preflight.chroma_warn = (Deliver.vid_profile == "web_h264")
+        if rep then
+            preflight.loop = tostring(rep.certification or "unknown"):upper()
+            preflight.loop_col = (rep.certification == "exact_seamless") and UI.theme.accent or UI.theme.warn
+        end
+
+        ly = ly + draw_preflight_summary(lx, ly, lw, preflight) + 10
+
+        if UI.button("del_enqueue_vid", "Add Video Sequence to Render Queue…", lx, ly, lw, 32, { primary = true, font = UI.fonts.sm, align = "center" }) then
             dispatch("delivery.enqueue_video", {
                 source_mode = "sequence",
                 profile = Deliver.vid_profile,
                 crf = Deliver.crf,
                 start_frame = sf,
                 end_frame = ef,
+                fps = seq_fps,
                 keep_audio = Deliver.keep_audio,
             })
         end
+        ly = ly + 38
     end
 
     if Deliver.last_export_msg then
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.accent or UI.theme.text)
-        love.graphics.printf(Deliver.last_export_msg, lx, my + mh - 46, lw, "left")
+        local _, ml = UI.fonts.xs:getWrap(Deliver.last_export_msg, lw)
+        love.graphics.printf(Deliver.last_export_msg, lx, ly + 4, lw, "left")
+        ly = ly + math.max(20, #ml * (UI.fonts.xs:getHeight() + 2) + 8)
     end
 
-    -- Right Pane: Preflight Warnings + Snapshot Render Queue
-    local qy = my + 98
+    local spec_content_h = (ly + (Deliver.spec_scroll or 0)) - ly0 + 12
+    UI.pop_clip()
+
+    Deliver._spec_max_scroll = math.max(0, spec_content_h - pane_h)
+    local ns_spec = UI.draw_scrollbar("deliver_spec_sb", lx_box, pane_y, lw_box, pane_h, Deliver.spec_scroll, spec_content_h)
+    Deliver.spec_scroll = math.max(0, math.min(Deliver._spec_max_scroll, ns_spec))
+
+    -- =========================================================================
+    -- RIGHT PANE: Filterable, Scrollable Render Queue + Selected Job Inspector (UX-37)
+    -- =========================================================================
+    local rx = mx + left_w + 10
+    local rw = math.max(120, right_w - 18)
+    local qy = pane_y + 2
+
     love.graphics.setFont(UI.fonts.sm)
     UI.set_color(UI.theme.text)
-    love.graphics.print("RENDER QUEUE (IMMUTABLE SNAPSHOTS)", rx, qy)
-    if UI.button("del_clear_q", "Clear Done", rx + rw - 82, qy - 3, 82, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+    local q_hdr = (rw < 300) and "RENDER QUEUE" or "RENDER QUEUE (SNAPSHOTS)"
+    love.graphics.print(UI.truncate(UI.fonts.sm, q_hdr, math.max(60, rw - 86)), rx, qy + 1)
+    if UI.button("del_clear_q", "Clear Done", rx + rw - 82, qy - 2, 82, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
         dispatch("delivery.clear_queue")
     end
-    qy = qy + 26
-    UI.dotted_hline(rx, qy, rw)
-    qy = qy + 8
-
-    -- Preflight offline warning
-    if (st.missing_media_count or 0) > 0 then
-        UI.set_color(UI.theme.danger_bg)
-        love.graphics.rectangle("fill", rx, qy, rw, 30)
-        UI.solid_rect_outline(rx, qy, rw, 30, UI.theme.danger)
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(UI.theme.danger)
-        love.graphics.print("Preflight: " .. tostring(st.missing_media_count) .. " missing media file(s) — relink first!", rx + 8, qy + 8)
-        qy = qy + 38
-    end
+    qy = qy + 24
 
     local jobs = state.export_queue or {}
-    if #jobs == 0 then
+    local c_all, c_act, c_fail, c_done = #jobs, 0, 0, 0
+    for _, j in ipairs(jobs) do
+        local jst = tostring(j.status or ""):lower()
+        if jst == "queued" or jst == "running" then c_act = c_act + 1
+        elseif jst == "failed" or jst == "cancelled" then c_fail = c_fail + 1
+        elseif jst == "done" then c_done = c_done + 1 end
+    end
+
+    -- Status filter chips (All | Active | Failed | Done)
+    local flts = {
+        { id = "all",    label = string.format("All (%d)", c_all) },
+        { id = "active", label = string.format("Active (%d)", c_act) },
+        { id = "failed", label = string.format("Failed (%d)", c_fail) },
+        { id = "done",   label = string.format("Done (%d)", c_done) },
+    }
+    local fx_c = rx
+    local fy_c = qy
+    for _, fl in ipairs(flts) do
+        local fw = UI.fonts.xs:getWidth(fl.label) + 10
+        if fx_c > rx and (fx_c + fw) > (rx + rw) then
+            fx_c = rx
+            fy_c = fy_c + 22
+        end
+        if UI.button("del_qflt_" .. fl.id, fl.label, fx_c, fy_c, fw, 19, { active = Deliver.queue_filter == fl.id, ghost = Deliver.queue_filter ~= fl.id, font = UI.fonts.xs, align = "center" }) then
+            Deliver.queue_filter = fl.id
+            Deliver.queue_scroll = 0
+        end
+        fx_c = fx_c + fw + 4
+    end
+    qy = fy_c + 23
+    UI.dotted_hline(rx, qy, rw)
+    qy = qy + 6
+
+    -- Filter job list (newest first) & resolve selected job
+    local filtered = {}
+    local sel_job = nil
+    for i = #jobs, 1, -1 do
+        local j = jobs[i]
+        if job_matches_filter(j, Deliver.queue_filter) then
+            filtered[#filtered + 1] = j
+        end
+        if Deliver.selected_job_id ~= nil and j.job_id == Deliver.selected_job_id then
+            sel_job = j
+        end
+    end
+    if not sel_job and #filtered > 0 then
+        sel_job = filtered[1]
+        Deliver.selected_job_id = sel_job.job_id
+    end
+
+    -- Reserve bottom inspector area when a job is selected
+    local det_h = sel_job and math.min(168, math.max(118, math.floor(pane_h * 0.36))) or 0
+    local q_list_y = qy
+    local q_list_h = math.max(60, (pane_y + pane_h) - q_list_y - det_h - (sel_job and 6 or 0))
+
+    -- Register high-z scroll region on Render Queue list (UX-37, z = 120)
+    UI.register_scroll_region("deliver_queue", rx, q_list_y, rw, q_list_h, 120, function(dy)
+        Deliver.queue_scroll = math.max(0, math.min(Deliver._queue_max_scroll or 0, (Deliver.queue_scroll or 0) - dy * 36))
+        return true
+    end)
+
+    UI.push_clip(rx, q_list_y, rw, q_list_h)
+    local q_inner_w = math.max(80, rw - 10)
+    local row_y0 = q_list_y
+    local row_y = row_y0 - (Deliver.queue_scroll or 0)
+
+    if #filtered == 0 then
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
-        love.graphics.printf("No queued jobs.\nQueued jobs snapshot the exact project revision so you can keep editing safely while exporting.", rx, qy + 8, rw, "left")
+        local empty_msg = (#jobs == 0)
+            and "No queued jobs.\nQueued jobs snapshot the exact project revision so you can keep editing safely while exporting."
+            or ("No jobs match filter '" .. tostring(Deliver.queue_filter) .. "'.")
+        love.graphics.printf(empty_msg, rx, q_list_y + 8, q_inner_w, "left")
+        row_y = row_y + 60
     else
-        for i = #jobs, 1, -1 do
-            local j = jobs[i]
-            if qy + 68 > my + mh - 10 then break end
-            UI.set_color(UI.theme.surface)
-            love.graphics.rectangle("fill", rx, qy, rw, 64)
-            UI.dotted_rect(rx, qy, rw, 64)
+        for _, j in ipairs(filtered) do
+            local row_h = 66
+            local is_sel = (sel_job and sel_job.job_id == j.job_id)
+            if row_y + row_h >= q_list_y and row_y <= q_list_y + q_list_h then
+                local jst = tostring(j.status or ""):lower()
+                local is_active = (jst == "running" or jst == "queued")
+                local is_failed = (jst == "failed" or jst == "cancelled")
+                local btn_reserve = (is_active or is_failed) and 64 or 4
+                local hov_row = UI.in_rect(rx, row_y, q_inner_w - btn_reserve, row_h) and UI.active_id == nil and UI.press_id == nil
 
-            love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(UI.theme.text)
-            love.graphics.print(UI.truncate(UI.fonts.xs, j.label or "Export", rw - 92), rx + 8, qy + 6)
-            local st_col = (j.status == "done") and UI.theme.accent or ((j.status == "failed" or j.status == "cancelled") and UI.theme.danger or UI.theme.warn)
-            UI.set_color(st_col)
-            love.graphics.print(tostring(j.phase or j.status):upper(), rx + rw - 84, qy + 6)
+                UI.set_color(is_sel and UI.theme.surface_active or (hov_row and UI.theme.surface_hi or UI.theme.surface))
+                love.graphics.rectangle("fill", rx, row_y, q_inner_w, row_h)
+                if is_sel then
+                    UI.solid_rect_outline(rx, row_y, q_inner_w, row_h, UI.theme.accent or UI.theme.border_solid)
+                else
+                    UI.dotted_rect(rx, row_y, q_inner_w, row_h)
+                end
 
-            -- Progress bar
-            local p = math.max(0, math.min(1, tonumber(j.progress) or 0))
-            UI.set_color(UI.theme.surface_active)
-            love.graphics.rectangle("fill", rx + 8, qy + 26, rw - 16, 8)
-            UI.set_color(st_col)
-            love.graphics.rectangle("fill", rx + 8, qy + 26, math.floor((rw - 16) * p), 8)
+                if hov_row and UI.pressed then
+                    Deliver.selected_job_id = j.job_id
+                    Deliver.detail_scroll = 0
+                end
 
-            local info_txt = string.format("%dx%d · %.0f%% · %.1fs", j.width or 0, j.height or 0, p * 100, j.elapsed_sec or 0)
-            if j.error and j.error ~= "" then info_txt = "ERR: " .. j.error end
-            UI.set_color(UI.theme.text_muted)
-            love.graphics.print(UI.truncate(UI.fonts.xs, info_txt, rw - 80), rx + 8, qy + 42)
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text)
+                local title = "#" .. tostring(j.job_id or "?") .. " " .. tostring(j.label or "Export")
+                love.graphics.print(UI.truncate(UI.fonts.xs, title, math.max(40, q_inner_w - 92)), rx + 8, row_y + 6)
+                local st_col = (jst == "done") and UI.theme.accent or (is_failed and UI.theme.danger or UI.theme.warn)
+                UI.set_color(st_col)
+                local badge = tostring(j.phase or j.status or ""):upper()
+                local bw = UI.fonts.xs:getWidth(badge)
+                love.graphics.print(badge, rx + q_inner_w - math.min(82, bw) - 8, row_y + 6)
 
-            if j.status == "running" or j.status == "queued" then
-                if UI.button("del_can_" .. tostring(j.job_id), "Cancel", rx + rw - 66, qy + 38, 58, 20, { danger = true, font = UI.fonts.xs, align = "center" }) then
-                    dispatch("delivery.cancel_job", j.job_id)
+                -- Progress bar
+                local p = math.max(0, math.min(1, tonumber(j.progress) or 0))
+                UI.set_color(UI.theme.bg)
+                love.graphics.rectangle("fill", rx + 8, row_y + 25, q_inner_w - 16, 7)
+                UI.set_color(st_col)
+                love.graphics.rectangle("fill", rx + 8, row_y + 25, math.floor((q_inner_w - 16) * p), 7)
+
+                local info_txt = string.format("%dx%d · %.0f%% · %.1fs", j.width or 0, j.height or 0, p * 100, j.elapsed_sec or 0)
+                if j.verification and j.verification.frame_count and j.verification.frame_count > 0 then
+                    info_txt = string.format("%df · %s/%s · %.1fs", j.verification.frame_count, tostring(j.verification.codec or ""), tostring(j.verification.pix_fmt or ""), j.elapsed_sec or 0)
+                end
+                if j.error and j.error ~= "" then
+                    info_txt = "ERR: " .. tostring(j.error)
+                end
+                UI.set_color(is_failed and UI.theme.danger or UI.theme.text_muted)
+                love.graphics.print(UI.truncate(UI.fonts.xs, info_txt, math.max(40, q_inner_w - btn_reserve - 12)), rx + 8, row_y + 41)
+
+                if is_active then
+                    if UI.button("del_can_" .. tostring(j.job_id), "Cancel", rx + q_inner_w - 60, row_y + 38, 54, 21, { danger = true, font = UI.fonts.xs, align = "center" }) then
+                        dispatch("delivery.cancel_job", j.job_id)
+                    end
+                elseif is_failed then
+                    if UI.button("del_ret_" .. tostring(j.job_id), "Retry", rx + q_inner_w - 60, row_y + 38, 54, 21, { font = UI.fonts.xs, align = "center" }) then
+                        dispatch("delivery.retry_job", j)
+                    end
                 end
             end
-            qy = qy + 70
+            row_y = row_y + row_h + 6
         end
+    end
+
+    local q_content_h = (row_y + (Deliver.queue_scroll or 0)) - row_y0 + 6
+    UI.pop_clip()
+
+    Deliver._queue_max_scroll = math.max(0, q_content_h - q_list_h)
+    local ns_q = UI.draw_scrollbar("deliver_queue_sb", rx, q_list_y, rw, q_list_h, Deliver.queue_scroll, q_content_h)
+    Deliver.queue_scroll = math.max(0, math.min(Deliver._queue_max_scroll, ns_q))
+
+    -- Selected Job Detail Inspector (full path, verified codec/pix_fmt/frames, full copyable error, Cancel/Retry/Copy Log)
+    if sel_job then
+        local dy = q_list_y + q_list_h + 6
+        UI.set_color(UI.theme.surface)
+        love.graphics.rectangle("fill", rx, dy, rw, det_h)
+        UI.solid_rect_outline(rx, dy, rw, det_h, UI.theme.border_solid)
+
+        local jst = tostring(sel_job.status or ""):lower()
+        local is_active = (jst == "running" or jst == "queued")
+        local is_failed = (jst == "failed" or jst == "cancelled")
+
+        -- Detail Header + Action Buttons
+        local now_t = love.timer and love.timer.getTime() or 0
+        local copy_lbl = (now_t < (Deliver._copied_until or 0)) and "Copied!" or "Copy Log"
+        local bx_r = rx + rw - 6
+        bx_r = bx_r - 68
+        if UI.button("del_det_copy", copy_lbl, bx_r, dy + 4, 68, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Copy full job details & error log" }) then
+            if love.system and love.system.setClipboardText then
+                pcall(love.system.setClipboardText, format_job_log(sel_job))
+            end
+            Deliver._copied_until = now_t + 1.5
+        end
+        if is_active then
+            bx_r = bx_r - 58
+            if UI.button("del_det_can", "Cancel", bx_r, dy + 4, 54, 20, { danger = true, font = UI.fonts.xs, align = "center" }) then
+                dispatch("delivery.cancel_job", sel_job.job_id)
+            end
+        elseif is_failed then
+            bx_r = bx_r - 56
+            if UI.button("del_det_ret", "Retry", bx_r, dy + 4, 52, 20, { primary = true, font = UI.fonts.xs, align = "center" }) then
+                dispatch("delivery.retry_job", sel_job)
+            end
+        end
+
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "JOB #" .. tostring(sel_job.job_id or "?") .. " DETAILS", math.max(40, bx_r - rx - 10)), rx + 8, dy + 6)
+        UI.dotted_hline(rx + 4, dy + 27, rw - 8)
+
+        -- Scrollable detail body
+        local dby = dy + 30
+        local dbh = math.max(30, det_h - 34)
+        UI.register_scroll_region("deliver_job_detail", rx + 4, dby, rw - 8, dbh, 121, function(wdy)
+            Deliver.detail_scroll = math.max(0, math.min(Deliver._detail_max_scroll or 0, (Deliver.detail_scroll or 0) - wdy * 30))
+            return true
+        end)
+
+        UI.push_clip(rx + 4, dby, rw - 14, dbh)
+        local d_w = math.max(60, rw - 22)
+        local dcy0 = dby + 2
+        local dcy = dcy0 - (Deliver.detail_scroll or 0)
+        local f = UI.fonts.xs
+        love.graphics.setFont(f)
+        local lh = f:getHeight() + 2
+
+        local function print_block(txt, col)
+            UI.set_color(col)
+            local _, lines = f:getWrap(txt, d_w)
+            love.graphics.printf(txt, rx + 8, dcy, d_w, "left")
+            dcy = dcy + math.max(1, #lines) * lh + 3
+        end
+
+        print_block("Path: " .. tostring(sel_job.output_path or "(unspecified)"), UI.theme.text)
+        print_block(string.format("Spec: %s · %dx%d @ %.2ffps · Frames [%d..%d]",
+            tostring(sel_job.profile or ""),
+            tonumber(sel_job.width) or 0, tonumber(sel_job.height) or 0, tonumber(sel_job.fps) or 0,
+            tonumber(sel_job.start_frame) or 0, tonumber(sel_job.end_frame) or 0), UI.theme.text_dim)
+
+        if sel_job.verification then
+            local v = sel_job.verification
+            local v_col = v.verified and UI.theme.accent or UI.theme.warn
+            print_block(string.format("Verified: %s · %d frames · codec=%s · pix_fmt=%s · %.2fs · audio=%s",
+                tostring(v.status or (v.verified and "verified" or "partial")),
+                tonumber(v.frame_count) or 0,
+                tostring(v.codec or "?"),
+                tostring(v.pix_fmt or "?"),
+                tonumber(v.duration_sec) or 0,
+                v.has_audio and "yes" or "no"), v_col)
+            if v.notes and #v.notes > 0 then
+                print_block("Notes: " .. table.concat(v.notes, " | "), UI.theme.text_muted)
+            end
+        end
+
+        if sel_job.error and sel_job.error ~= "" then
+            print_block("ERROR: " .. tostring(sel_job.error), UI.theme.danger)
+        end
+
+        local det_content_h = (dcy + (Deliver.detail_scroll or 0)) - dcy0 + 6
+        UI.pop_clip()
+
+        Deliver._detail_max_scroll = math.max(0, det_content_h - dbh)
+        local ns_d = UI.draw_scrollbar("deliver_det_sb", rx + 4, dby, rw - 6, dbh, Deliver.detail_scroll, det_content_h)
+        Deliver.detail_scroll = math.max(0, math.min(Deliver._detail_max_scroll, ns_d))
     end
 
     return true

@@ -1,5 +1,6 @@
--- Application Preferences Dialog (Studio Redesign Part I §10, ST-10, PREF-01..02)
+-- Application Preferences Dialog (Studio Redesign Part I §10, ST-10, PREF-01..02, UX-38, UX-46)
 -- Strictly separated from `.dith` project settings so changing preferences NEVER dirties or mutates open projects!
+-- Snapshots original prefs on open: live-previews theme/scale while open; Cancel/Esc restores snapshot cleanly.
 local UI = require("lib.ui")
 
 local PrefsDialog = {}
@@ -8,6 +9,13 @@ PrefsDialog.open = false
 PrefsDialog.category = "appearance"
 PrefsDialog.search = ""
 PrefsDialog.draft = nil
+PrefsDialog.snapshot = nil
+PrefsDialog.scroll = 0
+PrefsDialog._max_scroll = 0
+PrefsDialog.nav_scroll = 0
+PrefsDialog._nav_max_scroll = 0
+PrefsDialog._body_rect = nil
+PrefsDialog._pending_scale = nil
 
 local CATEGORIES = {
     { id = "general",    label = "General" },
@@ -20,6 +28,14 @@ local CATEGORIES = {
     { id = "shortcuts",  label = "Shortcuts" },
 }
 
+local SCALE_CHIPS = {
+    { value = 0.75, label = "75%" },
+    { value = 1.00, label = "100%" },
+    { value = 1.25, label = "125%" },
+    { value = 1.50, label = "150%" },
+    { value = 2.00, label = "200%" },
+}
+
 local function deepcopy(v)
     if type(v) ~= "table" then return v end
     local t = {}
@@ -27,7 +43,22 @@ local function deepcopy(v)
     return t
 end
 
+local function apply_appearance_live(prefs)
+    if not prefs then return end
+    if prefs.general then
+        UI.show_tips = (prefs.general.show_tips ~= false)
+    end
+    local app = prefs.appearance
+    if app then
+        UI.apply_theme(app.theme or "dark", app.high_contrast == true)
+        UI.set_scale(app.ui_scale or 1.0)
+        UI.compact_spacing = (app.compact_spacing == true)
+        UI.reduce_motion = (app.reduce_motion == true)
+    end
+end
+
 function PrefsDialog.show(current_prefs)
+    PrefsDialog.snapshot = deepcopy(current_prefs or {})
     PrefsDialog.draft = deepcopy(current_prefs or {})
     PrefsDialog.draft.general    = PrefsDialog.draft.general    or {}
     PrefsDialog.draft.appearance = PrefsDialog.draft.appearance or {}
@@ -37,14 +68,21 @@ function PrefsDialog.show(current_prefs)
     PrefsDialog.draft.recovery   = PrefsDialog.draft.recovery   or {}
     PrefsDialog.draft.export     = PrefsDialog.draft.export     or {}
     PrefsDialog.draft.shortcuts  = PrefsDialog.draft.shortcuts  or {}
+    PrefsDialog.scroll = 0
+    PrefsDialog.nav_scroll = 0
+    PrefsDialog._pending_scale = nil
     PrefsDialog.open = true
 end
 
 function PrefsDialog.close(orig_prefs)
     PrefsDialog.open = false
-    if orig_prefs and orig_prefs.appearance then
-        UI.apply_theme(orig_prefs.appearance.theme, orig_prefs.appearance.high_contrast)
+    PrefsDialog._pending_scale = nil
+    local restore = PrefsDialog.snapshot or orig_prefs
+    if restore then
+        apply_appearance_live(restore)
     end
+    PrefsDialog.snapshot = nil
+    PrefsDialog.draft = nil
     if UI.focused_input_id == "prefs_search" then UI.focused_input_id = nil end
 end
 
@@ -57,11 +95,19 @@ function PrefsDialog.draw(W, H, state, dispatch)
     if not PrefsDialog.open or not PrefsDialog.draft then return false end
     local d = PrefsDialog.draft
 
+    -- Apply deferred slider scale preview cleanly on mouse release
+    if PrefsDialog._pending_scale ~= nil and not UI.down then
+        UI.set_scale(PrefsDialog._pending_scale)
+        PrefsDialog._pending_scale = nil
+    end
+
+    -- Backdrop dim & scroll blocker (z = 110)
     love.graphics.setColor(0, 0, 0, 0.60)
     love.graphics.rectangle("fill", 0, 0, W, H)
+    UI.register_scroll_region("prefs_backdrop", 0, 0, W, H, 110, function() return true end)
 
-    local mw = math.min(760, W - 40)
-    local mh = math.min(540, H - 56)
+    local mw = math.min(780, math.max(300, W - 28))
+    local mh = math.min(540, math.max(240, H - 36))
     local mx = math.floor((W - mw) * 0.5)
     local my = math.floor((H - mh) * 0.5)
 
@@ -69,37 +115,71 @@ function PrefsDialog.draw(W, H, state, dispatch)
     love.graphics.rectangle("fill", mx, my, mw, mh)
     UI.solid_rect_outline(mx, my, mw, mh, UI.theme.border_solid)
 
-    -- Header
+    -- Header (responsive for 150%/200% scale)
+    local search_w = math.min(206, math.max(108, math.floor(mw * 0.30)))
     love.graphics.setFont(UI.fonts.md)
     UI.set_color(UI.theme.text)
-    love.graphics.print("PREFERENCES  (Application-Wide · Does Not Mutate Open Project)", mx + 14, my + 12)
-    UI.text_box("prefs_search", PrefsDialog.search, "Search settings…", mx + mw - 220, my + 8, 206, 26)
+    local hdr_txt = (mw < 620) and "PREFERENCES" or "PREFERENCES  (Application-Wide · Does Not Mutate Open Project)"
+    love.graphics.print(UI.truncate(UI.fonts.md, hdr_txt, math.max(70, mw - search_w - 30)), mx + 14, my + 12)
+    local _, cleared = UI.text_box("prefs_search", PrefsDialog.search, "Search settings…", mx + mw - search_w - 14, my + 8, search_w, 26, {
+        on_change = function(nv)
+            PrefsDialog.search = nv
+            PrefsDialog.scroll = 0
+        end,
+    })
+    if cleared then
+        PrefsDialog.search = ""
+        PrefsDialog.scroll = 0
+    end
     UI.dotted_hline(mx, my + 42, mw)
 
-    -- Left category sidebar
-    local nav_w = 176
+    -- Left category sidebar (scrollable at 200% scale)
+    local nav_w = math.min(176, math.max(106, math.floor(mw * 0.25)))
     local body_y = my + 44
-    local body_h = mh - 92
+    local body_h = math.max(80, mh - 92)
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", mx + 1, body_y, nav_w, body_h)
     UI.dotted_vline(mx + nav_w, body_y, body_h)
 
-    local ny = body_y + 10
+    UI.register_scroll_region("prefs_nav", mx + 1, body_y, nav_w - 1, body_h, 120, function(dy)
+        PrefsDialog.nav_scroll = math.max(0, math.min(PrefsDialog._nav_max_scroll or 0, (PrefsDialog.nav_scroll or 0) - dy * 30))
+        return true
+    end)
+
+    UI.push_clip(mx + 1, body_y, nav_w - 1, body_h)
+    local ny0 = body_y + 8
+    local ny = ny0 - (PrefsDialog.nav_scroll or 0)
+    local cat_h = 26
     for _, cat in ipairs(CATEGORIES) do
         local act = (PrefsDialog.category == cat.id)
-        if UI.button("pcat_" .. cat.id, cat.label, mx + 8, ny, nav_w - 16, 28, { active = act, font = UI.fonts.xs }) then
+        if UI.button("pcat_" .. cat.id, UI.truncate(UI.fonts.xs, cat.label, math.max(40, nav_w - 24)), mx + 8, ny, nav_w - 18, cat_h, { active = act, font = UI.fonts.xs }) then
             PrefsDialog.category = cat.id
+            PrefsDialog.scroll = 0
         end
-        ny = ny + 32
+        ny = ny + cat_h + 4
     end
+    local nav_content_h = (ny + (PrefsDialog.nav_scroll or 0)) - ny0 + 12
+    UI.pop_clip()
+    PrefsDialog._nav_max_scroll = math.max(0, nav_content_h - body_h)
+    local ns_nav = UI.draw_scrollbar("prefs_nav_sb", mx + 1, body_y, nav_w - 1, body_h, PrefsDialog.nav_scroll, nav_content_h)
+    PrefsDialog.nav_scroll = math.max(0, math.min(PrefsDialog._nav_max_scroll, ns_nav))
 
-    -- Right settings pane
-    local px = mx + nav_w + 18
-    local pw = mw - nav_w - 34
-    local py = body_y + 14
+    -- Right settings pane (high-z scroll region z=120 + scrollbar so 100% reachable at 200% scale!)
+    local body_x = mx + nav_w + 2
+    local body_w = math.max(120, mw - nav_w - 4)
+    local px = body_x + 12
+    local pw = math.max(100, body_w - 28)
+    local py0 = body_y + 10
+    local py = py0 - (PrefsDialog.scroll or 0)
     local q = PrefsDialog.search
 
-    UI.set_clip(mx + nav_w + 2, body_y, mw - nav_w - 4, body_h)
+    PrefsDialog._body_rect = { x = body_x, y = body_y, w = body_w, h = body_h }
+    UI.register_scroll_region("prefs_body", body_x, body_y, body_w, body_h, 120, function(dy)
+        PrefsDialog.scroll = math.max(0, math.min(PrefsDialog._max_scroll or 0, (PrefsDialog.scroll or 0) - dy * 34))
+        return true
+    end)
+
+    UI.push_clip(body_x, body_y, body_w, body_h)
 
     local cat = PrefsDialog.category
     if cat == "general" then
@@ -113,7 +193,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
             py = py + hh + 6
         end
         if matches_q(q, "recent projects limit count") then
-            local v, ch, hh = UI.slider("pg_rec", "Recent Projects Limit", d.general.recent_limit or 15, 5, 40, px, py, pw, { int = true, default = 15 })
+            local v, ch, hh = UI.slider("pg_rec", "Recent Projects Limit", d.general.recent_limit or 15, 5, 50, px, py, pw, { int = true, default = 15 })
             if ch then d.general.recent_limit = math.floor(v) end
             py = py + hh + 6
         end
@@ -122,9 +202,12 @@ function PrefsDialog.draw(W, H, state, dispatch)
             if ch then d.general.confirm_on_quit = v end
             py = py + hh + 4
         end
-        if matches_q(q, "tips hints") then
+        if matches_q(q, "tips hints tooltips") then
             local v, ch, hh = UI.toggle("pg_tips", "Show Interactive Tooltips", d.general.show_tips ~= false, px, py, pw)
-            if ch then d.general.show_tips = v end
+            if ch then
+                d.general.show_tips = v
+                UI.show_tips = v
+            end
             py = py + hh + 4
         end
 
@@ -137,14 +220,40 @@ function PrefsDialog.draw(W, H, state, dispatch)
             }, d.appearance.theme or "dark", px, py, pw)
             if ch then
                 d.appearance.theme = v
-                UI.apply_theme(v, d.appearance.high_contrast)
+                UI.apply_theme(v, d.appearance.high_contrast == true)
             end
             py = py + hh + 8
         end
-        if matches_q(q, "scale font size dpi") then
-            local v, ch, hh = UI.slider("pa_scale", "UI Scale (Logical)", d.appearance.ui_scale or 1.0, 0.75, 2.0, px, py, pw, { step = 0.05, default = 1.0, suffix = "x" })
-            if ch then d.appearance.ui_scale = v end
-            py = py + hh + 6
+        if matches_q(q, "scale font size dpi zoom") then
+            local cur_s = d.appearance.ui_scale or 1.0
+            local v, ch, hh, _, _, num_com = UI.slider("pa_scale", "UI Scale (Live Preview)", cur_s, 0.75, 2.0, px, py, pw, { step = 0.05, default = 1.0, suffix = "x" })
+            if ch then
+                d.appearance.ui_scale = v
+                if num_com or not UI.down then
+                    UI.set_scale(v)
+                    PrefsDialog._pending_scale = nil
+                else
+                    PrefsDialog._pending_scale = v
+                end
+            end
+            py = py + hh + 4
+            -- Quick live-preview scale chips
+            local sx = px
+            for _, sc in ipairs(SCALE_CHIPS) do
+                local sw = UI.fonts.xs:getWidth(sc.label) + 12
+                if sx > px and sx + sw > px + pw then
+                    sx = px
+                    py = py + 24
+                end
+                local is_act = math.abs((d.appearance.ui_scale or 1.0) - sc.value) < 0.02
+                if UI.button("pa_sc_" .. sc.label, sc.label, sx, py, sw, 20, { active = is_act, ghost = not is_act, font = UI.fonts.xs, align = "center" }) then
+                    d.appearance.ui_scale = sc.value
+                    UI.set_scale(sc.value)
+                    PrefsDialog._pending_scale = nil
+                end
+                sx = sx + sw + 4
+            end
+            py = py + 28
         end
         if matches_q(q, "high contrast border") then
             local v, ch, hh = UI.toggle("pa_hc", "High Contrast Borders", d.appearance.high_contrast == true, px, py, pw)
@@ -156,7 +265,18 @@ function PrefsDialog.draw(W, H, state, dispatch)
         end
         if matches_q(q, "compact spacing dense") then
             local v, ch, hh = UI.toggle("pa_cmp", "Compact Inspector Spacing", d.appearance.compact_spacing == true, px, py, pw)
-            if ch then d.appearance.compact_spacing = v end
+            if ch then
+                d.appearance.compact_spacing = v
+                UI.compact_spacing = v
+            end
+            py = py + hh + 4
+        end
+        if matches_q(q, "reduce motion accessibility animation") then
+            local v, ch, hh = UI.toggle("pa_rmot", "Reduce UI Motion (Static Caret)", d.appearance.reduce_motion == true, px, py, pw)
+            if ch then
+                d.appearance.reduce_motion = v
+                UI.reduce_motion = v
+            end
             py = py + hh + 4
         end
 
@@ -238,7 +358,8 @@ function PrefsDialog.draw(W, H, state, dispatch)
         py = py + rhh + 6
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
-        love.graphics.print("Autosaves write to XDG_STATE_HOME/undithered/recovery/ and NEVER overwrite manual .dith saves.", px, py + 4)
+        love.graphics.printf("Autosaves write to XDG_STATE_HOME/undithered/recovery/ and NEVER overwrite manual .dith saves.", px, py + 4, pw, "left")
+        py = py + 34
 
     elseif cat == "export" then
         local v, ch, hh = UI.switcher("pex_img", "Default Still Image Format", {
@@ -261,6 +382,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
             { value = "cpu",  label = "Force CPU x264" },
         }, d.export.hardware_encoder or "auto", px, py, pw)
         if hch then d.export.hardware_encoder = hw end
+        py = py + hhh + 8
 
     elseif cat == "shortcuts" then
         local v, ch, hh = UI.switcher("psk_prof", "Keyboard Shortcut Profile", {
@@ -272,42 +394,88 @@ function PrefsDialog.draw(W, H, state, dispatch)
         py = py + hh + 10
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_dim)
-        local legend = {
-            "Ctrl+K        Command Palette        Ctrl+S / Shift+S   Save / Save As (.dith)",
-            "Ctrl+Z / Y    Undo / Redo            Ctrl+E             Deliver / Export Screen",
-            "Space / J K L Play / Shuttle         Left / Right       Step 1 Frame",
-            "V / X (or C)  Select / Razor Tool    I / O              Mark Work Area / Source",
-            "U             Reveal Animated Props  F9                 Easy Ease Selected Keys",
-            "0 / 1 / \\     Fit / 1:1 / Compare    Ctrl+,             Preferences",
-        }
+        local prof = d.shortcuts.profile or "default"
+        local legend
+        if prof == "kdenlive" then
+            legend = {
+                "S / X         Select / Razor Tool    Shift+R            Split Clip at Playhead",
+                "I / O         Mark Work Area In/Out  Space / J K L      Play / Shuttle",
+                "Ctrl+K        Command Palette        Ctrl+S / Shift+S   Save / Save As (.dith)",
+                "Ctrl+Z / Y    Undo / Redo            Ctrl+E             Deliver / Export Screen",
+                "U             Toggle Animated Only   0 / 1 / \\          Fit / 1:1 / Compare",
+            }
+        elseif prof == "after_effects" then
+            legend = {
+                "V / Ctrl+Sh+D Select / Split Layer   B / N              Mark Work Area In/Out",
+                "U             Toggle Animated Only   Space / J K L      Play / Shuttle",
+                "Ctrl+K        Command Palette        Ctrl+S / Shift+S   Save / Save As (.dith)",
+                "Ctrl+Z / Y    Undo / Redo            Ctrl+E             Deliver / Export Screen",
+                "0 / 1 / \\     Fit / 1:1 / Compare    Ctrl+,             Preferences",
+            }
+        else
+            legend = {
+                "Ctrl+K        Command Palette        Ctrl+S / Shift+S   Save / Save As (.dith)",
+                "Ctrl+Z / Y    Undo / Redo            Ctrl+E             Deliver / Export Screen",
+                "Space / J K L Play / Shuttle         Left / Right       Step 1 Frame",
+                "V / X (or C)  Select / Razor Tool    S                  Split Clip at Playhead",
+                "I / O         Mark Work Area In/Out  U                  Toggle Animated Only",
+                "0 / 1 / \\     Fit / 1:1 / Compare    Ctrl+,             Preferences",
+            }
+        end
         for _, line in ipairs(legend) do
-            love.graphics.print(line, px, py)
-            py = py + 20
+            love.graphics.print(UI.truncate(UI.fonts.xs, line, pw), px, py)
+            py = py + 19
         end
     end
 
-    UI.set_clip()
+    local content_h = (py + (PrefsDialog.scroll or 0)) - py0 + 16
+    UI.pop_clip()
 
-    -- Footer Bar: Restore Category Defaults | Cancel | Save & Apply
+    PrefsDialog._max_scroll = math.max(0, content_h - body_h)
+    local ns_body = UI.draw_scrollbar("prefs_body_sb", body_x, body_y, body_w, body_h, PrefsDialog.scroll, content_h)
+    PrefsDialog.scroll = math.max(0, math.min(PrefsDialog._max_scroll, ns_body))
+
+    -- Footer Bar: Restore Category Defaults | Cancel | Apply & Save
     local fy = my + mh - 46
     UI.dotted_hline(mx, fy, mw)
-    if UI.button("p_reset_cat", "Restore Category Defaults", mx + 14, fy + 9, 200, 28, { font = UI.fonts.xs, align = "center" }) then
+    local rst_w = math.min(200, math.max(108, math.floor(mw * 0.30)))
+    local rst_lbl = (rst_w < 160) and "Reset Defaults" or "Restore Category Defaults"
+    if UI.button("p_reset_cat", rst_lbl, mx + 14, fy + 9, rst_w, 28, { font = UI.fonts.xs, align = "center" }) then
         dispatch("prefs.reset_category", PrefsDialog.category)
     end
-    if UI.button("p_cancel", "Cancel", mx + mw - 216, fy + 9, 92, 28, { font = UI.fonts.xs, align = "center" }) then
+    local app_w = math.min(104, math.max(72, math.floor(mw * 0.16)))
+    local can_w = math.min(92, math.max(60, math.floor(mw * 0.14)))
+    if UI.button("p_cancel", "Cancel", mx + mw - app_w - can_w - 22, fy + 9, can_w, 28, { font = UI.fonts.xs, align = "center" }) then
         PrefsDialog.close(state.prefs)
+        return true
     end
-    if UI.button("p_apply", "Apply & Save", mx + mw - 116, fy + 9, 104, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
+    if UI.button("p_apply", "Apply & Save", mx + mw - app_w - 14, fy + 9, app_w, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
+        local to_save = d
         PrefsDialog.open = false
+        PrefsDialog.snapshot = nil
+        PrefsDialog.draft = nil
+        PrefsDialog._pending_scale = nil
         if UI.focused_input_id == "prefs_search" then UI.focused_input_id = nil end
-        dispatch("prefs.save", d)
+        dispatch("prefs.save", to_save)
+        return true
     end
     return true
 end
 
+function PrefsDialog.on_wheel(wy)
+    if not PrefsDialog.open or not PrefsDialog._body_rect then return false end
+    local r = PrefsDialog._body_rect
+    if UI.in_rect(r.x, r.y, r.w, r.h) then
+        PrefsDialog.scroll = math.max(0, math.min(PrefsDialog._max_scroll or 0, (PrefsDialog.scroll or 0) - wy * 34))
+        return true
+    end
+    return false
+end
+
 function PrefsDialog.handle_text(t)
     if PrefsDialog.open and UI.focused_input_id == "prefs_search" then
-        PrefsDialog.search = PrefsDialog.search .. t
+        PrefsDialog.search = UI.text_edit_insert("prefs_search", PrefsDialog.search, t)
+        PrefsDialog.scroll = 0
         return true
     end
     return false
@@ -315,14 +483,28 @@ end
 
 function PrefsDialog.handle_key(key, orig_prefs)
     if not PrefsDialog.open then return false end
+    if UI.focused_input_id == "prefs_search" then
+        local ns, handled, submitted, cancelled = UI.text_edit_key("prefs_search", PrefsDialog.search, key)
+        if ns ~= PrefsDialog.search then
+            PrefsDialog.search = ns
+            PrefsDialog.scroll = 0
+        end
+        if submitted then
+            UI.focused_input_id = nil
+            return true
+        end
+        if cancelled then
+            UI.focused_input_id = nil
+            return true
+        end
+        if handled then return true end
+    end
     if key == "escape" then
         PrefsDialog.close(orig_prefs)
         return true
-    elseif UI.focused_input_id == "prefs_search" and key == "backspace" then
-        PrefsDialog.search = UI.utf8_pop(PrefsDialog.search)
-        return true
     end
-    return false
+    -- Swallow all background shortcuts while Preferences modal is open (UX-41)
+    return true
 end
 
 return PrefsDialog

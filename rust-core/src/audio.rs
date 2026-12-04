@@ -384,9 +384,11 @@ pub fn mix_audio_block(
             let clip_gain = tr_gain * db_to_linear(clip.gain_db);
             let src_rate = Rate::from_f64(clip.source_fps);
             let src_in_s = RationalTime::from_frames(clip.in_frame as i64, src_rate)
-                .to_audio_sample(buf.sample_rate as i64, RoundPolicy::Nearest) as f64;
+                .to_audio_sample(buf.sample_rate as i64, RoundPolicy::Nearest)
+                .clamp(0, src_frames as i64) as f64;
             let src_out_s = RationalTime::from_frames(clip.out_frame as i64, src_rate)
-                .to_audio_sample(buf.sample_rate as i64, RoundPolicy::Nearest) as f64;
+                .to_audio_sample(buf.sample_rate as i64, RoundPolicy::Nearest)
+                .clamp(0, src_frames as i64) as f64;
             let fade_in_s = RationalTime::from_frames(clip.fade_in_frames as i64, project_rate)
                 .to_audio_sample(sr, RoundPolicy::Nearest)
                 .max(0) as f32;
@@ -397,6 +399,7 @@ pub fn mix_audio_block(
             let rate_ratio = (buf.sample_rate as f64 / sr as f64) * (clip.speed.clamp(0.1, 16.0) as f64);
             let ov_start = clip_start_s.max(start_sample);
             let ov_end = clip_end_s.min(block_end);
+            let last_src_idx = (src_frames - 1) as f64;
 
             for s in ov_start..ov_end {
                 let rel_s = (s - clip_start_s) as f64;
@@ -412,11 +415,11 @@ pub fn mix_audio_block(
                 }
 
                 let src_pos = if clip.reverse {
-                    src_out_s - 1.0 - rel_s * rate_ratio
+                    (src_out_s - 1.0).max(0.0) - rel_s * rate_ratio
                 } else {
                     src_in_s + rel_s * rate_ratio
                 };
-                if src_pos < 0.0 || src_pos >= (src_frames - 1) as f64 {
+                if src_pos < 0.0 || src_pos > last_src_idx {
                     continue;
                 }
                 let i0 = src_pos.floor() as usize;
@@ -783,4 +786,53 @@ pub fn evaluate_driver(
     };
     let _ = PI; // silence unused if needed
     combined.clamp(drv.clamp_min, drv.clamp_max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn mix_audio_block_reverses_pcm_samples_accurately() {
+        let sr = 48_000u32;
+        // Build a 30-frame (1.0s at 30fps = 48,000 stereo frames) linear ramp [0.0 .. 1.0]
+        let n = 48_000usize;
+        let mut samples = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let v = (i as f32) / ((n - 1) as f32);
+            samples.push(v);
+            samples.push(v);
+        }
+        let buf = AudioBuffer::from_stereo_samples(samples, sr);
+        let mut cache = HashMap::new();
+        cache.insert("ramp.wav".to_string(), buf);
+
+        let proj_rate = Rate::new(30, 1);
+        let mut track = AudioTrack::default(); // pan = 0.0 => unity gain (cos(pi/4) * sqrt(2) == 1.0)
+        track.clips.push(AudioClip {
+            id: 1,
+            name: "Ramp".into(),
+            path: "ramp.wav".into(),
+            timeline_start: 0,
+            in_frame: 0,
+            out_frame: 30,
+            source_fps: 30.0,
+            source_frames: 30,
+            speed: 1.0,
+            reverse: true,
+            ..AudioClip::default()
+        });
+
+        let (mixed, _meter) = mix_audio_block(&[track], proj_rate, 0, n, sr as i64, &cache);
+        // Sample 0 of reversed output must read the final sample (~1.0), NOT drop to 0.0!
+        assert!(
+            (mixed[0] - 1.0).abs() < 1e-3,
+            "First reversed sample must equal end of ramp (~1.0), got {}",
+            mixed[0]
+        );
+        // Midpoint must be ~0.5 and final sample must approach 0.0
+        assert!((mixed[n] - 0.5).abs() < 1e-2);
+        assert!(mixed[(n - 1) * 2].abs() < 1e-3);
+    }
 }

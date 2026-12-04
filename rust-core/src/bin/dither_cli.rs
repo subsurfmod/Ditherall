@@ -37,6 +37,7 @@ USAGE:
   dither-cli list-palettes
   dither-cli list-presets
   dither-cli list-effects [--json]
+  dither-cli list-parameters [--json]
   dither-cli image <input> <output> [--preset <id|file.json>] [--algo <Algorithm>] [--palette <id>] [--scale <1..16>] [--spread <0..4>] [--pattern <img.png>]
   dither-cli render-preset <input> <output> --preset <id|file.json> [--pattern <img.png>]
   dither-cli project validate <file.dith|file.undither>
@@ -361,6 +362,19 @@ fn main() {
                     println!("  {:24}  [v{}]  {} ({} params)", s.kind, s.renderer_version, s.label, s.params.len());
                 }
             }
+        }
+        "list-parameters" => {
+            let algos: Vec<_> = Algorithm::ALL.iter().map(|a| a.info()).collect();
+            let schemas = dither_core::registry::cached_effect_schemas();
+            let recipes = dither_core::animation::builtin_motion_presets(150, 1);
+            let out = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "algorithms": algos,
+                "effect_schemas": schemas,
+                "spectral_numeric_ids": dither_core::modulation::ALL_SPECTRAL_NUMERIC_IDS.as_slice(),
+                "motion_recipes": recipes,
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()));
         }
         "image" | "render-preset" => {
             let is_render_preset = args[1] == "render-preset";

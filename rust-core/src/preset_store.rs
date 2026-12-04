@@ -15,6 +15,7 @@ use crate::nle::{EffectKind, EffectLayer, NleProject};
 pub const PRESET_FORMAT_TAG: &str = "undithered.preset";
 pub const PRESET_SCHEMA_VERSION: u32 = 2;
 pub const MAX_PRESET_BYTES: usize = 4 * 1024 * 1024;
+pub const GRADIENT_STOP_IDS_KEY: &str = "gradient_stop_ids";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -134,6 +135,125 @@ impl Default for RecipeStage {
     }
 }
 
+/// Count gradient stops on an `EffectLayer` across top-level `gradient`, standalone `spectral_config`,
+/// and nested `dither_config.dither.spectral`.
+pub fn layer_gradient_stop_count(layer: &EffectLayer) -> usize {
+    if !layer.gradient.is_empty() {
+        layer.gradient.len()
+    } else if let Some(ref spec) = layer.spectral_config {
+        spec.gradient.len()
+    } else if let Some(ref dc) = layer.dither_config {
+        dc.dither
+            .spectral
+            .as_ref()
+            .map(|s| s.gradient.len())
+            .unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Normalize & preserve stable, unique gradient stop IDs on an `EffectLayer` (`ENG-T21` / `ENG-T22`)
+/// without altering existing stop IDs or gradient colors/positions.
+pub fn ensure_stable_gradient_stop_ids(layer: &mut EffectLayer) {
+    let stop_count = layer_gradient_stop_count(layer);
+    if stop_count == 0 {
+        return;
+    }
+
+    let existing: Vec<String> = layer
+        .string_params
+        .get(GRADIENT_STOP_IDS_KEY)
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut used: HashSet<String> = HashSet::with_capacity(stop_count);
+    let mut final_ids: Vec<String> = Vec::with_capacity(stop_count);
+    let mut next_num = 1usize;
+
+    for i in 0..stop_count {
+        if let Some(cand) = existing.get(i) {
+            if used.insert(cand.clone()) {
+                final_ids.push(cand.clone());
+                continue;
+            }
+        }
+        loop {
+            let gen_id = format!("stop_{next_num}");
+            next_num += 1;
+            if used.insert(gen_id.clone()) {
+                final_ids.push(gen_id);
+                break;
+            }
+        }
+    }
+
+    layer
+        .string_params
+        .insert(GRADIENT_STOP_IDS_KEY.to_string(), final_ids.join(","));
+}
+
+fn bump_next_id_above_existing(project: &mut NleProject) {
+    let mut max_seen = project.next_id;
+    let mut observe = |id: u64| {
+        if id >= max_seen {
+            max_seen = id.saturating_add(1);
+        }
+    };
+    for fx in &project.effect_layers {
+        observe(fx.id);
+    }
+    for fx in &project.image_effect_layers {
+        observe(fx.id);
+    }
+    for tr in &project.tracks {
+        observe(tr.id);
+        for fx in &tr.effects {
+            observe(fx.id);
+        }
+        for cl in &tr.clips {
+            observe(cl.id);
+            for fx in &cl.effects {
+                observe(fx.id);
+            }
+        }
+    }
+    for atr in &project.audio_tracks {
+        observe(atr.id);
+        for ac in &atr.clips {
+            observe(ac.id);
+        }
+    }
+    if let Some(ref doc) = project.image_doc {
+        for fx in &doc.master_fx {
+            observe(fx.id);
+        }
+        for l in &doc.layers {
+            observe(l.id);
+            for fx in &l.effects {
+                observe(fx.id);
+            }
+        }
+    }
+    for c in &project.compositions {
+        for fx in &c.master_fx {
+            observe(fx.id);
+        }
+        for l in &c.layers {
+            observe(l.id);
+            for fx in &l.effects {
+                observe(fx.id);
+            }
+        }
+    }
+    project.next_id = max_seen.max(1);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PresetRecord {
@@ -178,7 +298,7 @@ impl Default for PresetRecord {
 
 impl PresetRecord {
     /// Strict validation (Doc 3 §4.3, P09): finite numbers, unique local IDs, valid macro references,
-    /// supported schema version, and no dependency errors.
+    /// finite gradient stops, supported schema version, and no dependency errors.
     pub fn validate(&self) -> Result<Vec<String>, String> {
         let mut warnings = Vec::new();
         if self.preset_id.trim().is_empty() {
@@ -209,8 +329,19 @@ impl PresetRecord {
                     return Err(format!("Non-finite parameter '{}' in stage '{}'", k, st.local_id));
                 }
             }
+            for (gi, gstop) in st.layer.gradient.iter().enumerate() {
+                if !gstop.position.is_finite() || !(0.0..=1.0).contains(&gstop.position) {
+                    return Err(format!(
+                        "Invalid gradient stop #{gi} position {} in stage '{}'",
+                        gstop.position, st.local_id
+                    ));
+                }
+            }
             if let Some(ref uk) = st.unknown_kind_raw {
-                warnings.push(format!("Unknown effect kind '{}' preserved disabled as placeholder", uk));
+                warnings.push(format!(
+                    "Unknown effect kind '{}' preserved disabled as placeholder",
+                    uk
+                ));
             }
         }
         let mut macro_ids: HashSet<&str> = HashSet::new();
@@ -234,6 +365,7 @@ impl PresetRecord {
     }
 
     /// Evaluate macro bindings onto cloned stage layers in deterministic order (Doc 3 §4.6).
+    /// Never mutates `self` (built-in or user `PresetRecord` stays 100% untouched).
     pub fn evaluate_stages_with_macros(&self) -> Vec<EffectLayer> {
         let mut by_local: HashMap<&str, usize> = HashMap::new();
         let mut out: Vec<EffectLayer> = Vec::with_capacity(self.stages.len());
@@ -243,6 +375,7 @@ impl PresetRecord {
             if st.unknown_kind_raw.is_some() {
                 l.enabled = false;
             }
+            ensure_stable_gradient_stop_ids(&mut l);
             out.push(l);
         }
 
@@ -252,20 +385,18 @@ impl PresetRecord {
                 let Some(&idx) = by_local.get(b.effect_local_id.as_str()) else {
                     continue;
                 };
-                let t = match b.curve {
-                    MacroCurve::Linear => norm,
-                    MacroCurve::Inverted => 1.0 - norm,
+                let v = match b.curve {
+                    MacroCurve::Linear => b.out_min + (b.out_max - b.out_min) * norm,
+                    MacroCurve::Inverted => b.out_min + (b.out_max - b.out_min) * (1.0 - norm),
                     MacroCurve::Log => {
                         if b.out_min > 0.0 && b.out_max > b.out_min {
                             let ratio = (b.out_max / b.out_min).ln();
-                            let v = b.out_min * (ratio * norm).exp();
-                            out[idx].params.insert(b.parameter.clone(), v);
-                            continue;
+                            b.out_min * (ratio * norm).exp()
+                        } else {
+                            b.out_min + (b.out_max - b.out_min) * (norm * norm)
                         }
-                        norm * norm
                     }
                 };
-                let v = b.out_min + (b.out_max - b.out_min) * t;
                 if b.parameter == "opacity" {
                     out[idx].opacity = v.clamp(0.0, 1.0);
                 } else {
@@ -276,17 +407,33 @@ impl PresetRecord {
         out
     }
 
-    /// Instantiate this recipe into fresh document-unique EffectLayers (allocating new monotonic IDs, P06!).
+    /// Instantiate this recipe into fresh document-unique EffectLayers (allocating new monotonic IDs
+    /// and preserving stable gradient stop IDs, P06 / ENG-T21!).
     pub fn instantiate(&self, project: &mut NleProject) -> Vec<EffectLayer> {
+        bump_next_id_above_existing(project);
         let evaluated = self.evaluate_stages_with_macros();
         evaluated
             .into_iter()
             .map(|mut l| {
                 l.id = project.alloc_id();
+                ensure_stable_gradient_stop_ids(&mut l);
                 l
             })
             .collect()
     }
+}
+
+/// Authoritative validated v2 preset instantiation (`ENG-T21`):
+/// - Validates `preset` without mutating `project` on error.
+/// - Never mutates built-in or source `PresetRecord`s.
+/// - Assigns strictly unique monotonic effect IDs above all existing IDs in `project`.
+/// - Preserves stable gradient stop IDs across every stage.
+pub fn instantiate_preset_v2(
+    preset: &PresetRecord,
+    project: &mut NleProject,
+) -> Result<Vec<EffectLayer>, String> {
+    preset.validate()?;
+    Ok(preset.instantiate(project))
 }
 
 /// Convert all immutable built-in `StylePreset`s into inspectable v2 `PresetRecord` recipes (Doc 3 §4.5, P01/P07).
@@ -297,13 +444,18 @@ pub fn builtin_preset_records() -> Vec<PresetRecord> {
             let mut stages = Vec::new();
             let mut requires_temporal = false;
             if !sp.effect_chain.is_empty() {
-                for (i, layer) in sp.effect_chain.into_iter().enumerate() {
+                for (i, mut layer) in sp.effect_chain.into_iter().enumerate() {
                     if matches!(
                         layer.kind,
-                        EffectKind::Datamosh | EffectKind::SlitScan | EffectKind::VideoFeedback | EffectKind::RgbTimeSplit | EffectKind::FrameHold
+                        EffectKind::Datamosh
+                            | EffectKind::SlitScan
+                            | EffectKind::VideoFeedback
+                            | EffectKind::RgbTimeSplit
+                            | EffectKind::FrameHold
                     ) {
                         requires_temporal = true;
                     }
+                    ensure_stable_gradient_stop_ids(&mut layer);
                     stages.push(RecipeStage {
                         local_id: format!("stage_{}", i + 1),
                         layer,
@@ -315,6 +467,7 @@ pub fn builtin_preset_records() -> Vec<PresetRecord> {
                 let mut d = EffectLayer::new(1, EffectKind::Dither);
                 d.name = format!("Dither: {}", sp.name);
                 d.dither_config = Some(sp.config);
+                ensure_stable_gradient_stop_ids(&mut d);
                 stages.push(RecipeStage {
                     local_id: "dither_1".to_string(),
                     layer: d,
@@ -444,18 +597,11 @@ pub fn save_user_preset_to_dir(dir: &Path, preset: &PresetRecord) -> Result<Path
     std::fs::create_dir_all(dir).map_err(|e| format!("create preset dir failed: {e}"))?;
     let slug = sanitize_filename_slug(&preset.preset_id);
     let final_path = dir.join(format!("{slug}.undither-preset.json"));
-    let tmp_path = dir.join(format!(".{slug}.tmp.json"));
-    let json = serde_json::to_string_pretty(preset).map_err(|e| format!("serialize preset failed: {e}"))?;
+    let json = serde_json::to_vec_pretty(preset).map_err(|e| format!("serialize preset failed: {e}"))?;
     if json.len() > MAX_PRESET_BYTES {
         return Err("Preset exceeds maximum allowed size (4 MiB)".into());
     }
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path).map_err(|e| format!("create tmp preset failed: {e}"))?;
-        f.write_all(json.as_bytes()).map_err(|e| format!("write tmp preset failed: {e}"))?;
-        f.sync_all().map_err(|e| format!("sync tmp preset failed: {e}"))?;
-    }
-    std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("atomic rename failed: {e}"))?;
+    crate::project_io::atomic_write_verified(&final_path, &json)?;
     Ok(final_path)
 }
 
@@ -484,10 +630,10 @@ pub fn parse_preset_json(raw: &str) -> Result<(PresetRecord, Vec<String>), Strin
 
     // Check for v2 `undithered.preset` format
     if obj.get("format").and_then(|v| v.as_str()) == Some(PRESET_FORMAT_TAG) {
-        // Parse stages leniently so unknown EffectKind values become disabled placeholders (P09!)
         if let Ok(mut rec) = serde_json::from_value::<PresetRecord>(val.clone()) {
             let raw_stages = obj.get("stages").and_then(|v| v.as_array());
             for (i, st) in rec.stages.iter_mut().enumerate() {
+                ensure_stable_gradient_stop_ids(&mut st.layer);
                 if st.layer.kind == EffectKind::Unknown {
                     st.layer.enabled = false;
                     let uk = raw_stages
@@ -523,7 +669,8 @@ pub fn parse_preset_json(raw: &str) -> Result<(PresetRecord, Vec<String>), Strin
         let mut warns = Vec::new();
         if let Some(arr) = obj.get("stages").and_then(|v| v.as_array()) {
             for (i, st_v) in arr.iter().enumerate() {
-                if let Ok(st) = serde_json::from_value::<RecipeStage>(st_v.clone()) {
+                if let Ok(mut st) = serde_json::from_value::<RecipeStage>(st_v.clone()) {
+                    ensure_stable_gradient_stop_ids(&mut st.layer);
                     rec.stages.push(st);
                 } else {
                     let lid = st_v
@@ -562,9 +709,13 @@ pub fn parse_preset_json(raw: &str) -> Result<(PresetRecord, Vec<String>), Strin
     let mut stages = Vec::new();
     if let Some(arr) = obj.get("_effect_layers").and_then(|v| v.as_array()) {
         if !arr.is_empty() {
-            warnings.push("Migrated legacy v1 _effect_layers chain into v2 recipe (explicit workspace target required)".into());
+            warnings.push(
+                "Migrated legacy v1 _effect_layers chain into v2 recipe (explicit workspace target required)"
+                    .into(),
+            );
             for (i, lv) in arr.iter().enumerate() {
-                if let Ok(layer) = serde_json::from_value::<EffectLayer>(lv.clone()) {
+                if let Ok(mut layer) = serde_json::from_value::<EffectLayer>(lv.clone()) {
+                    ensure_stable_gradient_stop_ids(&mut layer);
                     stages.push(RecipeStage {
                         local_id: format!("legacy_{}", i + 1),
                         layer,
@@ -639,5 +790,80 @@ pub fn fork_preset_as_user(base: &PresetRecord, new_name: &str) -> PresetRecord 
     if !copy.tags.iter().any(|t| t == "custom") {
         copy.tags.push("custom".into());
     }
+    for st in &mut copy.stages {
+        ensure_stable_gradient_stop_ids(&mut st.layer);
+    }
     copy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instantiate_preset_v2_assigns_unique_ids_preserves_stop_ids_and_keeps_builtins_immutable() {
+        let builtins = builtin_preset_records();
+        let spectral_preset = builtins
+            .iter()
+            .find(|p| p.stages.iter().any(|s| layer_gradient_stop_count(&s.layer) > 0))
+            .expect("At least one built-in preset has gradient stops")
+            .clone();
+        let before_json = serde_json::to_string(&spectral_preset).unwrap();
+
+        let mut proj = NleProject::default();
+        // Pre-populate an effect with high ID 500 while next_id is still 10 to test collision safety!
+        proj.effect_layers.push(EffectLayer::new(500, EffectKind::Blur));
+
+        let inst1 = instantiate_preset_v2(&spectral_preset, &mut proj).expect("instantiate 1");
+        let inst2 = instantiate_preset_v2(&spectral_preset, &mut proj).expect("instantiate 2");
+
+        // Built-in record must remain 100% byte-for-byte untouched
+        assert_eq!(serde_json::to_string(&spectral_preset).unwrap(), before_json);
+
+        // Every instantiated EffectLayer ID must be > 500 and globally unique
+        let mut ids = HashSet::new();
+        ids.insert(500u64);
+        for l in inst1.iter().chain(inst2.iter()) {
+            assert!(l.id > 500, "Instantiated ID {} collided below 500", l.id);
+            assert!(ids.insert(l.id), "Duplicate instantiated effect ID {}", l.id);
+        }
+
+        // Gradient-bearing stage must preserve identical stable stop IDs across instantiations,
+        // and custom user stop IDs must survive untouched!
+        for (l1, l2) in inst1.iter().zip(inst2.iter()) {
+            let n_stops = layer_gradient_stop_count(l1);
+            if n_stops > 0 {
+                let s1 = l1.string_params.get(GRADIENT_STOP_IDS_KEY).expect("stop IDs present");
+                let s2 = l2.string_params.get(GRADIENT_STOP_IDS_KEY).expect("stop IDs present");
+                assert_eq!(s1, s2);
+                assert_eq!(s1.split(',').count(), n_stops);
+            }
+        }
+
+        let mut forked = fork_preset_as_user(&spectral_preset, "Custom Stops");
+        let grad_stage = forked
+            .stages
+            .iter_mut()
+            .find(|s| layer_gradient_stop_count(&s.layer) > 0)
+            .unwrap();
+        let n_stops = layer_gradient_stop_count(&grad_stage.layer);
+        let custom_ids: Vec<String> = (0..n_stops)
+            .map(|i| format!("custom_anchor_{i}"))
+            .collect();
+        let expected_custom = custom_ids.join(",");
+        grad_stage
+            .layer
+            .string_params
+            .insert(GRADIENT_STOP_IDS_KEY.into(), expected_custom.clone());
+
+        let inst_custom = instantiate_preset_v2(&forked, &mut proj).unwrap();
+        let inst_grad = inst_custom
+            .iter()
+            .find(|l| layer_gradient_stop_count(l) > 0)
+            .unwrap();
+        assert_eq!(
+            inst_grad.string_params.get(GRADIENT_STOP_IDS_KEY).map(|s| s.as_str()),
+            Some(expected_custom.as_str())
+        );
+    }
 }

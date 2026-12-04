@@ -42,6 +42,11 @@ pub fn apply_dithering_with_ctx(
 ) -> Vec<u8> {
     use Algorithm::*;
     let frame_idx = ctx.frame_idx;
+    let explicit_phase = if cfg.phase_override || cfg.phase_turns.abs() > 1e-7 {
+        Some(cfg.phase_turns)
+    } else {
+        Option::None
+    };
     let out = match cfg.algorithm {
         Bypass => src_rgba.to_vec(),
 
@@ -101,7 +106,7 @@ pub fn apply_dithering_with_ctx(
             (0.5 + cfg.threshold_bias).clamp(0.1, 0.9),
             if cfg.halftone_angle >= 120.0 { 1.25 } else if cfg.halftone_angle >= 60.0 { 0.85 } else { 0.0 },
             frame_idx,
-            if cfg.phase_turns.abs() > 1e-7 { Some(cfg.phase_turns) } else { Option::None },
+            explicit_phase,
             Some(palette),
         ),
         RuttEtraScanline => crate::signal_fx::fx_rutt_etra_ex(
@@ -112,7 +117,7 @@ pub fn apply_dithering_with_ctx(
             (0.65 + cfg.spread * 1.1).clamp(0.1, 2.0),
             (1.4 + cfg.threshold_bias * 2.5).clamp(0.6, 3.5),
             0.55,
-            cfg.phase_turns,
+            explicit_phase,
             Some(palette),
         ),
         ChromaLumaDelay => crate::signal_fx::fx_chroma_delay(
@@ -132,7 +137,7 @@ pub fn apply_dithering_with_ctx(
             (0.65 + cfg.threshold_bias).clamp(0.0, 1.0),
             cfg.halftone_angle >= 45.0,
             frame_idx,
-            if cfg.phase_turns.abs() > 1e-7 { Some(cfg.phase_turns) } else { Option::None },
+            explicit_phase,
             Some(palette),
         ),
         LineEngraving => crate::signal_fx::fx_line_engraving_ex(
@@ -142,7 +147,7 @@ pub fn apply_dithering_with_ctx(
             (cfg.halftone_cell * 16.0).clamp(18.0, 260.0),
             cfg.halftone_angle,
             cfg.threshold_bias > 0.12,
-            cfg.phase_turns,
+            explicit_phase,
             Some(palette),
         ),
         VoronoiStipple => crate::signal_fx::fx_voronoi_stipple(
@@ -323,8 +328,8 @@ const CROSSHATCH_8: [u8; 64] = [
 fn interleaved_gradient_noise(x: i32, y: i32, frame: u32) -> f32 {
     let fx = x as f32 + (frame % 64) as f32 * 5.588_238;
     let fy = y as f32 + (frame % 64) as f32 * 5.588_238;
-    let v = (0.067_110_56 * fx + 0.005_837_15 * fy).fract();
-    (52.982_918 * v).fract()
+    let v = (0.067_110_56 * fx + 0.005_837_15 * fy).rem_euclid(1.0);
+    (52.982_918 * v).rem_euclid(1.0)
 }
 
 #[inline]
@@ -340,12 +345,12 @@ fn halftone_spot_ex(
     let rad = angle_deg.to_radians();
     let (s, c) = rad.sin_cos();
     let inv_cell = 1.0 / cell.max(2.0);
+    let asp = aspect.clamp(0.2, 5.0);
     let rx = (x * c - y * s) * inv_cell;
-    let ry = (x * s + y * c) * inv_cell;
+    let ry = (x * s + y * c) * inv_cell / asp;
     // Cell local coords in [-1, 1]
     let u = rx.rem_euclid(1.0) * 2.0 - 1.0;
     let v = ry.rem_euclid(1.0) * 2.0 - 1.0;
-    let asp = aspect.clamp(0.25, 4.0);
     // Calibrated Euclidean area-monotonic spot functions (Audit §6.3: avoids area plateau)
     let spot = match shape {
         HalftoneShape::Circle => {
@@ -355,11 +360,7 @@ fn halftone_spot_ex(
         HalftoneShape::Diamond => (u.abs() + v.abs()) * 0.5,
         HalftoneShape::Line => v.abs(),
         HalftoneShape::Cross => u.abs().min(v.abs()),
-        HalftoneShape::Ellipse => {
-            let ue = u * asp.sqrt();
-            let ve = v / asp.sqrt();
-            ((ue * ue + ve * ve) * 0.5).clamp(0.0, 1.0)
-        }
+        HalftoneShape::Ellipse => ((u * u + v * v) * 0.5).clamp(0.0, 1.0),
     };
     (spot - dot_gain.clamp(-0.5, 0.5)).clamp(0.0, 1.0)
 }
@@ -388,19 +389,19 @@ fn sample_threshold(
 
     let mut raw = match cfg.algorithm {
         Algorithm::None | Algorithm::Bypass => 0.5,
-        Algorithm::KritaBlueNoise64 => dither_factor_blue_noise_64(sx, sy),
+        Algorithm::KritaBlueNoise64 => dither_factor_blue_noise_64(sx.rem_euclid(64), sy.rem_euclid(64)),
         Algorithm::BlueNoiseTemporal => {
             // Audit §4: genuinely honor TemporalMode::Locked so locked mode stays stable across frames!
             if cfg.temporal_mode == TemporalMode::Locked {
-                dither_factor_blue_noise_64(sx, sy)
+                dither_factor_blue_noise_64(sx.rem_euclid(64), sy.rem_euclid(64))
             } else {
-                dither_factor_blue_noise_temporal(sx, sy, frame_idx)
+                dither_factor_blue_noise_temporal(sx.rem_euclid(64), sy.rem_euclid(64), frame_idx)
             }
         }
-        Algorithm::Bayer2 => dither_factor_bayer_2(sx, sy),
-        Algorithm::Bayer4 => dither_factor_bayer_4(sx, sy),
-        Algorithm::Bayer8 => dither_factor_bayer_8(sx, sy),
-        Algorithm::Bayer16 => dither_factor_bayer_16(sx, sy),
+        Algorithm::Bayer2 => dither_factor_bayer_2(sx.rem_euclid(2), sy.rem_euclid(2)),
+        Algorithm::Bayer4 => dither_factor_bayer_4(sx.rem_euclid(4), sy.rem_euclid(4)),
+        Algorithm::Bayer8 => dither_factor_bayer_8(sx.rem_euclid(8), sy.rem_euclid(8)),
+        Algorithm::Bayer16 => dither_factor_bayer_16(sx.rem_euclid(16), sy.rem_euclid(16)),
         Algorithm::ClusteredDot4 => {
             let v = CLUSTERED_DOT_4[((sy.rem_euclid(4)) * 4 + (sx.rem_euclid(4))) as usize] as f32;
             (v + 0.5) / 16.0
@@ -841,8 +842,14 @@ fn dither_error_diffusion(
                 target[0] += rn;
                 target[1] += rn;
                 target[2] += rn;
-            } else if cfg.noise_jitter > 0.001 {
-                let rn = (krita_noise_2d(x, y, frame_seed) - 0.5) * cfg.noise_jitter;
+            }
+            if cfg.noise_jitter > 0.001 {
+                let j_seed = if cfg.algorithm == Algorithm::ZhouFang {
+                    frame_seed ^ 0x5A5A_A5A5
+                } else {
+                    frame_seed
+                };
+                let rn = (krita_noise_2d(x, y, j_seed) - 0.5) * cfg.noise_jitter;
                 target[0] += rn;
                 target[1] += rn;
                 target[2] += rn;
@@ -1062,7 +1069,11 @@ fn dither_riemersma(
             (orig[1] + acc[1] + cfg.threshold_bias + j).clamp(0.0, 1.0),
             (orig[2] + acc[2] + cfg.threshold_bias + j).clamp(0.0, 1.0),
         ];
-        let (q_u8, q_f32) = palette.nearest_color(target);
+        let (q_u8, q_f32) = if cfg.exact_quant {
+            palette.nearest_color_exact(target)
+        } else {
+            palette.nearest_color(target)
+        };
         out[o] = q_u8[0];
         out[o + 1] = q_u8[1];
         out[o + 2] = q_u8[2];
@@ -1227,6 +1238,7 @@ fn dither_knuth_dot(
         .collect();
     let mut out = vec![0u8; n * 4];
     let strength = cfg.error_strength.clamp(0.0, 1.5);
+    let err_lim = cfg.error_limit.clamp(0.25, 4.0);
 
     // Pre-index each class's (dx, dy) within an 8x8 tile
     let mut class_pos = [(0i32, 0i32); 64];
@@ -1256,7 +1268,11 @@ fn dither_knuth_dot(
                     (old[1] + cfg.threshold_bias).clamp(0.0, 1.0),
                     (old[2] + cfg.threshold_bias).clamp(0.0, 1.0),
                 ];
-                let (q_u8, q_f32) = palette.nearest_color(clamped);
+                let (q_u8, q_f32) = if cfg.exact_quant {
+                    palette.nearest_color_exact(clamped)
+                } else {
+                    palette.nearest_color(clamped)
+                };
                 let o = idx * 4;
                 out[o] = q_u8[0];
                 out[o + 1] = q_u8[1];
@@ -1291,9 +1307,9 @@ fn dither_knuth_dot(
                             if nc > c {
                                 let ni = (ny as usize) * (w as usize) + (nx as usize);
                                 let f = wt * inv;
-                                buf[ni][0] += err[0] * f;
-                                buf[ni][1] += err[1] * f;
-                                buf[ni][2] += err[2] * f;
+                                buf[ni][0] = (buf[ni][0] + err[0] * f).clamp(-err_lim, 1.0 + err_lim);
+                                buf[ni][1] = (buf[ni][1] + err[1] * f).clamp(-err_lim, 1.0 + err_lim);
+                                buf[ni][2] = (buf[ni][2] + err[2] * f).clamp(-err_lim, 1.0 + err_lim);
                             }
                         }
                     }
@@ -1557,4 +1573,152 @@ fn dither_ascii_mosaic(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ColorSpace, PaletteSettings};
+    use crate::effects::generate_test_image;
+
+    fn diff_pixel_count(a: &[u8], b: &[u8]) -> usize {
+        assert_eq!(a.len(), b.len());
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(pa, pb)| pa != pb)
+            .count()
+    }
+
+    #[test]
+    fn v1_008_explicit_zero_phase_override_closes_loops_bit_identically() {
+        let w = 96u32;
+        let h = 64u32;
+        let src = generate_test_image(w, h);
+        let pal = CompiledPalette::from_settings(&PaletteSettings::default(), ColorSpace::OkLab);
+        let total_px = (w * h) as usize;
+
+        for algo in [Algorithm::FmAmWaveform, Algorithm::ModulationWave] {
+            // 1. Legacy default (`phase_override = false, phase_turns = 0.0`) preserves automatic frame motion!
+            let mut legacy_cfg = DitherSettings::default();
+            legacy_cfg.algorithm = algo;
+            legacy_cfg.phase_override = false;
+            legacy_cfg.phase_turns = 0.0;
+            let leg_f0 = apply_dithering_with_ctx(
+                &src, w, h, &legacy_cfg, &pal, &RenderContext::for_frame(0, 30.0, w, h), None, None,
+            );
+            let leg_f30 = apply_dithering_with_ctx(
+                &src, w, h, &legacy_cfg, &pal, &RenderContext::for_frame(30, 30.0, w, h), None, None,
+            );
+            assert!(
+                diff_pixel_count(&leg_f0, &leg_f30) > total_px / 5,
+                "{algo:?}: legacy un-overridden phase_turns=0.0 must preserve automatic frame motion"
+            );
+
+            // 2. Explicit `phase_override = true` + `phase_turns = 0.0` suppresses ALL frame drift
+            //    and matches frame 30, frame 120, and `phase_turns = 1.0` 100% bit-identically!
+            let mut ovr0 = DitherSettings::default();
+            ovr0.algorithm = algo;
+            ovr0.phase_override = true;
+            ovr0.phase_turns = 0.0;
+            let out_f0 = apply_dithering_with_ctx(
+                &src, w, h, &ovr0, &pal, &RenderContext::for_frame(0, 30.0, w, h), None, None,
+            );
+            let out_f30 = apply_dithering_with_ctx(
+                &src, w, h, &ovr0, &pal, &RenderContext::for_frame(30, 30.0, w, h), None, None,
+            );
+            let out_f120 = apply_dithering_with_ctx(
+                &src, w, h, &ovr0, &pal, &RenderContext::for_frame(120, 30.0, w, h), None, None,
+            );
+            assert_eq!(diff_pixel_count(&out_f0, &out_f30), 0, "{algo:?}: f0 vs f30 must have 0 differing pixels");
+            assert_eq!(diff_pixel_count(&out_f0, &out_f120), 0, "{algo:?}: f0 vs f120 must have 0 differing pixels");
+
+            let mut ovr1 = ovr0.clone();
+            ovr1.phase_turns = 1.0;
+            let out_p1 = apply_dithering_with_ctx(
+                &src, w, h, &ovr1, &pal, &RenderContext::for_frame(120, 30.0, w, h), None, None,
+            );
+            assert_eq!(diff_pixel_count(&out_f0, &out_p1), 0, "{algo:?}: phase 0.0 vs 1.0 must have 0 differing pixels");
+
+            // Quarter-cycle `phase_turns = 0.25` must change >30% of pixels!
+            let mut ovr_q = ovr0.clone();
+            ovr_q.phase_turns = 0.25;
+            let out_pq = apply_dithering_with_ctx(
+                &src, w, h, &ovr_q, &pal, &RenderContext::for_frame(30, 30.0, w, h), None, None,
+            );
+            let q_diff = diff_pixel_count(&out_f0, &out_pq);
+            assert!(
+                q_diff * 100 > total_px * 30,
+                "{algo:?}: quarter-turn phase=0.25 changed only {q_diff}/{total_px} pixels (expected >30%)"
+            );
+        }
+    }
+
+    #[test]
+    fn bayer4_and_blue_noise_negative_pattern_offsets_wrap_seamlessly() {
+        let w = 64u32;
+        let h = 48u32;
+        let src = generate_test_image(w, h);
+        let pal = CompiledPalette::from_settings(&PaletteSettings::default(), ColorSpace::OkLab);
+        let ctx = RenderContext::for_frame(0, 30.0, w, h);
+
+        for (algo, period) in [(Algorithm::Bayer4, 4i32), (Algorithm::KritaBlueNoise64, 64i32)] {
+            let mut c0 = DitherSettings::default();
+            c0.algorithm = algo;
+            c0.pattern_scale = 2;
+            let tile_px = period * (c0.pattern_scale as i32);
+
+            let base = apply_dithering_with_ctx(&src, w, h, &c0, &pal, &ctx, None, None);
+
+            let mut c_neg = c0.clone();
+            c_neg.pattern_offset_x = -tile_px * 3;
+            c_neg.pattern_offset_y = -tile_px * 2;
+            let out_neg = apply_dithering_with_ctx(&src, w, h, &c_neg, &pal, &ctx, None, None);
+            assert_eq!(base, out_neg, "{algo:?}: negative full-period pattern offset must wrap bit-identically");
+
+            let mut c_shift = c0.clone();
+            c_shift.pattern_offset_x = -(c0.pattern_scale as i32);
+            let out_shift = apply_dithering_with_ctx(&src, w, h, &c_shift, &pal, &ctx, None, None);
+            assert_ne!(base, out_shift, "{algo:?}: sub-period negative offset must translate pattern");
+        }
+    }
+
+    #[test]
+    fn halftone_dot_and_cmyk_halftone_aspect_elongates_dots() {
+        let w = 96u32;
+        let h = 64u32;
+        let src = generate_test_image(w, h);
+        let pal = CompiledPalette::from_settings(&PaletteSettings::default(), ColorSpace::OkLab);
+        let ctx = RenderContext::for_frame(0, 30.0, w, h);
+
+        for algo in [Algorithm::HalftoneDot, Algorithm::CmykHalftone] {
+            let mut c1 = DitherSettings::default();
+            c1.algorithm = algo;
+            c1.halftone_aspect = 1.0;
+            let mut c3 = c1.clone();
+            c3.halftone_aspect = 3.1375;
+
+            let out1 = apply_dithering_with_ctx(&src, w, h, &c1, &pal, &ctx, None, None);
+            let out3 = apply_dithering_with_ctx(&src, w, h, &c3, &pal, &ctx, None, None);
+            let diff = diff_pixel_count(&out1, &out3);
+            assert!(
+                diff > (w * h) as usize / 10,
+                "{algo:?}: halftone_aspect 1.0 -> 3.1375 must change >10% of pixels (got {diff})"
+            );
+        }
+    }
+
+    #[test]
+    fn algorithm_capability_metadata_matches_all_53_algorithms() {
+        assert_eq!(Algorithm::ALL.len(), 53);
+        let fs = Algorithm::FloydSteinberg.info();
+        assert!(!fs.uses_spread, "FloydSteinberg does not consume spread");
+        assert!(fs.uses_error_strength && fs.uses_error_clamp && fs.uses_jitter);
+
+        let bayer = Algorithm::Bayer4.info();
+        assert!(bayer.uses_spread && bayer.uses_pattern_offset && bayer.uses_jitter);
+        assert!(!bayer.uses_error_strength && !bayer.uses_wave_phase);
+
+        let fmam = Algorithm::FmAmWaveform.info();
+        assert!(fmam.uses_wave_phase && fmam.uses_spread && !fmam.uses_jitter);
+    }
 }

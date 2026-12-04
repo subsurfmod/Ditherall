@@ -1,8 +1,8 @@
--- Kdenlive-Inspired Video Editorial Workspace (Studio Redesign Part I §6, ST-14..ST-16, ASSET-01..04, NLE-01)
--- Left dock: Project Bin (shared Assets + editable Image Compositions with explicit Add Editable / Original / Snapshot / Make Unique / Edit Source) | Effects
--- Center: Switchable / Dual Source Monitor (scrub bin item, mark I/O, Insert / Overwrite!) + Project Monitor (J/K/L, Space, Scopes)
--- Right dock: Universal Contextual Inspector (explicit Clip / Track / Master scope — zero silent fallback!)
--- Bottom: Kdenlive Editorial Timeline (Ghost Drag + Snap + Atomic Rust Commit)
+-- Kdenlive-Inspired Video Editorial Workspace (Studio Redesign Part I §6, ST-14..ST-16, ASSET-01..04, NLE-01, FU-01, FU-07, UX-17..20, UX-22, UX-45)
+-- Left dock: Scrollable Searchable Project Bin (shared Assets + editable Image Compositions with explicit Linked/Original/Snapshot) | Effects
+-- Center: Responsive Dual Source + Project Monitor (switches cleanly to [Source | Project] tab bar when width < 480!) + non-colliding Source I/O bar
+-- Right dock: Universal Contextual Inspector (explicit Clip / Track / Master scope + linked composition metadata!)
+-- Bottom: Kdenlive Editorial Timeline | Keyframes | Curves | Drivers & Loop
 local UI = require("lib.ui")
 local Library = require("widgets.library")
 local Inspector = require("widgets.inspector")
@@ -17,14 +17,119 @@ VideoWS.left_w = 266
 VideoWS.right_w = 334
 VideoWS.tl_frac = 0.36
 VideoWS.monitor_mode = "project" -- "project" | "dual" | "source"
+VideoWS.dual_monitor = false
+VideoWS._synced_dual = false
+VideoWS.narrow_mon_tab = "project" -- "source" | "project" (used when center width < 480!)
 VideoWS.show_scopes = false
 VideoWS.scope_kind = 1 -- LumaWaveform default for video
 VideoWS.source_item = nil -- { kind="asset"|"comp", key=string, name=string, duration=int, width=int, height=int }
 VideoWS.source_frame = 0
 VideoWS.source_in = 0
 VideoWS.source_out = 90
+VideoWS.bin_query = ""
 VideoWS.bin_scroll = 0
+VideoWS._bin_max_scroll = 0
 
+local function clamp(v, lo, hi)
+    if hi < lo then return lo end
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
+local function matches_query(q, ...)
+    if not q or q == "" then return true end
+    local ql = tostring(q):lower()
+    for i = 1, select("#", ...) do
+        local s = select(i, ...)
+        if s and tostring(s):lower():find(ql, 1, true) then return true end
+    end
+    return false
+end
+
+local function sync_dual_flags()
+    if VideoWS.dual_monitor ~= VideoWS._synced_dual then
+        VideoWS.monitor_mode = VideoWS.dual_monitor and "dual" or "project"
+        VideoWS._synced_dual = VideoWS.dual_monitor
+    else
+        local want_dual = (VideoWS.monitor_mode == "dual")
+        VideoWS.dual_monitor = want_dual
+        VideoWS._synced_dual = want_dual
+    end
+end
+
+local function set_monitor_mode(mode)
+    VideoWS.monitor_mode = mode
+    VideoWS.dual_monitor = (mode == "dual")
+    VideoWS._synced_dual = VideoWS.dual_monitor
+end
+
+-- Find currently targeted/selected unlocked video track for UX-18 `[+ Add]`
+local function resolve_target_track(state)
+    local tracks = (state and state.nle and state.nle.tracks) or {}
+    if #tracks == 0 then return nil, 1, "V1" end
+    local sel_i = KTimeline.selected_track_idx or 1
+    local sel_tr = tracks[sel_i]
+    if sel_tr and not sel_tr.locked then
+        return sel_tr, sel_i, (sel_tr.name and sel_tr.name ~= "") and sel_tr.name or ("V" .. tostring(sel_i))
+    end
+    for i, tr in ipairs(tracks) do
+        if not tr.locked then
+            return tr, i, (tr.name and tr.name ~= "") and tr.name or ("V" .. tostring(i))
+        end
+    end
+    local fb = tracks[1]
+    return fb, 1, (fb.name and fb.name ~= "") and fb.name or "V1"
+end
+
+-- Lookup composition by comp_id (supports both array and map storage defensively)
+local function find_composition(nle, comp_id)
+    if not nle or not nle.compositions or not comp_id or comp_id == "" then return nil end
+    local comps = nle.compositions
+    if comps[comp_id] and type(comps[comp_id]) == "table" then
+        return comps[comp_id]
+    end
+    for _, c in ipairs(comps) do
+        if c.comp_id == comp_id then return c end
+    end
+    return nil
+end
+
+local function count_linked_clips(nle, comp_id)
+    if not nle or not comp_id or comp_id == "" then return 0 end
+    local cnt = 0
+    for _, tr in ipairs(nle.tracks or {}) do
+        for _, cl in ipairs(tr.clips or {}) do
+            if cl.clip_kind == "composition" and cl.source_comp_id == comp_id then
+                cnt = cnt + 1
+            end
+        end
+    end
+    return cnt
+end
+
+function VideoWS.handle_text(t)
+    if UI.focused_input_id == "vid_bin_search" then
+        VideoWS.bin_query = UI.text_edit_insert("vid_bin_search", VideoWS.bin_query, t)
+        VideoWS.bin_scroll = 0
+        return true
+    end
+    return false
+end
+
+function VideoWS.handle_key(key)
+    if UI.focused_input_id == "vid_bin_search" then
+        local nq, handled = UI.text_edit_key("vid_bin_search", VideoWS.bin_query, key)
+        if nq ~= VideoWS.bin_query then
+            VideoWS.bin_query = nq
+            VideoWS.bin_scroll = 0
+        end
+        if handled then return true end
+    end
+    return false
+end
+
+-- FU-01 / UX-22: Authoritative target resolution with linked composition metadata & explicit source mode notes!
 function VideoWS.resolve_target(state)
     local nle = state.nle
     if not nle then
@@ -50,6 +155,8 @@ function VideoWS.resolve_target(state)
             valid = true,
             scope = "track",
             owner_id = tr.id,
+            track_id = tr.id,
+            track_idx = KTimeline.selected_track_idx - 1,
             breadcrumb = "Sequence > Track " .. (tr.name or "V1"),
             effects = tr.effects,
         }
@@ -58,15 +165,43 @@ function VideoWS.resolve_target(state)
             for _, cl in ipairs(tr.clips or {}) do
                 if cl.id == KTimeline.selected_clip_id then
                     cl.effects = cl.effects or {}
-                    return {
-                        valid = true,
-                        scope = "clip",
-                        owner_id = cl.id,
-                        track_idx = ti - 1,
-                        breadcrumb = "Sequence > " .. (tr.name or "V1") .. " > " .. (cl.name or "Clip"),
-                        effects = cl.effects,
-                        clip = cl,
-                    }
+                    local tr_name = (tr.name and tr.name ~= "") and tr.name or ("V" .. tostring(ti))
+                    if cl.clip_kind == "composition" and cl.source_comp_id and cl.source_comp_id ~= "" then
+                        local comp = find_composition(nle, cl.source_comp_id)
+                        local linked_count = count_linked_clips(nle, cl.source_comp_id)
+                        return {
+                            valid = true,
+                            scope = "clip",
+                            owner_id = cl.id,
+                            clip_id = cl.id,
+                            track_id = tr.id,
+                            track_idx = ti - 1,
+                            clip = cl,
+                            effects = cl.effects,
+                            source_comp = comp,
+                            source_comp_id = cl.source_comp_id,
+                            linked_clip_count = linked_count,
+                            is_original_or_snapshot = false,
+                            breadcrumb = string.format("Sequence > %s > %s [linked artwork]", tr_name, cl.name or (comp and comp.name) or "Comp"),
+                        }
+                    else
+                        return {
+                            valid = true,
+                            scope = "clip",
+                            owner_id = cl.id,
+                            clip_id = cl.id,
+                            track_id = tr.id,
+                            track_idx = ti - 1,
+                            clip = cl,
+                            effects = cl.effects,
+                            source_comp = nil,
+                            source_comp_id = nil,
+                            linked_clip_count = 0,
+                            is_original_or_snapshot = true,
+                            source_mode_note = "Inserted as Original/Snapshot media — no linked editable composition source.",
+                            breadcrumb = "Sequence > " .. tr_name .. " > " .. (cl.name or "Clip"),
+                        }
+                    end
                 end
             end
         end
@@ -78,174 +213,410 @@ function VideoWS.resolve_target(state)
     end
 end
 
+-- UX-17 & UX-18 & UX-45: Scrollable Searchable Video Project Bin with clear targeted track & mode tooltips!
 local function draw_project_bin(x, y, w, h, state, dispatch)
     local pad = 8
     local ix = x + pad
     local iw = w - pad * 2
     local cy = y + pad
 
+    local tgt_tr, tgt_ti, tgt_name = resolve_target_track(state)
+    local cur_f = (state.status and state.status.current_frame) or 0
+
     local bw = math.floor((iw - 4) * 0.5)
-    if UI.button("vbin_imp", "+ Import Media", ix, cy, bw, 24, { primary = true, font = UI.fonts.xs, align = "center" }) then
+    local imp_lbl = (bw < 98) and "+ Import" or "+ Import Media"
+    if UI.button("vbin_imp", imp_lbl, ix, cy, bw, 24, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Import video, image, or audio file into shared Project Bin" }) then
         dispatch("media.import_bin")
     end
-    if UI.button("vbin_addv", "+ Add to V1", ix + bw + 4, cy, iw - bw - 4, 24, { font = UI.fonts.xs, align = "center" }) then
+    local add_top_lbl = (iw - bw - 4 < 88) and ("+ " .. tgt_name) or ("+ Add to " .. tgt_name)
+    if UI.button("vbin_addv", UI.truncate(UI.fonts.xs, add_top_lbl, math.max(24, iw - bw - 10)), ix + bw + 4, cy, iw - bw - 4, 24, {
+        font = UI.fonts.xs,
+        align = "center",
+        tooltip = "Import video/image directly onto target track " .. tgt_name,
+    }) then
         dispatch("media.import_video")
     end
-    cy = cy + 30
+    cy = cy + 29
+
+    -- UX-17: Search box "vid_bin_search"
+    UI.text_box("vid_bin_search", VideoWS.bin_query, "Search comps & media…", ix, cy, iw, 24, {
+        font = UI.fonts.xs,
+        tooltip = "Filter Project Bin compositions and media assets",
+        on_change = function(v)
+            VideoWS.bin_query = v
+            VideoWS.bin_scroll = 0
+        end,
+    })
+    cy = cy + 29
     UI.dotted_hline(x, cy, w)
     cy = cy + 6
 
+    local all_comps = (state.nle and state.nle.compositions) or {}
+    local all_assets = (state.nle and state.nle.assets) or {}
+
+    local comps = {}
+    for _, c in ipairs(all_comps) do
+        if matches_query(VideoWS.bin_query, c.name, c.comp_id) then
+            comps[#comps + 1] = c
+        end
+    end
+    local assets = {}
+    for _, a in ipairs(all_assets) do
+        if matches_query(VideoWS.bin_query, a.name, a.kind, a.path) then
+            assets[#assets + 1] = a
+        end
+    end
+
     local list_y = cy
     local list_h = math.max(60, (y + h) - list_y - 4)
-    UI.set_clip(x, list_y, w, list_h)
+    local comp_h = 64
+    local comp_step = comp_h + 6
+    local asset_h = 46
+    local asset_step = asset_h + 5
+
+    -- Exact total content height for scrollbar & scroll bounds (ZERO truncating breaks!)
+    local content_h = 0
+    if #all_comps > 0 then
+        content_h = content_h + 16
+        if #comps == 0 then
+            content_h = content_h + 22
+        else
+            content_h = content_h + #comps * comp_step
+        end
+        content_h = content_h + 4
+    end
+    content_h = content_h + 16 -- MEDIA ASSETS header
+    if #assets == 0 then
+        content_h = content_h + 46
+    else
+        content_h = content_h + #assets * asset_step
+    end
+    content_h = content_h + 8
+
+    VideoWS._bin_max_scroll = math.max(0, content_h - list_h)
+    VideoWS.bin_scroll = clamp(VideoWS.bin_scroll or 0, 0, VideoWS._bin_max_scroll)
+
+    -- UX-45: Visible scroll region (z = 10)
+    UI.register_scroll_region("vid_bin", x, list_y, w, list_h, 10, function(dy)
+        VideoWS.bin_scroll = clamp((VideoWS.bin_scroll or 0) - dy * 36, 0, VideoWS._bin_max_scroll)
+        return true
+    end)
+
+    local sb_reserve = (VideoWS._bin_max_scroll > 1) and 9 or 0
+    local row_w = math.max(40, iw - sb_reserve)
+
+    UI.push_clip(x, list_y, math.max(1, w - sb_reserve), list_h)
     local ly = list_y - VideoWS.bin_scroll
 
-    -- 1. Editable Image Compositions (ST-09 Handoff: Editable | Original | Snapshot!)
-    local comps = (state.nle and state.nle.compositions) or {}
-    if #comps > 0 then
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(UI.theme.accent or UI.theme.text)
-        love.graphics.print("EDITABLE ARTWORK COMPOSITIONS", ix, ly)
-        ly = ly + 16
-        for _, comp in ipairs(comps) do
-            local ch = 64
-            UI.set_color(UI.theme.bg)
-            love.graphics.rectangle("fill", ix, ly, iw, ch)
-            UI.dotted_rect(ix, ly, iw, ch, UI.theme.accent)
-
+    -- 1. Editable Image Compositions (ST-09 Handoff: Linked Editable | Original Source | Snapshot!)
+    if #all_comps > 0 then
+        if ly + 16 >= list_y and ly <= list_y + list_h then
             love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(UI.theme.text)
-            love.graphics.print(UI.truncate(UI.fonts.xs, "[COMP] " .. (comp.name or comp.comp_id), iw - 60), ix + 6, ly + 5)
-            if UI.button("vbin_src_c_" .. tostring(comp.comp_id), "Src", ix + iw - 50, ly + 3, 44, 18, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-                VideoWS.source_item = {
-                    kind = "comp", key = "comp:" .. comp.comp_id, comp_id = comp.comp_id,
-                    name = comp.name or comp.comp_id,
-                    duration = (comp.timing and comp.timing.duration_frames) or 150,
-                    width = comp.canvas_width or 1920, height = comp.canvas_height or 1080,
-                }
-                VideoWS.source_frame = 0
-                VideoWS.source_in = 0
-                VideoWS.source_out = VideoWS.source_item.duration
-                if VideoWS.monitor_mode == "project" then VideoWS.monitor_mode = "dual" end
-            end
-
-            UI.set_color(UI.theme.text_muted)
-            love.graphics.print(string.format("%dx%d · %d layer(s)", comp.canvas_width or 0, comp.canvas_height or 0, comp.layers and #comp.layers or 0), ix + 6, ly + 21)
-
-            -- Explicit 3-mode Image-to-Video Handoff buttons!
-            local b3w = math.floor((iw - 14) / 3)
-            if UI.button("vbin_ce_" .. tostring(comp.comp_id), "+Editable", ix + 4, ly + 39, b3w, 20, { primary = true, font = UI.fonts.xs, align = "center" }) then
-                dispatch("comp.add_mode", { comp_id = comp.comp_id, mode = "editable" })
-            end
-            if UI.button("vbin_co_" .. tostring(comp.comp_id), "+Orig", ix + 4 + b3w + 3, ly + 39, b3w, 20, { font = UI.fonts.xs, align = "center" }) then
-                dispatch("comp.add_mode", { comp_id = comp.comp_id, mode = "original" })
-            end
-            if UI.button("vbin_cs_" .. tostring(comp.comp_id), "+Snap", ix + 4 + (b3w + 3) * 2, ly + 39, iw - 8 - (b3w + 3) * 2, 20, { font = UI.fonts.xs, align = "center" }) then
-                dispatch("comp.add_mode", { comp_id = comp.comp_id, mode = "snapshot" })
-            end
-            ly = ly + ch + 6
+            UI.set_color(UI.theme.accent or UI.theme.text)
+            love.graphics.print(UI.truncate(UI.fonts.xs, string.format("EDITABLE COMPOSITIONS (%d/%d)", #comps, #all_comps), row_w), ix, ly)
         end
+        ly = ly + 16
+
+        if #comps == 0 then
+            if ly + 22 >= list_y and ly <= list_y + list_h then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print("No matching compositions.", ix, ly + 2)
+            end
+            ly = ly + 22
+        else
+            local narrow_cards = (row_w < 210)
+            for _, comp in ipairs(comps) do
+                if ly + comp_h >= list_y and ly <= list_y + list_h then
+                    UI.set_color(UI.theme.bg)
+                    love.graphics.rectangle("fill", ix, ly, row_w, comp_h)
+                    UI.dotted_rect(ix, ly, row_w, comp_h, UI.theme.accent)
+
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.text)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, "[COMP] " .. (comp.name or comp.comp_id), math.max(20, row_w - 56)), ix + 6, ly + 5)
+                    if UI.button("vbin_src_c_" .. tostring(comp.comp_id), "Src", ix + row_w - 48, ly + 3, 42, 18, {
+                        ghost = true,
+                        font = UI.fonts.xs,
+                        align = "center",
+                        tooltip = "Load composition into Source Monitor (mark In/Out & 3-point Insert/Overwrite)",
+                    }) then
+                        local comp_fps = (comp.timing and comp.timing.fps_num and comp.timing.fps_den and comp.timing.fps_den > 0)
+                            and (comp.timing.fps_num / comp.timing.fps_den)
+                            or (state.nle and state.nle.fps or 30.0)
+                        local comp_dur = (comp.timing and comp.timing.duration_frames and comp.timing.duration_frames > 0)
+                            and comp.timing.duration_frames
+                            or math.max(1, math.floor(((state.prefs and state.prefs.editor and state.prefs.editor.default_still_seconds) or 5.0) * comp_fps + 0.5))
+                        VideoWS.source_item = {
+                            kind = "comp", key = "comp:" .. comp.comp_id, comp_id = comp.comp_id,
+                            name = comp.name or comp.comp_id,
+                            duration = comp_dur,
+                            source_frames = comp_dur,
+                            source_fps = comp_fps,
+                            width = comp.canvas_width or 1920, height = comp.canvas_height or 1080,
+                        }
+                        VideoWS.source_frame = 0
+                        VideoWS.source_in = 0
+                        VideoWS.source_out = VideoWS.source_item.duration
+                        if VideoWS.monitor_mode == "project" then set_monitor_mode("dual") end
+                        VideoWS.narrow_mon_tab = "source"
+                    end
+
+                    UI.set_color(UI.theme.text_muted)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%dx%d · %d layer(s)", comp.canvas_width or 0, comp.canvas_height or 0, comp.layers and #comp.layers or 0), row_w - 12), ix + 6, ly + 21)
+
+                    -- UX-18: Clear composition mode buttons with descriptive tooltips!
+                    local b3w = math.floor((row_w - 14) / 3)
+                    local lbl_ed = narrow_cards and "+Edit" or "+Editable"
+                    local lbl_or = narrow_cards and "+Orig" or "+Original"
+                    local lbl_sn = narrow_cards and "+Snap" or "+Snapshot"
+                    if UI.button("vbin_ce_" .. tostring(comp.comp_id), lbl_ed, ix + 4, ly + 39, b3w, 20, {
+                        primary = true,
+                        font = UI.fonts.xs,
+                        align = "center",
+                        tooltip = "Linked Editable Composition: stays live-linked to Image workspace layers & FX",
+                    }) then
+                        dispatch("comp.add_mode", { comp_id = comp.comp_id, mode = "editable" })
+                    end
+                    if UI.button("vbin_co_" .. tostring(comp.comp_id), lbl_or, ix + 4 + b3w + 3, ly + 39, b3w, 20, {
+                        font = UI.fonts.xs,
+                        align = "center",
+                        tooltip = "Original Source Media: inserts raw unedited source without Image workspace layers",
+                    }) then
+                        dispatch("comp.add_mode", { comp_id = comp.comp_id, mode = "original" })
+                    end
+                    if UI.button("vbin_cs_" .. tostring(comp.comp_id), lbl_sn, ix + 4 + (b3w + 3) * 2, ly + 39, row_w - 8 - (b3w + 3) * 2, 20, {
+                        font = UI.fonts.xs,
+                        align = "center",
+                        tooltip = "Rendered Snapshot: flattens current artwork into a standalone frozen clip",
+                    }) then
+                        dispatch("comp.add_mode", { comp_id = comp.comp_id, mode = "snapshot" })
+                    end
+                end
+                ly = ly + comp_step
+            end
+        end
+        ly = ly + 4
     end
 
     -- 2. Shared Media Bin Assets (Video / Image / Audio)
-    love.graphics.setFont(UI.fonts.xs)
-    UI.set_color(UI.theme.text_dim)
-    local assets = (state.nle and state.nle.assets) or {}
-    love.graphics.print("MEDIA ASSETS (" .. tostring(#assets) .. ")", ix, ly)
+    if ly + 16 >= list_y and ly <= list_y + list_h then
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print(UI.truncate(UI.fonts.xs, string.format("MEDIA ASSETS (%d/%d)", #assets, #all_assets), row_w), ix, ly)
+    end
     ly = ly + 16
-    if #assets == 0 then
-        UI.set_color(UI.theme.text_muted)
-        love.graphics.printf("Project Bin is empty.\nImport video/images or open an image in Image Workspace — it automatically appears here!", ix, ly + 4, iw, "left")
-    else
-        for _, a in ipairs(assets) do
-            local ah = 46
-            UI.set_color(UI.theme.bg)
-            love.graphics.rectangle("fill", ix, ly, iw, ah)
-            UI.dotted_rect(ix, ly, iw, ah)
-            love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(a.offline and UI.theme.danger or UI.theme.text)
-            love.graphics.print(UI.truncate(UI.fonts.xs, (a.offline and "[OFF] " or "") .. (a.name or "Asset"), iw - 104), ix + 6, ly + 5)
-            UI.set_color(UI.theme.text_muted)
-            love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%s · %dx%d · %df", tostring(a.kind or "media"), a.width or 0, a.height or 0, a.duration_frames or 0), iw - 104), ix + 6, ly + 23)
 
-            if UI.button("vbin_s_" .. tostring(a.id), "Src", ix + iw - 96, ly + 12, 40, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-                VideoWS.source_item = {
-                    kind = "asset", key = a.path, path = a.path, name = a.name,
-                    duration = math.max(1, a.duration_frames or 150),
-                    width = a.width or 1920, height = a.height or 1080,
-                    is_image = (a.kind == "image"),
-                }
-                VideoWS.source_frame = 0
-                VideoWS.source_in = 0
-                VideoWS.source_out = VideoWS.source_item.duration
-                if VideoWS.monitor_mode == "project" then VideoWS.monitor_mode = "dual" end
+    if #assets == 0 then
+        if ly + 44 >= list_y and ly <= list_y + list_h then
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text_muted)
+            local empty_txt = (VideoWS.bin_query ~= "")
+                and ("No media assets match \"" .. tostring(VideoWS.bin_query) .. "\".")
+                or "Project Bin is empty.\nImport video/images or open an image in Image Workspace — it automatically appears here!"
+            love.graphics.printf(empty_txt, ix, ly + 4, row_w, "left")
+        end
+    else
+        local add_btn_w = (row_w < 196) and 42 or 50
+        local src_btn_w = (row_w < 196) and 34 or 38
+        local right_btns = add_btn_w + src_btn_w + 10
+        for _, a in ipairs(assets) do
+            if ly + asset_h >= list_y and ly <= list_y + list_h then
+                UI.set_color(UI.theme.bg)
+                love.graphics.rectangle("fill", ix, ly, row_w, asset_h)
+                UI.dotted_rect(ix, ly, row_w, asset_h)
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(a.offline and UI.theme.danger or UI.theme.text)
+                local txt_w = math.max(20, row_w - right_btns - 8)
+                love.graphics.print(UI.truncate(UI.fonts.xs, (a.offline and "[OFF] " or "") .. (a.name or "Asset"), txt_w), ix + 6, ly + 5)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%s · %dx%d · %df", tostring(a.kind or "media"), a.width or 0, a.height or 0, a.duration_frames or 0), txt_w), ix + 6, ly + 23)
+
+                local asset_fps = (a.fps and a.fps > 0) and a.fps or (state.nle and state.nle.fps or 30.0)
+                local default_still_f = math.max(1, math.floor(((state.prefs and state.prefs.editor and state.prefs.editor.default_still_seconds) or 5.0) * asset_fps + 0.5))
+                local asset_frames = (a.duration_frames and a.duration_frames > 0) and a.duration_frames or default_still_f
+
+                if UI.button("vbin_s_" .. tostring(a.id), "Src", ix + row_w - right_btns + 2, ly + 12, src_btn_w, 22, {
+                    ghost = true,
+                    font = UI.fonts.xs,
+                    align = "center",
+                    tooltip = "Preview in Source Monitor (mark In/Out & Insert/Overwrite)",
+                }) then
+                    VideoWS.source_item = {
+                        kind = "asset", key = a.path, path = a.path, name = a.name,
+                        duration = asset_frames,
+                        source_frames = asset_frames,
+                        source_fps = asset_fps,
+                        width = a.width or 1920, height = a.height or 1080,
+                        is_image = (a.kind == "image"),
+                    }
+                    VideoWS.source_frame = 0
+                    VideoWS.source_in = 0
+                    VideoWS.source_out = VideoWS.source_item.duration
+                    if VideoWS.monitor_mode == "project" then set_monitor_mode("dual") end
+                    VideoWS.narrow_mon_tab = "source"
+                end
+
+                -- UX-18: Primary `[+ Add]` targets currently targeted/selected unlocked track at playhead!
+                if UI.button("vbin_p_" .. tostring(a.id), "+ Add", ix + row_w - add_btn_w - 4, ly + 12, add_btn_w, 22, {
+                    font = UI.fonts.xs,
+                    align = "center",
+                    tooltip = string.format("Add '%s' to target track %s at playhead (f%d)", tostring(a.name or "Asset"), tgt_name, math.floor(cur_f + 0.5)),
+                }) then
+                    if tgt_tr and not tgt_tr.locked then
+                        KTimeline.selected_track_idx = tgt_ti
+                        dispatch("nle.three_point", {
+                            op = "overwrite",
+                            src = {
+                                kind = "asset",
+                                key = a.path,
+                                path = a.path,
+                                name = a.name,
+                                duration = asset_frames,
+                                source_frames = asset_frames,
+                                source_fps = asset_fps,
+                                width = a.width or 1920,
+                                height = a.height or 1080,
+                                is_image = (a.kind == "image"),
+                            },
+                            in_f = 0,
+                            out_f = asset_frames,
+                        })
+                    else
+                        dispatch("nle.append_clip_path", a.path)
+                    end
+                end
             end
-            if UI.button("vbin_p_" .. tostring(a.id), "+V1", ix + iw - 52, ly + 12, 46, 22, { font = UI.fonts.xs, align = "center" }) then
-                dispatch("nle.append_clip_path", a.path)
-            end
-            ly = ly + ah + 5
+            ly = ly + asset_step
         end
     end
 
-    UI.set_clip()
+    UI.pop_clip()
+    local ns_b, _ = UI.draw_scrollbar("vid_bin_sb", x, list_y, w, list_h, VideoWS.bin_scroll, content_h)
+    VideoWS.bin_scroll = ns_b
     VideoWS._bin_rect = { x = x, y = list_y, w = w, h = list_h }
 end
 
+-- UX-20: Source Monitor with adaptive 1-row (wide) / 2-row (narrow) I/O bar so Mark In/Out, Duration, Insert & Overwrite NEVER collide!
 local function draw_source_monitor(x, y, w, h, state, dispatch)
     UI.set_color(UI.theme.bg)
     love.graphics.rectangle("fill", x, y, w, h)
     UI.dotted_rect(x, y, w, h)
 
+    local src = VideoWS.source_item
     local bar_h = 24
-    local ctrl_h = 30
+    local two_row_ctrl = (src ~= nil and w < 380)
+    local ctrl_h = two_row_ctrl and 56 or 32
+
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", x, y, w, bar_h)
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.accent or UI.theme.text)
-    local src = VideoWS.source_item
-    love.graphics.print(UI.truncate(UI.fonts.xs, "SOURCE MONITOR: " .. (src and src.name or "Click [Src] on any Bin Asset"), w - 16), x + 8, y + 5)
+    local src_hdr = src and string.format("SOURCE: %s (%.2ffps · %df)", src.name or "Asset", src.source_fps or 30.0, src.source_frames or src.duration or 0)
+        or "SOURCE MONITOR: Click [Src] on any Bin Asset"
+    love.graphics.print(UI.truncate(UI.fonts.xs, src_hdr, math.max(40, w - 16)), x + 8, y + 5)
 
-    local vy, vh = y + bar_h, math.max(40, h - bar_h - ctrl_h)
+    local vy, vh = y + bar_h, math.max(36, h - bar_h - ctrl_h)
     if src and state.bridge then
         local rev_key = (src.kind == "comp") and (state.status and state.status.state_revision or 0) or 0
-        local img = state.bridge:render_source_preview(src.key, VideoWS.source_frame, 480, 270, rev_key)
+        local prev_w = math.min(480, math.max(240, state.bridge.preview_max_width or 480))
+        local prev_h = math.max(135, math.floor(prev_w * 9 / 16))
+        local img = state.bridge:render_source_preview(src.key, VideoWS.source_frame, prev_w, prev_h, rev_key)
         if img then
-            local sc = math.min((w - 16) / img:getWidth(), (vh - 12) / img:getHeight())
+            local sc = math.min((w - 16) / math.max(1, img:getWidth()), (vh - 12) / math.max(1, img:getHeight()))
             local dw, dh = img:getWidth() * sc, img:getHeight() * sc
             love.graphics.setColor(1, 1, 1, 1)
             love.graphics.draw(img, math.floor(x + (w - dw) * 0.5), math.floor(vy + (vh - dh) * 0.5), 0, sc, sc)
         end
     else
         UI.set_color(UI.theme.text_muted)
-        love.graphics.printf("Select [Src] on any Project Bin item to preview, mark In/Out, and 3-point Insert/Overwrite.", x + 16, vy + vh * 0.42, w - 32, "center")
+        love.graphics.printf("Select [Src] on any Project Bin item to preview, mark In/Out, and 3-point Insert/Overwrite.", x + 16, vy + vh * 0.42, math.max(40, w - 32), "center")
     end
 
-    -- Source monitor bottom controls: Scrub + Mark I / O + Insert / Overwrite
+    -- Source monitor bottom controls: Mark In | Mark Out | Duration | Scrub | Insert | Overwrite
     local cy = y + h - ctrl_h
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", x, cy, w, ctrl_h)
     UI.dotted_hline(x, cy, w)
     if src then
-        local bx = x + 6
-        if UI.button("sm_in", "I:" .. tostring(VideoWS.source_in), bx, cy + 4, 52, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-            VideoWS.source_in = VideoWS.source_frame
-            if VideoWS.source_out <= VideoWS.source_in then VideoWS.source_out = math.min(src.duration, VideoWS.source_in + 30) end
-        end
-        bx = bx + 56
-        if UI.button("sm_out", "O:" .. tostring(VideoWS.source_out), bx, cy + 4, 54, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-            VideoWS.source_out = math.max(VideoWS.source_in + 1, VideoWS.source_frame)
-        end
-        bx = bx + 58
-        -- Compact source scrubber
-        local sc_w = math.max(40, (x + w - 134) - bx)
-        local nf, ch = UI.slider("sm_scrub", "", VideoWS.source_frame, 0, math.max(1, src.duration - 1), bx, cy - 10, sc_w, { int = true })
-        if ch then VideoWS.source_frame = math.floor(nf) end
+        local dur_io = math.max(1, (VideoWS.source_out or src.duration or 1) - (VideoWS.source_in or 0))
+        local dur_txt = "Dur:" .. tostring(dur_io) .. "f"
+        local dur_w = UI.fonts.xs:getWidth(dur_txt) + 10
+        local in_lbl = "In:" .. tostring(VideoWS.source_in)
+        local out_lbl = "Out:" .. tostring(VideoWS.source_out)
+        local in_w = math.max(44, UI.fonts.xs:getWidth(in_lbl) + 10)
+        local out_w = math.max(48, UI.fonts.xs:getWidth(out_lbl) + 10)
 
-        if UI.button("sm_ins", "Insert", x + w - 128, cy + 4, 60, 22, { primary = true, font = UI.fonts.xs, align = "center" }) then
-            dispatch("nle.three_point", { op = "insert", src = src, in_f = VideoWS.source_in, out_f = VideoWS.source_out })
-        end
-        if UI.button("sm_ovr", "Over", x + w - 64, cy + 4, 58, 22, { font = UI.fonts.xs, align = "center" }) then
-            dispatch("nle.three_point", { op = "overwrite", src = src, in_f = VideoWS.source_in, out_f = VideoWS.source_out })
+        if two_row_ctrl then
+            -- Row 1: Mark In | Mark Out | Duration | Scrubber (strictly clamped, zero collision!)
+            local bx = x + 4
+            local row1_right = x + w - 4
+            local max_io = math.max(38, math.floor((w - dur_w - 16) * 0.5))
+            in_w = math.min(in_w, max_io)
+            out_w = math.min(out_w, max_io)
+            if UI.button("sm_in", UI.truncate(UI.fonts.xs, in_lbl, in_w - 4), bx, cy + 4, in_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Mark In at current source frame (f" .. tostring(VideoWS.source_frame) .. ")" }) then
+                VideoWS.source_in = VideoWS.source_frame
+                if VideoWS.source_out <= VideoWS.source_in then VideoWS.source_out = math.min(src.duration, VideoWS.source_in + 30) end
+            end
+            bx = bx + in_w + 3
+            if UI.button("sm_out", UI.truncate(UI.fonts.xs, out_lbl, out_w - 4), bx, cy + 4, out_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Mark Out at current source frame (f" .. tostring(VideoWS.source_frame) .. ")" }) then
+                VideoWS.source_out = math.max(VideoWS.source_in + 1, VideoWS.source_frame)
+            end
+            bx = bx + out_w + 4
+
+            -- Duration badge on right of Row 1; scrubber fills space between Out and Duration if >= 40px
+            local dur_x = math.max(bx, row1_right - dur_w)
+            local sc_w = dur_x - bx - 4
+            if sc_w >= 40 then
+                local nf, ch = UI.slider("sm_scrub", "", VideoWS.source_frame, 0, math.max(1, src.duration - 1), bx, cy - 10, sc_w, { int = true, tooltip = "Scrub source preview frame" })
+                if ch then VideoWS.source_frame = math.floor(nf) end
+            end
+            if dur_x + dur_w <= row1_right + 1 then
+                UI.pill(dur_txt, dur_x, cy + 6, UI.theme.surface_hi, UI.theme.text_dim, UI.fonts.xs)
+            end
+
+            -- Row 2: Insert & Overwrite evenly split across full width (zero clipping!)
+            local row2_y = cy + 30
+            local act_w = math.max(40, math.floor((w - 12) * 0.5))
+            if UI.button("sm_ins", "Insert", x + 4, row2_y, act_w, 22, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "3-Point Insert at playhead (shifts following clips)" }) then
+                dispatch("nle.three_point", { op = "insert", src = src, in_f = VideoWS.source_in, out_f = VideoWS.source_out })
+            end
+            if UI.button("sm_ovr", "Overwrite", x + 8 + act_w, row2_y, w - 12 - act_w, 22, { font = UI.fonts.xs, align = "center", tooltip = "3-Point Overwrite at playhead" }) then
+                dispatch("nle.three_point", { op = "overwrite", src = src, in_f = VideoWS.source_in, out_f = VideoWS.source_out })
+            end
+        else
+            -- Wide single-row layout
+            local act_ins_w = 56
+            local act_ovr_w = 72
+            local right_act_x = x + w - (act_ins_w + act_ovr_w + 10)
+            local bx = x + 4
+            if UI.button("sm_in", in_lbl, bx, cy + 5, in_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Mark In at current source frame (f" .. tostring(VideoWS.source_frame) .. ")" }) then
+                VideoWS.source_in = VideoWS.source_frame
+                if VideoWS.source_out <= VideoWS.source_in then VideoWS.source_out = math.min(src.duration, VideoWS.source_in + 30) end
+            end
+            bx = bx + in_w + 3
+            if UI.button("sm_out", out_lbl, bx, cy + 5, out_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Mark Out at current source frame (f" .. tostring(VideoWS.source_frame) .. ")" }) then
+                VideoWS.source_out = math.max(VideoWS.source_in + 1, VideoWS.source_frame)
+            end
+            bx = bx + out_w + 4
+
+            if bx + dur_w + 4 <= right_act_x then
+                UI.pill(dur_txt, bx, cy + 7, UI.theme.surface_hi, UI.theme.text_dim, UI.fonts.xs)
+                bx = bx + dur_w + 4
+            end
+
+            local sc_w = right_act_x - bx - 6
+            if sc_w >= 40 then
+                local nf, ch = UI.slider("sm_scrub", "", VideoWS.source_frame, 0, math.max(1, src.duration - 1), bx, cy - 9, sc_w, { int = true, tooltip = "Scrub source preview frame" })
+                if ch then VideoWS.source_frame = math.floor(nf) end
+            end
+
+            if UI.button("sm_ins", "Insert", right_act_x, cy + 5, act_ins_w, 22, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "3-Point Insert at playhead (shifts following clips)" }) then
+                dispatch("nle.three_point", { op = "insert", src = src, in_f = VideoWS.source_in, out_f = VideoWS.source_out })
+            end
+            if UI.button("sm_ovr", "Overwrite", right_act_x + act_ins_w + 4, cy + 5, act_ovr_w, 22, { font = UI.fonts.xs, align = "center", tooltip = "3-Point Overwrite at playhead" }) then
+                dispatch("nle.three_point", { op = "overwrite", src = src, in_f = VideoWS.source_in, out_f = VideoWS.source_out })
+            end
         end
     end
 end
@@ -262,22 +633,35 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.text)
     local st = state.status or {}
-    local pm_hdr = string.format("PROJECT  (%s · %dx%d)", st.smpte_tc or "00:00:00:00", st.out_w or 0, st.out_h or 0)
-    love.graphics.print(UI.truncate(UI.fonts.xs, pm_hdr, math.max(40, w - 172)), x + 8, y + 5)
 
-    -- Monitor mode switches on right
+    -- Monitor mode switches on right (compute right edge first so header never collides!)
     local rx = x + w - 6
+    local compact_hdr = (w < 300)
+    local btn_mode_w = compact_hdr and 36 or 44
     for _, m in ipairs({ { "dual", "Dual" }, { "project", "Proj" } }) do
-        rx = rx - 46
-        if UI.button("pm_m_" .. m[1], m[2], rx, y + 3, 44, 18, { active = VideoWS.monitor_mode == m[1], ghost = true, font = UI.fonts.xs, align = "center" }) then
-            VideoWS.monitor_mode = m[1]
+        rx = rx - btn_mode_w
+        if UI.button("pm_m_" .. m[1], m[2], rx, y + 3, btn_mode_w, 18, {
+            active = VideoWS.monitor_mode == m[1],
+            ghost = true,
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = m[1] == "dual" and "Show Source & Project Monitors (side-by-side or tabbed on narrow screens)" or "Show Project Monitor only",
+        }) then
+            set_monitor_mode(m[1])
+            if m[1] == "dual" and VideoWS.source_item then
+                VideoWS.narrow_mon_tab = "source"
+            end
         end
         rx = rx - 3
     end
-    rx = rx - 56
-    if UI.button("pm_scp", "Scopes", rx, y + 3, 54, 18, { active = VideoWS.show_scopes, ghost = true, font = UI.fonts.xs, align = "center" }) then
+    local scp_w = compact_hdr and 42 or 54
+    rx = rx - scp_w
+    if UI.button("pm_scp", compact_hdr and "Scp" or "Scopes", rx, y + 3, scp_w, 18, { active = VideoWS.show_scopes, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle video scopes overlay" }) then
         VideoWS.show_scopes = not VideoWS.show_scopes
     end
+
+    local pm_hdr = string.format("PROJECT  (%s · %dx%d)", st.smpte_tc or "00:00:00:00", st.out_w or 0, st.out_h or 0)
+    love.graphics.print(UI.truncate(UI.fonts.xs, pm_hdr, math.max(30, rx - x - 12)), x + 8, y + 5)
 
     local vy, vh = y + bar_h, math.max(40, h - bar_h - ctrl_h)
     local out_img = state.bridge and state.bridge.out_img
@@ -297,7 +681,7 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
             love.graphics.printf("Sequence Timeline is Empty", x, vy + vh * 0.35, w, "center")
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
-            love.graphics.printf("Add editable artwork or video clips from the Project Bin on the left.", x + 16, vy + vh * 0.35 + 24, w - 32, "center")
+            love.graphics.printf("Add editable artwork or video clips from the Project Bin on the left.", x + 16, vy + vh * 0.35 + 24, math.max(40, w - 32), "center")
         end
     end
 
@@ -327,24 +711,48 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
     UI.dotted_hline(x, cy, w)
     local total_f = st.nle_total_frames or 150
     local cur_f = st.current_frame or 0
-    local cx = math.floor(x + w * 0.5 - 120)
-    if UI.button("pt_home", "|<", cx, cy + 5, 32, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then dispatch("playback.seek", 0) end
-    if UI.button("pt_prev", "<", cx + 36, cy + 5, 28, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then dispatch("playback.seek", math.max(0, cur_f - 1)) end
-    if UI.button("pt_play", state.playing and "Pause" or "Play", cx + 68, cy + 5, 64, 22, { primary = true, font = UI.fonts.xs, align = "center" }) then dispatch("playback.toggle") end
-    if UI.button("pt_next", ">", cx + 136, cy + 5, 28, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then dispatch("playback.seek", math.min(total_f - 1, cur_f + 1)) end
-    if UI.button("pt_loop", "Loop", cx + 168, cy + 5, 48, 22, { active = state.nle and state.nle.loop_work_area, ghost = true, font = UI.fonts.xs, align = "center" }) then
-        if state.nle then state.nle.loop_work_area = not state.nle.loop_work_area; dispatch("nle.commit_live") end
+    local compact_t = (w < 240)
+    local b_home = compact_t and 24 or 32
+    local b_step = compact_t and 22 or 28
+    local b_play = compact_t and 46 or 64
+    local b_loop = compact_t and 38 or 48
+    local total_tw = b_home + b_step * 2 + b_play + b_loop + 16
+    local cx = math.max(x + 4, math.floor(x + (w - total_tw) * 0.5))
+    local bx = cx
+    if UI.button("pt_home", "|<", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to frame 0" }) then dispatch("playback.seek", 0) end
+    bx = bx + b_home + 4
+    if UI.button("pt_prev", "<", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step back 1 frame [Left]" }) then dispatch("playback.seek", math.max(0, cur_f - 1)) end
+    bx = bx + b_step + 4
+    if UI.button("pt_play", state.playing and "Pause" or "Play", bx, cy + 5, b_play, 22, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Play / Pause [Space]" }) then dispatch("playback.toggle") end
+    bx = bx + b_play + 4
+    if UI.button("pt_next", ">", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step forward 1 frame [Right]" }) then dispatch("playback.seek", math.min(total_f - 1, cur_f + 1)) end
+    bx = bx + b_step + 4
+    if bx + b_loop <= x + w - 2 then
+        if UI.button("pt_loop", "Loop", bx, cy + 5, b_loop, 22, { active = state.nle and state.nle.loop_work_area, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle Work Area loop playback" }) then
+            if state.nle then state.nle.loop_work_area = not state.nle.loop_work_area; dispatch("nle.commit_live") end
+        end
     end
 end
 
 function VideoWS.draw(x, y, w, h, state, dispatch)
-    local tl_h = math.max(175, math.min(math.floor(h * 0.50), math.floor(h * VideoWS.tl_frac)))
-    local top_h = h - tl_h
+    sync_dual_flags()
 
-    local lw = math.max(175, math.min(math.floor(w * 0.27), VideoWS.left_w))
-    local rw = math.max(220, math.min(math.floor(w * 0.34), VideoWS.right_w))
+    -- Responsive layout clamping guaranteed non-overlapping at 1040x660, 1280x720 @ 100%, 150% and 200% scale!
+    local min_top_h = math.min(132, math.floor(h * 0.48))
+    local min_tl_h = math.min(148, math.floor(h * 0.46))
+    local tl_h = math.max(min_tl_h, math.min(math.max(min_tl_h, h - min_top_h), math.floor(h * VideoWS.tl_frac)))
+    local top_h = math.max(60, h - tl_h)
+
+    local min_cw = math.min(180, math.floor(w * 0.34))
+    local lw = math.max(130, math.min(math.floor(w * 0.27), VideoWS.left_w))
+    local rw = math.max(170, math.min(math.floor(w * 0.34), VideoWS.right_w))
+    if lw + rw + min_cw > w then
+        local avail_side = math.max(0, w - min_cw)
+        lw = math.floor(avail_side * 0.43)
+        rw = avail_side - lw
+    end
     local cx = x + lw
-    local cw = math.max(200, w - lw - rw)
+    local cw = math.max(0, w - lw - rw)
     local rx = cx + cw
 
     -- 1. Left Dock: Project Bin | Effects
@@ -352,7 +760,7 @@ function VideoWS.draw(x, y, w, h, state, dispatch)
     love.graphics.rectangle("fill", x, y, lw, top_h)
     UI.dotted_vline(cx - 1, y, top_h)
     local tw = math.floor((lw - 14) * 0.5)
-    if UI.button("vlt_bin", "Project Bin", x + 6, y + 6, tw, 24, { active = VideoWS.left_tab == "bin", font = UI.fonts.xs, align = "center" }) then VideoWS.left_tab = "bin" end
+    if UI.button("vlt_bin", (tw < 76) and "Bin" or "Project Bin", x + 6, y + 6, tw, 24, { active = VideoWS.left_tab == "bin", font = UI.fonts.xs, align = "center" }) then VideoWS.left_tab = "bin" end
     if UI.button("vlt_fx", "Effects", x + 8 + tw, y + 6, lw - 14 - tw, 24, { active = VideoWS.left_tab == "effects", font = UI.fonts.xs, align = "center" }) then VideoWS.left_tab = "effects" end
     UI.dotted_hline(x, y + 34, lw)
 
@@ -362,11 +770,44 @@ function VideoWS.draw(x, y, w, h, state, dispatch)
         Library.draw(x, y + 36, lw - 1, top_h - 36, state, dispatch)
     end
 
-    -- 2. Center Monitors (Dual Source + Project OR Single Project)
-    if VideoWS.monitor_mode == "dual" and cw >= 460 then
+    -- 2. Center Monitors: Side-by-Side Dual when wide (>= 480) OR clean [Source | Project] Tab Switcher when narrow (< 480)! (UX-19)
+    local want_dual = (VideoWS.monitor_mode == "dual" or VideoWS.dual_monitor == true or VideoWS.monitor_mode == "source")
+    if want_dual and cw >= 480 then
         local half = math.floor((cw - 4) * 0.5)
         draw_source_monitor(cx, y, half, top_h, state, dispatch)
         draw_project_monitor(cx + half + 4, y, cw - half - 4, top_h, state, dispatch)
+    elseif cw < 480 and (want_dual or VideoWS.source_item ~= nil) then
+        -- UX-19: Narrow-width [Source | Project] tab bar so Source Monitor is ALWAYS 100% reachable at 1040x660 / 150% / 200%!
+        local mtab_h = 24
+        UI.set_color(UI.theme.surface)
+        love.graphics.rectangle("fill", cx, y, cw, mtab_h)
+        UI.dotted_hline(cx, y + mtab_h - 1, cw)
+        local half_t = math.max(54, math.floor((cw - 14) * 0.5))
+        local src_tab_lbl = VideoWS.source_item and ("Source · " .. UI.truncate(UI.fonts.xs, VideoWS.source_item.name or "Item", math.max(20, half_t - 58))) or "Source"
+        if UI.button("vmon_tab_src", UI.truncate(UI.fonts.xs, src_tab_lbl, half_t - 6), cx + 5, y + 3, half_t, 18, {
+            active = (VideoWS.narrow_mon_tab == "source"),
+            ghost = (VideoWS.narrow_mon_tab ~= "source"),
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = "Switch to Source Monitor (mark In/Out & Insert/Overwrite)",
+        }) then
+            VideoWS.narrow_mon_tab = "source"
+        end
+        if UI.button("vmon_tab_proj", "Project", cx + 9 + half_t, y + 3, cw - 14 - half_t, 18, {
+            active = (VideoWS.narrow_mon_tab ~= "source"),
+            ghost = (VideoWS.narrow_mon_tab == "source"),
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = "Switch to Project Sequence Monitor",
+        }) then
+            VideoWS.narrow_mon_tab = "project"
+        end
+
+        if VideoWS.narrow_mon_tab == "source" then
+            draw_source_monitor(cx, y + mtab_h, cw, math.max(40, top_h - mtab_h), state, dispatch)
+        else
+            draw_project_monitor(cx, y + mtab_h, cw, math.max(40, top_h - mtab_h), state, dispatch)
+        end
     else
         draw_project_monitor(cx, y, cw, top_h, state, dispatch)
     end
@@ -404,7 +845,7 @@ function VideoWS.draw(x, y, w, h, state, dispatch)
     end
 
     local dock_y = by + tab_h
-    local dock_h = math.max(120, tl_h - tab_h)
+    local dock_h = math.max(96, tl_h - tab_h)
     if VideoWS.bottom_tab == "timeline" then
         KTimeline.draw(x, dock_y, w, dock_h, state, dispatch)
     else
@@ -412,14 +853,26 @@ function VideoWS.draw(x, y, w, h, state, dispatch)
     end
 end
 
+-- UX-45: Strictly visible scroll routing! NEVER route wheel to hidden Library when left_tab ~= "effects"!
 function VideoWS.on_wheel(wx, wy)
+    if UI.dispatch_wheel and UI.dispatch_wheel(wx, wy) then
+        return true
+    end
+    if VideoWS.left_tab == "bin" and VideoWS._bin_rect and UI.in_rect(VideoWS._bin_rect.x, VideoWS._bin_rect.y, VideoWS._bin_rect.w, VideoWS._bin_rect.h) then
+        VideoWS.bin_scroll = clamp((VideoWS.bin_scroll or 0) - wy * 36, 0, VideoWS._bin_max_scroll or 0)
+        return true
+    end
     if VideoWS.bottom_tab == "timeline" then
         if KTimeline.on_wheel(wx, wy) then return true end
     else
         if AnimDock.on_wheel(wy) then return true end
     end
-    if Library.on_wheel(wy) then return true end
-    if Inspector.on_wheel(wy) then return true end
+    if VideoWS.left_tab == "effects" and Library.on_wheel(wy) then
+        return true
+    end
+    if Inspector.on_wheel(wy) then
+        return true
+    end
     return false
 end
 

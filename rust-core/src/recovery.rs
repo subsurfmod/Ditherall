@@ -7,7 +7,10 @@ use crate::project_io::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -35,6 +38,7 @@ pub struct RecoveryIndex {
     pub original_path: String,
     pub clean_exit: bool,
     pub dismissed: bool,
+    pub max_revision: u64,
     pub snapshots: Vec<RecoverySnapshotEntry>,
 }
 
@@ -47,6 +51,7 @@ impl Default for RecoveryIndex {
             original_path: String::new(),
             clean_exit: false,
             dismissed: false,
+            max_revision: 0,
             snapshots: Vec::new(),
         }
     }
@@ -71,6 +76,7 @@ pub struct RecoverySession {
     pub project_id: String,
     pub session_id: String,
     pub generation: u64,
+    pub max_revision: u64,
     pub index: RecoveryIndex,
 }
 
@@ -80,18 +86,20 @@ impl RecoverySession {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let safe_pid = if project_id.trim().is_empty() {
             crate::project_io::generate_project_id()
         } else {
             project_id.trim().to_string()
         };
-        let session_id = format!("sess-{:x}-{:x}", std::process::id(), nanos & 0xFFFF_FFFF);
+        let session_id = format!("sess-{:x}-{:x}-{:x}", std::process::id(), nanos & 0xFFFF_FFFF, seq);
         let root_dir = state_dir.join("recovery").join(&safe_pid).join(&session_id);
         Self {
             root_dir,
             project_id: safe_pid.clone(),
             session_id: session_id.clone(),
             generation: 0,
+            max_revision: 0,
             index: RecoveryIndex {
                 project_id: safe_pid,
                 session_id,
@@ -99,6 +107,7 @@ impl RecoverySession {
                 original_path: original_path.to_string(),
                 clean_exit: false,
                 dismissed: false,
+                max_revision: 0,
                 snapshots: Vec::new(),
             },
         }
@@ -112,19 +121,59 @@ impl RecoverySession {
         original_path: &str,
         retention: usize,
     ) -> Result<PathBuf, String> {
+        // REC-03 / ENG-T17: Monotonic revision guard against out-of-order concurrent autosaves!
+        if !self.index.snapshots.is_empty() && current_rev < self.max_revision {
+            return Err(format!(
+                "Out-of-order autosave rejected: candidate revision {} is older than latest snapshot revision {}",
+                current_rev, self.max_revision
+            ));
+        }
+
+        // Also check on-disk index in case another concurrent writer already committed a newer revision
+        let idx_path = self.root_dir.join("recovery-index.json");
+        let mut disk_max_gen = self.generation;
+        if let Ok(raw) = std::fs::read_to_string(&idx_path) {
+            if let Ok(disk_idx) = serde_json::from_str::<RecoveryIndex>(&raw) {
+                let disk_rev = disk_idx
+                    .snapshots
+                    .iter()
+                    .map(|s| s.revision)
+                    .max()
+                    .unwrap_or(0)
+                    .max(disk_idx.max_revision);
+                if !disk_idx.snapshots.is_empty() && current_rev < disk_rev {
+                    return Err(format!(
+                        "Out-of-order autosave rejected: candidate revision {} is older than on-disk snapshot revision {}",
+                        current_rev, disk_rev
+                    ));
+                }
+                for ds in &disk_idx.snapshots {
+                    disk_max_gen = disk_max_gen.max(ds.generation);
+                }
+            }
+        }
+
         std::fs::create_dir_all(&self.root_dir)
             .map_err(|e| format!("create recovery dir: {e}"))?;
-        self.generation += 1;
-        let fname = format!("{:06}.dith", self.generation);
-        let dest = self.root_dir.join(&fname);
-        let receipt = save_dith_atomic(&dest, proj)?;
 
+        let next_gen = disk_max_gen + 1;
+        let fname = format!("{:06}_rev{:06}.dith", next_gen, current_rev);
+        let dest = self.root_dir.join(&fname);
+
+        // Stage & verify new snapshot on disk BEFORE mutating generation/index or pruning older snapshots!
+        let mut candidate_proj = proj.clone();
+        candidate_proj.revision = current_rev.to_string();
+        let receipt = save_dith_atomic(&dest, &candidate_proj)?;
+
+        self.generation = next_gen;
+        self.max_revision = self.max_revision.max(current_rev);
         self.index.title = proj.title.clone();
         self.index.original_path = original_path.to_string();
         self.index.clean_exit = false;
         self.index.dismissed = false;
+        self.index.max_revision = self.max_revision;
         self.index.snapshots.push(RecoverySnapshotEntry {
-            generation: self.generation,
+            generation: next_gen,
             filename: fname,
             revision: current_rev,
             manual_base_revision: manual_base_rev,
@@ -132,9 +181,22 @@ impl RecoverySession {
             hash: receipt.sha256_hint,
         });
 
-        // Rotate oldest snapshots while ALWAYS keeping at least 1 newest known-good snapshot!
+        // Sort snapshots monotonically by (revision, generation) before pruning
+        self.index
+            .snapshots
+            .sort_by_key(|s| (s.revision, s.generation));
+
+        // Rotate oldest snapshots while ALWAYS protecting at least 1 newest verified valid snapshot!
         let keep = retention.max(1);
         while self.index.snapshots.len() > keep {
+            // Confirm at least one snapshot strictly newer than index 0 is valid on disk before deleting index 0
+            let has_valid_newer = self.index.snapshots[1..]
+                .iter()
+                .rev()
+                .any(|s| load_project_staged(&self.root_dir.join(&s.filename)).is_ok());
+            if !has_valid_newer {
+                break;
+            }
             let old = self.index.snapshots.remove(0);
             let _ = std::fs::remove_file(self.root_dir.join(&old.filename));
         }
@@ -174,30 +236,82 @@ pub fn scan_recoverable_sessions(state_dir: &Path) -> Vec<RecoverableSession> {
         for s_ent in sess_dirs.flatten() {
             let s_path = s_ent.path();
             let idx_path = s_path.join("recovery-index.json");
-            let Ok(raw) = std::fs::read_to_string(&idx_path) else {
+            if let Ok(raw) = std::fs::read_to_string(&idx_path) {
+                if let Ok(mut idx) = serde_json::from_str::<RecoveryIndex>(&raw) {
+                    if idx.clean_exit || idx.dismissed || idx.snapshots.is_empty() {
+                        continue;
+                    }
+                    // Order monotonically by (revision, generation) so newest revision is always inspected first
+                    idx.snapshots.sort_by_key(|s| (s.revision, s.generation));
+                    let mut corrupt_skipped = 0usize;
+                    for snap in idx.snapshots.iter().rev() {
+                        let sp = s_path.join(&snap.filename);
+                        if load_project_staged(&sp).is_ok() {
+                            found.push(RecoverableSession {
+                                project_id: idx.project_id.clone(),
+                                session_id: idx.session_id.clone(),
+                                title: idx.title.clone(),
+                                original_path: idx.original_path.clone(),
+                                latest_snapshot_path: sp.display().to_string(),
+                                revision: snap.revision,
+                                manual_base_revision: snap.manual_base_revision,
+                                unsaved_revisions: snap
+                                    .revision
+                                    .saturating_sub(snap.manual_base_revision)
+                                    .max(1),
+                                timestamp_unix: snap.timestamp_unix,
+                                corrupt_skipped,
+                            });
+                            break;
+                        } else {
+                            corrupt_skipped += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // Orphaned snapshot fallback if `recovery-index.json` itself was missing or interrupted mid-write
+            let Ok(files) = std::fs::read_dir(&s_path) else {
                 continue;
             };
-            let Ok(idx) = serde_json::from_str::<RecoveryIndex>(&raw) else {
-                continue;
-            };
-            if idx.clean_exit || idx.dismissed || idx.snapshots.is_empty() {
+            let mut dith_files: Vec<PathBuf> = files
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension().and_then(|s| s.to_str()) == Some("dith")
+                        && !p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().starts_with('.'))
+                            .unwrap_or(true)
+                })
+                .collect();
+            if dith_files.is_empty() {
                 continue;
             }
-            // Walk newest -> oldest until we find a verified parseable snapshot
+            dith_files.sort();
             let mut corrupt_skipped = 0usize;
-            for snap in idx.snapshots.iter().rev() {
-                let sp = s_path.join(&snap.filename);
-                if load_project_staged(&sp).is_ok() {
+            for sp in dith_files.iter().rev() {
+                if let Ok(loaded) = load_project_staged(sp) {
+                    let rev = loaded.project.revision.parse::<u64>().unwrap_or(1);
+                    let pid = p_ent.file_name().to_string_lossy().into_owned();
+                    let sid = s_ent.file_name().to_string_lossy().into_owned();
+                    let ts = std::fs::metadata(sp)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
                     found.push(RecoverableSession {
-                        project_id: idx.project_id.clone(),
-                        session_id: idx.session_id.clone(),
-                        title: idx.title.clone(),
-                        original_path: idx.original_path.clone(),
+                        project_id: pid,
+                        session_id: sid,
+                        title: loaded.project.title,
+                        original_path: String::new(),
                         latest_snapshot_path: sp.display().to_string(),
-                        revision: snap.revision,
-                        manual_base_revision: snap.manual_base_revision,
-                        unsaved_revisions: snap.revision.saturating_sub(snap.manual_base_revision).max(1),
-                        timestamp_unix: snap.timestamp_unix,
+                        revision: rev,
+                        manual_base_revision: 0,
+                        unsaved_revisions: rev.max(1),
+                        timestamp_unix: ts,
                         corrupt_skipped,
                     });
                     break;
@@ -207,7 +321,11 @@ pub fn scan_recoverable_sessions(state_dir: &Path) -> Vec<RecoverableSession> {
             }
         }
     }
-    found.sort_by(|a, b| b.timestamp_unix.cmp(&a.timestamp_unix));
+    found.sort_by(|a, b| {
+        b.timestamp_unix
+            .cmp(&a.timestamp_unix)
+            .then_with(|| b.revision.cmp(&a.revision))
+    });
     found
 }
 
@@ -339,4 +457,60 @@ pub fn toggle_pin_recent_project(config_dir: &Path, proj_path: &str) -> Result<b
     }
     save_recent_projects(config_dir, &list)?;
     Ok(pinned_now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotonic_autosave_revision_guard_and_retention_protection() {
+        let dir = std::env::temp_dir().join(format!(
+            "undithered_rec_unit_{}_{}",
+            std::process::id(),
+            SESSION_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let state_dir = dir.join("state");
+        let mut proj = DithProjectFile::default();
+        proj.project_id = "proj-monotonic".into();
+        proj.title = "Rev5".into();
+
+        let mut sess = RecoverySession::new(&state_dir, &proj.project_id, &proj.title, "");
+        let p5 = sess.write_snapshot(&proj, 5, 1, "", 2).expect("rev 5 snapshot");
+        assert!(
+            p5.file_name().unwrap().to_string_lossy().contains("rev000005"),
+            "Filename must carry monotonic revision metadata"
+        );
+
+        // Out-of-order older revision (rev 3 < rev 5) MUST be rejected without replacing rev 5!
+        let mut stale = proj.clone();
+        stale.title = "Stale Rev3".into();
+        assert!(
+            sess.write_snapshot(&stale, 3, 1, "", 2).is_err(),
+            "REC-03: stale revision 3 must be rejected after revision 5"
+        );
+
+        // Advance to rev 8 with retention == 2, then rev 9 with retention == 1
+        proj.title = "Rev8".into();
+        let p8 = sess.write_snapshot(&proj, 8, 1, "", 2).expect("rev 8 snapshot");
+        assert!(p5.exists() && p8.exists(), "retention=2 keeps rev 5 and rev 8");
+
+        // Corrupt rev 8 on disk -> scan_recoverable_sessions MUST fall back to valid rev 5!
+        std::fs::write(&p8, b"{ corrupt power loss").unwrap();
+        let found = scan_recoverable_sessions(&state_dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].revision, 5);
+        assert_eq!(found[0].corrupt_skipped, 1);
+
+        // Writing valid rev 9 with retention == 1 leaves exactly 1 valid newest snapshot (rev 9)
+        proj.title = "Rev9".into();
+        let p9 = sess.write_snapshot(&proj, 9, 1, "", 1).expect("rev 9 snapshot");
+        assert!(p9.exists());
+        let found_after = scan_recoverable_sessions(&state_dir);
+        assert_eq!(found_after.len(), 1);
+        assert_eq!(found_after[0].revision, 9);
+        assert_eq!(found_after[0].title, "Rev9");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -65,6 +65,22 @@ pub enum Algorithm {
     SlitScanTime,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlgorithmCapabilities {
+    pub uses_spread: bool,
+    pub uses_jitter: bool,
+    pub uses_threshold_bias: bool,
+    pub uses_error_strength: bool,
+    pub uses_error_clamp: bool,
+    pub uses_pattern_offset: bool,
+    pub uses_temporal: bool,
+    pub uses_halftone: bool,
+    pub uses_cmyk: bool,
+    pub uses_riemersma: bool,
+    pub uses_wave_phase: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AlgorithmInfo {
     pub id: &'static str,
@@ -86,6 +102,31 @@ pub struct AlgorithmInfo {
     /// Color consumer classification (UX-007/UX08):
     /// "discrete_palette" | "emission_gradient" | "foreground_background" | "none"
     pub color_consumer: &'static str,
+    /// Explicit per-algorithm parameter consumption flags (V1-012 / Appendix B):
+    #[serde(default)]
+    pub uses_spread: bool,
+    #[serde(default)]
+    pub uses_jitter: bool,
+    #[serde(default)]
+    pub uses_threshold_bias: bool,
+    #[serde(default)]
+    pub uses_error_strength: bool,
+    #[serde(default)]
+    pub uses_error_clamp: bool,
+    #[serde(default)]
+    pub uses_pattern_offset: bool,
+    #[serde(default)]
+    pub uses_temporal: bool,
+    #[serde(default)]
+    pub uses_halftone: bool,
+    #[serde(default)]
+    pub uses_cmyk: bool,
+    #[serde(default)]
+    pub uses_riemersma: bool,
+    #[serde(default)]
+    pub uses_wave_phase: bool,
+    #[serde(default)]
+    pub capabilities: AlgorithmCapabilities,
 }
 
 impl Algorithm {
@@ -202,6 +243,55 @@ impl Algorithm {
             DatamoshSmear => ("DatamoshSmear", "Datamosh Optical Smear", "Signal", "Persistent feedback smear displaced by brightness/motion gradients", false, false, false, false),
             SlitScanTime => ("SlitScanTime", "Slit-Scan Time Displace", "Signal", "Ring-buffer temporal slit-scan across past video frames", false, false, false, false),
         };
+        let supports_temporal = matches!(
+            self,
+            KritaBlueNoise64
+                | BlueNoiseTemporal
+                | InterleavedGradientNoise
+                | WhiteNoise
+                | StochasticErrorDiffusion
+                | RiemersmaHilbert
+                | ZhouFang
+        );
+        let capabilities = AlgorithmCapabilities {
+            uses_spread: krita
+                || matches!(
+                    self,
+                    ModulationWave
+                        | RuttEtraScanline
+                        | ChromaLumaDelay
+                        | FmAmWaveform
+                        | JpegDctBlocks
+                        | ReactionDiffusion
+                        | DatamoshSmear
+                        | SlitScanTime
+                ),
+            uses_jitter: krita || serp || matches!(self, RiemersmaHilbert),
+            uses_threshold_bias: !matches!(
+                self,
+                Bypass
+                    | SpectralPhosphor
+                    | ChromaLumaDelay
+                    | LineEngraving
+                    | VoronoiStipple
+                    | JpegDctBlocks
+                    | BitPlaneXor
+                    | ReactionDiffusion
+                    | DatamoshSmear
+                    | SlitScanTime
+            ),
+            uses_error_strength: err_s,
+            uses_error_clamp: serp || matches!(self, KnuthDotDiffusion),
+            uses_pattern_offset: krita && !matches!(self, HalftoneDot),
+            uses_temporal: supports_temporal,
+            uses_halftone: half,
+            uses_cmyk: matches!(self, CmykHalftone),
+            uses_riemersma: matches!(self, RiemersmaHilbert),
+            uses_wave_phase: matches!(
+                self,
+                ModulationWave | RuttEtraScanline | FmAmWaveform | LineEngraving
+            ),
+        };
         AlgorithmInfo {
             id,
             name,
@@ -214,16 +304,7 @@ impl Algorithm {
             supports_spectral: matches!(self, SpectralPhosphor),
             supports_riemersma: matches!(self, RiemersmaHilbert),
             supports_pattern: krita && !matches!(self, HalftoneDot | WhiteNoise),
-            supports_temporal: matches!(
-                self,
-                KritaBlueNoise64
-                    | BlueNoiseTemporal
-                    | InterleavedGradientNoise
-                    | WhiteNoise
-                    | StochasticErrorDiffusion
-                    | RiemersmaHilbert
-                    | ZhouFang
-            ),
+            supports_temporal,
             supports_cmyk: matches!(self, CmykHalftone),
             supports_ascii: matches!(self, AsciiMosaic),
             supports_exact_quant: matches!(self, None) || err_s,
@@ -236,7 +317,23 @@ impl Algorithm {
                 | BitPlaneXor | DatamoshSmear | SlitScanTime => "none",
                 _ => "discrete_palette",
             },
+            uses_spread: capabilities.uses_spread,
+            uses_jitter: capabilities.uses_jitter,
+            uses_threshold_bias: capabilities.uses_threshold_bias,
+            uses_error_strength: capabilities.uses_error_strength,
+            uses_error_clamp: capabilities.uses_error_clamp,
+            uses_pattern_offset: capabilities.uses_pattern_offset,
+            uses_temporal: capabilities.uses_temporal,
+            uses_halftone: capabilities.uses_halftone,
+            uses_cmyk: capabilities.uses_cmyk,
+            uses_riemersma: capabilities.uses_riemersma,
+            uses_wave_phase: capabilities.uses_wave_phase,
+            capabilities,
         }
+    }
+
+    pub fn capabilities(&self) -> AlgorithmCapabilities {
+        self.info().capabilities
     }
 }
 
@@ -452,6 +549,9 @@ pub struct DitherSettings {
     pub riemersma_ratio: f32,
     /// Manual & animatable phase offset in turns for carrier/scanline/engraving Dither Engine algorithms (A04/A05)
     pub phase_turns: f32,
+    /// Explicit manual/driven phase override mode so `phase_turns == 0.0` suppresses automatic frame drift (V1-008)
+    #[serde(default)]
+    pub phase_override: bool,
     /// Typed Spectral Phosphor Modulation settings (Modulation Spec §7.1)
     pub spectral: Option<SpectralSettings>,
 }
@@ -499,6 +599,7 @@ impl Default for DitherSettings {
             riemersma_queue: 16,
             riemersma_ratio: 0.125,
             phase_turns: 0.0,
+            phase_override: false,
             spectral: None,
         }
     }
