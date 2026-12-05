@@ -86,6 +86,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="2.1.0" date="2026-12-05">
+      <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v2.1.0</url>
+      <description>
+        <p>Undithered Studio v2.1.0 adds the customizable VHS Camcorder Overlay (6 styles, vivid OSD, CRT scanlines, 2-pass phosphor bloom, popping lines &amp; flecks, FF/REW twin static bars, V-Sync roll, 4:3 &amp; CRT bezels), 6-stage physical VHS Analog Warp with all 14 named tape damage presets, smooth C2 Perlin handheld Screen Shake &amp; Skew, bottom transport timecode + frame counter + jump-to-last-frame button, grabbable Timeline/Keyframes playhead handle, GPU 2D FFT, OpenEXR export, interactive Brush Masks, Studio Labs, MIDI/OSC/NDI live I/O, and the built-in offline HTML User Manual (Help → User Manual / F1).</p>
+      </description>
+    </release>
     <release version="2.0.0" date="2026-12-05">
       <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v2.0.0</url>
       <description>

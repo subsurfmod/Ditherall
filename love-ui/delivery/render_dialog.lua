@@ -3,6 +3,7 @@
 -- Both Left Export Spec & Right Render Queue panes are independently scrollable (z=120) so nothing
 -- clips at 1040x660 or 200% UI scale and 30+ render jobs remain fully reachable & inspectable.
 local UI = require("lib.ui")
+local Dialogs = require("lib.dialogs")
 
 local Deliver = {}
 
@@ -340,8 +341,8 @@ function Deliver.draw(W, H, state, dispatch)
     -- Header
     love.graphics.setFont(UI.fonts.md)
     UI.set_color(UI.theme.text)
-    love.graphics.print(UI.truncate(UI.fonts.md, "DELIVER / EXPORT", math.max(80, mw - 120)), mx + 14, my + 11)
-    if UI.button("del_close_x", "Close [Esc]", mx + mw - 100, my + 7, 88, 26, { font = UI.fonts.xs, align = "center" }) then
+    love.graphics.print(UI.truncate(UI.fonts.md, "DELIVER / EXPORT", math.max(0, mw - 128)), mx + 14, my + 11)
+    if UI.button("del_close_x", "Close [Esc]", mx + mw - 108, my + 7, 96, 26, { font = UI.fonts.xs, align = "center" }) then
         Deliver.close()
         return true
     end
@@ -349,9 +350,9 @@ function Deliver.draw(W, H, state, dispatch)
 
     -- Mode selector tabs (wraps cleanly at 200% scale / narrow windows)
     local mode_tabs = {
-        { id = "image", label = (mw < 620) and "Still Image" or "Image Still (PNG / JPEG / WebP)" },
-        { id = "loop",  label = (mw < 620) and "Seamless Loop" or "Seamless Loop (0..N-1)" },
-        { id = "video", label = (mw < 620) and "Video Sequence" or "Video Sequence (Multi-Track)" },
+        { id = "image", label = (mw < 690) and "Still Image" or "Image Still (PNG / JPEG / WebP)" },
+        { id = "loop",  label = (mw < 690) and "Seamless Loop" or "Seamless Loop (0..N-1)" },
+        { id = "video", label = (mw < 690) and "Video Sequence" or "Video Sequence (Multi-Track)" },
     }
     local tx = mx + 14
     local ty = my + 47
@@ -482,67 +483,113 @@ function Deliver.draw(W, H, state, dispatch)
         UI.dotted_hline(lx, ly, lw); ly = ly + 8
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.accent or UI.theme.text)
-        love.graphics.print("VECTOR SVG, PRINT PLATES & HDR MASTERS", lx, ly)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "VECTOR SVG, PRINT PLATES & HDR MASTERS", math.max(0, lw)), lx, ly)
         ly = ly + 18
 
         Deliver.svg_mode = Deliver.svg_mode or "flow_engraving"
         local sv_m, sv_ch, sv_h = UI.select_list("del_svg_mode", "Vector SVG Mode", {
-            { value = "flow_engraving", label = "Flow-Field Engraving (.svg)" },
-            { value = "contours",       label = "Topographic Contours (.svg)" },
-            { value = "stipple",        label = "Weighted Stipple Dots (.svg)" },
-            { value = "halftone",       label = "Halftone Dot Grid (.svg)" },
+            { value = "composition_geometry", label = "Composition Geometry (Native .svg)" },
+            { value = "flow_engraving",       label = "Flow-Field Engraving (.svg)" },
+            { value = "contours",             label = "Topographic Contours (.svg)" },
+            { value = "stipple",              label = "Weighted Stipple Dots (.svg)" },
+            { value = "halftone",             label = "Halftone Dot Grid (.svg)" },
         }, Deliver.svg_mode, lx, ly, lw)
         if sv_ch then Deliver.svg_mode = sv_m end
         ly = ly + sv_h + 4
 
-        local home_out = (os.getenv("HOME") or "/tmp") .. "/Pictures"
+        local title_stem = ((state.status and state.status.title) or "undithered"):gsub("[^%w%-%_]", "_")
+        local stack_exp = (lw < 300)
         local half_bw = math.floor((lw - 6) * 0.5)
-        if UI.button("del_exp_svg", "Export SVG Vector", lx, ly, half_bw, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export physically dimensioned SVG with 300 PPI & crop marks" }) then
+        local svg_w = stack_exp and lw or half_bw
+        if UI.button("del_exp_svg", "Export SVG Vector…", lx, ly, svg_w, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export physically dimensioned SVG with 300 PPI & crop marks" }) then
             if state.bridge and state.bridge.export_svg then
-                local outp = home_out .. "/undithered_" .. tostring(Deliver.svg_mode) .. ".svg"
-                local r = state.bridge:export_svg({ path = outp, mode = Deliver.svg_mode, ppi = 300, bleed_mm = 3.0, crop_marks = true })
-                if r and r.ok then
-                    Deliver.last_master_note = string.format("SVG saved (%d prims) -> %s", (r.report and r.report.primitive_count) or 0, outp)
-                    dispatch("ui.notify_ok", Deliver.last_master_note)
-                else
-                    dispatch("ui.notify_err", "SVG export failed: " .. tostring(r and r.error or "unknown"))
+                local outp, dlg_err = Dialogs.save_file("Export SVG Vector", title_stem .. "_" .. tostring(Deliver.svg_mode) .. ".svg", "SVG Vector", "*.svg")
+                if dlg_err then
+                    dispatch("ui.notify_err", dlg_err)
+                elseif outp then
+                    local r = state.bridge:export_svg({ path = outp, mode = Deliver.svg_mode, ppi = 300, bleed_mm = 3.0, crop_marks = true })
+                    if r and r.ok then
+                        Deliver.last_master_note = string.format("SVG saved (%d prims) -> %s", (r.report and r.report.primitive_count) or 0, outp)
+                        dispatch("ui.notify_ok", Deliver.last_master_note)
+                    else
+                        dispatch("ui.notify_err", "SVG export failed: " .. tostring(r and r.error or "unknown"))
+                    end
                 end
             end
         end
-        if UI.button("del_exp_riso", "Export Riso Plates", lx + half_bw + 6, ly, lw - half_bw - 6, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export separate grayscale Risograph ink plates + composite PNG" }) then
+        if stack_exp then ly = ly + 30 end
+        local riso_x = stack_exp and lx or (lx + half_bw + 6)
+        local riso_w = stack_exp and lw or (lw - half_bw - 6)
+        if UI.button("del_exp_riso", "Export Riso Plates…", riso_x, ly, riso_w, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export separate grayscale Risograph ink plates + composite PNG" }) then
             if state.bridge and state.bridge.export_riso_plates then
-                local outd = home_out .. "/undithered_riso_plates"
-                local r = state.bridge:export_riso_plates({ dir = outd, ink_set = "pink_blue_yellow", screen_px = 5.0 })
-                if r and r.ok then
-                    Deliver.last_master_note = string.format("Exported %d Riso plates -> %s", #(r.files or {}), outd)
-                    dispatch("ui.notify_ok", Deliver.last_master_note)
-                else
-                    dispatch("ui.notify_err", "Riso export failed: " .. tostring(r and r.error or "unknown"))
+                local outd, dlg_err = Dialogs.select_directory("Choose Directory for Riso Ink Plates")
+                if dlg_err then
+                    dispatch("ui.notify_err", dlg_err)
+                elseif outd then
+                    local r = state.bridge:export_riso_plates({ dir = outd, ink_set = "pink_blue_yellow", screen_px = 5.0 })
+                    if r and r.ok then
+                        Deliver.last_master_note = string.format("Exported %d Riso plates -> %s", #(r.files or {}), outd)
+                        dispatch("ui.notify_ok", Deliver.last_master_note)
+                    else
+                        dispatch("ui.notify_err", "Riso export failed: " .. tostring(r and r.error or "unknown"))
+                    end
                 end
             end
         end
         ly = ly + 30
-        if UI.button("del_exp_png16", "Export 16-Bit PNG", lx, ly, half_bw, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export 16-bit RGBA print master" }) then
+        local png16_w = stack_exp and lw or half_bw
+        if UI.button("del_exp_png16", "Export 16-Bit PNG…", lx, ly, png16_w, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export 16-bit RGBA print master" }) then
             if state.bridge and state.bridge.export_high_bitdepth then
-                local outp = home_out .. "/undithered_master_16bit.png"
-                local r = state.bridge:export_high_bitdepth({ path = outp, format = "png16" })
-                if r and r.ok then
-                    Deliver.last_master_note = "16-bit PNG saved -> " .. outp
-                    dispatch("ui.notify_ok", Deliver.last_master_note)
-                else
-                    dispatch("ui.notify_err", "16-bit export failed: " .. tostring(r and r.error or "unknown"))
+                local outp, dlg_err = Dialogs.save_file("Export 16-Bit PNG Master", title_stem .. "_16bit.png", "16-Bit PNG", "*.png")
+                if dlg_err then
+                    dispatch("ui.notify_err", dlg_err)
+                elseif outp then
+                    local r = state.bridge:export_high_bitdepth({ path = outp, format = "png16" })
+                    if r and r.ok then
+                        local note_tag = (r.precision_preserved == true) and "16-bit precision preserved" or tostring(r.quantization_barrier or "8-bit stage active")
+                        Deliver.last_master_note = "16-bit PNG (" .. note_tag .. ") -> " .. outp
+                        dispatch("ui.notify_ok", Deliver.last_master_note)
+                    else
+                        dispatch("ui.notify_err", "16-bit export failed: " .. tostring(r and r.error or "unknown"))
+                    end
                 end
             end
         end
-        if UI.button("del_exp_hdr", "Export Linear HDR", lx + half_bw + 6, ly, lw - half_bw - 6, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export linear-light 32-bit RGBE Radiance .hdr file" }) then
+        if stack_exp then ly = ly + 30 end
+        local hdr_x = stack_exp and lx or (lx + half_bw + 6)
+        local hdr_w = stack_exp and lw or (lw - half_bw - 6)
+        if UI.button("del_exp_hdr", "Export Linear HDR…", hdr_x, ly, hdr_w, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export linear-light 32-bit RGBE Radiance .hdr file" }) then
             if state.bridge and state.bridge.export_high_bitdepth then
-                local outp = home_out .. "/undithered_linear.hdr"
-                local r = state.bridge:export_high_bitdepth({ path = outp, format = "hdr" })
-                if r and r.ok then
-                    Deliver.last_master_note = "Linear HDR saved -> " .. outp
-                    dispatch("ui.notify_ok", Deliver.last_master_note)
-                else
-                    dispatch("ui.notify_err", "HDR export failed: " .. tostring(r and r.error or "unknown"))
+                local outp, dlg_err = Dialogs.save_file("Export Linear HDR", title_stem .. "_linear.hdr", "Radiance HDR", "*.hdr")
+                if dlg_err then
+                    dispatch("ui.notify_err", dlg_err)
+                elseif outp then
+                    local r = state.bridge:export_high_bitdepth({ path = outp, format = "hdr" })
+                    if r and r.ok then
+                        local note_tag = (r.precision_preserved == true) and "float HDR preserved" or tostring(r.quantization_barrier or "LDR 8-bit stage")
+                        Deliver.last_master_note = "Linear HDR (" .. note_tag .. ") -> " .. outp
+                        dispatch("ui.notify_ok", Deliver.last_master_note)
+                    else
+                        dispatch("ui.notify_err", "HDR export failed: " .. tostring(r and r.error or "unknown"))
+                    end
+                end
+            end
+        end
+        ly = ly + 30
+        if UI.button("del_exp_exr", "Export OpenEXR (.exr)…", lx, ly, lw, 26, { font = UI.fonts.xs, align = "center", tooltip = "Export scene-linear 32-bit float RGBA OpenEXR (.exr) master" }) then
+            if state.bridge and state.bridge.export_high_bitdepth then
+                local outp, dlg_err = Dialogs.save_file("Export OpenEXR Master", title_stem .. "_linear.exr", "OpenEXR", "*.exr")
+                if dlg_err then
+                    dispatch("ui.notify_err", dlg_err)
+                elseif outp then
+                    local r = state.bridge:export_high_bitdepth({ path = outp, format = "exr" })
+                    if r and r.ok then
+                        local note_tag = (r.precision_preserved == true) and "32-bit EXR float preserved" or tostring(r.quantization_barrier or "LDR 8-bit stage")
+                        Deliver.last_master_note = "OpenEXR (" .. note_tag .. ") -> " .. outp
+                        dispatch("ui.notify_ok", Deliver.last_master_note)
+                    else
+                        dispatch("ui.notify_err", "OpenEXR export failed: " .. tostring(r and r.error or "unknown"))
+                    end
                 end
             end
         end
@@ -556,12 +603,19 @@ function Deliver.draw(W, H, state, dispatch)
         if UI.button("del_sig_stats", "Inspect Signal & Quantization Diagnostics", lx, ly, lw, 24, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Compute mean luma, std-dev, Pearson r, RMSE, MAE, and unique palette count" }) then
             if state.bridge and state.bridge.get_signal_stats then
                 local r = state.bridge:get_signal_stats()
-                if r and r.ok and r.stats and r.quantization then
+                if r and r.ok and r.stats then
                     local pr = r.stats.pearson_valid and string.format("%.3f", r.stats.pearson_r or 0) or "N/A"
-                    Deliver.last_master_note = string.format(
-                        "μ=%.2f σ=%.2f r=%s · RMSE=%.3f · %d colors",
-                        r.stats.mean_luma or 0, r.stats.std_dev or 0, pr, r.quantization.rmse or 0, r.quantization.unique_colors or 0
-                    )
+                    if r.quantization then
+                        Deliver.last_master_note = string.format(
+                            "μ=%.2f σ=%.2f r=%s · RMSE=%.3f · %d colors",
+                            r.stats.mean_luma or 0, r.stats.std_dev or 0, pr, r.quantization.rmse or 0, r.quantization.unique_colors or 0
+                        )
+                    else
+                        Deliver.last_master_note = string.format(
+                            "μ=%.2f σ=%.2f r=%s (no source comparison)",
+                            r.stats.mean_luma or 0, r.stats.std_dev or 0, pr
+                        )
+                    end
                     dispatch("ui.notify_ok", Deliver.last_master_note)
                 end
             end
@@ -592,9 +646,9 @@ function Deliver.draw(W, H, state, dispatch)
                 end
             end
         end
-        if UI.button("del_chk_flash", "Check Flash Safety", lx + half_lw + 6, ly, lw - half_lw - 6, 26, { font = UI.fonts.xs, align = "center", tooltip = "Analyze WCAG 2.3.1 / ITU-R BT.1702 luminance flash safety (<= 3 flashes/s)" }) then
+        if UI.button("del_chk_flash", "Check Flash Safety", lx + half_lw + 6, ly, lw - half_lw - 6, 26, { font = UI.fonts.xs, align = "center", tooltip = "Analyze full loop duration for WCAG 2.3.1 / ITU-R BT.1702 luminance flashes (<= 3 flashes/s)" }) then
             if state.bridge and state.bridge.analyze_flash then
-                local r = state.bridge:analyze_flash(math.min(30, comp_frames))
+                local r = state.bridge:analyze_flash(comp_frames)
                 if r and r.ok and r.report then
                     Deliver.last_qa_note = tostring(r.report.note)
                     if r.report.safe then
@@ -684,9 +738,10 @@ function Deliver.draw(W, H, state, dispatch)
         if wch then Deliver.use_work_area = wa end
         ly = ly + whh + 6
 
-        local total_f = st.nle_total_frames or 150
-        local sf = (Deliver.use_work_area and nle.work_in) or 0
-        local ef = (Deliver.use_work_area and nle.work_out) or total_f
+        local total_f = math.max(1, st.nle_total_frames or 150)
+        local valid_wa = Deliver.use_work_area and nle.work_out and nle.work_in and (nle.work_out > nle.work_in)
+        local sf = valid_wa and nle.work_in or 0
+        local ef = valid_wa and nle.work_out or total_f
         local est_f = math.max(1, ef - sf)
 
         preflight.source = string.format("Video Sequence (%dx%d @ %.2f fps)", seq_src_w, seq_src_h, seq_fps)
@@ -747,7 +802,7 @@ function Deliver.draw(W, H, state, dispatch)
     love.graphics.setFont(UI.fonts.sm)
     UI.set_color(UI.theme.text)
     local q_hdr = (rw < 300) and "RENDER QUEUE" or "RENDER QUEUE (SNAPSHOTS)"
-    love.graphics.print(UI.truncate(UI.fonts.sm, q_hdr, math.max(60, rw - 86)), rx, qy + 1)
+    love.graphics.print(UI.truncate(UI.fonts.sm, q_hdr, math.max(0, rw - 86)), rx, qy + 1)
     if UI.button("del_clear_q", "Clear Done", rx + rw - 82, qy - 2, 82, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
         dispatch("delivery.clear_queue")
     end
@@ -804,10 +859,19 @@ function Deliver.draw(W, H, state, dispatch)
         Deliver.selected_job_id = sel_job.job_id
     end
 
-    -- Reserve bottom inspector area when a job is selected
-    local det_h = sel_job and math.min(168, math.max(118, math.floor(pane_h * 0.36))) or 0
+    -- Reserve bottom inspector area when a job is selected (always fits within modal bottom border)
     local q_list_y = qy
-    local q_list_h = math.max(60, (pane_y + pane_h) - q_list_y - det_h - (sel_job and 6 or 0))
+    local avail_q = math.max(70, (pane_y + pane_h) - q_list_y)
+    local det_h = 0
+    local q_list_h = avail_q
+    if sel_job then
+        local max_det = math.max(48, avail_q - 6 - 48)
+        det_h = math.min(max_det, math.min(168, math.max(96, math.floor(avail_q * 0.44))))
+        if det_h > avail_q - 6 - 36 then
+            det_h = math.max(0, avail_q - 6 - 36)
+        end
+        q_list_h = math.max(36, avail_q - det_h - 6)
+    end
 
     -- Register high-z scroll region on Render Queue list (UX-37, z = 120)
     UI.register_scroll_region("deliver_queue", rx, q_list_y, rw, q_list_h, 120, function(dy)
@@ -826,8 +890,9 @@ function Deliver.draw(W, H, state, dispatch)
         local empty_msg = (#jobs == 0)
             and "No queued jobs.\nQueued jobs snapshot the exact project revision so you can keep editing safely while exporting."
             or ("No jobs match filter '" .. tostring(Deliver.queue_filter) .. "'.")
+        local _, elines = UI.fonts.xs:getWrap(empty_msg, q_inner_w)
         love.graphics.printf(empty_msg, rx, q_list_y + 8, q_inner_w, "left")
-        row_y = row_y + 60
+        row_y = row_y + math.max(1, #elines) * (UI.fonts.xs:getHeight() + 2) + 16
     else
         for _, j in ipairs(filtered) do
             local row_h = 66
@@ -853,14 +918,14 @@ function Deliver.draw(W, H, state, dispatch)
                 end
 
                 love.graphics.setFont(UI.fonts.xs)
+                local st_col = (jst == "done") and UI.theme.accent or (is_failed and UI.theme.danger or UI.theme.warn)
+                local badge = UI.truncate(UI.fonts.xs, tostring(j.phase or j.status or ""):upper(), 82)
+                local bw = UI.fonts.xs:getWidth(badge)
                 UI.set_color(UI.theme.text)
                 local title = "#" .. tostring(j.job_id or "?") .. " " .. tostring(j.label or "Export")
-                love.graphics.print(UI.truncate(UI.fonts.xs, title, math.max(40, q_inner_w - 92)), rx + 8, row_y + 6)
-                local st_col = (jst == "done") and UI.theme.accent or (is_failed and UI.theme.danger or UI.theme.warn)
+                love.graphics.print(UI.truncate(UI.fonts.xs, title, math.max(0, q_inner_w - bw - 20)), rx + 8, row_y + 6)
                 UI.set_color(st_col)
-                local badge = tostring(j.phase or j.status or ""):upper()
-                local bw = UI.fonts.xs:getWidth(badge)
-                love.graphics.print(badge, rx + q_inner_w - math.min(82, bw) - 8, row_y + 6)
+                love.graphics.print(badge, rx + q_inner_w - bw - 8, row_y + 6)
 
                 -- Progress bar
                 local p = math.max(0, math.min(1, tonumber(j.progress) or 0))
@@ -877,7 +942,7 @@ function Deliver.draw(W, H, state, dispatch)
                     info_txt = "ERR: " .. tostring(j.error)
                 end
                 UI.set_color(is_failed and UI.theme.danger or UI.theme.text_muted)
-                love.graphics.print(UI.truncate(UI.fonts.xs, info_txt, math.max(40, q_inner_w - btn_reserve - 12)), rx + 8, row_y + 41)
+                love.graphics.print(UI.truncate(UI.fonts.xs, info_txt, math.max(0, q_inner_w - btn_reserve - 12)), rx + 8, row_y + 41)
 
                 if is_active then
                     if UI.button("del_can_" .. tostring(j.job_id), "Cancel", rx + q_inner_w - 60, row_y + 38, 54, 21, { danger = true, font = UI.fonts.xs, align = "center" }) then
@@ -901,7 +966,7 @@ function Deliver.draw(W, H, state, dispatch)
     Deliver.queue_scroll = math.max(0, math.min(Deliver._queue_max_scroll, ns_q))
 
     -- Selected Job Detail Inspector (full path, verified codec/pix_fmt/frames, full copyable error, Cancel/Retry/Copy Log)
-    if sel_job then
+    if sel_job and det_h >= 36 then
         local dy = q_list_y + q_list_h + 6
         UI.set_color(UI.theme.surface)
         love.graphics.rectangle("fill", rx, dy, rw, det_h)
@@ -936,12 +1001,12 @@ function Deliver.draw(W, H, state, dispatch)
 
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.accent or UI.theme.text)
-        love.graphics.print(UI.truncate(UI.fonts.xs, "JOB #" .. tostring(sel_job.job_id or "?") .. " DETAILS", math.max(40, bx_r - rx - 10)), rx + 8, dy + 6)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "JOB #" .. tostring(sel_job.job_id or "?") .. " DETAILS", math.max(0, bx_r - rx - 10)), rx + 8, dy + 6)
         UI.dotted_hline(rx + 4, dy + 27, rw - 8)
 
         -- Scrollable detail body
         local dby = dy + 30
-        local dbh = math.max(30, det_h - 34)
+        local dbh = math.max(1, det_h - 34)
         UI.register_scroll_region("deliver_job_detail", rx + 4, dby, rw - 8, dbh, 121, function(wdy)
             Deliver.detail_scroll = math.max(0, math.min(Deliver._detail_max_scroll or 0, (Deliver.detail_scroll or 0) - wdy * 30))
             return true

@@ -10,7 +10,82 @@ local function is_windows()
 end
 
 local function ps_quote(s)
-    return "'" .. tostring(s or ""):gsub("'", "''") .. "'"
+    -- Strip newlines/control chars and double ASCII + Unicode smart single quotes
+    local clean = tostring(s or ""):gsub("[%z\r\n]", ""):gsub("'", "''")
+        :gsub("\226\128\152", "''"):gsub("\226\128\153", "''")
+        :gsub("\226\128\154", "''"):gsub("\226\128\155", "''")
+    return "'" .. clean .. "'"
+end
+
+local function utf8_to_utf16le(s)
+    local out = {}
+    local i, len = 1, #s
+    while i <= len do
+        local b = s:byte(i)
+        local cp = 0xFFFD
+        if b < 0x80 then
+            cp, i = b, i + 1
+        elseif b >= 0xC2 and b <= 0xDF and i + 1 <= len then
+            local b2 = s:byte(i + 1)
+            if b2 >= 0x80 and b2 <= 0xBF then
+                cp, i = (b - 0xC0) * 64 + (b2 - 0x80), i + 2
+            else
+                i = i + 1
+            end
+        elseif b >= 0xE0 and b <= 0xEF and i + 2 <= len then
+            local b2, b3 = s:byte(i + 1), s:byte(i + 2)
+            if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+                local v = (b - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+                if v >= 0x800 and (v < 0xD800 or v > 0xDFFF) then
+                    cp, i = v, i + 3
+                else
+                    i = i + 1
+                end
+            else
+                i = i + 1
+            end
+        elseif b >= 0xF0 and b <= 0xF4 and i + 3 <= len then
+            local b2, b3, b4 = s:byte(i + 1), s:byte(i + 2), s:byte(i + 3)
+            if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+                local v = (b - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
+                if v >= 0x10000 and v <= 0x10FFFF then
+                    cp, i = v, i + 4
+                else
+                    i = i + 1
+                end
+            else
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+        if cp <= 0xFFFF then
+            out[#out + 1] = string.char(cp % 256, math.floor(cp / 256))
+        else
+            local u = cp - 0x10000
+            local hi = 0xD800 + math.floor(u / 1024)
+            local lo = 0xDC00 + (u % 1024)
+            out[#out + 1] = string.char(hi % 256, math.floor(hi / 256), lo % 256, math.floor(lo / 256))
+        end
+    end
+    return table.concat(out)
+end
+
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function b64_encode(data)
+    if love and love.data and love.data.encode then
+        return love.data.encode("string", "base64", data)
+    end
+    local out = {}
+    for i = 1, #data, 3 do
+        local a, b, c = data:byte(i, i + 2)
+        local n = a * 65536 + (b or 0) * 256 + (c or 0)
+        out[#out + 1] = B64:sub(math.floor(n / 262144) % 64 + 1, math.floor(n / 262144) % 64 + 1)
+            .. B64:sub(math.floor(n / 4096) % 64 + 1, math.floor(n / 4096) % 64 + 1)
+            .. (b and B64:sub(math.floor(n / 64) % 64 + 1, math.floor(n / 64) % 64 + 1) or "=")
+            .. (c and B64:sub(n % 64 + 1, n % 64 + 1) or "=")
+    end
+    return table.concat(out)
 end
 
 local function build_win_filter(filter_label, patterns)
@@ -20,7 +95,9 @@ local function build_win_filter(filter_label, patterns)
 end
 
 local function run_powershell_dialog(ps_script)
-    local cmd = 'powershell -NoProfile -NonInteractive -WindowStyle Hidden -Sta -Command "' .. ps_script:gsub('"', '\\"') .. '"'
+    -- Base64 UTF-16LE -EncodedCommand bypasses cmd.exe quoting/metacharacter/%ENV% parsing completely
+    local encoded = b64_encode(utf8_to_utf16le(ps_script))
+    local cmd = "powershell -NoProfile -NonInteractive -WindowStyle Hidden -Sta -EncodedCommand " .. encoded
     local f = io.popen(cmd, "r")
     if not f then
         return nil, "Failed to launch Windows file dialog (drag-and-drop files onto window instead)"
@@ -36,7 +113,7 @@ local function shell_quote(s)
 end
 
 local function has_executable(name)
-    local f = io.popen("command -v " .. name .. " >/dev/null 2>&1 && printf yes || printf no", "r")
+    local f = io.popen("command -v " .. shell_quote(name) .. " >/dev/null 2>&1 && printf yes || printf no", "r")
     if not f then return false end
     local out = f:read("*a") or ""
     f:close()
@@ -153,9 +230,11 @@ function Dialogs.save_file(title, default_name, filter_label, patterns)
         local name_arg = default_name and (" --filename=" .. shell_quote(default_name)) or ""
         return run_dialog_cmd(backend .. " --file-selection --save --confirm-overwrite --title=" .. t .. name_arg .. filter_arg)
     elseif backend == "kdialog" then
-        local start_path = shell_quote(default_name or ".")
+        local raw_start = (default_name and default_name ~= "") and default_name or "."
+        if raw_start:sub(1, 1) == "-" then raw_start = "./" .. raw_start end
+        local start_path = shell_quote(raw_start)
         local flt = shell_quote(build_kdialog_filter(filter_label, patterns))
-        return run_dialog_cmd("kdialog --title " .. t .. " --getsavefilename " .. start_path .. " " .. flt)
+        return run_dialog_cmd("kdialog --title " .. t .. " --getsavefilename -- " .. start_path .. " " .. flt)
     end
     return nil, MISSING_MSG
 end
@@ -203,7 +282,7 @@ end
 
 function Dialogs.is_image_path(path)
     local ext = (path:match("%.([^%.]+)$") or ""):lower()
-    return ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "webp" or ext == "bmp" or ext == "tga"
+    return ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "webp" or ext == "bmp" or ext == "tga" or ext == "hdr" or ext == "exr"
 end
 
 function Dialogs.is_audio_path(path)

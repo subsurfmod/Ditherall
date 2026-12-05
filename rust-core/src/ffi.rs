@@ -70,6 +70,9 @@ pub struct DitherEngine {
     pub config: RenderConfig,
     pub nle: NleProject,
     pub src_rgba: Vec<u8>,
+    pub src_f32_rgba: Option<Vec<f32>>,
+    pub src_is_hdr: bool,
+    pub src_bit_depth: u8,
     pub src_w: u32,
     pub src_h: u32,
     pub out_rgba: Vec<u8>,
@@ -119,6 +122,18 @@ pub struct DitherEngine {
     pub prefs: AppPreferences,
     pub recovery: RecoverySession,
     pub missing_media: Vec<MissingMediaItem>,
+    // Studio Labs & Live I/O services (strictly opt-in / idle by default — A58)
+    pub brush_layer: crate::authoring::NonDestructiveBrushLayer,
+    pub brush_next_id: u64,
+    pub graph_state: crate::graph::GraphExecState,
+    pub scene_bank: crate::graph::SceneBank,
+    pub cue_runner: crate::live_io::CueShowRunner,
+    pub auto_recorder: crate::live_io::AutomationRecorder,
+    pub live_capture: crate::live_io::LiveCaptureManager,
+    pub last_capture_seq: u64,
+    pub custom_diffusion_asset: Option<crate::authoring::CausalDiffusionAsset>,
+    pub live_controllers: crate::live_io::LiveControllerHub,
+    pub shared_monitor: Option<crate::live_io::SharedFramePublisher>,
 }
 
 fn blank_canvas_rgba(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> {
@@ -153,6 +168,9 @@ impl DitherEngine {
             config: RenderConfig::default(),
             nle,
             src_rgba: blank_img,
+            src_f32_rgba: None,
+            src_is_hdr: false,
+            src_bit_depth: 8,
             src_w: w,
             src_h: h,
             out_rgba: Vec::new(),
@@ -200,6 +218,17 @@ impl DitherEngine {
             prefs,
             recovery,
             missing_media: Vec::new(),
+            brush_layer: crate::authoring::NonDestructiveBrushLayer::new(),
+            brush_next_id: 1,
+            graph_state: crate::graph::GraphExecState::default(),
+            scene_bank: crate::graph::SceneBank::default(),
+            cue_runner: crate::live_io::CueShowRunner::new(Vec::new()),
+            auto_recorder: crate::live_io::AutomationRecorder::new(),
+            live_capture: crate::live_io::LiveCaptureManager::new(),
+            last_capture_seq: 0,
+            custom_diffusion_asset: None,
+            live_controllers: crate::live_io::LiveControllerHub::new(),
+            shared_monitor: None,
         };
         engine.render_now();
         engine
@@ -260,6 +289,12 @@ impl DitherEngine {
         } else {
             self.sync_active_comp_to_registry();
         }
+    }
+
+    fn clear_high_bitdepth_source(&mut self) {
+        self.src_f32_rgba = None;
+        self.src_is_hdr = false;
+        self.src_bit_depth = 8;
     }
 
     fn build_dith_manifest(&mut self, workspace_tab: &str) -> DithProjectFile {
@@ -357,6 +392,79 @@ impl DitherEngine {
         self.orig_rev = self.orig_rev.wrapping_add(1);
     }
 
+    /// True if any enabled effect on the active workspace/document holds temporal frame history (`BUG-006`).
+    fn has_active_temporal_fx(&self) -> bool {
+        let is_stateful = |l: &crate::nle::EffectLayer| -> bool {
+            crate::signal_fx::effect_layer_is_temporal(l, &self.config)
+        };
+        if self.workspace_mode == 1 {
+            self.nle.effect_layers.iter().any(&is_stateful)
+                || self.nle.tracks.iter().any(|t| {
+                    t.effects.iter().any(&is_stateful)
+                        || t.clips.iter().any(|c| c.effects.iter().any(&is_stateful))
+                })
+                || self.nle.compositions.iter().any(|c| {
+                    c.master_fx.iter().any(&is_stateful)
+                        || c.layers.iter().any(|l| l.effects.iter().any(&is_stateful))
+                })
+        } else if let Some(ref doc) = self.nle.image_doc {
+            fn walk(layers: &[ImageLayer], pred: &dyn Fn(&crate::nle::EffectLayer) -> bool) -> bool {
+                for l in layers {
+                    if !l.visible { continue; }
+                    if l.effects.iter().any(pred) { return true; }
+                    if let ImageLayerContent::Group { children } = &l.content {
+                        if walk(children, pred) { return true; }
+                    }
+                }
+                false
+            }
+            doc.master_fx.iter().any(&is_stateful) || walk(&doc.layers, &is_stateful)
+        } else {
+            self.nle.image_effect_layers.iter().any(&is_stateful)
+        }
+    }
+
+    /// Deterministically reconstruct temporal state on non-sequential / backward seeks (`BUG-006`, `A25`).
+    /// Uses periodic checkpoints when available so backward jumps replay from the nearest checkpoint instead of frame 0.
+    fn seek_with_temporal_reconstruction(&mut self, target_frame: u32) {
+        let is_seq_next = self.rendered_frame != u32::MAX && target_frame == self.rendered_frame.saturating_add(1);
+        if self.has_active_temporal_fx() && !is_seq_next {
+            let mut restored_frame: Option<u32> = None;
+            if !self.temporal_history.layers.is_empty() && self.out_w > 0 && self.out_h > 0 {
+                let mut all_ok = true;
+                let mut common_f: Option<u32> = None;
+                for st in self.temporal_history.layers.values_mut() {
+                    if let Some(cf) = st.restore_nearest_checkpoint(target_frame, self.out_w, self.out_h) {
+                        common_f = Some(common_f.map(|a| a.min(cf)).unwrap_or(cf));
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    restored_frame = common_f;
+                }
+            }
+            let start_f = if let Some(cf) = restored_frame {
+                cf.saturating_add(1)
+            } else {
+                self.temporal_history.clear();
+                target_frame.saturating_sub(48)
+            };
+            for pf in start_f..target_frame {
+                self.current_frame = pf;
+                self.render_now();
+            }
+        }
+        self.current_frame = target_frame;
+        self.render_now();
+        if self.has_active_temporal_fx() && target_frame % 15 == 0 {
+            for st in self.temporal_history.layers.values_mut() {
+                st.save_checkpoint(target_frame, 6);
+            }
+        }
+    }
+
     fn render_now(&mut self) {
         let t0 = Instant::now();
         self.last_render_proxy = false;
@@ -372,8 +480,8 @@ impl DitherEngine {
                 .map(|m| RationalTime::from_frames(m.frame as i64, proj_rate).to_seconds())
                 .collect();
 
-            // Lazily compute & cache timeline audio analysis when procedural drivers exist so preview matches export (QA-023!)
-            let audio_frame_opt: Option<AudioAnalysisFrame> = if !self.nle.procedural_drivers.is_empty() {
+            // Lazily compute & cache timeline audio analysis when procedural OR channel audio drivers exist so preview matches export (QA-023 / A56!)
+            let audio_frame_opt: Option<AudioAnalysisFrame> = if crate::signal_fx::nle_has_audio_drivers(&self.nle) {
                 let need_compute = self
                     .cached_audio_analysis
                     .as_ref()
@@ -647,9 +755,65 @@ impl DitherEngine {
             self.out_w = pf.width;
             self.out_h = pf.height;
         }
+        // Custom Causal Diffusion kernel asset (DSP-08) persists across renders once applied
+        if let Some(ref diff_asset) = self.custom_diffusion_asset {
+            if self.out_w > 0 && self.out_h > 0 && !self.out_rgba.is_empty() {
+                let pal_cfg = active_effects_snapshot(self)
+                    .into_iter()
+                    .find(|fx| fx.enabled && fx.kind == EffectKind::Dither)
+                    .and_then(|fx| fx.dither_config)
+                    .unwrap_or_else(|| self.config.clone());
+                let pal = crate::palette::CompiledPalette::from_settings(
+                    &pal_cfg.palette,
+                    pal_cfg.dither.color_space,
+                );
+                if let Ok(diff_out) = diff_asset.apply(&self.out_rgba, self.out_w, self.out_h, &pal) {
+                    self.out_rgba = diff_out;
+                }
+            }
+        }
+        // Non-destructive regional brush mask overlay (SYN-026) when user has painted scalar mask strokes
+        let has_mask_brush = self.brush_layer.strokes.iter().any(|s| {
+            matches!(
+                s.mode,
+                crate::authoring::BrushMode::DitherMask
+                    | crate::authoring::BrushMode::EffectMask
+                    | crate::authoring::BrushMode::Density
+            )
+        });
+        if has_mask_brush
+            && self.out_w > 0
+            && self.out_h > 0
+            && self.orig_matched_rgba.len() == self.out_rgba.len()
+        {
+            let mask = self.brush_layer.rasterize_mask(self.out_w, self.out_h, None);
+            self.out_rgba = crate::authoring::apply_regional_blend(
+                &self.orig_matched_rgba,
+                &self.out_rgba,
+                &mask,
+            );
+        }
+        // Opt-in Shared Clean Monitor transport (IO-03)
+        if let Some(ref mut mon) = self.shared_monitor {
+            let _ = mon.publish(&self.out_rgba, self.out_w, self.out_h);
+        }
         self.rendered_state_rev = self.nle_state_rev;
         self.rendered_frame = self.current_frame;
+        self.temporal_history.enforce_budget();
+        self.enforce_cache_budgets();
         self.last_render_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    }
+}
+
+/// Panic boundary for `extern "C"` entry points so Rust panics NEVER unwind UB into LuaJIT.
+fn ffi_catch_int(f: impl FnOnce() -> c_int) -> c_int {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(0)
+}
+
+fn ffi_catch_json(fallback: &str, f: impl FnOnce() -> *mut c_char) -> *mut c_char {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(ptr) => ptr,
+        Err(_) => string_to_c(fallback.to_string()),
     }
 }
 
@@ -708,6 +872,7 @@ pub extern "C" fn ds_load_test_pattern(engine: *mut DitherEngine, w: u32, h: u32
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     let w = w.clamp(64, 4096);
     let h = h.clamp(64, 4096);
+    e.clear_high_bitdepth_source();
     e.src_rgba = generate_test_image(w, h);
     e.src_w = w;
     e.src_h = h;
@@ -727,19 +892,100 @@ pub extern "C" fn ds_load_test_pattern(engine: *mut DitherEngine, w: u32, h: u32
 
 #[no_mangle]
 pub extern "C" fn ds_load_image(engine: *mut DitherEngine, path: *const c_char) -> c_int {
+    ffi_catch_int(|| ds_load_image_inner(engine, path))
+}
+
+fn ds_load_image_inner(engine: *mut DitherEngine, path: *const c_char) -> c_int {
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     let Some(p) = cstr_to_str(path) else {
         e.last_error = "Invalid path string".into();
         return 0;
     };
-    match image::open(p) {
-        Ok(img) => {
-            let rgba = img.to_rgba8();
-            let w = rgba.width();
-            let h = rgba.height();
+
+    // BUG-002: Native Radiance `.hdr` linear float import (preserves HDR intensities > 1.0!)
+    let decoded: Result<(Vec<u8>, Option<Vec<f32>>, bool, u8, u32, u32), String> = (|| {
+        let lower = p.to_ascii_lowercase();
+        let meta = std::fs::metadata(p).map_err(|err| format!("{err}"))?;
+        if !meta.is_file() {
+            return Err("Image path is not a regular file".into());
+        }
+        if meta.len() > 256 * 1024 * 1024 {
+            return Err(format!("Image file exceeds 256 MB safety cap ({} bytes)", meta.len()));
+        }
+        let raw_head = std::fs::read(p).map_err(|err| format!("{err}"))?;
+        if lower.ends_with(".exr") || raw_head.starts_with(&crate::exr_io::EXR_MAGIC) {
+            let (lin_f32, w, h) = crate::exr_io::decode_exr_rgba_f32(&raw_head)?;
+            let mut disp = vec![0u8; (w as usize) * (h as usize) * 4];
+            for i in 0..((w as usize) * (h as usize)) {
+                let o = i * 4;
+                let tm = crate::render_core::tonemap_linear(
+                    [lin_f32[o], lin_f32[o + 1], lin_f32[o + 2]],
+                    0.0,
+                    crate::render_core::ToneMapMode::Shoulder,
+                );
+                disp[o] = crate::color::linear_to_srgb_u8(tm[0]);
+                disp[o + 1] = crate::color::linear_to_srgb_u8(tm[1]);
+                disp[o + 2] = crate::color::linear_to_srgb_u8(tm[2]);
+                disp[o + 3] = (lin_f32[o + 3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+            return Ok((disp, Some(lin_f32), true, 32, w, h));
+        }
+        if lower.ends_with(".hdr") || raw_head.starts_with(b"#?RADIANCE") || raw_head.starts_with(b"#?RGBE") {
+            let (lin_f32, w, h) = crate::vector_export::decode_radiance_hdr(&raw_head)?;
+            let mut disp = vec![0u8; (w as usize) * (h as usize) * 4];
+            for i in 0..((w as usize) * (h as usize)) {
+                let o = i * 4;
+                let tm = crate::render_core::tonemap_linear(
+                    [lin_f32[o], lin_f32[o + 1], lin_f32[o + 2]],
+                    0.0,
+                    crate::render_core::ToneMapMode::Shoulder,
+                );
+                disp[o] = crate::color::linear_to_srgb_u8(tm[0]);
+                disp[o + 1] = crate::color::linear_to_srgb_u8(tm[1]);
+                disp[o + 2] = crate::color::linear_to_srgb_u8(tm[2]);
+                disp[o + 3] = (lin_f32[o + 3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+            return Ok((disp, Some(lin_f32), true, 32, w, h));
+        }
+        let img = image::load_from_memory(&raw_head)
+            .or_else(|_| image::open(p))
+            .map_err(|err| format!("{err}"))?;
+        let is_16 = matches!(
+            img,
+            image::DynamicImage::ImageLuma16(_)
+                | image::DynamicImage::ImageLumaA16(_)
+                | image::DynamicImage::ImageRgb16(_)
+                | image::DynamicImage::ImageRgba16(_)
+        );
+        let is_f32 = matches!(
+            img,
+            image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_)
+        );
+        let (f32_opt, is_hdr, bits) = if is_f32 {
+            let f = img.to_rgba32f();
+            (Some(f.into_raw()), true, 32u8)
+        } else if is_16 {
+            // BUG-001: Preserve full 16-bit precision without 8-bit truncation
+            let u16_img = img.to_rgba16();
+            let f32_buf: Vec<f32> = u16_img.as_raw().iter().map(|&v| v as f32 / 65535.0).collect();
+            (Some(f32_buf), false, 16u8)
+        } else {
+            (None, false, 8u8)
+        };
+        let rgba = img.to_rgba8();
+        let w = rgba.width();
+        let h = rgba.height();
+        Ok((rgba.into_raw(), f32_opt, is_hdr, bits, w, h))
+    })();
+
+    match decoded {
+        Ok((disp_rgba, f32_opt, is_hdr, bits, w, h)) => {
             e.src_w = w;
             e.src_h = h;
-            e.src_rgba = rgba.into_raw();
+            e.src_rgba = disp_rgba;
+            e.src_f32_rgba = f32_opt;
+            e.src_is_hdr = is_hdr;
+            e.src_bit_depth = bits;
             e.is_video = false;
             e.video_info = None;
             e.preview_stream = None;
@@ -849,6 +1095,7 @@ pub extern "C" fn ds_load_video(
     match probe_video(p) {
         Ok(info) => match decode_video_frame(&info, 0, e.preview_max_width) {
             Ok((rgba, w, h)) => {
+                e.clear_high_bitdepth_source();
                 e.src_rgba = rgba;
                 e.src_w = w;
                 e.src_h = h;
@@ -905,6 +1152,10 @@ pub extern "C" fn ds_load_video(
 
 #[no_mangle]
 pub extern "C" fn ds_seek_video_frame(engine: *mut DitherEngine, frame_idx: u32) -> c_int {
+    ffi_catch_int(|| ds_seek_video_frame_inner(engine, frame_idx))
+}
+
+fn ds_seek_video_frame_inner(engine: *mut DitherEngine, frame_idx: u32) -> c_int {
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
     if e.workspace_mode == 1 {
         let total = if e.nle.has_clips() { e.nle.total_frames().max(1) } else { 150 };
@@ -917,9 +1168,8 @@ pub extern "C" fn ds_seek_video_frame(engine: *mut DitherEngine, frame_idx: u32)
         {
             return 1;
         }
-        e.current_frame = clamped;
         e.last_error.clear();
-        e.render_now();
+        e.seek_with_temporal_reconstruction(clamped);
         return 1;
     }
     let Some(ref info) = e.video_info else {
@@ -939,9 +1189,8 @@ pub extern "C" fn ds_seek_video_frame(engine: *mut DitherEngine, frame_idx: u32)
         {
             return 1;
         }
-        e.current_frame = clamped;
         e.last_error.clear();
-        e.render_now();
+        e.seek_with_temporal_reconstruction(clamped);
         return 1;
     };
     let clamped = frame_idx.min(info.total_frames.saturating_sub(1));
@@ -953,9 +1202,11 @@ pub extern "C" fn ds_seek_video_frame(engine: *mut DitherEngine, frame_idx: u32)
         }
         if let Some(ref mut stream) = e.preview_stream {
             if let Ok(Some(rgba)) = stream.read_next() {
+                let (sw, sh) = (stream.width, stream.height);
+                e.clear_high_bitdepth_source();
                 e.src_rgba = rgba;
-                e.src_w = stream.width;
-                e.src_h = stream.height;
+                e.src_w = sw;
+                e.src_h = sh;
                 e.current_frame = clamped;
                 e.last_error.clear();
                 e.render_now();
@@ -969,6 +1220,7 @@ pub extern "C" fn ds_seek_video_frame(engine: *mut DitherEngine, frame_idx: u32)
 
     match decode_video_frame(info, clamped, e.preview_max_width) {
         Ok((rgba, w, h)) => {
+            e.clear_high_bitdepth_source();
             e.src_rgba = rgba;
             e.src_w = w;
             e.src_h = h;
@@ -1022,6 +1274,7 @@ pub extern "C" fn ds_reset_project(
         ..NleProject::default()
     };
     e.clear_session_media_caches();
+    e.clear_high_bitdepth_source();
     e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
     e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
     e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
@@ -1359,9 +1612,11 @@ pub extern "C" fn ds_set_config_json(engine: *mut DitherEngine, json: *const c_c
 
 #[no_mangle]
 pub extern "C" fn ds_render(engine: *mut DitherEngine) -> c_int {
-    let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
-    e.render_now();
-    1
+    ffi_catch_int(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
+        e.render_now();
+        1
+    })
 }
 
 #[no_mangle]
@@ -1392,7 +1647,14 @@ pub extern "C" fn ds_get_orig_rev(engine: *mut DitherEngine) -> u64 {
 #[no_mangle]
 pub extern "C" fn ds_set_preview_cap(engine: *mut DitherEngine, max_w: u32) {
     if let Some(e) = unsafe { engine.as_mut() } {
-        e.preview_max_width = if max_w == 0 { 960 } else { max_w.clamp(240, 4096) };
+        let next = if max_w == 0 { 960 } else { max_w.clamp(240, 4096) };
+        if e.preview_max_width != next {
+            e.preview_max_width = next;
+            e.cached_nle_raw = None;
+            e.nle_streams.clear();
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        }
     }
 }
 
@@ -1639,6 +1901,9 @@ struct EngineStatus {
     active_comp_frames: u32,
     active_comp_fps: f64,
     missing_media_count: usize,
+    missing_field_bindings: Vec<crate::compositor::MissingFieldBinding>,
+    src_bit_depth: u8,
+    src_is_hdr: bool,
 }
 
 #[no_mangle]
@@ -1649,7 +1914,19 @@ pub extern "C" fn ds_get_status_json(engine: *mut DitherEngine) -> *mut c_char {
     } else {
         &e.nle.image_effect_layers
     };
-    let warnings = collect_stack_warnings(active_layers, &e.config, e.custom_pattern.is_some());
+    let mut warnings = collect_stack_warnings(active_layers, &e.config, e.custom_pattern.is_some());
+    let missing_field_bindings = e
+        .nle
+        .image_doc
+        .as_ref()
+        .map(|d| d.find_missing_field_bindings())
+        .unwrap_or_default();
+    for mb in &missing_field_bindings {
+        warnings.push(format!(
+            "Missing field source layer #{} on '{}' ({}.{})",
+            mb.missing_source_layer_id, mb.owner_layer_name, mb.effect_name, mb.param_id
+        ));
+    }
     let rate = e.nle.project_rate();
     let smpte_tc = format_smpte_timecode(e.current_frame as u64, rate, e.nle.drop_frame_tc);
     let (comp_frames, comp_fps) = e.active_comp_timing();
@@ -1689,6 +1966,9 @@ pub extern "C" fn ds_get_status_json(engine: *mut DitherEngine) -> *mut c_char {
         active_comp_frames: comp_frames,
         active_comp_fps: comp_fps,
         missing_media_count: e.missing_media.len(),
+        missing_field_bindings,
+        src_bit_depth: e.src_bit_depth,
+        src_is_hdr: e.src_is_hdr,
     };
     string_to_c(serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()))
 }
@@ -1971,9 +2251,13 @@ pub extern "C" fn ds_get_presets_v2_json(engine: *mut DitherEngine) -> *mut c_ch
 
 #[no_mangle]
 pub extern "C" fn ds_toggle_preset_favorite(engine: *mut DitherEngine, id_ptr: *const c_char) -> c_int {
-    let Some(_e) = (unsafe { engine.as_mut() }) else { return -1; };
+    let Some(e) = (unsafe { engine.as_mut() }) else { return -1; };
     let Some(pid) = cstr_to_str(id_ptr) else { return -1; };
-    let dir = crate::preset_store::default_user_preset_dir();
+    let dir = if e.user_preset_dir.as_os_str().is_empty() {
+        default_user_preset_dir()
+    } else {
+        e.user_preset_dir.clone()
+    };
     match crate::preset_store::toggle_favorite_preset_in_dir(&dir, pid) {
         Ok(true) => 1,
         Ok(false) => 0,
@@ -2248,6 +2532,9 @@ struct EnqueueExportReq {
     /// "smooth" | "nearest"
     #[serde(default)]
     sampling: String,
+    /// Optional per-job hardware encoder override ("auto" | "cpu")
+    #[serde(default)]
+    hardware_encoder: Option<String>,
 }
 fn default_true_ffi() -> bool { true }
 fn default_crf_ffi() -> u32 { 18 }
@@ -2315,7 +2602,7 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
             .unwrap_or("Export Job")
             .to_string()
     });
-    e.export_queue.enqueue_with_framing(
+    let jid = e.export_queue.enqueue_with_framing(
         lbl,
         req.output_path,
         req.profile,
@@ -2332,14 +2619,22 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
         req.keep_audio && !use_comp_snapshot,
         req.crf,
         e.undo_history.revision,
-    )
+        req.hardware_encoder.as_deref(),
+    );
+    e.export_queue.set_job_source_mode(
+        jid,
+        if req.source_mode == "loop" { "loop" } else { "sequence" },
+    );
+    jid
 }
 
 #[no_mangle]
 pub extern "C" fn ds_get_export_queue_json(engine: *mut DitherEngine) -> *mut c_char {
-    let Some(e) = (unsafe { engine.as_mut() }) else { return string_to_c("[]".into()); };
-    e.export_queue.poll_and_advance();
-    string_to_c(serde_json::to_string(&e.export_queue.summaries()).unwrap_or_else(|_| "[]".into()))
+    ffi_catch_json("[]", || {
+        let Some(e) = (unsafe { engine.as_mut() }) else { return string_to_c("[]".into()); };
+        e.export_queue.poll_and_advance();
+        string_to_c(serde_json::to_string(&e.export_queue.summaries()).unwrap_or_else(|_| "[]".into()))
+    })
 }
 
 #[no_mangle]
@@ -2369,6 +2664,7 @@ struct NewProjectTemplateReq {
     height: Option<u32>,
     fps_num: Option<u32>,
     fps_den: Option<u32>,
+    fps_rational: Option<String>,
     duration_frames: Option<u32>,
     workspace: String,
     transparent_bg: bool,
@@ -2384,6 +2680,7 @@ impl Default for NewProjectTemplateReq {
             height: None,
             fps_num: None,
             fps_den: None,
+            fps_rational: None,
             duration_frames: None,
             workspace: "image".into(),
             transparent_bg: false,
@@ -2424,8 +2721,19 @@ pub extern "C" fn ds_new_project_from_template(
     };
     let w = (req.width.unwrap_or(dw).clamp(64, 4096) / 2).max(1) * 2;
     let h = (req.height.unwrap_or(dh).clamp(64, 4096) / 2).max(1) * 2;
-    let fps_num = req.fps_num.unwrap_or(dfn).max(1);
-    let fps_den = req.fps_den.unwrap_or(dfd).max(1);
+    let (rat_num, rat_den) = req
+        .fps_rational
+        .as_deref()
+        .and_then(|s| {
+            let mut parts = s.trim().split('/');
+            let n = parts.next()?.trim().parse::<u32>().ok()?;
+            let d = parts.next().and_then(|x| x.trim().parse::<u32>().ok()).unwrap_or(1);
+            if n > 0 && d > 0 { Some((n, d)) } else { None }
+        })
+        .map(|(n, d)| (Some(n), Some(d)))
+        .unwrap_or((None, None));
+    let fps_num = req.fps_num.or(rat_num).unwrap_or(dfn).max(1);
+    let fps_den = req.fps_den.or(rat_den).unwrap_or(dfd).max(1);
     let dur = req.duration_frames.unwrap_or(ddur).max(2);
     let fps = (fps_num as f64) / (fps_den as f64);
 
@@ -2444,6 +2752,7 @@ pub extern "C" fn ds_new_project_from_template(
     nle.image_stack_mode = ImageStackMode::ExplicitStack;
 
     // Prepare starter buffer (sample only if requested or generative template, otherwise clean canvas)
+    e.clear_high_bitdepth_source();
     let bg_color = if req.transparent_bg { [0, 0, 0, 0] } else { [18, 20, 26, 255] };
     if req.load_sample {
         e.src_rgba = generate_test_image(w.min(1280), h.min(1280));
@@ -2539,6 +2848,8 @@ pub extern "C" fn ds_new_project_from_template(
                     kind: GeneratorKind::RadialEdge,
                     seed: 42,
                     scale: 16.0,
+                    phase_turns: 0.0,
+                    speed_hz: 0.0,
                 },
                 ..ImageLayer::default()
             };
@@ -2632,6 +2943,7 @@ pub extern "C" fn ds_new_project_from_template(
     e.video_info = None;
     e.preview_stream = None;
     e.clear_session_media_caches();
+    e.clear_high_bitdepth_source();
     e.undo_history = UndoHistory::default();
     e.current_frame = 0;
     e.project_path.clear();
@@ -2778,6 +3090,7 @@ fn install_loaded_project(
     e.video_info = None;
     e.preview_stream = None;
     e.clear_session_media_caches();
+    e.clear_high_bitdepth_source();
     e.undo_history = UndoHistory::default();
     e.has_user_media = true;
 
@@ -2888,6 +3201,7 @@ pub extern "C" fn ds_relink_media_json(
     e.nle = manifest.nle;
     e.source_path = manifest.image_source_path;
     e.missing_media = missing.clone();
+    e.clear_high_bitdepth_source();
     if !e.source_path.is_empty() && std::path::Path::new(&e.source_path).exists() {
         if let Ok(im) = image::open(&e.source_path) {
             let rgba = im.to_rgba8();
@@ -3153,8 +3467,8 @@ pub extern "C" fn ds_composition_command_json(
                 None
             };
 
-            e.undo_history.push_before_edit("Add Artwork to Sequence", &e.config, &e.nle);
-            match e.nle.add_composition_clip(
+            let mut candidate = e.nle.clone();
+            match candidate.add_composition_clip(
                 track_idx,
                 &comp_id,
                 start,
@@ -3164,6 +3478,8 @@ pub extern "C" fn ds_composition_command_json(
                 snap_path_owned.as_deref(),
             ) {
                 Ok(clip_id) => {
+                    e.undo_history.push_before_edit("Add Artwork to Sequence", &e.config, &e.nle);
+                    e.nle = candidate;
                     e.has_user_media = true;
                     e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
                     e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
@@ -3177,9 +3493,11 @@ pub extern "C" fn ds_composition_command_json(
         "make_unique" => {
             let track_idx = u32_f("track_idx") as usize;
             let clip_id = u64_f("clip_id");
-            e.undo_history.push_before_edit("Make Composition Unique", &e.config, &e.nle);
-            match e.nle.make_clip_composition_unique(track_idx, clip_id) {
+            let mut candidate = e.nle.clone();
+            match candidate.make_clip_composition_unique(track_idx, clip_id) {
                 Ok(new_cid) => {
+                    e.undo_history.push_before_edit("Make Composition Unique", &e.config, &e.nle);
+                    e.nle = candidate;
                     e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
                     e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
                     e.cached_nle_raw = None;
@@ -3199,9 +3517,11 @@ pub extern "C" fn ds_composition_command_json(
             let fps_den = u32_f("fps_den").max(1);
             let dur = u32_f("duration_frames").max(2);
             let add_seq = val.get("add_to_sequence").and_then(|v| v.as_bool()).unwrap_or(false);
-            e.undo_history.push_before_edit("Animate Artwork", &e.config, &e.nle);
-            match e.nle.animate_composition(&comp_id, fps_num, fps_den, dur, add_seq, &e.source_path) {
+            let mut candidate = e.nle.clone();
+            match candidate.animate_composition(&comp_id, fps_num, fps_den, dur, add_seq, &e.source_path) {
                 Ok((cid, clip_opt)) => {
+                    e.undo_history.push_before_edit("Animate Artwork", &e.config, &e.nle);
+                    e.nle = candidate;
                     e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
                     e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
                     e.cached_nle_raw = None;
@@ -3223,9 +3543,11 @@ pub extern "C" fn ds_composition_command_json(
                 .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
                 .unwrap_or_default();
             let name = if str_f("name").is_empty() { "Pre-Comp" } else { str_f("name") };
-            e.undo_history.push_before_edit("Precompose Layers", &e.config, &e.nle);
-            match e.nle.precompose_layers(&comp_id, &ids, name) {
+            let mut candidate = e.nle.clone();
+            match candidate.precompose_layers(&comp_id, &ids, name) {
                 Ok(new_cid) => {
+                    e.undo_history.push_before_edit("Precompose Layers", &e.config, &e.nle);
+                    e.nle = candidate;
                     e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
                     e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
                     e.cached_nle_raw = None;
@@ -3263,10 +3585,16 @@ pub extern "C" fn ds_composition_command_json(
                 }
                 "image_layer" => {
                     if let Some(ref mut doc) = candidate.image_doc {
-                        if let Some(l) = doc.layers.iter_mut().find(|l| l.id == owner_id) {
+                        // Recurse into Group children via `find_layer_mut` so grouped layers can delete effects too!
+                        if let Some(l) = doc.find_layer_mut(owner_id) {
                             let before = l.effects.len();
                             l.effects.retain(|fx| fx.id != effect_id);
-                            l.effects.len() < before
+                            if l.effects.len() < before {
+                                e.temporal_history.clear_layer(effect_id);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
@@ -3321,6 +3649,7 @@ pub extern "C" fn ds_composition_command_json(
                 let lid = doc.alloc_id();
                 let (name, content) = match kind {
                     "null" => ("Null Control".into(), ImageLayerContent::Null),
+                    "group" => ("Group Layer".into(), ImageLayerContent::Group { children: Vec::new() }),
                     "shape" => {
                         let sk = match str_f("shape") {
                             "ellipse" => ShapeKind::Ellipse,
@@ -3384,12 +3713,16 @@ pub extern "C" fn ds_composition_command_json(
                         };
                         let gscale = val.get("scale").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(16.0);
                         let gseed = val.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+                        let gphase = val.get("phase_turns").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(0.0);
+                        let gspeed = val.get("speed_hz").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(0.0);
                         let label = str_f("name");
                         let nm = if !label.is_empty() { label.to_string() } else { "Generator".into() };
                         (nm, ImageLayerContent::Generator {
                             kind: gkind,
                             seed: gseed,
                             scale: gscale,
+                            phase_turns: gphase,
+                            speed_hz: gspeed,
                         })
                     }
                     "adjustment" => ("Adjustment Layer".into(), ImageLayerContent::Adjustment),
@@ -3425,9 +3758,9 @@ pub extern "C" fn ds_composition_command_json(
         }
         "delete_image_layer" => {
             let lid = u64_f("layer_id");
+            let mut candidate = e.nle.clone();
             let mut removed = false;
-            e.undo_history.push_before_edit("Delete Layer", &e.config, &e.nle);
-            if let Some(ref mut doc) = e.nle.image_doc {
+            if let Some(ref mut doc) = candidate.image_doc {
                 fn remove_rec(list: &mut Vec<ImageLayer>, lid: u64) -> bool {
                     let before = list.len();
                     list.retain(|l| l.id != lid);
@@ -3450,6 +3783,8 @@ pub extern "C" fn ds_composition_command_json(
                 removed = remove_rec(&mut doc.layers, lid);
             }
             if removed {
+                e.undo_history.push_before_edit("Delete Layer", &e.config, &e.nle);
+                e.nle = candidate;
                 e.sync_active_comp_to_registry();
                 e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
                 e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
@@ -4279,7 +4614,7 @@ fn ensure_audio_analysis_for_frame(e: &mut DitherEngine, frame_idx: u32) -> Opti
                 }
             }
         }
-        let tf = e.nle.total_frames().max(frame_idx + 1).max(1);
+        let tf = e.nle.total_frames().max(frame_idx.saturating_add(1)).max(1);
         let total_samples = ((tf as f64 / proj_rate.to_f64()) * PROJECT_SAMPLE_RATE as f64).ceil() as usize;
         let analysis = if total_samples > 0 && total_samples <= 48_000 * 600 {
             let (mixed, _meter) = mix_audio_block(&audio_tracks, proj_rate, 0, total_samples, PROJECT_SAMPLE_RATE, &e.audio_cache);
@@ -4402,7 +4737,10 @@ pub extern "C" fn ds_animation_command_json(
                 canon
             };
             let proj_seed = e.nle.project_seed;
-            e.undo_history.push_before_edit(&format!("Keyframe {}", canonical_path), &e.config, &e.nle);
+            let skip_undo = val.get("skip_undo").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !skip_undo {
+                e.undo_history.push_before_edit(&format!("Keyframe {}", canonical_path), &e.config, &e.nle);
+            }
             let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id).unwrap();
             let existing_idx = fx.animated_channels.iter().position(|c| normalize_channel_path_for_layer(fx, &c.path) == canonical_path);
             let ch_idx = match existing_idx {
@@ -4439,6 +4777,14 @@ pub extern "C" fn ds_animation_command_json(
             let key_frame = ctx.frame_for_domain(domain);
             let ch = &mut fx.animated_channels[ch_idx];
             let mut action_taken = "added";
+            let req_interp = match val.get("interp").and_then(|v| v.as_str()).unwrap_or("EaseInOut") {
+                "Linear" | "linear" => crate::animation::KeyInterp::Linear,
+                "Hold" | "hold" | "Step" => crate::animation::KeyInterp::Hold,
+                "EaseIn" | "ease_in" => crate::animation::KeyInterp::EaseIn,
+                "EaseOut" | "ease_out" => crate::animation::KeyInterp::EaseOut,
+                "Bezier" | "bezier" => crate::animation::KeyInterp::Bezier,
+                _ => crate::animation::KeyInterp::EaseInOut,
+            };
             if let Some(pos) = ch.keys.iter().position(|k| (k.frame - key_frame).abs() < 0.5) {
                 if op == "toggle_keyframe" {
                     ch.keys.remove(pos);
@@ -4451,7 +4797,7 @@ pub extern "C" fn ds_animation_command_json(
                 ch.keys.push(crate::animation::CurveKey {
                     frame: key_frame,
                     value,
-                    interp: crate::animation::KeyInterp::EaseInOut,
+                    interp: req_interp,
                     ..crate::animation::CurveKey::default()
                 });
                 ch.keys.sort_by(|a, b| a.frame.partial_cmp(&b.frame).unwrap_or(std::cmp::Ordering::Equal));
@@ -4639,9 +4985,13 @@ pub extern "C" fn ds_animation_command_json(
         }
         "bake_channel" => {
             let raw_path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let start_f = val.get("start_frame").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let end_f = val.get("end_frame").and_then(|v| v.as_u64()).unwrap_or(150).max(start_f as u64 + 1) as u32;
-            let step = val.get("step").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+            let start_f = val.get("start_frame").and_then(|v| v.as_u64()).unwrap_or(0).min(1_000_000) as u32;
+            let end_f = val
+                .get("end_frame")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(150)
+                .clamp(start_f as u64 + 1, (start_f as u64).saturating_add(100_000)) as u32;
+            let step = val.get("step").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 10_000) as u32;
             let proj_seed = e.nle.project_seed;
             let (fx_clone, canon_path) = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, owner_id, effect_id) {
                 Ok(f) => {
@@ -4655,10 +5005,10 @@ pub extern "C" fn ds_animation_command_json(
             };
             let mut frames = Vec::new();
             let mut f = start_f;
-            while f <= end_f {
+            while f <= end_f && frames.len() < 100_000 {
                 frames.push(f as f64);
                 if f == end_f { break; }
-                f = (f + step).min(end_f);
+                f = f.saturating_add(step).min(end_f);
             }
             let mut audio_per_frame: Vec<Option<AudioAnalysisFrame>> = Vec::with_capacity(frames.len());
             for &fr in &frames {
@@ -4914,9 +5264,21 @@ pub extern "C" fn ds_export_image_spec_json(
             Some(ref t) => (true, t.fps()),
             None => (false, e.nle.project_rate().to_f64()),
         };
-        let cw = doc.canvas_width.max(e.src_w).max(1);
-        let ch = doc.canvas_height.max(e.src_h).max(1);
-        let ctx = RenderContext::for_frame(e.current_frame, comp_fps, cw, ch);
+        let cw = if doc.canvas_width > 0 { doc.canvas_width } else { e.src_w.max(1) };
+        let ch = if doc.canvas_height > 0 { doc.canvas_height } else { e.src_h.max(1) };
+        let (work_in, work_period) = match (e.nle.work_in, e.nle.work_out) {
+            (Some(wi), Some(wo)) if wo > wi => (wi, (wo - wi).max(1)),
+            _ => (0, doc.timing.as_ref().map(|t| t.duration_frames.max(1)).unwrap_or(150)),
+        };
+        let ctx = RenderContext::for_frame(e.current_frame, comp_fps, cw, ch)
+            .with_domains(
+                e.current_frame as f64,
+                None,
+                Some(e.current_frame as f64),
+                Some(e.current_frame as f64),
+                work_in,
+                Some(work_period),
+            );
         render_image_document_ex(
             &doc,
             &e.src_rgba,
@@ -4933,6 +5295,10 @@ pub extern "C" fn ds_export_image_spec_json(
             0,
         )
     } else {
+        if e.last_render_proxy {
+            e.interactive_drag = false;
+            e.render_now();
+        }
         (e.out_rgba.clone(), e.out_w, e.out_h)
     };
 
@@ -5119,6 +5485,21 @@ pub extern "C" fn ds_export_svg_json(engine: *mut DitherEngine, req_json: *const
         return string_to_c("{\"ok\":false,\"error\":\"missing output path\"}".into());
     }
     let opts: crate::vector_export::SvgExportOptions = serde_json::from_value(val.clone()).unwrap_or_default();
+    if opts.mode.trim() == "composition_geometry" {
+        let Some(ref doc) = e.nle.image_doc else {
+            return string_to_c("{\"ok\":false,\"error\":\"no layered image composition active\"}".into());
+        };
+        return match crate::vector_export::export_composition_geometry_svg(
+            doc,
+            std::path::Path::new(out_path),
+            opts.ppi,
+            opts.bleed_mm,
+            opts.crop_marks,
+        ) {
+            Ok(rep) => string_to_c(serde_json::json!({"ok": true, "report": rep}).to_string()),
+            Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+        };
+    }
     let (buf, w, h) = if !e.out_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
         (&e.out_rgba, e.out_w, e.out_h)
     } else if !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
@@ -5162,74 +5543,244 @@ pub extern "C" fn ds_export_riso_plates_json(engine: *mut DitherEngine, req_json
 
 #[no_mangle]
 pub extern "C" fn ds_export_high_bitdepth_json(engine: *mut DitherEngine, req_json: *const c_char) -> *mut c_char {
-    let Some(e) = (unsafe { engine.as_mut() }) else {
-        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
-    };
-    let Some(raw) = cstr_to_str(req_json) else {
-        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
-    };
-    let val: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
-    let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let fmt = val.get("format").and_then(|v| v.as_str()).unwrap_or("png16");
-    if path.is_empty() {
-        return string_to_c("{\"ok\":false,\"error\":\"missing output path\"}".into());
-    }
-    let (buf, w, h) = if !e.out_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
-        (&e.out_rgba, e.out_w, e.out_h)
-    } else if !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
-        (&e.src_rgba, e.src_w, e.src_h)
-    } else {
-        return string_to_c("{\"ok\":false,\"error\":\"no image loaded\"}".into());
-    };
-    let res = if fmt == "hdr" {
-        crate::vector_export::export_linear_hdr(buf, w, h, std::path::Path::new(path))
-    } else {
-        crate::vector_export::export_16bit_image(buf, w, h, std::path::Path::new(path))
-    };
-    match res {
-        Ok(p) => string_to_c(serde_json::json!({"ok": true, "path": p, "format": fmt}).to_string()),
-        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
-    }
+    ffi_catch_json("{\"ok\":false,\"error\":\"internal panic\"}", || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+        };
+        let Some(raw) = cstr_to_str(req_json) else {
+            return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+        };
+        let val: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+        let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let fmt = val.get("format").and_then(|v| v.as_str()).unwrap_or("png16");
+        if path.is_empty() {
+            return string_to_c("{\"ok\":false,\"error\":\"missing output path\"}".into());
+        }
+
+        // BUG-001 & BUG-002 & IMP-012: Preserve full 16-bit / scene-linear HDR float precision via `ImageSurface`
+        // across any chain of float-compatible effects (Bloom/Glare v3, ColorGrade, Vignette, TransferFunction, Wavefolder, SignalMixer).
+        let mut barrier_fx: Option<String> = None;
+        let mut active_fx: Vec<crate::nle::EffectLayer> = Vec::new();
+        if e.workspace_mode == 1 {
+            barrier_fx = Some("VideoTimeline8Bit".into());
+        } else if e.nle.image_doc_enabled {
+            if let Some(ref doc) = e.nle.image_doc {
+                let is_src_layer = doc.layers.first().map(|l| match &l.content {
+                    ImageLayerContent::PrimaryMedia => true,
+                    ImageLayerContent::Media { path } => path == &e.source_path,
+                    ImageLayerContent::Asset { path, .. } => path == &e.source_path,
+                    _ => false,
+                }).unwrap_or(false);
+                let single_primary_ok = doc.layers.len() == 1
+                    && is_src_layer
+                    && doc.layers[0].visible
+                    && (doc.layers[0].opacity - 1.0).abs() <= 1e-3
+                    && doc.layers[0].blend_mode == crate::nle::BlendMode::Normal
+                    && doc.layers[0].transform.is_identity()
+                    && !doc.layers[0].mask.is_active()
+                    && (doc.canvas_width == 0 || doc.canvas_width == e.src_w)
+                    && (doc.canvas_height == 0 || doc.canvas_height == e.src_h);
+                if single_primary_ok {
+                    active_fx.extend(doc.layers[0].effects.iter().filter(|fx| fx.enabled).cloned());
+                    active_fx.extend(doc.master_fx.iter().filter(|fx| fx.enabled).cloned());
+                } else {
+                    barrier_fx = Some("Compositor8Bit".into());
+                }
+            }
+        } else {
+            active_fx.extend(e.nle.image_effect_layers.iter().filter(|fx| fx.enabled).cloned());
+        }
+        if barrier_fx.is_none() {
+            barrier_fx = active_fx
+                .iter()
+                .find(|fx| !crate::signal::effect_layer_supports_f32(fx))
+                .map(|fx| format!("{:?}", fx.kind));
+        }
+
+        if barrier_fx.is_none() {
+            if let Some(ref f32_src) = e.src_f32_rgba {
+                let w = e.src_w;
+                let h = e.src_h;
+                let exact_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                if w > 0 && h > 0 && f32_src.len() == exact_len {
+                    let is_linear_out = fmt == "hdr" || fmt == "exr";
+                    let need_linear = is_linear_out || !active_fx.is_empty();
+                    let out_rgba_f32 = if !need_linear {
+                        f32_src.clone()
+                    } else {
+                        let mut surf = if e.src_is_hdr {
+                            crate::signal::ImageSurface::from_f32_linear(
+                                f32_src.clone(),
+                                w,
+                                h,
+                                crate::signal::SurfacePrecision::F32Linear,
+                            )
+                        } else {
+                            crate::signal::ImageSurface::from_f32_srgb(
+                                f32_src,
+                                w,
+                                h,
+                                crate::signal::SurfacePrecision::U16,
+                            )
+                        };
+                        for fx in &active_fx {
+                            surf = crate::signal::apply_effect_layer_f32(&surf, fx, None);
+                        }
+                        if is_linear_out {
+                            surf.rgba_f32
+                        } else {
+                            let apply_tm = e.src_is_hdr || active_fx.iter().any(|fx| fx.kind == EffectKind::Bloom);
+                            surf.to_srgb_f32(apply_tm)
+                        }
+                    };
+                    let res = if fmt == "exr" {
+                        crate::exr_io::write_exr_rgba_f32(&out_rgba_f32, w, h, std::path::Path::new(path))
+                            .map(|_| path.to_string())
+                    } else if fmt == "hdr" {
+                        crate::vector_export::export_linear_hdr_f32(&out_rgba_f32, w, h, std::path::Path::new(path))
+                    } else {
+                        crate::vector_export::export_16bit_image_f32(&out_rgba_f32, w, h, std::path::Path::new(path))
+                    };
+                    return match res {
+                        Ok(p) => string_to_c(serde_json::json!({
+                            "ok": true,
+                            "path": p,
+                            "format": fmt,
+                            "precision_preserved": true,
+                            "source_bit_depth": e.src_bit_depth,
+                            "quantization_barrier": serde_json::Value::Null
+                        }).to_string()),
+                        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                    };
+                }
+            }
+        }
+
+        let (buf, w, h) = if !e.out_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
+            (&e.out_rgba, e.out_w, e.out_h)
+        } else if !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+            (&e.src_rgba, e.src_w, e.src_h)
+        } else {
+            return string_to_c("{\"ok\":false,\"error\":\"no image loaded\"}".into());
+        };
+        let res = if fmt == "exr" {
+            let surf = crate::signal::ImageSurface::from_u8_srgb(buf, w, h);
+            crate::exr_io::write_exr_rgba_f32(&surf.rgba_f32, w, h, std::path::Path::new(path))
+                .map(|_| path.to_string())
+        } else if fmt == "hdr" {
+            crate::vector_export::export_linear_hdr(buf, w, h, std::path::Path::new(path))
+        } else {
+            crate::vector_export::export_16bit_image(buf, w, h, std::path::Path::new(path))
+        };
+        match res {
+            Ok(p) => string_to_c(serde_json::json!({
+                "ok": true,
+                "path": p,
+                "format": fmt,
+                "precision_preserved": false,
+                "source_bit_depth": e.src_bit_depth,
+                "quantization_barrier": barrier_fx.unwrap_or_else(|| "8-bit source or composite".into())
+            }).to_string()),
+            Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+        }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn ds_certify_loop_json(engine: *mut DitherEngine, period_frames: u32) -> *mut c_char {
-    let Some(e) = (unsafe { engine.as_mut() }) else {
-        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
-    };
-    let period = period_frames.max(2);
-    let saved_frame = e.current_frame;
-    e.current_frame = 0;
-    let _ = ds_render(e);
-    let f0 = e.out_rgba.clone();
-    e.current_frame = period;
-    let _ = ds_render(e);
-    let fp = e.out_rgba.clone();
-    e.current_frame = saved_frame;
-    let _ = ds_render(e);
-    let report = crate::temporal::certify_loop_frames(&f0, &fp);
-    string_to_c(serde_json::json!({"ok": true, "report": report}).to_string())
+    ffi_catch_json("{\"ok\":false,\"error\":\"internal panic\"}", || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+        };
+        let period = period_frames.clamp(2, 600);
+        let saved_frame = e.current_frame;
+        let saved_rendered_frame = e.rendered_frame;
+        let saved_out = e.out_rgba.clone();
+        let saved_w = e.out_w;
+        let saved_h = e.out_h;
+        let saved_hist = std::mem::take(&mut e.temporal_history);
+        let is_stateful = e.has_active_temporal_fx();
+
+        // BUG-013: Run in isolated temporal state; warm up stateful effects through a full cycle before testing seam!
+        let (f0, fp) = if is_stateful {
+            for f in 0..period {
+                e.current_frame = f;
+                e.render_now();
+            }
+            let end_cycle1 = e.out_rgba.clone();
+            for f in period..(period * 2) {
+                e.current_frame = f;
+                e.render_now();
+            }
+            let end_cycle2 = e.out_rgba.clone();
+            (end_cycle1, end_cycle2)
+        } else {
+            e.current_frame = 0;
+            e.render_now();
+            let a = e.out_rgba.clone();
+            e.current_frame = period;
+            e.render_now();
+            let b = e.out_rgba.clone();
+            (a, b)
+        };
+
+        // Restore live editor state untouched
+        e.temporal_history = saved_hist;
+        e.current_frame = saved_frame;
+        e.rendered_frame = saved_rendered_frame;
+        e.out_rgba = saved_out;
+        e.out_w = saved_w;
+        e.out_h = saved_h;
+        let report = crate::temporal::certify_loop_frames(&f0, &fp);
+        let converged = !matches!(report.status, crate::temporal::LoopCertification::NotCertified);
+        string_to_c(serde_json::json!({
+            "ok": true,
+            "stateful": is_stateful,
+            "converged": converged,
+            "report": report
+        }).to_string())
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn ds_analyze_flash_json(engine: *mut DitherEngine, sample_frames: u32) -> *mut c_char {
-    let Some(e) = (unsafe { engine.as_mut() }) else {
-        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
-    };
-    let count = sample_frames.clamp(2, 60);
-    let saved_frame = e.current_frame;
-    let mut owned: Vec<Vec<u8>> = Vec::with_capacity(count as usize);
-    for f in 0..count {
-        e.current_frame = f;
-        let _ = ds_render(e);
-        owned.push(e.out_rgba.clone());
-    }
-    e.current_frame = saved_frame;
-    let _ = ds_render(e);
-    let refs: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
-    let fps = e.nle.fps.max(1.0) as f32;
-    let report = crate::graph::analyze_photosensitivity(&refs, e.out_w, e.out_h, fps);
-    string_to_c(serde_json::json!({"ok": true, "report": report}).to_string())
+    ffi_catch_json("{\"ok\":false,\"error\":\"internal panic\"}", || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+        };
+        let total_comp = if e.nle.has_clips() { e.nle.total_frames().max(2) } else { e.active_comp_timing().0.max(2) };
+        let count = if sample_frames == 0 { total_comp.min(600) } else { sample_frames.clamp(2, 600) };
+        let saved_frame = e.current_frame;
+        let saved_rendered_frame = e.rendered_frame;
+        let saved_out = e.out_rgba.clone();
+        let saved_w = e.out_w;
+        let saved_h = e.out_h;
+        let saved_hist = std::mem::take(&mut e.temporal_history);
+
+        // Stream linear relative luminance 1 frame at a time — ZERO multi-frame RAM clones (saves ~1–2 GiB at 4K!)
+        let mut lumas: Vec<f32> = Vec::with_capacity(count as usize);
+        for f in 0..count {
+            e.current_frame = f;
+            e.render_now();
+            lumas.push(crate::graph::frame_mean_linear_luma(&e.out_rgba, e.out_w, e.out_h));
+        }
+
+        e.temporal_history = saved_hist;
+        e.current_frame = saved_frame;
+        e.rendered_frame = saved_rendered_frame;
+        e.out_rgba = saved_out;
+        e.out_w = saved_w;
+        e.out_h = saved_h;
+        let fps = (if e.nle.has_clips() { e.nle.fps } else { e.active_comp_timing().1 }).max(1.0) as f32;
+        let report = crate::graph::analyze_photosensitivity_lumas(&lumas, fps, Some(total_comp));
+        string_to_c(serde_json::json!({
+            "ok": true,
+            "analyzed_frames": count,
+            "total_comp_frames": total_comp,
+            "full_duration": count >= total_comp,
+            "report": report
+        }).to_string())
+    })
 }
 
 #[no_mangle]
@@ -5239,6 +5790,37 @@ pub extern "C" fn ds_validate_shader_pkg_json(pkg_json: *const c_char) -> *mut c
     };
     let rep = crate::graph::validate_custom_shader_package_json(raw);
     string_to_c(serde_json::to_string(&rep).unwrap_or_else(|_| "{\"valid\":false}".into()))
+}
+
+#[no_mangle]
+pub extern "C" fn ds_execute_custom_shader_json(
+    engine: *mut DitherEngine,
+    pkg_json: *const c_char,
+) -> *mut c_char {
+    ffi_catch_json("{\"ok\":false,\"error\":\"internal panic\"}", || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+        };
+        let Some(raw) = cstr_to_str(pkg_json) else {
+            return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+        };
+        let (buf, w, h) = if !e.out_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
+            (&e.out_rgba, e.out_w, e.out_h)
+        } else if !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+            (&e.src_rgba, e.src_w, e.src_h)
+        } else {
+            return string_to_c("{\"ok\":false,\"error\":\"no image loaded\"}".into());
+        };
+        match crate::gpu::execute_custom_wgsl_shader(buf, w, h, raw, &[]) {
+            Ok(out) => {
+                e.out_rgba = out;
+                e.out_w = w;
+                e.out_h = h;
+                string_to_c(serde_json::json!({"ok": true, "width": w, "height": h}).to_string())
+            }
+            Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+        }
+    })
 }
 
 #[no_mangle]
@@ -5259,11 +5841,16 @@ pub extern "C" fn ds_signal_stats_json(engine: *mut DitherEngine) -> *mut c_char
     let Some(e) = (unsafe { engine.as_mut() }) else {
         return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
     };
+    let same_len = e.src_rgba.len() == e.out_rgba.len();
     let stats = crate::dsp::compute_signal_statistics(
         &e.out_rgba,
-        if e.src_rgba.len() == e.out_rgba.len() { Some(e.src_rgba.as_slice()) } else { None },
+        if same_len { Some(e.src_rgba.as_slice()) } else { None },
     );
-    let qdiag = crate::dsp::compute_quantization_diagnostics(&e.src_rgba, &e.out_rgba);
+    let qdiag = if same_len {
+        Some(crate::dsp::compute_quantization_diagnostics(&e.src_rgba, &e.out_rgba))
+    } else {
+        None
+    };
     string_to_c(serde_json::json!({"ok": true, "stats": stats, "quantization": qdiag}).to_string())
 }
 
@@ -5289,4 +5876,580 @@ pub extern "C" fn ds_export_diagnostics_json(engine: *mut DitherEngine) -> *mut 
         })
         .to_string(),
     )
+}
+
+fn collect_layer_effects_mut<'a>(layers: &'a mut [ImageLayer], out: &mut Vec<&'a mut EffectLayer>) {
+    for layer in layers {
+        for fx in &mut layer.effects {
+            out.push(fx);
+        }
+        if let ImageLayerContent::Group { children } = &mut layer.content {
+            collect_layer_effects_mut(children, out);
+        }
+    }
+}
+
+fn collect_layer_effects_snapshot(layers: &[ImageLayer], out: &mut Vec<EffectLayer>) {
+    for layer in layers {
+        out.extend(layer.effects.iter().cloned());
+        if let ImageLayerContent::Group { children } = &layer.content {
+            collect_layer_effects_snapshot(children, out);
+        }
+    }
+}
+
+fn apply_params_to_layers(layers: &mut [ImageLayer], params: &HashMap<String, f32>) -> usize {
+    let mut total = 0usize;
+    for layer in layers {
+        total += crate::graph::SceneBank::apply_params_to_effects(params, &mut layer.effects);
+        if let ImageLayerContent::Group { children } = &mut layer.content {
+            total += apply_params_to_layers(children, params);
+        }
+    }
+    total
+}
+
+fn active_effects_mut(e: &mut DitherEngine) -> Vec<&mut EffectLayer> {
+    let mut out: Vec<&mut EffectLayer> = Vec::new();
+    if e.workspace_mode == 1 {
+        for tr in &mut e.nle.tracks {
+            for clip in &mut tr.clips {
+                for fx in &mut clip.effects {
+                    out.push(fx);
+                }
+            }
+        }
+        for fx in &mut e.nle.effect_layers {
+            out.push(fx);
+        }
+    } else if e.nle.image_doc_enabled {
+        if let Some(ref mut doc) = e.nle.image_doc {
+            collect_layer_effects_mut(&mut doc.layers, &mut out);
+            for fx in &mut doc.master_fx {
+                out.push(fx);
+            }
+        }
+    } else {
+        for fx in &mut e.nle.image_effect_layers {
+            out.push(fx);
+        }
+    }
+    out
+}
+
+fn active_effects_snapshot(e: &DitherEngine) -> Vec<EffectLayer> {
+    let mut out: Vec<EffectLayer> = Vec::new();
+    if e.workspace_mode == 1 {
+        for tr in &e.nle.tracks {
+            for clip in &tr.clips {
+                out.extend(clip.effects.iter().cloned());
+            }
+        }
+        out.extend(e.nle.effect_layers.iter().cloned());
+    } else if e.nle.image_doc_enabled {
+        if let Some(ref doc) = e.nle.image_doc {
+            collect_layer_effects_snapshot(&doc.layers, &mut out);
+            out.extend(doc.master_fx.iter().cloned());
+        }
+    } else {
+        out.extend(e.nle.image_effect_layers.iter().cloned());
+    }
+    out
+}
+
+fn apply_params_to_active_effects(e: &mut DitherEngine, params: &HashMap<String, f32>) -> usize {
+    let mut total = 0usize;
+    if e.workspace_mode == 1 {
+        for tr in &mut e.nle.tracks {
+            for clip in &mut tr.clips {
+                total += crate::graph::SceneBank::apply_params_to_effects(params, &mut clip.effects);
+            }
+        }
+        total += crate::graph::SceneBank::apply_params_to_effects(params, &mut e.nle.effect_layers);
+    } else if e.nle.image_doc_enabled {
+        if let Some(ref mut doc) = e.nle.image_doc {
+            total += apply_params_to_layers(&mut doc.layers, params);
+            total += crate::graph::SceneBank::apply_params_to_effects(params, &mut doc.master_fx);
+        }
+    } else {
+        total += crate::graph::SceneBank::apply_params_to_effects(params, &mut e.nle.image_effect_layers);
+    }
+    total
+}
+
+/// Unified Studio Labs & Live I/O command dispatcher (SignalGraph, Matrix/Glyph/Diffusion Lab,
+/// Non-Destructive Brush Masks, Cue Show Runner, Automation Recorder, Opt-in Capture/Monitor/OSC/MIDI).
+#[no_mangle]
+pub extern "C" fn ds_studio_labs_command_json(
+    engine: *mut DitherEngine,
+    cmd_json: *const c_char,
+) -> *mut c_char {
+    ffi_catch_json("{\"ok\":false,\"error\":\"internal panic\"}", || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+        };
+        let Some(raw) = cstr_to_str(cmd_json) else {
+            return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+        };
+        let v: serde_json::Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": format!("parse: {err}")}).to_string()),
+        };
+        let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
+        match cmd {
+            "compile_graph" => {
+                let graph_val = v.get("graph").cloned().unwrap_or_else(|| v.clone());
+                let g: crate::graph::SignalGraph = match serde_json::from_value(graph_val) {
+                    Ok(g) => g,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": format!("graph parse: {err}")}).to_string()),
+                };
+                let plan = g.compile_plan();
+                if !plan.ok {
+                    let err_msg = plan.error.as_deref().unwrap_or("invalid graph").to_string();
+                    return string_to_c(serde_json::json!({"ok": false, "error": err_msg, "plan": plan}).to_string());
+                }
+                let (w, h) = if e.src_w > 0 && e.src_h > 0 { (e.src_w, e.src_h) } else { (e.out_w, e.out_h) };
+                let src_surf = if let Some(ref f32_buf) = e.src_f32_rgba {
+                    if e.src_is_hdr {
+                        crate::signal::ImageSurface::from_f32_linear(f32_buf.clone(), w, h, crate::signal::SurfacePrecision::F32Linear)
+                    } else {
+                        crate::signal::ImageSurface::from_f32_srgb(f32_buf, w, h, crate::signal::SurfacePrecision::U16)
+                    }
+                } else {
+                    crate::signal::ImageSurface::from_u8_srgb(&e.src_rgba, w, h)
+                };
+                match crate::graph::execute_signal_graph(&g, &src_surf, &mut e.graph_state) {
+                    Ok(outputs) => {
+                        let out_node = g.nodes.iter().rev().find(|n| n.kind.trim() == "Output").map(|n| n.id.clone())
+                            .or_else(|| plan.order.last().cloned());
+                        if let Some(ref oid) = out_node {
+                            if let Some(val) = outputs.get(oid) {
+                                let img = val.as_image(w, h);
+                                e.out_rgba = img.to_u8_srgb(e.src_is_hdr);
+                                e.out_w = w;
+                                e.out_h = h;
+                                if let Some(ref mut mon) = e.shared_monitor {
+                                    let _ = mon.publish(&e.out_rgba, e.out_w, e.out_h);
+                                }
+                            }
+                        }
+                        let mut keys: Vec<String> = outputs.keys().cloned().collect();
+                        keys.sort();
+                        string_to_c(serde_json::json!({
+                            "ok": true,
+                            "rendered": true,
+                            "plan": plan,
+                            "outputs": keys,
+                            "output_node": out_node
+                        }).to_string())
+                    }
+                    Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                }
+            }
+            "run_custom_shader" => {
+                let src = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
+                let (buf, w, h) = if !e.out_rgba.is_empty() && e.out_w > 0 && e.out_h > 0 {
+                    (&e.out_rgba, e.out_w, e.out_h)
+                } else {
+                    (&e.src_rgba, e.src_w, e.src_h)
+                };
+                match crate::gpu::execute_custom_wgsl_shader(buf, w, h, src, &[]) {
+                    Ok(out) => {
+                        e.out_rgba = out;
+                        e.out_w = w;
+                        e.out_h = h;
+                        string_to_c(serde_json::json!({"ok": true, "rendered": true, "width": w, "height": h}).to_string())
+                    }
+                    Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                }
+            }
+            "apply_threshold_matrix" => {
+                let csv = v.get("csv").and_then(|x| x.as_str()).unwrap_or("");
+                let name = v
+                    .get("name")
+                    .or_else(|| v.get("preset"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("Custom Matrix");
+                let glyph_ramp = v.get("glyph_ramp").and_then(|x| x.as_str()).unwrap_or("");
+                match crate::authoring::ThresholdMatrixAsset::from_csv("studio_lab_matrix", name, csv) {
+                    Ok(asset) => {
+                        let w = asset.width;
+                        let h = asset.height;
+                        e.custom_pattern = Some(asset.to_custom_threshold_pattern());
+                        e.custom_pattern_path = format!("lab:{name}");
+                        e.custom_diffusion_asset = None;
+                        e.config.dither.algorithm = Algorithm::CustomPattern;
+                        // Propagate CustomPattern into active EffectKind::Dither layers so ImageDoc/Video immediately uses the matrix!
+                        let mut updated_dither_layers = 0usize;
+                        for fx in active_effects_mut(e) {
+                            if fx.kind == EffectKind::Dither {
+                                let cfg = fx.dither_config.get_or_insert_with(RenderConfig::default);
+                                cfg.dither.algorithm = Algorithm::CustomPattern;
+                                updated_dither_layers += 1;
+                            }
+                        }
+                        e.sync_active_comp_to_registry();
+                        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                        e.render_now();
+                        let mut glyph_applied = false;
+                        let gr = glyph_ramp.trim();
+                        if !gr.is_empty() {
+                            let bank_res = if gr.contains('|') {
+                                let pats: Vec<&str> = gr.split('|').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                                crate::authoring::GlyphTileBank::from_ascii_ramps("lab_glyph", name, 4, 4, &pats)
+                            } else {
+                                // Map density ramp characters (e.g. " .:-=+*#%@") to ordered 4x4 tonal tiles
+                                let chars: Vec<char> = glyph_ramp.chars().collect();
+                                let n = chars.len().max(2);
+                                let mut glyphs = Vec::with_capacity(n);
+                                for idx in 0..n {
+                                    let fill = ((idx as f32 / (n - 1) as f32) * 16.0).round() as usize;
+                                    let mut tile = vec![0u8; 16];
+                                    let order = [5, 6, 9, 10, 1, 2, 4, 7, 8, 11, 13, 14, 0, 3, 12, 15];
+                                    for &pos in order.iter().take(fill.min(16)) {
+                                        tile[pos] = 255;
+                                    }
+                                    glyphs.push(tile);
+                                }
+                                Ok(crate::authoring::GlyphTileBank {
+                                    id: "lab_glyph".into(),
+                                    name: name.into(),
+                                    tile_w: 4,
+                                    tile_h: 4,
+                                    glyphs,
+                                })
+                            };
+                            match bank_res {
+                                Ok(bank) => {
+                                    e.out_rgba = bank.render_glyph_mosaic(&e.out_rgba, e.out_w, e.out_h, [240, 240, 245], [16, 18, 24]);
+                                    if let Some(ref mut mon) = e.shared_monitor {
+                                        let _ = mon.publish(&e.out_rgba, e.out_w, e.out_h);
+                                    }
+                                    glyph_applied = true;
+                                }
+                                Err(err) => {
+                                    return string_to_c(serde_json::json!({"ok": false, "error": format!("glyph ramp: {err}")}).to_string());
+                                }
+                            }
+                        }
+                        string_to_c(serde_json::json!({
+                            "ok": true,
+                            "rendered": true,
+                            "sync_nle": updated_dither_layers > 0,
+                            "updated_dither_layers": updated_dither_layers,
+                            "glyph_applied": glyph_applied,
+                            "width": w,
+                            "height": h
+                        }).to_string())
+                    }
+                    Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                }
+            }
+            "apply_glyph_mosaic" => {
+                let bank = crate::authoring::GlyphTileBank::block_ramp_4x4();
+                let (buf, w, h) = if !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+                    (&e.src_rgba, e.src_w, e.src_h)
+                } else {
+                    (&e.out_rgba, e.out_w, e.out_h)
+                };
+                e.out_rgba = bank.render_glyph_mosaic(buf, w, h, [242, 242, 248], [16, 18, 24]);
+                e.out_w = w;
+                e.out_h = h;
+                string_to_c(serde_json::json!({"ok": true, "rendered": true, "glyphs": bank.glyphs.len()}).to_string())
+            }
+            "apply_causal_diffusion" => {
+                let csv = v.get("csv").and_then(|x| x.as_str()).unwrap_or("1,0,7; -1,1,3; 0,1,5; 1,1,1");
+                let serpentine = v.get("serpentine").and_then(|x| x.as_bool()).unwrap_or(true);
+                match crate::authoring::CausalDiffusionAsset::from_taps_csv("lab_diff", "Custom Diffusion", csv, serpentine) {
+                    Ok(asset) => {
+                        let taps_len = asset.taps.len();
+                        e.custom_diffusion_asset = Some(asset);
+                        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                        e.render_now();
+                        string_to_c(serde_json::json!({"ok": true, "rendered": true, "taps": taps_len}).to_string())
+                    }
+                    Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                }
+            }
+            "brush_add_stroke" => {
+                let mode = match v.get("mode").and_then(|x| x.as_str()).unwrap_or("effect") {
+                    "dither" | "dither_mask" => crate::authoring::BrushMode::DitherMask,
+                    "density" => crate::authoring::BrushMode::Density,
+                    "direction" => crate::authoring::BrushMode::Direction,
+                    "erase" => crate::authoring::BrushMode::Erase,
+                    _ => crate::authoring::BrushMode::EffectMask,
+                };
+                let radius = v.get("radius").and_then(|x| x.as_f64()).unwrap_or(32.0) as f32;
+                let hardness = v.get("hardness").and_then(|x| x.as_f64()).unwrap_or(0.6) as f32;
+                let opacity = v.get("opacity").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                let value = v.get("value").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                let pts: Vec<crate::authoring::BrushPoint> = v.get("points")
+                    .and_then(|x| serde_json::from_value(x.clone()).ok())
+                    .unwrap_or_default();
+                if pts.is_empty() {
+                    return string_to_c("{\"ok\":false,\"error\":\"empty brush stroke\"}".into());
+                }
+                let sid = e.brush_next_id;
+                e.brush_next_id = e.brush_next_id.saturating_add(1);
+                e.brush_layer.push_stroke(crate::authoring::BrushStroke {
+                    id: sid,
+                    mode,
+                    radius_px: radius,
+                    hardness,
+                    opacity,
+                    value,
+                    points: pts,
+                });
+                e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                e.render_now();
+                string_to_c(serde_json::json!({"ok": true, "rendered": true, "strokes": e.brush_layer.strokes.len()}).to_string())
+            }
+            "brush_undo" => {
+                let changed = e.brush_layer.undo();
+                if changed {
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.render_now();
+                }
+                string_to_c(serde_json::json!({"ok": true, "changed": changed, "rendered": changed, "strokes": e.brush_layer.strokes.len()}).to_string())
+            }
+            "brush_redo" => {
+                let changed = e.brush_layer.redo();
+                if changed {
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.render_now();
+                }
+                string_to_c(serde_json::json!({"ok": true, "changed": changed, "rendered": changed, "strokes": e.brush_layer.strokes.len()}).to_string())
+            }
+            "brush_clear" => {
+                e.brush_layer.clear();
+                e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                e.render_now();
+                string_to_c(serde_json::json!({"ok": true, "rendered": true, "strokes": 0}).to_string())
+            }
+            "auto_record_toggle" => {
+                let armed = v.get("armed").and_then(|x| x.as_bool()).unwrap_or(false);
+                if armed {
+                    let fx_id = v.get("effect_id").and_then(|x| x.as_u64()).unwrap_or_else(|| {
+                        active_effects_snapshot(e).first().map(|f| f.id).unwrap_or(1)
+                    });
+                    let param = v.get("param").and_then(|x| x.as_str()).unwrap_or("intensity");
+                    e.auto_recorder.start(fx_id, param);
+                } else {
+                    e.auto_recorder.cancel();
+                }
+                string_to_c(serde_json::json!({"ok": true, "armed": e.auto_recorder.armed}).to_string())
+            }
+            "auto_record_sample" => {
+                let frame = v.get("frame").and_then(|x| x.as_f64()).unwrap_or(e.current_frame as f64);
+                let val = v.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                e.auto_recorder.record(frame, val);
+                string_to_c(serde_json::json!({"ok": true, "samples": e.auto_recorder.samples.len()}).to_string())
+            }
+            "auto_bake" => {
+                let tol = v.get("tolerance").and_then(|x| x.as_f64()).unwrap_or(0.015) as f32;
+                let target_id = e.auto_recorder.target_effect_id;
+                let target_path = e.auto_recorder.target_path.clone();
+                let keys = e.auto_recorder.stop_and_bake(tol);
+                let legacy = crate::live_io::curve_keys_to_legacy_keyframes(&keys);
+                let baked_count = legacy.len();
+                if baked_count > 0 {
+                    for fx in active_effects_mut(e) {
+                        if fx.id == target_id || target_id == 0 {
+                            if let Some(tr) = fx.keyframes.iter_mut().find(|t| t.param == target_path) {
+                                tr.keyframes = legacy.clone();
+                            } else {
+                                fx.keyframes.push(crate::keyframes::KeyframeTrack {
+                                    param: target_path.clone(),
+                                    keyframes: legacy.clone(),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                }
+                string_to_c(serde_json::json!({"ok": true, "keyframes": baked_count, "param": target_path}).to_string())
+            }
+            "cue_capture" => {
+                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("Cue").trim();
+                let morph = v.get("morph_sec").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                let fx = active_effects_snapshot(e);
+                let id = format!("cue_{}", e.cue_runner.cues.len() + 1);
+                let label = if name.is_empty() { id.clone() } else { name.to_string() };
+                let snap = crate::graph::SceneBank::capture_snapshot(&id, &label, &fx);
+                e.scene_bank.snapshots.push(snap.clone());
+                e.cue_runner.add_cue(crate::live_io::CueEntry {
+                    id: id.clone(),
+                    name: label.clone(),
+                    snapshot: snap,
+                    transition_sec: morph.max(0.0),
+                    auto_follow_sec: v.get("auto_follow_sec").and_then(|x| x.as_f64()).map(|f| f as f32),
+                });
+                let names: Vec<String> = e.cue_runner.cues.iter().map(|c| c.name.clone()).collect();
+                string_to_c(serde_json::json!({"ok": true, "cues": names, "count": names.len()}).to_string())
+            }
+            "cue_go" | "cue_next" | "cue_prev" => {
+                if let Some(ms) = v.get("morph_sec").and_then(|x| x.as_f64()) {
+                    if let Some(idx) = v.get("index").and_then(|x| x.as_u64()) {
+                        if let Some(c) = e.cue_runner.cues.get_mut(idx as usize) {
+                            c.transition_sec = (ms as f32).max(0.0);
+                        }
+                    }
+                }
+                let ok = match cmd {
+                    "cue_next" => e.cue_runner.next_cue(),
+                    "cue_prev" => e.cue_runner.prev_cue(),
+                    _ => {
+                        let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        e.cue_runner.go_cue(idx)
+                    }
+                };
+                let mut rendered = false;
+                if ok {
+                    if let Some(params) = e.cue_runner.advance(0.0) {
+                        if apply_params_to_active_effects(e, &params) > 0 {
+                            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                            e.render_now();
+                            rendered = true;
+                        }
+                    }
+                }
+                string_to_c(serde_json::json!({"ok": ok, "rendered": rendered, "active_idx": e.cue_runner.active_idx, "transitioning": e.cue_runner.is_transitioning()}).to_string())
+            }
+            "cue_tick" => {
+                let dt = v.get("dt").and_then(|x| x.as_f64()).unwrap_or(1.0 / 30.0) as f32;
+                let mut rendered = false;
+                if let Some(params) = e.cue_runner.advance(dt) {
+                    if apply_params_to_active_effects(e, &params) > 0 {
+                        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                        e.render_now();
+                        rendered = true;
+                    }
+                }
+                string_to_c(serde_json::json!({"ok": true, "rendered": rendered, "transitioning": e.cue_runner.is_transitioning()}).to_string())
+            }
+            "live_list_devices" => {
+                let cap = crate::live_io::enumerate_capture_devices();
+                let midi = crate::live_io::enumerate_midi_devices();
+                string_to_c(serde_json::json!({"ok": true, "capture_devices": cap, "midi_devices": midi}).to_string())
+            }
+            "live_capture_toggle" => {
+                let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                if !enabled {
+                    e.live_capture.stop();
+                    return string_to_c("{\"ok\":true,\"active\":false}".into());
+                }
+                let dev = v.get("device").and_then(|x| x.as_str()).unwrap_or("/dev/video0");
+                let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(640) as u32;
+                let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(360) as u32;
+                let fps = v.get("fps").and_then(|x| x.as_f64()).unwrap_or(30.0) as f32;
+                let rec = v.get("record_path").and_then(|x| x.as_str());
+                match e.live_capture.start(dev, w, h, fps, rec) {
+                    Ok(()) => {
+                        e.last_capture_seq = 0;
+                        string_to_c(serde_json::json!({"ok": true, "active": true, "device": dev}).to_string())
+                    }
+                    Err(err) => string_to_c(serde_json::json!({"ok": false, "active": false, "error": err}).to_string()),
+                }
+            }
+            "live_capture_poll" => {
+                let connected = e.live_capture.is_connected();
+                let active = e.live_capture.is_active();
+                if let Some((rgba, w, h, seq)) = e.live_capture.latest_frame() {
+                    if seq > e.last_capture_seq {
+                        e.last_capture_seq = seq;
+                        e.clear_high_bitdepth_source();
+                        e.src_rgba = rgba;
+                        e.src_w = w;
+                        e.src_h = h;
+                        e.orig_rev = e.orig_rev.wrapping_add(1);
+                        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                        e.render_now();
+                        return string_to_c(serde_json::json!({"ok": true, "rendered": true, "connected": connected, "active": active, "seq": seq, "width": w, "height": h}).to_string());
+                    }
+                }
+                string_to_c(serde_json::json!({"ok": true, "rendered": false, "connected": connected, "active": active, "error": e.live_capture.last_error()}).to_string())
+            }
+            "shared_monitor_toggle" => {
+                let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                if enabled {
+                    let mut pub_mon = if let Some(p) = v.get("path").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        crate::live_io::SharedFramePublisher::new(PathBuf::from(p))
+                    } else {
+                        crate::live_io::SharedFramePublisher::with_default_path()
+                    };
+                    let path_str = pub_mon.path().to_string_lossy().to_string();
+                    let _ = pub_mon.publish(&e.out_rgba, e.out_w, e.out_h);
+                    e.shared_monitor = Some(pub_mon);
+                    string_to_c(serde_json::json!({"ok": true, "enabled": true, "path": path_str}).to_string())
+                } else {
+                    if let Some(mon) = e.shared_monitor.take() {
+                        mon.clear();
+                    }
+                    string_to_c("{\"ok\":true,\"enabled\":false}".into())
+                }
+            }
+            "osc_toggle" => {
+                let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                if !enabled {
+                    e.live_controllers.stop_osc();
+                    return string_to_c("{\"ok\":true,\"running\":false}".into());
+                }
+                let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(9000).clamp(1, 65535);
+                let addr = format!("127.0.0.1:{port}");
+                match e.live_controllers.start_osc(&addr) {
+                    Ok(()) => string_to_c(serde_json::json!({"ok": true, "running": true, "addr": e.live_controllers.osc_local_addr()}).to_string()),
+                    Err(err) => string_to_c(serde_json::json!({"ok": false, "running": false, "error": err}).to_string()),
+                }
+            }
+            "osc_learn_toggle" => {
+                let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                if enabled {
+                    let fx_id = v.get("effect_id").and_then(|x| x.as_u64()).unwrap_or_else(|| {
+                        active_effects_snapshot(e).first().map(|f| f.id).unwrap_or(1)
+                    });
+                    let param = v.get("param").and_then(|x| x.as_str()).unwrap_or("intensity");
+                    let min_v = v.get("min").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let max_v = v.get("max").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                    e.live_controllers.arm_learn(fx_id, param, min_v, max_v);
+                } else {
+                    e.live_controllers.cancel_learn();
+                }
+                string_to_c(serde_json::json!({"ok": true, "learn_active": e.live_controllers.learn_active}).to_string())
+            }
+            "midi_toggle" => {
+                let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                if !enabled {
+                    e.live_controllers.stop_midi();
+                    return string_to_c("{\"ok\":true,\"running\":false}".into());
+                }
+                let dev = v.get("device").and_then(|x| x.as_str()).unwrap_or("");
+                match e.live_controllers.start_midi(dev) {
+                    Ok(()) => string_to_c(serde_json::json!({"ok": true, "running": true, "device": dev}).to_string()),
+                    Err(err) => string_to_c(serde_json::json!({"ok": false, "running": false, "error": err}).to_string()),
+                }
+            }
+            "osc_poll" => {
+                let mut fx_list = active_effects_snapshot(e);
+                let msgs = e.live_controllers.poll_and_apply(&mut e.scene_bank, &mut fx_list);
+                let mut rendered = false;
+                if !msgs.is_empty() {
+                    let mut idx = 0usize;
+                    for fx in active_effects_mut(e) {
+                        if let Some(updated) = fx_list.get(idx) {
+                            fx.params = updated.params.clone();
+                            fx.opacity = updated.opacity;
+                        }
+                        idx += 1;
+                    }
+                    e.sync_active_comp_to_registry();
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.render_now();
+                    rendered = true;
+                }
+                string_to_c(serde_json::json!({"ok": true, "rendered": rendered, "sync_nle": rendered, "count": msgs.len(), "learn_active": e.live_controllers.learn_active}).to_string())
+            }
+            _ => string_to_c(serde_json::json!({"ok": false, "error": format!("unknown labs cmd: {cmd}")}).to_string()),
+        }
+    })
 }

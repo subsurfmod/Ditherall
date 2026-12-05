@@ -84,6 +84,8 @@ fn qa_006_all_53_algorithms_and_31_effects_tiny_odd_dimensions_no_panic() {
         EffectKind::ChromaticAberration,
         EffectKind::GlitchSlice,
         EffectKind::VhsWarp,
+        EffectKind::VhsOverlay,
+        EffectKind::ScreenShake,
         EffectKind::SobelEdge,
         EffectKind::Blur,
         EffectKind::Sharpen,
@@ -616,11 +618,11 @@ fn qa_024_025_cli_strict_validation_and_list_effects() {
         assert!(!status.success(), "QA-024: CLI silently succeeded on invalid args: {:?}", args);
     }
 
-    // QA-025: list-effects --json returns all 62 EffectSchemas as valid JSON!
+    // QA-025: list-effects --json returns all 64 EffectSchemas as valid JSON!
     let res = Command::new(cli_bin).args(["list-effects", "--json"]).output().unwrap();
     assert!(res.status.success());
     let schemas: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
-    assert_eq!(schemas.as_array().unwrap().len(), 62);
+    assert_eq!(schemas.as_array().unwrap().len(), 64);
 
     // QA-011: CLI render-preset executes full multi-stage chain recipe cleanly!
     let rp = Command::new(cli_bin)
@@ -1134,4 +1136,430 @@ fn qa_034_highres_interactive_drag_proxy_and_orig_rev_stability() {
     }
 
     ds_engine_free(eng);
+}
+
+#[test]
+fn audit_bug001_and_bug002_true_16bit_png_and_hdr_float_pipeline() {
+    use dither_core::ffi::{ds_export_high_bitdepth_json, ds_load_image};
+    use dither_core::vector_export::{decode_radiance_hdr, export_16bit_image_f32, export_linear_hdr_f32};
+
+    let dir = std::env::temp_dir().join(format!("undithered_audit_hdr16_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // BUG-001: 1024-level 16-bit ramp PNG -> load -> export 16-bit PNG preserves all 1024 distinct values
+    let (w, h) = (1024u32, 4u32);
+    let mut f32_ramp = vec![0.0f32; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let v = x as f32 / (w - 1) as f32;
+            let i = (y * w + x) as usize * 4;
+            f32_ramp[i] = v;
+            f32_ramp[i + 1] = v;
+            f32_ramp[i + 2] = v;
+            f32_ramp[i + 3] = 1.0;
+        }
+    }
+    let in_png16 = dir.join("ramp16.png");
+    let out_png16 = dir.join("out16.png");
+    export_16bit_image_f32(&f32_ramp, w, h, &in_png16).unwrap();
+
+    let eng = ds_engine_new();
+    let in_c = CString::new(in_png16.to_str().unwrap()).unwrap();
+    assert_eq!(ds_load_image(eng, in_c.as_ptr()), 1);
+
+    let req16 = CString::new(
+        serde_json::json!({ "path": out_png16.to_str().unwrap(), "format": "png16" }).to_string(),
+    )
+    .unwrap();
+    let res16: serde_json::Value =
+        serde_json::from_str(&take_cstr(ds_export_high_bitdepth_json(eng, req16.as_ptr()))).unwrap();
+    assert_eq!(res16["ok"].as_bool(), Some(true));
+    assert_eq!(res16["precision_preserved"].as_bool(), Some(true));
+
+    let img16 = image::open(&out_png16).unwrap().to_rgba16();
+    let mut unique_r = std::collections::BTreeSet::new();
+    for x in 0..w {
+        unique_r.insert(img16.get_pixel(x, 0)[0]);
+    }
+    assert!(
+        unique_r.len() >= 1000,
+        "BUG-001: 16-bit PNG quantized down to only {} unique levels!",
+        unique_r.len()
+    );
+
+    // BUG-002: Radiance .hdr with super-white peaks (0.02..12.0) -> load -> Glare v3 float -> .hdr export > 1.0
+    let (hw, hh) = (32u32, 32u32);
+    let mut hdr_in = vec![0.02f32; (hw * hh * 4) as usize];
+    for p in hdr_in.chunks_exact_mut(4) {
+        p[3] = 1.0;
+    }
+    let ci = ((16 * hw + 16) * 4) as usize;
+    hdr_in[ci] = 12.0;
+    hdr_in[ci + 1] = 8.0;
+    hdr_in[ci + 2] = 4.0;
+    let in_hdr = dir.join("superwhite.hdr");
+    let out_hdr = dir.join("out_superwhite.hdr");
+    export_linear_hdr_f32(&hdr_in, hw, hh, &in_hdr).unwrap();
+
+    let in_hc = CString::new(in_hdr.to_str().unwrap()).unwrap();
+    assert_eq!(ds_load_image(eng, in_hc.as_ptr()), 1);
+    let mut nle: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng))).unwrap();
+    let mut glare = EffectLayer::new(901, EffectKind::Bloom);
+    glare.string_params.insert("glare_mode".into(), "multiscale".into());
+    glare.params.insert("threshold".into(), 1.0);
+    glare.params.insert("intensity".into(), 0.8);
+    if let Some(ref mut doc) = nle.image_doc {
+        doc.master_fx.push(glare);
+    } else {
+        nle.image_effect_layers.push(glare);
+    }
+    let nj = CString::new(serde_json::to_string(&nle).unwrap()).unwrap();
+    assert_eq!(ds_set_nle_json(eng, nj.as_ptr()), 1);
+
+    let req_hdr = CString::new(
+        serde_json::json!({ "path": out_hdr.to_str().unwrap(), "format": "hdr" }).to_string(),
+    )
+    .unwrap();
+    let res_hdr: serde_json::Value =
+        serde_json::from_str(&take_cstr(ds_export_high_bitdepth_json(eng, req_hdr.as_ptr()))).unwrap();
+    assert_eq!(res_hdr["ok"].as_bool(), Some(true));
+    assert_eq!(res_hdr["precision_preserved"].as_bool(), Some(true));
+
+    let hdr_bytes = std::fs::read(&out_hdr).unwrap();
+    let (dec, dw, dh) = decode_radiance_hdr(&hdr_bytes).unwrap();
+    assert_eq!((dw, dh), (hw, hh));
+    let max_val = dec.chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
+    assert!(
+        max_val > 8.0,
+        "BUG-002: HDR super-white peak clipped during load/glare/export (max={max_val})"
+    );
+    let ni = ((16 * hw + 18) * 4) as usize;
+    assert!(dec[ni] > 0.05, "BUG-002: HDR glare halo did not spread into neighbor pixel ({})", dec[ni]);
+
+    ds_engine_free(eng);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_bug006_direct_temporal_seek_matches_sequential() {
+    let dir = std::env::temp_dir().join(format!("undithered_audit_bug006_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let clip_path = dir.join("motion.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=128x96:rate=24:duration=1.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            clip_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("ffmpeg required");
+    assert!(st.success());
+
+    let cp = CString::new(clip_path.to_str().unwrap()).unwrap();
+    let mut vf = EffectLayer::new(777, EffectKind::VideoFeedback);
+    vf.params.insert("decay".into(), 0.78);
+
+    // Engine A: sequential 0..=8
+    let eng_seq = ds_engine_new();
+    assert!(ds_nle_add_clip(eng_seq, 0, cp.as_ptr(), 0) > 0);
+    let mut nle_a: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng_seq))).unwrap();
+    nle_a.effect_layers.push(vf.clone());
+    let ja = CString::new(serde_json::to_string(&nle_a).unwrap()).unwrap();
+    assert_eq!(ds_set_nle_json(eng_seq, ja.as_ptr()), 1);
+    for f in 0..=8u32 {
+        assert_eq!(ds_seek_video_frame(eng_seq, f), 1);
+    }
+    let w = ds_get_output_width(eng_seq);
+    let h = ds_get_output_height(eng_seq);
+    let mut buf_seq = vec![0u8; (w * h * 4) as usize];
+    assert_eq!(ds_copy_output_rgba(eng_seq, buf_seq.as_mut_ptr(), buf_seq.len()), 1);
+
+    // Engine B: direct jump straight to frame 8!
+    let eng_jmp = ds_engine_new();
+    assert!(ds_nle_add_clip(eng_jmp, 0, cp.as_ptr(), 0) > 0);
+    let mut nle_b: NleProject = serde_json::from_str(&take_cstr(ds_get_nle_json(eng_jmp))).unwrap();
+    nle_b.effect_layers.push(vf);
+    let jb = CString::new(serde_json::to_string(&nle_b).unwrap()).unwrap();
+    assert_eq!(ds_set_nle_json(eng_jmp, jb.as_ptr()), 1);
+    assert_eq!(ds_seek_video_frame(eng_jmp, 8), 1);
+    let mut buf_jmp = vec![0u8; (w * h * 4) as usize];
+    assert_eq!(ds_copy_output_rgba(eng_jmp, buf_jmp.as_mut_ptr(), buf_jmp.len()), 1);
+
+    assert_eq!(buf_seq, buf_jmp, "BUG-006: direct seek to f8 diverged from sequential 0..=8!");
+
+    ds_engine_free(eng_seq);
+    ds_engine_free(eng_jmp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_bug007_008_009_010_014_015_and_security_guards() {
+    // BUG-007: DctDpcmLab identity on both even (96x64) and odd (97x65) dimensions
+    for &(w, h) in &[(96u32, 64u32), (97u32, 65u32)] {
+        let src = generate_test_image(w, h);
+        let mut l = EffectLayer::new(10, EffectKind::DctDpcmLab);
+        l.params.insert("block_size".into(), 8.0);
+        l.params.insert("zigzag_keep".into(), 64.0);
+        l.params.insert("dc_gain".into(), 1.0);
+        l.params.insert("ac_gain".into(), 1.0);
+        l.params.insert("quant_step".into(), 0.0);
+        l.params.insert("scramble_ac".into(), 0.0);
+        let out = apply_effect_layers_v2(
+            &src, w, h, &RenderContext::for_frame(0, 30.0, w, h), false, &RenderConfig::default(), &[l], None, None,
+        );
+        let max_err = src.iter().zip(out.iter()).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap_or(0);
+        assert!(max_err <= 2, "BUG-007: DctDpcmLab unity max error too high ({max_err}) at {w}x{h}");
+    }
+
+    // BUG-008: SignalGraph validation rejects duplicate IDs, unknown kinds, invalid sockets, undeclared fan-in
+    use dither_core::graph::{GraphEdge, GraphNode, SignalGraph, validate_custom_shader_package_json, analyze_photosensitivity_lumas};
+    let mk_node = |id: &str, kind: &str| GraphNode {
+        id: id.into(),
+        kind: kind.into(),
+        label: id.into(),
+        params: Default::default(),
+        exposed_macros: vec![],
+    };
+    let dup = SignalGraph {
+        name: "dup".into(),
+        nodes: vec![mk_node("a", "Bloom"), mk_node("a", "Bloom")],
+        edges: vec![],
+    };
+    assert!(!dup.compile_plan().ok, "BUG-008: duplicate node id must fail");
+
+    let bad_kind = SignalGraph {
+        name: "bad_kind".into(),
+        nodes: vec![mk_node("a", "NotARealEffect")],
+        edges: vec![],
+    };
+    assert!(!bad_kind.compile_plan().ok, "BUG-008: unknown module kind must fail");
+
+    let bad_socket = SignalGraph {
+        name: "bad_sock".into(),
+        nodes: vec![mk_node("a", "Bloom"), mk_node("b", "Bloom")],
+        edges: vec![GraphEdge {
+            from_node: "a".into(),
+            from_socket: "out".into(),
+            to_node: "b".into(),
+            to_socket: "nonexistent_sock".into(),
+            delay_frames: 0,
+        }],
+    };
+    assert!(!bad_socket.compile_plan().ok, "BUG-008: invalid socket must fail");
+
+    let bad_fanin = SignalGraph {
+        name: "bad_fanin".into(),
+        nodes: vec![mk_node("a", "Bloom"), mk_node("b", "Bloom"), mk_node("c", "Bloom")],
+        edges: vec![
+            GraphEdge { from_node: "a".into(), from_socket: "out".into(), to_node: "c".into(), to_socket: "in".into(), delay_frames: 0 },
+            GraphEdge { from_node: "b".into(), from_socket: "out".into(), to_node: "c".into(), to_socket: "in".into(), delay_frames: 0 },
+        ],
+    };
+    assert!(!bad_fanin.compile_plan().ok, "BUG-008: duplicate fan-in on single input socket must fail");
+
+    // BUG-009: Real Naga WGSL validation
+    let comment_only = serde_json::json!({
+        "id": "bad1", "name": "Bad", "version": "1.0", "entry_point": "main", "params": [],
+        "wgsl_source": "// @compute fn main() {}"
+    }).to_string();
+    assert!(!validate_custom_shader_package_json(&comment_only).valid, "BUG-009: comment-only WGSL must fail");
+
+    let type_err = serde_json::json!({
+        "id": "bad2", "name": "BadType", "version": "1.0", "entry_point": "main", "params": [],
+        "wgsl_source": "@compute @workgroup_size(8, 8, 1) fn main() { let x: f32 = true; }"
+    }).to_string();
+    assert!(!validate_custom_shader_package_json(&type_err).valid, "BUG-009: WGSL type error must fail");
+
+    let valid_wgsl = serde_json::json!({
+        "id": "ok1", "name": "Good", "version": "1.0", "entry_point": "main", "params": [],
+        "wgsl_source": "@compute @workgroup_size(8, 8, 1) fn main() { let x: f32 = 1.0; _ = x; }"
+    }).to_string();
+    let vrep = validate_custom_shader_package_json(&valid_wgsl);
+    assert!(vrep.valid, "BUG-009: valid WGSL should pass Naga validation, got errors: {:?}", vrep.errors);
+
+    // BUG-010: Dangling FieldBinding reported by ImageDocument
+    let mut doc = dither_core::compositor::ImageDocument::default();
+    let mut fx = EffectLayer::new(42, EffectKind::Bloom);
+    fx.field_bindings.push(dither_core::signal::FieldBinding {
+        param_id: "intensity".into(),
+        source_layer_id: 9999,
+        ..Default::default()
+    });
+    doc.master_fx.push(fx);
+    assert_eq!(doc.find_missing_field_bindings().len(), 1);
+
+    // BUG-014: Monotonic fade = safe, full black/white strobe = unsafe
+    let ramp_lumas: Vec<f32> = (0..30).map(|i| i as f32 / 29.0).collect();
+    assert!(analyze_photosensitivity_lumas(&ramp_lumas, 30.0, Some(30)).safe, "BUG-014: monotonic ramp must be safe");
+    let strobe_lumas: Vec<f32> = (0..30).map(|i| if i % 2 == 0 { 0.0 } else { 1.0 }).collect();
+    assert!(!analyze_photosensitivity_lumas(&strobe_lumas, 30.0, Some(30)).safe, "BUG-014: black/white strobe must fail");
+
+    // BUG-015: SVG export rejects invalid mode without creating file & escapes color XSS
+    let dir = std::env::temp_dir().join(format!("undithered_audit_svg_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let bad_svg = dir.join("must_not_exist.svg");
+    let bad_spec = dither_core::vector_export::SvgExportOptions { mode: "not_a_mode".into(), ..Default::default() };
+    assert!(dither_core::vector_export::export_svg_file(&[128u8; 64 * 4], 8, 8, &bad_svg, &bad_spec).is_err());
+    assert!(!bad_svg.exists(), "BUG-015: invalid SVG mode created a file");
+    let xss_svg = dir.join("xss.svg");
+    let xss_spec = dither_core::vector_export::SvgExportOptions {
+        mode: "halftone".into(),
+        bg_hex: "\"><script>alert(1)</script>".into(),
+        ink_hex: "#112233".into(),
+        ..Default::default()
+    };
+    dither_core::vector_export::export_svg_file(&[128u8; 64 * 4], 8, 8, &xss_svg, &xss_spec).unwrap();
+    let svg_txt = std::fs::read_to_string(&xss_svg).unwrap();
+    assert!(!svg_txt.contains("<script>"), "BUG-015: SVG color XSS was not sanitized!");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Security & NaN guards: recovery path traversal, preferences NaN, audio inverted clamp, Y'CbCr unity
+    assert!(!dither_core::recovery::dismiss_recovery_session(std::path::Path::new("/tmp"), "../escape", "s1"));
+    let mut prefs = dither_core::preferences::AppPreferences::default();
+    prefs.layout.timeline_h_frac = f32::NAN;
+    prefs.sanitize();
+    assert!(prefs.layout.timeline_h_frac.is_finite());
+
+    let drv = dither_core::audio::ProceduralDriver {
+        clamp_min: 5.0,
+        clamp_max: 1.0,
+        ..Default::default()
+    };
+    let ev = dither_core::audio::evaluate_driver(
+        &drv,
+        0.5,
+        0.25,
+        42,
+        Some(dither_core::audio::AudioAnalysisFrame::default()),
+        &[],
+    );
+    assert!(ev.is_finite());
+
+    let ycbcr_src = generate_test_image(64, 48);
+    let mut enc = EffectLayer::new(50, EffectKind::SignalColorEncoder);
+    enc.string_params.insert("mode".into(), "ycbcr".into());
+    enc.params.insert("luma_gain".into(), 1.0);
+    enc.params.insert("chroma_gain".into(), 1.0);
+    enc.params.insert("hue_offset".into(), 0.0);
+    enc.params.insert("subcarrier_leak".into(), 0.0);
+    let ycbcr_out = apply_effect_layers_v2(
+        &ycbcr_src, 64, 48, &RenderContext::for_frame(0, 30.0, 64, 48), false, &RenderConfig::default(), &[enc], None, None,
+    );
+    let max_yc_err = ycbcr_src.iter().zip(ycbcr_out.iter()).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap_or(0);
+    assert!(max_yc_err <= 2, "Y'CbCr unity round-trip color drift too high ({max_yc_err})");
+}
+
+#[test]
+fn audit_review_followup_regressions() {
+    use dither_core::artistic::CubeLut3D;
+    use dither_core::compositor::{ImageDocument, ImageLayer, ImageLayerContent, render_image_document};
+    use dither_core::ffi::{ds_export_high_bitdepth_json, ds_load_image, ds_load_test_pattern};
+    use dither_core::graph::{GraphEdge, GraphNode, SignalGraph, decode_osc_packet};
+    use dither_core::vector_export::{decode_radiance_hdr, export_16bit_image_f32};
+
+    // #3: 40-byte HDR OOM bomb must be rejected before allocation + RLE scanline must decode cleanly
+    let bomb = b"#?RADIANCE\n\n-Y 16384 +X 16384\n";
+    assert!(decode_radiance_hdr(bomb).is_err(), "40-byte HDR OOM bomb must fail");
+
+    // Minimal valid new-style RLE Radiance HDR (8x1 solid mid-gray RGBE = [128,128,128,128] -> 0.5 linear)
+    let mut rle_hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n".to_vec();
+    rle_hdr.extend_from_slice(&[2, 2, 0, 8]); // new RLE header for width=8
+    for _ch in 0..4 {
+        rle_hdr.extend_from_slice(&[128 + 8, 128]); // run of 8 bytes of value 128
+    }
+    let (rle_px, rw, rh) = decode_radiance_hdr(&rle_hdr).expect("valid RLE HDR must decode");
+    assert_eq!((rw, rh), (8, 1));
+    assert!((rle_px[0] - 0.5).abs() < 0.02, "RLE HDR decoded wrong value: {}", rle_px[0]);
+
+    // #1: Loading 16-bit PNG then switching to test pattern must clear stale src_f32_rgba
+    let dir = std::env::temp_dir().join(format!("undithered_review_f1_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let p16 = dir.join("in16.png");
+    let out16 = dir.join("out_after_switch.png");
+    let f32_img = vec![0.5f32; 128 * 128 * 4];
+    export_16bit_image_f32(&f32_img, 128, 128, &p16).unwrap();
+    let eng = ds_engine_new();
+    let c_in = CString::new(p16.to_str().unwrap()).unwrap();
+    assert_eq!(ds_load_image(eng, c_in.as_ptr()), 1);
+    assert_eq!(ds_load_test_pattern(eng, 64, 64), 1);
+    let req = CString::new(serde_json::json!({ "path": out16.to_str().unwrap(), "format": "png16" }).to_string()).unwrap();
+    let res: serde_json::Value = serde_json::from_str(&take_cstr(ds_export_high_bitdepth_json(eng, req.as_ptr()))).unwrap();
+    assert_eq!(res["ok"].as_bool(), Some(true));
+    assert_eq!(res["precision_preserved"].as_bool(), Some(false), "stale src_f32_rgba leaked after switching media!");
+    ds_engine_free(eng);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // #4: Adjustment layer over semi-transparent pixels preserves alpha (no Source-Over inflation)
+    let mut doc = ImageDocument::default();
+    doc.canvas_width = 8;
+    doc.canvas_height = 8;
+    doc.background_rgba = [0, 0, 0, 0];
+    doc.layers = vec![
+        ImageLayer { id: 1, name: "Base".into(), content: ImageLayerContent::PrimaryMedia, ..ImageLayer::default() },
+        ImageLayer { id: 2, name: "Adj".into(), content: ImageLayerContent::Adjustment, ..ImageLayer::default() },
+    ];
+    let mut semi = vec![0u8; 8 * 8 * 4];
+    for px in semi.chunks_exact_mut(4) {
+        px.copy_from_slice(&[200, 100, 50, 128]);
+    }
+    let mut mcache = std::collections::HashMap::new();
+    let (out, _, _) = render_image_document(
+        &doc, &semi, 8, 8, &RenderConfig::default(), None, &mut mcache, None,
+    );
+    assert_eq!(out[3], 128, "Adjustment layer inflated semi-transparent alpha from 128 to {}", out[3]);
+
+    // #6: TemporalEcho recursive_feedback with delay_frames = 2 retains recursive energy on frames > 2
+    let mut te = EffectLayer::new(808, EffectKind::TemporalEcho);
+    te.string_params.insert("mode".into(), "recursive_feedback".into());
+    te.params.insert("delay_frames".into(), 2.0);
+    te.params.insert("feedback_gain".into(), 0.85);
+    let mut hist = dither_core::signal_fx::LayerHistoryStore::default();
+    let flash = vec![240u8; 16 * 16 * 4];
+    let mut black = vec![0u8; 16 * 16 * 4];
+    for px in black.chunks_exact_mut(4) { px[3] = 255; }
+    let mut last = Vec::new();
+    for f in 0..=4u32 {
+        let inp = if f == 0 { &flash } else { &black };
+        last = apply_effect_layers_v2(
+            inp, 16, 16, &RenderContext::for_frame(f, 30.0, 16, 16), true, &RenderConfig::default(), &[te.clone()], None, Some(&mut hist),
+        );
+    }
+    assert!(last[0] > 40, "TemporalEcho recursive_feedback(delay=2) lost recursive echo at frame 4 (got {})", last[0]);
+
+    // #17: ADSR NaN gate_dur + SignalGraph whitespace fan-in
+    assert!(dither_core::temporal::eval_adsr_envelope(0.5, 0.1, 0.1, 0.5, 0.2, f32::NAN).is_finite());
+    let mk_node = |id: &str| GraphNode { id: id.into(), kind: "Bloom".into(), label: id.into(), params: Default::default(), exposed_macros: vec![] };
+    let ws_fanin = SignalGraph {
+        name: "ws".into(),
+        nodes: vec![mk_node("a"), mk_node("b"), mk_node("c")],
+        edges: vec![
+            GraphEdge { from_node: "a".into(), from_socket: "out".into(), to_node: "c".into(), to_socket: "in".into(), delay_frames: 0 },
+            GraphEdge { from_node: "b".into(), from_socket: "out".into(), to_node: "c".into(), to_socket: " in ".into(), delay_frames: 0 },
+        ],
+    };
+    assert!(!ws_fanin.compile_plan().ok, "whitespace-padded fan-in must be rejected");
+
+    // #18: CubeLut3D::parse DOMAIN_MIN/MAX, NaN, and excess entries
+    let lut_ok = "LUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 2.0 2.0 2.0\n\
+        0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let lut = CubeLut3D::parse(lut_ok).expect("valid 2x2x2 cube LUT must parse");
+    let sampled = lut.sample([1.0, 1.0, 1.0]);
+    assert!((sampled[0] - 0.5).abs() < 1e-4, "DOMAIN_MAX=2.0 should map 1.0 to 0.5, got {}", sampled[0]);
+    assert!(CubeLut3D::parse("LUT_3D_SIZE 2\nNaN 0 0\n").is_err(), "NaN in .cube LUT must fail");
+    assert!(CubeLut3D::parse(&format!("{lut_ok}0 0 0\n")).is_err(), "extra entry in .cube LUT must fail");
+
+    // #18: OSC packet decoder handles d, s, T, F, and rejects truncated float
+    let mut osc = Vec::new();
+    osc.extend_from_slice(b"/ctl\0\0\0\0");
+    osc.extend_from_slice(b",dTFs\0\0\0");
+    osc.extend_from_slice(&0.75f64.to_be_bytes());
+    osc.extend_from_slice(b"hi\0\0");
+    let msg = decode_osc_packet(&osc).expect("valid multi-tag OSC must decode");
+    assert_eq!(msg.address, "/ctl");
+    assert_eq!(msg.args.len(), 3);
+    assert!((msg.args[0] - 0.75).abs() < 1e-5);
+    assert_eq!(msg.args[1], 1.0);
+    assert_eq!(msg.args[2], 0.0);
+    assert!(decode_osc_packet(b"/x\0\0,f\0\0\x00\x00").is_err(), "truncated OSC float must fail");
 }

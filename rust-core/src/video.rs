@@ -132,14 +132,67 @@ pub fn host_command(program: &str) -> Command {
 }
 
 /// Probe a video file using `ffprobe` to extract resolution, FPS, frame count, and audio presence.
+/// Validate that a media path refers to a real local file (prevents FFmpeg URL/protocol SSRF & flag injection).
+pub(crate) fn safe_local_media_arg(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).exists() {
+        return Err(format!("Media file not found: '{trimmed}'"));
+    }
+    if trimmed.starts_with('-') {
+        Ok(format!("./{trimmed}"))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn safe_output_arg(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
+}
+
+struct ChildGuard(Option<std::process::Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+struct TempFileGuard(Option<String>);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Drain a child's piped stderr on a tiny background thread so >64 KB logs can never deadlock stdin writes.
+fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> Option<std::thread::JoinHandle<String>> {
+    stderr.map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    })
+}
+
 pub fn probe_video(path: &str) -> Result<VideoInfo, String> {
+    let safe_path = safe_local_media_arg(path)?;
     let out = host_command("ffprobe")
         .args([
             "-v", "error",
             "-print_format", "json",
             "-show_format",
             "-show_streams",
-            path,
+            "--",
+            &safe_path,
         ])
         .output()
         .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
@@ -173,16 +226,20 @@ pub fn probe_video(path: &str) -> Result<VideoInfo, String> {
             found_video = true;
             width = s["width"].as_u64().unwrap_or(0) as u32;
             height = s["height"].as_u64().unwrap_or(0) as u32;
-            if let Some(rate_str) = s["avg_frame_rate"].as_str().or_else(|| s["r_frame_rate"].as_str()) {
+            let rate_cand = s["avg_frame_rate"]
+                .as_str()
+                .filter(|r| !r.is_empty() && *r != "0/0")
+                .or_else(|| s["r_frame_rate"].as_str().filter(|r| !r.is_empty() && *r != "0/0"));
+            if let Some(rate_str) = rate_cand {
                 if let Some(parsed) = parse_fraction(rate_str) {
-                    if parsed > 0.1 && parsed <= 240.0 {
+                    if parsed.is_finite() && parsed > 0.1 && parsed <= 240.0 {
                         fps = parsed;
                         fps_rational = rate_str.to_string();
                     }
                 }
             }
             if let Some(vd) = s["duration"].as_str().and_then(|x| x.parse::<f64>().ok()) {
-                if vd > 0.0 {
+                if vd.is_finite() && vd > 0.0 && vd < 86_400.0 * 30.0 {
                     video_duration_sec = vd;
                 }
             }
@@ -201,6 +258,7 @@ pub fn probe_video(path: &str) -> Result<VideoInfo, String> {
     let format_duration_sec = val["format"]["duration"]
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0 && *d < 86_400.0 * 30.0)
         .unwrap_or(0.0);
     // Prefer exact video stream duration so audio tail doesn't overshoot total video frames
     let duration_sec = if video_duration_sec > 0.0 {
@@ -252,13 +310,14 @@ impl PreviewStream {
     pub fn open(info: &VideoInfo, start_frame: u32, max_preview_width: u32) -> Result<Self, String> {
         let (pw, ph) = preview_dims(info, max_preview_width);
         let ts = (start_frame as f64) / info.fps.max(1.0);
+        let safe_path = safe_local_media_arg(&info.path)?;
         let mut args = vec![
             "-v".to_string(),
             "error".to_string(),
             "-ss".to_string(),
             format!("{:.6}", ts),
             "-i".to_string(),
-            info.path.clone(),
+            safe_path,
         ];
         if pw != info.width || ph != info.height {
             args.push("-vf".to_string());
@@ -291,6 +350,9 @@ impl PreviewStream {
     }
 
     pub fn read_next(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.width == 0 || self.height == 0 {
+            return Err("Invalid zero-dimension preview stream".into());
+        }
         let len = (self.width as usize) * (self.height as usize) * 4;
         let mut buf = vec![0u8; len];
         if read_exact_or_eof(&mut self.stdout, &mut buf)? {
@@ -326,10 +388,17 @@ pub fn decode_video_frame(
     frame_idx: u32,
     max_preview_width: u32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    if info.width == 0 || info.height == 0 {
+        return Err("Cannot decode frame from zero-dimension video".into());
+    }
+    let safe_path = safe_local_media_arg(&info.path)?;
     let clamped = frame_idx.min(info.total_frames.saturating_sub(1));
     let ts = (clamped as f64) / info.fps.max(1.0);
     let (pw, ph) = preview_dims(info, max_preview_width);
     let expected = (pw as usize) * (ph as usize) * 4;
+    if expected == 0 {
+        return Err("Invalid zero-byte preview dimensions".into());
+    }
 
     let run_decode = |seek_flag: &str, seek_val: String| -> Result<Vec<u8>, String> {
         let mut args = vec![
@@ -338,7 +407,7 @@ pub fn decode_video_frame(
             seek_flag.to_string(),
             seek_val,
             "-i".to_string(),
-            info.path.clone(),
+            safe_path.clone(),
             "-frames:v".to_string(),
             "1".to_string(),
         ];
@@ -357,6 +426,12 @@ pub fn decode_video_frame(
             .args(&args)
             .output()
             .map_err(|e| format!("ffmpeg decode failed: {e}"))?;
+        if !out.status.success() && out.stdout.len() < expected {
+            return Err(format!(
+                "ffmpeg decode failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
         Ok(out.stdout)
     };
 
@@ -411,10 +486,14 @@ pub fn render_video_sync(
     total_frames_out: &AtomicU32,
 ) -> Result<(), String> {
     let start_f = opts.start_frame.min(info.total_frames.saturating_sub(1));
+    if info.width < 2 || info.height < 2 {
+        return Err(format!("Video dimensions {}x{} too small to export", info.width, info.height));
+    }
+    let safe_in_path = safe_local_media_arg(&info.path)?;
     let end_f = if opts.end_frame == 0 || opts.end_frame > info.total_frames {
         info.total_frames
     } else {
-        opts.end_frame.max(start_f + 1)
+        opts.end_frame.max(start_f.saturating_add(1))
     };
     let edit = &cfg.timeline.edit;
     let schedule = build_edit_frame_schedule(start_f, end_f, edit);
@@ -461,45 +540,53 @@ pub fn render_video_sync(
 
     let linear_timing = !edit.reverse && edit.cuts.is_empty() && (edit.speed - 1.0).abs() < 1e-3;
 
-    // Spawn FFmpeg decoder
+    // Only spawn linear FFmpeg decoder when not reversing (avoids orphaned blocked child in reverse mode)
     let start_ts = start_f as f64 / info.fps.max(1.0);
-    let mut dec_args = vec![
-        "-v".to_string(),
-        "error".to_string(),
-        "-ss".to_string(),
-        format!("{:.6}", start_ts),
-        "-i".to_string(),
-        info.path.clone(),
-        "-frames:v".to_string(),
-        src_span_frames.to_string(),
-    ];
-    if dec_w != info.width || dec_h != info.height {
-        dec_args.push("-vf".to_string());
-        dec_args.push(format!("scale={}:{}", dec_w, dec_h));
-    }
-    dec_args.extend([
-        "-f".to_string(),
-        "rawvideo".to_string(),
-        "-pix_fmt".to_string(),
-        "rgba".to_string(),
-        "pipe:1".to_string(),
-    ]);
+    let mut decoder_guard = ChildGuard(None);
+    let mut dec_stdout_opt: Option<std::process::ChildStdout> = None;
+    if !edit.reverse {
+        let mut dec_args = vec![
+            "-v".to_string(),
+            "error".to_string(),
+            "-ss".to_string(),
+            format!("{:.6}", start_ts),
+            "-i".to_string(),
+            safe_in_path.clone(),
+            "-frames:v".to_string(),
+            src_span_frames.to_string(),
+        ];
+        if dec_w != info.width || dec_h != info.height {
+            dec_args.push("-vf".to_string());
+            dec_args.push(format!("scale={}:{}", dec_w, dec_h));
+        }
+        dec_args.extend([
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "rgba".to_string(),
+            "pipe:1".to_string(),
+        ]);
 
-    let mut decoder = host_command("ffmpeg")
-        .args(&dec_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to start ffmpeg decoder: {e}"))?;
-    let mut dec_stdout = decoder
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to capture decoder stdout".to_string())?;
+        let mut decoder = host_command("ffmpeg")
+            .args(&dec_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start ffmpeg decoder: {e}"))?;
+        dec_stdout_opt = Some(
+            decoder
+                .stdout
+                .take()
+                .ok_or_else(|| "Failed to capture decoder stdout".to_string())?,
+        );
+        decoder_guard = ChildGuard(Some(decoder));
+    }
 
     // PNG sequence mode writes directly without encoder process
     let is_png_seq = opts.format == "png_seq";
-    let mut encoder_opt = None;
+    let mut encoder_guard = ChildGuard(None);
     let mut enc_stdin_opt = None;
+    let mut enc_stderr_handle: Option<std::thread::JoinHandle<String>> = None;
 
     if is_png_seq {
         let dir = Path::new(&opts.output_path);
@@ -539,7 +626,7 @@ pub fn render_video_sync(
                 "-t".to_string(),
                 format!("{:.6}", total_out_frames as f64 / info.fps.max(1.0)),
                 "-i".to_string(),
-                info.path.clone(),
+                safe_in_path.clone(),
                 "-map".to_string(),
                 "0:v:0".to_string(),
                 "-map".to_string(),
@@ -601,8 +688,11 @@ pub fn render_video_sync(
             }
         }
 
-        enc_args.push(opts.output_path.clone());
+        enc_args.push(safe_output_arg(&opts.output_path));
 
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let mut enc = host_command("ffmpeg")
             .args(&enc_args)
             .stdin(Stdio::piped())
@@ -614,7 +704,8 @@ pub fn render_video_sync(
             .stdin
             .take()
             .ok_or_else(|| "Failed to capture encoder stdin".to_string())?;
-        encoder_opt = Some(enc);
+        enc_stderr_handle = spawn_stderr_drain(enc.stderr.take());
+        encoder_guard = ChildGuard(Some(enc));
         enc_stdin_opt = Some(stdin);
     }
 
@@ -640,17 +731,23 @@ pub fn render_video_sync(
             let end_b = (cursor + batch_size).min(schedule.len());
             let mut batch: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(end_b - cursor);
             for (offset, &src_f) in schedule[cursor..end_b].iter().enumerate() {
-                if let Ok((mut raw, rw, rh)) = decode_video_frame(info, src_f, if opts.scale_width > 0 { opts.scale_width } else { 0 }) {
-                    if rw == dec_w && rh == dec_h {
-                        if use_stability {
-                            if let Some(ref prev) = prev_stabilized {
-                                stabilize_temporal(&mut raw, prev, cfg.dither.temporal_stability);
-                            }
-                            prev_stabilized = Some(raw.clone());
-                        }
-                        batch.push((src_f, (cursor + offset) as u32, raw));
-                    }
+                let (mut raw, rw, rh) = decode_video_frame(
+                    info,
+                    src_f,
+                    if opts.scale_width > 0 { opts.scale_width } else { 0 },
+                )?;
+                if rw != dec_w || rh != dec_h {
+                    return Err(format!(
+                        "Decoded frame {src_f} size {rw}x{rh} does not match expected {dec_w}x{dec_h}"
+                    ));
                 }
+                if use_stability {
+                    if let Some(ref prev) = prev_stabilized {
+                        stabilize_temporal(&mut raw, prev, cfg.dither.temporal_stability);
+                    }
+                    prev_stabilized = Some(raw.clone());
+                }
+                batch.push((src_f, (cursor + offset) as u32, raw));
             }
             let results: Vec<(u32, Vec<u8>, u32, u32)> = batch
                 .into_par_iter()
@@ -683,6 +780,9 @@ pub fn render_video_sync(
         let mut next_dec_frame = start_f;
         let mut decoder_eof = false;
 
+        let dec_stdout = dec_stdout_opt
+            .as_mut()
+            .ok_or_else(|| "Missing decoder stdout".to_string())?;
         while sched_pos < schedule.len() && !decoder_eof {
             if cancel_flag.load(Ordering::Relaxed) {
                 break;
@@ -693,7 +793,7 @@ pub fn render_video_sync(
                 // Advance decoder linearly until cur_src_frame == target_src
                 while cur_src_frame.map(|c| c < target_src).unwrap_or(true) {
                     let mut tmp = vec![0u8; frame_bytes];
-                    if read_exact_or_eof(&mut dec_stdout, &mut tmp)? {
+                    if read_exact_or_eof(dec_stdout, &mut tmp)? {
                         cur_src_frame = Some(next_dec_frame);
                         next_dec_frame += 1;
                         cur_raw = tmp;
@@ -702,7 +802,7 @@ pub fn render_video_sync(
                         break;
                     }
                 }
-                if decoder_eof && cur_src_frame.is_none() {
+                if decoder_eof {
                     break;
                 }
                 let mut frame_raw = cur_raw.clone();
@@ -714,9 +814,6 @@ pub fn render_video_sync(
                 }
                 batch.push((target_src, sched_pos as u32, frame_raw));
                 sched_pos += 1;
-                if decoder_eof {
-                    break;
-                }
             }
             if batch.is_empty() {
                 break;
@@ -750,19 +847,21 @@ pub fn render_video_sync(
     }
 
     drop(enc_stdin_opt);
-    let _ = decoder.kill();
-    let _ = decoder.wait();
+    drop(decoder_guard);
 
-    if let Some(enc) = encoder_opt {
-        let out = enc
-            .wait_with_output()
+    if let Some(mut enc) = encoder_guard.0.take() {
+        let status = enc
+            .wait()
             .map_err(|e| format!("Failed waiting for ffmpeg encoder: {e}"))?;
-        if !cancel_flag.load(Ordering::Relaxed) && !out.status.success() {
-            return Err(format!(
-                "FFmpeg encoder error: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+        let stderr_txt = enc_stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !cancel_flag.load(Ordering::Relaxed) && !status.success() {
+            return Err(format!("FFmpeg encoder error: {}", stderr_txt.trim()));
         }
+    }
+    if !cancel_flag.load(Ordering::Relaxed) && processed_count == 0 {
+        return Err("FFmpeg decoded 0 frames from source video".into());
     }
 
     Ok(())
@@ -903,12 +1002,13 @@ pub fn render_nle_video_sync(
     let max_w = 0u32;
 
     let is_png_seq = opts.format == "png_seq";
-    let mut encoder_opt: Option<std::process::Child> = None;
+    let mut encoder_guard = ChildGuard(None);
     let mut enc_stdin_opt = None;
+    let mut enc_stderr_handle: Option<std::thread::JoinHandle<String>> = None;
     let proj_rate = render_proj.project_rate();
 
     // Pre-decode & mix multi-track audio (using explicit audio_tracks or auto-synthesized video-clip audio — QA-018!)
-    let mut mixed_wav_temp: Option<String> = None;
+    let mut mixed_wav_guard = TempFileGuard(None);
     let mut audio_analysis: Vec<crate::audio::AudioAnalysisFrame> = Vec::new();
     let eff_audio_tracks = render_proj.effective_audio_tracks();
     let has_audio_clips = eff_audio_tracks.iter().any(|t| !t.clips.is_empty());
@@ -937,7 +1037,7 @@ pub fn render_nle_video_sync(
                 crate::audio::PROJECT_SAMPLE_RATE,
                 &audio_cache,
             );
-            if !render_proj.procedural_drivers.is_empty() {
+            if crate::signal_fx::nle_has_audio_drivers(&render_proj) {
                 audio_analysis = crate::audio::analyze_audio_timeline(
                     &pcm,
                     crate::audio::PROJECT_SAMPLE_RATE,
@@ -946,23 +1046,31 @@ pub fn render_nle_video_sync(
                 );
             }
             if opts.keep_audio && (opts.format.starts_with("mp4") || opts.format == "mkv_ffv1") && n_samples > 0 {
-                let tmp_wav = format!("{}.undithered_mix_{}.wav", opts.output_path, std::process::id());
-                if crate::audio::write_wav_s16(&tmp_wav, &pcm, crate::audio::PROJECT_SAMPLE_RATE as u32).is_ok() {
-                    mixed_wav_temp = Some(tmp_wav);
-                }
+                static MIX_WAV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let seq = MIX_WAV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp_wav = format!("{}.undithered_mix_{}_{seq}.wav", opts.output_path, std::process::id());
+                crate::audio::write_wav_s16(&tmp_wav, &pcm, crate::audio::PROJECT_SAMPLE_RATE as u32)
+                    .map_err(|e| format!("Failed writing mixed audio WAV: {e}"))?;
+                mixed_wav_guard = TempFileGuard(Some(tmp_wav));
             }
         }
     }
 
     // Fallback single-clip audio passthrough when no dedicated audio_tracks clips are present
-    let primary_audio_src: Option<(String, f64)> = if mixed_wav_temp.is_none()
+    let primary_audio_src: Option<(String, f64)> = if mixed_wav_guard.0.is_none()
         && opts.keep_audio
         && (opts.format.starts_with("mp4") || opts.format == "mkv_ffv1")
     {
         render_proj.tracks.first().and_then(|t| {
             if t.clips.len() == 1 {
                 let c = &t.clips[0];
-                if !c.is_image && !c.reverse && (c.speed - 1.0).abs() < 1e-3 && c.timeline_start == 0 {
+                if !c.is_image
+                    && !c.path.trim().is_empty()
+                    && Path::new(&c.path).exists()
+                    && !c.reverse
+                    && (c.speed - 1.0).abs() < 1e-3
+                    && c.timeline_start == 0
+                {
                     let audio_ss = (c.in_frame + start_f) as f64 / c.source_fps.max(1.0);
                     Some((c.path.clone(), audio_ss))
                 } else {
@@ -976,7 +1084,7 @@ pub fn render_nle_video_sync(
         None
     };
 
-    let has_any_audio_mux = mixed_wav_temp.is_some() || primary_audio_src.is_some();
+    let has_any_audio_mux = mixed_wav_guard.0.is_some() || primary_audio_src.is_some();
 
     if is_png_seq {
         std::fs::create_dir_all(Path::new(&opts.output_path))
@@ -1001,17 +1109,18 @@ pub fn render_nle_video_sync(
             "-pix_fmt".to_string(),
             "rgba".to_string(),
             "-s".to_string(),
-            format!("{}x{}", out_w, out_h),
+            // Must match the exact `enc_w x enc_h` RGBA frame size written to pipe:0 (fixes odd-dim MP4 shear!)
+            format!("{}x{}", enc_w, enc_h),
             "-r".to_string(),
             fps_str,
             "-i".to_string(),
             "pipe:0".to_string(),
         ];
 
-        if let Some(ref wav_path) = mixed_wav_temp {
+        if let Some(ref wav_path) = mixed_wav_guard.0 {
             enc_args.extend([
                 "-i".to_string(),
-                wav_path.clone(),
+                safe_output_arg(wav_path),
                 "-map".to_string(),
                 "0:v:0".to_string(),
                 "-map".to_string(),
@@ -1024,7 +1133,7 @@ pub fn render_nle_video_sync(
                 "-t".to_string(),
                 format!("{:.6}", num_frames as f64 / out_fps.max(1.0)),
                 "-i".to_string(),
-                apath.clone(),
+                safe_output_arg(apath),
                 "-map".to_string(),
                 "0:v:0".to_string(),
                 "-map".to_string(),
@@ -1127,8 +1236,11 @@ pub fn render_nle_video_sync(
                 enc_args.extend(["-movflags".to_string(), "+faststart".to_string()]);
             }
         }
-        enc_args.push(opts.output_path.clone());
+        enc_args.push(safe_output_arg(&opts.output_path));
 
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let mut enc = host_command("ffmpeg")
             .args(&enc_args)
             .stdin(Stdio::piped())
@@ -1137,7 +1249,8 @@ pub fn render_nle_video_sync(
             .spawn()
             .map_err(|e| format!("Failed to spawn NLE ffmpeg encoder: {e}"))?;
         enc_stdin_opt = enc.stdin.take();
-        encoder_opt = Some(enc);
+        enc_stderr_handle = spawn_stderr_drain(enc.stderr.take());
+        encoder_guard = ChildGuard(Some(enc));
     }
 
     let mut video_cache = std::collections::HashMap::new();
@@ -1145,29 +1258,16 @@ pub fn render_nle_video_sync(
     let mut streams = std::collections::HashMap::new();
     let mut temporal = crate::signal_fx::LayerHistoryStore::default();
     let layer_is_temporal = |l: &crate::nle::EffectLayer| -> bool {
-        if !l.enabled {
-            return false;
-        }
-        match l.kind {
-            crate::nle::EffectKind::SlitScan
-            | crate::nle::EffectKind::Datamosh
-            | crate::nle::EffectKind::VideoFeedback
-            | crate::nle::EffectKind::RgbTimeSplit
-            | crate::nle::EffectKind::FrameHold => true,
-            crate::nle::EffectKind::ReactionDiffusion => {
-                l.string_params.get("sim_mode").map(|s| s.as_str()) == Some("gray_scott_live")
-            }
-            crate::nle::EffectKind::Dither => {
-                let algo = l.dither_config.as_ref().unwrap_or(cfg).dither.algorithm;
-                matches!(algo, crate::config::Algorithm::DatamoshSmear | crate::config::Algorithm::SlitScanTime)
-            }
-            _ => false,
-        }
+        crate::signal_fx::effect_layer_is_temporal(l, cfg)
     };
     let has_temporal_fx = render_proj.effect_layers.iter().any(&layer_is_temporal)
         || render_proj.tracks.iter().any(|t| {
             t.effects.iter().any(&layer_is_temporal)
                 || t.clips.iter().any(|c| c.effects.iter().any(&layer_is_temporal))
+        })
+        || render_proj.compositions.iter().any(|c| {
+            c.master_fx.iter().any(&layer_is_temporal)
+                || c.layers.iter().any(|l| l.effects.iter().any(&layer_is_temporal))
         });
 
     let marker_times: Vec<f64> = render_proj
@@ -1387,38 +1487,47 @@ pub fn render_nle_video_sync(
 
     drop(streams);
     drop(writer_tx);
-    if let Some(h) = writer_handle {
-        if let Ok(Err(e)) = h.join() {
-            if !cancel_flag.load(Ordering::Relaxed) {
-                return Err(e);
-            }
+    // On cancel, kill FFmpeg BEFORE joining writer_handle so a blocked stdin write unwinds immediately
+    if cancel_flag.load(Ordering::Relaxed) {
+        if let Some(ref mut enc) = encoder_guard.0 {
+            let _ = enc.kill();
         }
     }
+    let pipe_err = writer_handle
+        .and_then(|h| h.join().ok())
+        .and_then(|r| r.err());
     drop(enc_stdin_opt);
 
-    if let Some(mut enc) = encoder_opt {
+    if let Some(mut enc) = encoder_guard.0.take() {
         if cancel_flag.load(Ordering::Relaxed) {
             let _ = enc.kill();
             let _ = enc.wait();
-            if let Some(ref tw) = mixed_wav_temp {
-                let _ = std::fs::remove_file(tw);
+            if let Some(h) = enc_stderr_handle {
+                let _ = h.join();
             }
             return Ok(());
         }
-        let out = enc
-            .wait_with_output()
+        let status = enc
+            .wait()
             .map_err(|e| format!("Failed waiting for NLE encoder: {e}"))?;
-        if let Some(ref tw) = mixed_wav_temp {
-            let _ = std::fs::remove_file(tw);
-        }
-        if !out.status.success() {
+        let stderr_txt = enc_stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
             return Err(format!(
                 "FFmpeg NLE encoder error: {}",
-                String::from_utf8_lossy(&out.stderr)
+                if stderr_txt.trim().is_empty() {
+                    pipe_err.unwrap_or_else(|| format!("exit status {status}"))
+                } else {
+                    stderr_txt.trim().to_string()
+                }
             ));
         }
-    } else if let Some(ref tw) = mixed_wav_temp {
-        let _ = std::fs::remove_file(tw);
+    }
+    if !cancel_flag.load(Ordering::Relaxed) {
+        if let Some(e) = pipe_err {
+            return Err(e);
+        }
     }
 
     Ok(())

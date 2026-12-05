@@ -52,6 +52,8 @@ local EFFECT_SEARCH_TAGS = {
     ChromaticAberration = "chromatic aberration rgb split lens fringe analog color bleed prism",
     GlitchSlice         = "glitch slice tear digital corrupt databend shift",
     VhsWarp             = "vhs analog color bleed tape tracking wobble static noise retro video",
+    VhsOverlay          = "vhs overlay osd camcorder vcr timestamp date rec play timecode battery viewfinder retro tape",
+    ScreenShake         = "screen shake camera skew shear wobble handheld earthquake impact rolling shutter motion blur tilt",
     SobelEdge           = "sobel ink edge outline contour comic sketch detect",
     Blur                = "blur gaussian box soften defocus bokeh",
     Sharpen             = "sharpen crisp detail unsharp mask clarity",
@@ -388,13 +390,23 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
         iy = iy + hdr_h + 6
     else
         local warn_msg = tostring((target and target.warning) or "No valid FX target selected.")
-        local _, wlines = UI.fonts.xs:getWrap("TARGET: " .. warn_msg, math.max(60, iw - 12))
-        local wh = math.max(26, math.min(46, #wlines * (UI.fonts.xs:getHeight() + 1) + 8))
+        local full_warn = "NO TARGET: " .. warn_msg
+        local wrap_w = math.max(60, iw - 12)
+        local _, wlines = UI.fonts.xs:getWrap(full_warn, wrap_w)
+        local shown_lines = math.max(1, math.min(2, #wlines))
+        local draw_warn = full_warn
+        if #wlines > 2 then
+            draw_warn = wlines[1] .. "\n" .. UI.truncate(UI.fonts.xs, wlines[2] .. "…", math.max(0, wrap_w))
+        end
+        local wh = math.max(26, shown_lines * (UI.fonts.xs:getHeight() + 1) + 10)
         UI.set_color(UI.theme.warn_bg)
         love.graphics.rectangle("fill", ix, iy, iw, wh)
         UI.solid_rect_outline(ix, iy, iw, wh, UI.theme.warn)
         UI.set_color(UI.theme.warn)
-        love.graphics.printf(UI.truncate(UI.fonts.xs, "NO TARGET: " .. warn_msg, (iw - 12) * 2), ix + 6, iy + 4, iw - 12, "left")
+        love.graphics.printf(draw_warn, ix + 6, iy + 4, wrap_w, "left")
+        if UI.in_rect(ix, iy, iw, wh) then
+            UI.set_tooltip(full_warn)
+        end
         iy = iy + wh + 6
     end
 
@@ -423,7 +435,7 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
     local ty = iy
     local tab_h = 22
     for _, t in ipairs(tabs) do
-        local tw = math.max(32, UI.fonts.xs:getWidth(t.label) + 10)
+        local tw = math.max(28, UI.fonts.xs:getWidth(t.label) + 8)
         if tx > ix and (tx + tw) > (ix + iw) then
             tx = ix
             ty = ty + tab_h + 3
@@ -476,13 +488,15 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
     local show_clear = (view.query ~= "") or (view.tab == "dither" and view.category ~= "All") or (#items == 0 and is_filtered)
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.text_muted)
+    local btn_lbl = (iw < 215) and "Clear" or "Clear Filters"
+    local btn_w = UI.fonts.xs:getWidth(btn_lbl) + 12
     local cnt_txt = string.format("%d result%s", #items, (#items == 1) and "" or "s")
     if view.query ~= "" then
-        cnt_txt = cnt_txt .. " for \"" .. UI.truncate(UI.fonts.xs, view.query, math.max(30, iw - 140)) .. "\""
+        cnt_txt = cnt_txt .. " for \"" .. UI.truncate(UI.fonts.xs, view.query, math.max(30, iw - (show_clear and (btn_w + 52) or 52))) .. "\""
     end
-    love.graphics.print(UI.truncate(UI.fonts.xs, cnt_txt, show_clear and (iw - 92) or iw), ix, iy + 2)
+    love.graphics.print(UI.truncate(UI.fonts.xs, cnt_txt, show_clear and math.max(0, iw - btn_w - 6) or iw), ix, iy + 2)
     if show_clear then
-        if UI.button("lib_clear_filters", "Clear Filters", ix + iw - 88, iy - 1, 88, 19, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("lib_clear_filters", btn_lbl, ix + iw - btn_w, iy - 1, btn_w, 19, { ghost = true, font = UI.fonts.xs, align = "center" }) then
             view.query = ""
             view.category = "All"
             view.tab = "all"
@@ -495,9 +509,10 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
     iy = iy + 4
 
     -- Reserve bottom detail card height when an item is selected (non-mutating inspection — UX-05)
-    local detail_h = sel_item and 92 or 0
+    local avail_for_split = math.max(0, (y + h - 2) - iy)
+    local detail_h = sel_item and math.min(92, math.max(66, avail_for_split - 64)) or 0
     local list_y = iy
-    local list_h = math.max(60, (y + h) - list_y - detail_h - 4)
+    local list_h = math.max(40, (y + h - 2) - list_y - (sel_item and (detail_h + 4) or 2))
 
     -- Register visible scroll region (UX-45)
     UI.register_scroll_region("lib_list", x, list_y, w, list_h, 20, function(dy)
@@ -513,14 +528,17 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
     if #items == 0 then
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
-        love.graphics.printf("No matching effects, algorithms, presets, or motion recipes.", ix, list_y + 12, list_inner_w, "left")
-        if UI.button("lib_empty_clear", "Clear Filters", ix, list_y + 46, 108, 24, { font = UI.fonts.xs, align = "center" }) then
+        local empty_msg = "No matching effects, algorithms, presets, or motion recipes."
+        local _, elines = UI.fonts.xs:getWrap(empty_msg, math.max(40, list_inner_w))
+        love.graphics.printf(empty_msg, ix, list_y + 12, list_inner_w, "left")
+        local btn_y = list_y + 12 + math.max(1, #elines) * (UI.fonts.xs:getHeight() + 2) + 8
+        if UI.button("lib_empty_clear", "Clear Filters", ix, btn_y, math.min(108, list_inner_w), 24, { font = UI.fonts.xs, align = "center" }) then
             view.query = ""
             view.category = "All"
             view.tab = "all"
             view.scroll = 0
         end
-        cy = list_y + 78
+        cy = btn_y + 32
     else
         local disable_tip = nil
         if not target_ok then
@@ -591,7 +609,10 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
                         -- Inline two-step Replace confirmation (UX-34)
                         love.graphics.setFont(UI.fonts.xs)
                         UI.set_color(UI.theme.warn)
-                        love.graphics.print("Replace " .. tostring(target_stack_n) .. " FX?", ix + 6, cy + 38)
+                        local conf_txt = (list_inner_w < 218)
+                            and (tostring(target_stack_n) .. " FX?")
+                            or ("Replace " .. tostring(target_stack_n) .. " FX?")
+                        love.graphics.print(UI.truncate(UI.fonts.xs, conf_txt, math.max(0, list_inner_w - 120)), ix + 6, cy + 38)
                         if UI.button("lib_rep_yes_" .. it.preset_id, "Replace", ix + list_inner_w - 112, cy + 35, 56, 19, { danger = true, disabled = not target_ok, font = UI.fonts.xs, align = "center" }) then
                             view._confirm_replace = nil
                             commit_item(it, target, dispatch, "replace")
@@ -638,55 +659,66 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
     -- 6. Selected Item Details Card (UX-05 non-mutating inspection + explicit commit CTA)
     if sel_item then
         local dy = list_y + list_h + 4
-        local dh = math.max(70, (y + h) - dy - 4)
-        UI.set_color(UI.theme.surface)
-        love.graphics.rectangle("fill", ix, dy, iw, dh)
-        UI.solid_rect_outline(ix, dy, iw, dh, UI.theme.border_solid)
+        local max_dh = math.max(0, (y + h - 2) - dy)
+        local dh = math.min(max_dh, math.max(84, detail_h))
+        if dh >= 48 then
+            UI.set_color(UI.theme.surface)
+            love.graphics.rectangle("fill", ix, dy, iw, dh)
+            UI.solid_rect_outline(ix, dy, iw, dh, UI.theme.border_solid)
+            UI.push_clip(ix, dy, iw, dh)
 
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(UI.theme.text)
-        love.graphics.print(UI.truncate(UI.fonts.xs, sel_item.name .. "  [" .. tostring(sel_item.badge or "") .. "]", iw - 12), ix + 6, dy + 5)
-        UI.set_color(UI.theme.text_dim)
-        love.graphics.print(UI.truncate(UI.fonts.xs, sel_item.desc or "", iw - 12), ix + 6, dy + 21)
-        UI.set_color(UI.theme.text_muted)
-        love.graphics.print(UI.truncate(UI.fonts.xs, sel_item.compat or "", iw - 12), ix + 6, dy + 37)
-
-        local by = dy + dh - 28
-        local disable_tip = nil
-        if not target_ok then
-            disable_tip = tostring((target and target.warning) or "Select a valid target first")
-        end
-        if sel_item.group == "presets" then
-            local bw = math.floor((iw - 16) * 0.5)
-            if UI.button("lib_det_app", "Append Preset", ix + 6, by, bw, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
-                commit_item(sel_item, target, dispatch, "append")
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text)
+            love.graphics.print(UI.truncate(UI.fonts.xs, sel_item.name .. "  [" .. tostring(sel_item.badge or "") .. "]", math.max(0, iw - 12)), ix + 6, dy + 5)
+            UI.set_color(UI.theme.text_dim)
+            love.graphics.print(UI.truncate(UI.fonts.xs, sel_item.desc or "", math.max(0, iw - 12)), ix + 6, dy + 21)
+            if dh >= 84 then
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print(UI.truncate(UI.fonts.xs, sel_item.compat or "", math.max(0, iw - 12)), ix + 6, dy + 37)
             end
-            if view._confirm_replace == sel_item.preset_id then
-                local rw1 = math.floor((iw - 16 - bw) * 0.55)
-                if UI.button("lib_det_rep_ok", "Confirm?", ix + 10 + bw, by, rw1, 22, { danger = true, disabled = not target_ok, font = UI.fonts.xs, align = "center" }) then
-                    view._confirm_replace = nil
-                    commit_item(sel_item, target, dispatch, "replace")
+
+            local by = dy + dh - 28
+            local disable_tip = nil
+            if not target_ok then
+                disable_tip = tostring((target and target.warning) or "Select a valid target first")
+            end
+            if sel_item.group == "presets" then
+                local bw = math.floor((iw - 16) * 0.5)
+                local app_lbl = (bw < 102) and "Append" or "Append Preset"
+                if UI.button("lib_det_app", app_lbl, ix + 6, by, bw, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
+                    commit_item(sel_item, target, dispatch, "append")
                 end
-                if UI.button("lib_det_rep_can", "No", ix + 12 + bw + rw1, by, math.max(24, iw - 18 - bw - rw1), 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
-                    view._confirm_replace = nil
-                end
-            else
-                if UI.button("lib_det_rep", "Replace Stack", ix + 10 + bw, by, iw - 16 - bw, 22, { danger = target_stack_n > 0, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
-                    if target_stack_n > 0 then
-                        view._confirm_replace = sel_item.preset_id
-                    else
+                if view._confirm_replace == sel_item.preset_id then
+                    local rw1 = math.floor((iw - 16 - bw) * 0.55)
+                    local ok_lbl = (rw1 < 64) and "OK" or "Confirm?"
+                    if UI.button("lib_det_rep_ok", ok_lbl, ix + 10 + bw, by, rw1, 22, { danger = true, disabled = not target_ok, font = UI.fonts.xs, align = "center" }) then
+                        view._confirm_replace = nil
                         commit_item(sel_item, target, dispatch, "replace")
                     end
+                    if UI.button("lib_det_rep_can", "No", ix + 12 + bw + rw1, by, math.max(24, iw - 18 - bw - rw1), 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                        view._confirm_replace = nil
+                    end
+                else
+                    local rep_w = iw - 16 - bw
+                    local rep_lbl = (rep_w < 102) and "Replace" or "Replace Stack"
+                    if UI.button("lib_det_rep", rep_lbl, ix + 10 + bw, by, rep_w, 22, { danger = target_stack_n > 0, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
+                        if target_stack_n > 0 then
+                            view._confirm_replace = sel_item.preset_id
+                        else
+                            commit_item(sel_item, target, dispatch, "replace")
+                        end
+                    end
+                end
+            elseif sel_item.group == "motion" then
+                if UI.button("lib_det_mp", UI.truncate(UI.fonts.xs, "+ Apply Motion Recipe", math.max(0, iw - 20)), ix + 6, by, iw - 12, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
+                    commit_item(sel_item, target, dispatch)
+                end
+            else
+                if UI.button("lib_det_add", UI.truncate(UI.fonts.xs, "+ Add to Target", math.max(0, iw - 20)), ix + 6, by, iw - 12, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
+                    commit_item(sel_item, target, dispatch)
                 end
             end
-        elseif sel_item.group == "motion" then
-            if UI.button("lib_det_mp", "+ Apply Motion Recipe", ix + 6, by, iw - 12, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
-                commit_item(sel_item, target, dispatch)
-            end
-        else
-            if UI.button("lib_det_add", "+ Add to Target", ix + 6, by, iw - 12, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
-                commit_item(sel_item, target, dispatch)
-            end
+            UI.pop_clip()
         end
     end
 

@@ -47,7 +47,8 @@ end
 
 local function draw_scrollbar(id, x, y, w, h, scroll, content_h)
     if UI.draw_scrollbar then
-        UI.draw_scrollbar(id, x, y, w, h, scroll, content_h)
+        local ns = UI.draw_scrollbar(id, x, y, w, h, scroll, content_h)
+        return ns ~= nil and ns or (scroll or 0)
     elseif content_h and content_h > h + 2 then
         local sb_w = 5
         local sx = math.floor(x + w - sb_w - 2)
@@ -61,6 +62,7 @@ local function draw_scrollbar(id, x, y, w, h, scroll, content_h)
         UI.set_color(UI.theme.border_solid, 0.72)
         love.graphics.rectangle("fill", sx, ty, sb_w, thumb_h)
     end
+    return scroll or 0
 end
 
 local function text_insert(id, text, t)
@@ -235,6 +237,8 @@ local EFFECT_SEARCH_TAGS = {
     ChromaticAberration = "chromatic aberration rgb split lens fringe analog color bleed prism",
     GlitchSlice         = "glitch slice tear digital corrupt databend shift",
     VhsWarp             = "vhs analog color bleed tape tracking wobble static noise retro video",
+    VhsOverlay          = "vhs overlay osd camcorder vcr timestamp date rec play timecode battery viewfinder retro tape",
+    ScreenShake         = "screen shake camera skew shear wobble handheld earthquake impact rolling shutter motion blur tilt",
     SobelEdge           = "sobel ink edge outline contour comic sketch detect",
     Blur                = "blur gaussian box soften defocus bokeh",
     Sharpen             = "sharpen crisp detail unsharp mask clarity",
@@ -721,7 +725,7 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
     -- Header
     love.graphics.setFont(f_sm)
     UI.set_color(UI.theme.text)
-    love.graphics.print("ADD EFFECT / ALGORITHM", px + pad, iy + 1)
+    love.graphics.print(UI.truncate(f_sm, "ADD EFFECT / ALGORITHM", math.max(0, iw - 26)), px + pad, iy + 1)
     if UI.button("pop_fx_close", "X", px + pw - pad - 22, iy - 1, 22, 20, { ghost = true, font = f_xs, align = "center", tooltip = "Close (Esc)" }) then
         Popovers.close()
         return
@@ -860,7 +864,7 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
     local list_x = px + pad
     local list_y = iy
     local list_w = iw
-    local list_h = math.max(80, (py + ph - footer_h - 6) - list_y)
+    local list_h = math.max(24, (py + ph - footer_h - 6) - list_y)
     local row_w = list_w - 9 -- leave space for scrollbar
 
     register_scroll("pop_fx_list", list_x, list_y, list_w, list_h, 200, function(dy)
@@ -911,7 +915,7 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
                 if cy + hdr_h >= list_y and cy <= list_y + list_h then
                     love.graphics.setFont(f_xs)
                     UI.set_color(UI.theme.text_muted)
-                    love.graphics.print(r.header, list_x + 2, cy + 2)
+                    love.graphics.print(UI.truncate(f_xs, r.header, math.max(0, row_w - 4)), list_x + 2, cy + 2)
                 end
                 cy = cy + hdr_h + 3
             else
@@ -949,7 +953,7 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
                     love.graphics.setFont(f_xs)
                     local b_txt = tostring(it.badge or "")
                     if b_txt ~= "" then
-                        local bw = f_xs:getWidth(b_txt) + 8
+                        local bw = f_xs:getWidth(b_txt) + 10
                         local bx = right_cursor - bw
                         local bg_c = (it.badge_kind == "accent") and UI.theme.accent_bg
                             or ((it.badge_kind == "palette") and UI.theme.surface_active or UI.theme.surface_hi)
@@ -961,14 +965,14 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
 
                     if it.stateful then
                         local st_txt = "Stateful"
-                        local sw = f_xs:getWidth(st_txt) + 8
+                        local sw = f_xs:getWidth(st_txt) + 10
                         local sx = right_cursor - sw
                         UI.pill(st_txt, sx, cy + 10, UI.theme.warn_bg, UI.theme.warn, f_xs)
                         right_cursor = sx - 4
                     end
 
                     -- Title & subtitle
-                    local txt_w = math.max(48, right_cursor - (list_x + 8))
+                    local txt_w = math.max(0, right_cursor - (list_x + 8))
                     love.graphics.setFont(f_xs)
                     UI.set_color(is_sel and UI.theme.text or UI.theme.text)
                     love.graphics.print(UI.truncate(f_xs, it.name, txt_w), list_x + 8, cy + 5)
@@ -991,12 +995,12 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
     end
 
     pop_clip()
-    draw_scrollbar("pop_fx_list", list_x, list_y, list_w, list_h, p.scroll, total_h)
+    p.scroll = clamp(draw_scrollbar("pop_fx_list", list_x, list_y, list_w, list_h, p.scroll, total_h), 0, p._max_scroll)
 
     -- Footer hint
     love.graphics.setFont(f_xs)
     UI.set_color(UI.theme.text_muted)
-    love.graphics.print("↑↓ select · Enter add · * favorite · Esc close", px + pad, py + ph - footer_h + 2)
+    love.graphics.print(UI.truncate(f_xs, "↑↓ select · Enter add · * favorite · Esc close", math.max(0, iw)), px + pad, py + ph - footer_h + 2)
 
     if clicked_item then
         commit_effect_picker_item(p, clicked_item, dispatch)
@@ -1062,7 +1066,7 @@ local function draw_algo_picker(p, px, py, pw, ph, state, dispatch)
     -- Header
     love.graphics.setFont(f_sm)
     UI.set_color(UI.theme.text)
-    love.graphics.print("CHANGE ALGORITHM (IN-PLACE)", px + pad, iy + 1)
+    love.graphics.print(UI.truncate(f_sm, "CHANGE ALGORITHM (IN-PLACE)", math.max(0, iw - 26)), px + pad, iy + 1)
     if UI.button("pop_algo_close", "X", px + pw - pad - 22, iy - 1, 22, 20, { ghost = true, font = f_xs, align = "center", tooltip = "Close (Esc)" }) then
         Popovers.close()
         return
@@ -1151,7 +1155,7 @@ local function draw_algo_picker(p, px, py, pw, ph, state, dispatch)
     local list_x = px + pad
     local list_y = iy
     local list_w = iw
-    local list_h = math.max(80, (py + ph - footer_h - 6) - list_y)
+    local list_h = math.max(24, (py + ph - footer_h - 6) - list_y)
     local row_w = list_w - 9
     local row_h = 42
     local total_h = #matched * (row_h + 4)
@@ -1216,26 +1220,26 @@ local function draw_algo_picker(p, px, py, pw, ph, state, dispatch)
                 local right_c = list_x + row_w - 6
                 love.graphics.setFont(f_xs)
                 if is_cur then
-                    local cur_w = f_xs:getWidth("ACTIVE") + 8
+                    local cur_w = f_xs:getWidth("ACTIVE") + 10
                     UI.pill("ACTIVE", right_c - cur_w, cy + 12, UI.theme.accent_bg, UI.theme.accent or UI.theme.text, f_xs)
                     right_c = right_c - cur_w - 4
                 end
                 local cbadge = (al.color_consumer == "emission_gradient") and "Gradient"
                     or ((al.color_consumer == "discrete_palette") and "Palette"
                     or ((al.color_consumer == "foreground_background") and "FG/BG" or "RGB"))
-                local cbw = f_xs:getWidth(cbadge) + 8
+                local cbw = f_xs:getWidth(cbadge) + 10
                 UI.pill(cbadge, right_c - cbw, cy + 12,
                     cbadge == "Gradient" and UI.theme.accent_bg or UI.theme.surface_hi,
                     cbadge == "Gradient" and (UI.theme.accent or UI.theme.text) or UI.theme.text_dim, f_xs)
                 right_c = right_c - cbw - 4
 
                 if STATEFUL_ALGOS[al.id] then
-                    local sw = f_xs:getWidth("Stateful") + 8
+                    local sw = f_xs:getWidth("Stateful") + 10
                     UI.pill("Stateful", right_c - sw, cy + 12, UI.theme.warn_bg, UI.theme.warn, f_xs)
                     right_c = right_c - sw - 4
                 end
 
-                local txt_w = math.max(40, right_c - tx)
+                local txt_w = math.max(0, right_c - tx)
                 UI.set_color(UI.theme.text)
                 love.graphics.print(UI.truncate(f_xs, al.name or al.id, txt_w), tx, cy + 6)
                 UI.set_color(UI.theme.text_muted)
@@ -1251,11 +1255,11 @@ local function draw_algo_picker(p, px, py, pw, ph, state, dispatch)
     end
 
     pop_clip()
-    draw_scrollbar("pop_algo_list", list_x, list_y, list_w, list_h, p.scroll, total_h)
+    p.scroll = clamp(draw_scrollbar("pop_algo_list", list_x, list_y, list_w, list_h, p.scroll, total_h), 0, p._max_scroll)
 
     love.graphics.setFont(f_xs)
     UI.set_color(UI.theme.text_muted)
-    love.graphics.print(string.format("%d/%d algorithms · switches in-place (no duplicate)", #matched, #algos), px + pad, py + ph - footer_h + 2)
+    love.graphics.print(UI.truncate(f_xs, string.format("%d/%d algorithms · switches in-place (no duplicate)", #matched, #algos), math.max(0, iw)), px + pad, py + ph - footer_h + 2)
 
     if clicked_al then
         commit_algo_picker_item(p, clicked_al, dispatch)
@@ -1293,7 +1297,7 @@ local function draw_layer_picker(p, px, py, pw, ph, state, dispatch)
 
     love.graphics.setFont(f_sm)
     UI.set_color(UI.theme.text)
-    love.graphics.print("ADD LAYER", px + pad, iy + 1)
+    love.graphics.print(UI.truncate(f_sm, "ADD LAYER", math.max(0, iw - 26)), px + pad, iy + 1)
     if UI.button("pop_lyr_close", "X", px + pw - pad - 22, iy - 1, 22, 20, { ghost = true, font = f_xs, align = "center", tooltip = "Close (Esc)" }) then
         Popovers.close()
         return
@@ -1327,7 +1331,7 @@ local function draw_layer_picker(p, px, py, pw, ph, state, dispatch)
     local list_x = px + pad
     local list_y = iy
     local list_w = iw
-    local list_h = math.max(80, (py + ph - pad) - list_y)
+    local list_h = math.max(24, (py + ph - pad) - list_y)
     local row_h = 38
     local total_h = #LAYER_PICKER_ITEMS * (row_h + 4)
     local need_sb = total_h > list_h
@@ -1369,7 +1373,7 @@ local function draw_layer_picker(p, px, py, pw, ph, state, dispatch)
             local bw = f_xs:getWidth(item.badge) + 10
             UI.pill(item.badge, list_x + row_w - bw - 6, cy + 10, UI.theme.surface_active, UI.theme.text_dim, f_xs)
 
-            local txt_w = math.max(40, row_w - bw - 20)
+            local txt_w = math.max(0, row_w - bw - 20)
             UI.set_color(UI.theme.text)
             love.graphics.print(UI.truncate(f_xs, item.label, txt_w), list_x + 8, cy + 5)
             UI.set_color(UI.theme.text_muted)
@@ -1384,7 +1388,7 @@ local function draw_layer_picker(p, px, py, pw, ph, state, dispatch)
 
     pop_clip()
     if need_sb then
-        draw_scrollbar("pop_lyr_list", list_x, list_y, list_w, list_h, p.scroll, total_h)
+        p.scroll = clamp(draw_scrollbar("pop_lyr_list", list_x, list_y, list_w, list_h, p.scroll, total_h), 0, p._max_scroll)
     end
 
     if clicked then
@@ -1686,15 +1690,17 @@ local function draw_prop_driver(p, px, py, pw, ph, state, dispatch)
     end
 
     local eval_diff = math.abs((pt.evaluated or 0) - (pt.base or 0)) > 1e-4
-    local base_str = string.format("Base: %.3f%s", pt.base or 0, unit)
-    local eval_str = string.format("Eval @f%d: %.3f%s", math.floor((pt.frame or 0) + 0.5), pt.evaluated or 0, unit)
+    local base_raw = string.format("Base: %.3f%s", pt.base or 0, unit)
+    local eval_raw = string.format("Eval @f%d: %.3f%s", math.floor((pt.frame or 0) + 0.5), pt.evaluated or 0, unit)
+    local eval_str = UI.truncate(f_xs, eval_raw, math.max(0, math.floor((iw - 16) * 0.56)))
+    local ew = f_xs:getWidth(eval_str)
+    local base_str = UI.truncate(f_xs, base_raw, math.max(0, iw - 18 - ew))
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", px + pad, iy, iw, 20)
     UI.dotted_rect(px + pad, iy, iw, 20)
     UI.set_color(UI.theme.text_dim)
     love.graphics.print(base_str, px + pad + 6, iy + 3)
     UI.set_color(eval_diff and (UI.theme.accent or UI.theme.kf_active) or UI.theme.text_dim)
-    local ew = f_xs:getWidth(eval_str)
     love.graphics.print(eval_str, px + pad + iw - ew - 6, iy + 3)
     iy = iy + 25
 
@@ -1709,11 +1715,11 @@ local function draw_prop_driver(p, px, py, pw, ph, state, dispatch)
     end
 
     -- Footer reserved height (Apply / Remove / Open in Dock)
-    local footer_h = 56
+    local footer_h = 64
     local body_x = px + pad
     local body_y = iy
     local body_w = iw
-    local body_h = math.max(90, (py + ph - footer_h - 6) - body_y)
+    local body_h = math.max(24, (py + ph - footer_h - 6) - body_y)
 
     register_scroll("pop_drv_body", body_x, body_y, body_w, body_h, 200, function(dy)
         p.scroll = clamp((p.scroll or 0) - dy * 36, 0, p._max_scroll or 0)
@@ -1861,8 +1867,10 @@ local function draw_prop_driver(p, px, py, pw, ph, state, dispatch)
             local d = p.draft.expression
             love.graphics.setFont(f_xs)
             UI.set_color(UI.theme.kf_active)
-            love.graphics.print("EXPRESSION (base, frame, time, loop_t, tau, sin, cos, noise_periodic)", body_x, cy)
-            cy = cy + 15
+            local expr_hdr = "EXPRESSION (base, frame, time, loop_t, tau, sin, cos, noise_periodic)"
+            local _, expr_lines = f_xs:getWrap(expr_hdr, math.max(60, sl_w))
+            love.graphics.printf(expr_hdr, body_x, cy, math.max(60, sl_w), "left")
+            cy = cy + math.max(1, #expr_lines) * (f_xs:getHeight() + 2) + 4
             UI.text_box("pop_drv_expr", d.source, "base + sin(loop_t * tau) * 0.25", body_x, cy, sl_w, 26)
             cy = cy + 31
 
@@ -1888,8 +1896,10 @@ local function draw_prop_driver(p, px, py, pw, ph, state, dispatch)
     else
         love.graphics.setFont(f_xs)
         UI.set_color(UI.theme.text_muted)
-        love.graphics.printf("Select a driver above (PhaseLoop, Oscillator, PeriodicNoise, AudioEnvelope, Expression) to animate this parameter automatically without leaving the Inspector.", body_x, cy + 4, sl_w, "left")
-        cy = cy + 46
+        local none_msg = "Select a driver above (PhaseLoop, Oscillator, PeriodicNoise, AudioEnvelope, Expression) to animate this parameter automatically without leaving the Inspector."
+        local _, none_lines = f_xs:getWrap(none_msg, math.max(60, sl_w))
+        love.graphics.printf(none_msg, body_x, cy + 4, math.max(60, sl_w), "left")
+        cy = cy + 4 + math.max(1, #none_lines) * (f_xs:getHeight() + 2) + 8
     end
 
     local content_h = cy - start_cy
@@ -1897,7 +1907,7 @@ local function draw_prop_driver(p, px, py, pw, ph, state, dispatch)
 
     p._max_scroll = math.max(0, content_h - body_h + 8)
     p.scroll = clamp(p.scroll or 0, 0, p._max_scroll)
-    draw_scrollbar("pop_drv_body", body_x, body_y, body_w, body_h, p.scroll, content_h)
+    p.scroll = clamp(draw_scrollbar("pop_drv_body", body_x, body_y, body_w, body_h, p.scroll, content_h), 0, p._max_scroll)
 
     -- Footer actions
     local fy = py + ph - footer_h
@@ -2066,7 +2076,7 @@ local function draw_add_anim_prop(p, px, py, pw, ph, state, dispatch)
 
     love.graphics.setFont(f_sm)
     UI.set_color(UI.theme.text)
-    love.graphics.print("ADD ANIMATED PROPERTY", px + pad, iy + 1)
+    love.graphics.print(UI.truncate(f_sm, "ADD ANIMATED PROPERTY", math.max(0, iw - 26)), px + pad, iy + 1)
     if UI.button("pop_ap_close", "X", px + pw - pad - 22, iy - 1, 22, 20, { ghost = true, font = f_xs, align = "center", tooltip = "Close (Esc)" }) then
         Popovers.close()
         return
@@ -2141,7 +2151,7 @@ local function draw_add_anim_prop(p, px, py, pw, ph, state, dispatch)
     local list_x = px + pad
     local list_y = iy
     local list_w = iw
-    local list_h = math.max(80, (py + ph - footer_h - 6) - list_y)
+    local list_h = math.max(24, (py + ph - footer_h - 6) - list_y)
     local row_w = list_w - 9
     local row_h = 34
     local hdr_h = 20
@@ -2209,7 +2219,7 @@ local function draw_add_anim_prop(p, px, py, pw, ph, state, dispatch)
                     end
 
                     -- Action buttons on right: [+ Key] and [+ Driver]
-                    local drv_w = 64
+                    local drv_w = 72
                     local key_w = 50
                     local drv_x = list_x + row_w - drv_w - 4
                     local key_x = drv_x - key_w - 4
@@ -2223,7 +2233,7 @@ local function draw_add_anim_prop(p, px, py, pw, ph, state, dispatch)
                     end
 
                     -- Label & status
-                    local txt_w = math.max(40, key_x - (list_x + 8) - 4)
+                    local txt_w = math.max(0, key_x - (list_x + 8) - 4)
                     love.graphics.setFont(f_xs)
                     UI.set_color(UI.theme.text)
                     love.graphics.print(UI.truncate(f_xs, it.label, txt_w), list_x + 8, cy + 4)
@@ -2241,11 +2251,11 @@ local function draw_add_anim_prop(p, px, py, pw, ph, state, dispatch)
     end
 
     pop_clip()
-    draw_scrollbar("pop_ap_list", list_x, list_y, list_w, list_h, p.scroll, total_h)
+    p.scroll = clamp(draw_scrollbar("pop_ap_list", list_x, list_y, list_w, list_h, p.scroll, total_h), 0, p._max_scroll)
 
     love.graphics.setFont(f_xs)
     UI.set_color(UI.theme.text_muted)
-    love.graphics.print(string.format("%d eligible properties · Enter adds keyframe", #nav_items), px + pad, py + ph - footer_h + 2)
+    love.graphics.print(UI.truncate(f_xs, string.format("%d eligible properties · Enter adds keyframe", #nav_items), math.max(0, iw)), px + pad, py + ph - footer_h + 2)
 
     if pending_key_item then
         trigger_add_key(p, pending_key_item, state, dispatch)
@@ -2391,11 +2401,11 @@ local function draw_handoff_dialog(p, px, py, pw, ph, state, dispatch)
         return
     end
 
-    local footer_h = 38
+    local footer_h = 44
     local body_x = px + pad
     local body_y = iy
     local body_w = iw
-    local body_h = math.max(100, (py + ph - footer_h - 6) - body_y)
+    local body_h = math.max(24, (py + ph - footer_h - 6) - body_y)
 
     register_scroll("pop_ho_body", body_x, body_y, body_w, body_h, 200, function(dy)
         p.scroll = clamp((p.scroll or 0) - dy * 36, 0, p._max_scroll or 0)
@@ -2453,7 +2463,7 @@ local function draw_handoff_dialog(p, px, py, pw, ph, state, dispatch)
     -- 2. Timing (FPS + Duration chips + Slider) & Destination Track
     love.graphics.setFont(f_xs)
     UI.set_color(UI.theme.text_dim)
-    love.graphics.print(string.format("TIMING  (%.2f fps · %d frames)", fps, dur_frames), body_x, cy)
+    love.graphics.print(UI.truncate(f_xs, string.format("TIMING  (%.2f fps · %d frames)", fps, dur_frames), math.max(0, cw)), body_x, cy)
     cy = cy + 16
 
     local dur_chips = {
@@ -2515,7 +2525,7 @@ local function draw_handoff_dialog(p, px, py, pw, ph, state, dispatch)
     p._max_scroll = math.max(0, content_h - body_h + 8)
     p.scroll = clamp(p.scroll or 0, 0, p._max_scroll)
     if p._max_scroll > 0 then
-        draw_scrollbar("pop_ho_body", body_x, body_y, body_w, body_h, p.scroll, content_h)
+        p.scroll = clamp(draw_scrollbar("pop_ho_body", body_x, body_y, body_w, body_h, p.scroll, content_h), 0, p._max_scroll)
     end
 
     -- Footer CTA row

@@ -733,8 +733,8 @@ pub fn fx_artistic_mosaic(
                 out[i * 4 + 2] = (src_rgba[i * 4 + 2] as f32 * 0.22) as u8;
                 out[i * 4 + 3] = src_rgba[i * 4 + 3];
             }
-            let step_grid = detail.round().clamp(4.0, 24.0) as usize;
-            let trail_len = (8.0 + outline * 24.0) as usize;
+            let step_grid = (finite_guard(detail, 8.0).round().clamp(4.0, 24.0) as usize).max(4);
+            let trail_len = (8.0 + finite_guard(outline, 0.3).clamp(0.0, 1.0) * 24.0) as usize;
             for sy in (0..hi).step_by(step_grid) {
                 for sx in (0..wi).step_by(step_grid) {
                     let si = (sy * wi + sx) * 4;
@@ -795,11 +795,14 @@ pub fn riso_palette_inks(preset: &str) -> Vec<RisoInk> {
 pub fn separate_riso_plates(src_rgba: &[u8], w: u32, h: u32, preset: &str, screen_px: f32) -> Vec<(String, Vec<u8>)> {
     let wi = w as usize;
     let hi = h as usize;
+    let need = wi.checked_mul(hi).and_then(|n| n.checked_mul(4)).unwrap_or(0);
+    if wi == 0 || hi == 0 || need == 0 || src_rgba.len() < need {
+        return Vec::new();
+    }
     let inks = riso_palette_inks(preset);
-    let freq = std::f32::consts::TAU / screen_px.clamp(2.5, 24.0);
+    let freq = std::f32::consts::TAU / finite_guard(screen_px, 6.0).clamp(2.5, 24.0);
     inks.into_iter()
-        .enumerate()
-        .map(|(pi, ink)| {
+        .map(|ink| {
             let rad = ink.angle_deg.to_radians();
             let (ca, sa) = (rad.cos(), rad.sin());
             let mut plate = vec![0u8; wi * hi * 4];
@@ -809,11 +812,12 @@ pub fn separate_riso_plates(src_rgba: &[u8], w: u32, h: u32, preset: &str, scree
                     let r = src_rgba[si] as f32 / 255.0;
                     let g = src_rgba[si + 1] as f32 / 255.0;
                     let b = src_rgba[si + 2] as f32 / 255.0;
-                    // Ink density via complementary channel absorption
-                    let density = match pi {
-                        0 => (1.0 - g * 0.72 - b * 0.28).clamp(0.0, 1.0), // magenta/pink/sunflower
-                        1 => (1.0 - r * 0.78 - g * 0.22).clamp(0.0, 1.0), // cyan/teal/blue
-                        _ => (1.0 - b * 0.85 - r * 0.15).clamp(0.0, 1.0), // yellow/black
+                    // Ink density via true optical absorption matching each ink's color (fixes sunflower/black swap!)
+                    let density = match ink.name {
+                        "sunflower" | "yellow" => (1.0 - b * 0.85 - g * 0.15).clamp(0.0, 1.0),
+                        "black" => (1.0 - (0.2126 * r + 0.7152 * g + 0.0722 * b)).clamp(0.0, 1.0),
+                        "teal" | "medium_blue" | "federal_blue" => (1.0 - r * 0.78 - g * 0.22).clamp(0.0, 1.0),
+                        _ => (1.0 - g * 0.72 - b * 0.28).clamp(0.0, 1.0), // fluorescent_pink / magenta
                     };
                     let u = x as f32 * ca - y as f32 * sa;
                     let v = x as f32 * sa + y as f32 * ca;
@@ -907,16 +911,34 @@ pub fn fx_risograph_print(
 #[derive(Debug, Clone)]
 pub struct CubeLut3D {
     pub size: usize,
+    pub domain_min: [f32; 3],
+    pub domain_max: [f32; 3],
     pub table: Vec<[f32; 3]>,
 }
 
 impl CubeLut3D {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut size = 0usize;
+        let mut domain_min = [0.0f32; 3];
+        let mut domain_max = [1.0f32; 3];
         let mut table = Vec::new();
         for raw_line in text.lines() {
             let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with("TITLE") || line.starts_with("DOMAIN_") {
+            if line.is_empty() || line.starts_with('#') || line.starts_with("TITLE") {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("DOMAIN_MIN") {
+                let p: Vec<f32> = rest.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                if p.len() == 3 && p.iter().all(|v| v.is_finite()) {
+                    domain_min = [p[0], p[1], p[2]];
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("DOMAIN_MAX") {
+                let p: Vec<f32> = rest.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                if p.len() == 3 && p.iter().all(|v| v.is_finite()) {
+                    domain_max = [p[0], p[1], p[2]];
+                }
                 continue;
             }
             if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
@@ -929,6 +951,13 @@ impl CubeLut3D {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() == 3 {
                 if let (Ok(r), Ok(g), Ok(b)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>(), parts[2].parse::<f32>()) {
+                    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+                        return Err("Non-finite entry in .cube LUT".into());
+                    }
+                    let max_entries = if size > 0 { size * size * size } else { 65 * 65 * 65 };
+                    if table.len() >= max_entries {
+                        return Err("Excess entries in .cube LUT".into());
+                    }
                     table.push([r, g, b]);
                 }
             }
@@ -936,16 +965,20 @@ impl CubeLut3D {
         if size == 0 || table.len() != size * size * size {
             return Err(format!("Expected {}^3={} LUT entries, found {}", size, size * size * size, table.len()));
         }
-        Ok(Self { size, table })
+        Ok(Self { size, domain_min, domain_max, table })
     }
 
     /// Trilinear sample with exact RGB order `(r + g*N + b*N*N)` per Adobe `.cube` specification.
     pub fn sample(&self, rgb: [f32; 3]) -> [f32; 3] {
         let n = self.size;
         let max_i = (n - 1) as f32;
-        let fr = rgb[0].clamp(0.0, 1.0) * max_i;
-        let fg = rgb[1].clamp(0.0, 1.0) * max_i;
-        let fb = rgb[2].clamp(0.0, 1.0) * max_i;
+        let norm = |v: f32, lo: f32, hi: f32| {
+            let span = (hi - lo).max(1e-6);
+            ((finite_guard(v, 0.0) - lo) / span).clamp(0.0, 1.0)
+        };
+        let fr = norm(rgb[0], self.domain_min[0], self.domain_max[0]) * max_i;
+        let fg = norm(rgb[1], self.domain_min[1], self.domain_max[1]) * max_i;
+        let fb = norm(rgb[2], self.domain_min[2], self.domain_max[2]) * max_i;
         let r0 = (fr.floor() as usize).min(n - 1);
         let g0 = (fg.floor() as usize).min(n - 1);
         let b0 = (fb.floor() as usize).min(n - 1);
@@ -963,6 +996,35 @@ impl CubeLut3D {
         let c11 = lerp3(at(r0, g1, b1), at(r1, g1, b1), tr);
         lerp3(lerp3(c00, c10, tg), lerp3(c01, c11, tg), tb)
     }
+}
+
+fn load_cached_cube_lut(lut_path: &str) -> Option<std::sync::Arc<CubeLut3D>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, (std::time::SystemTime, Arc<CubeLut3D>)>>> = OnceLock::new();
+    let p = std::path::Path::new(lut_path);
+    let meta = std::fs::metadata(p).ok()?;
+    // Guard against huge/special files like /dev/zero (max valid 65^3 .cube is ~8 MB)
+    if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((t, lut)) = g.get(lut_path) {
+            if *t == mtime {
+                return Some(Arc::clone(lut));
+            }
+        }
+    }
+    let text = std::fs::read_to_string(p).ok()?;
+    let parsed = Arc::new(CubeLut3D::parse(&text).ok()?);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 16 {
+            g.clear();
+        }
+        g.insert(lut_path.to_string(), (mtime, Arc::clone(&parsed)));
+    }
+    Some(parsed)
 }
 
 /// 5. `ColorLab` (SYN-025 / R18–R19): OKLCH Hue/Chroma/Lightness, Indexed Color Cycling, `.cube` 3D LUT & Auto-Contrast.
@@ -988,7 +1050,7 @@ pub fn fx_color_lab(
     let lut_path = strs.get("lut_path").map(|s| s.as_str()).unwrap_or("");
 
     let lut = if !lut_path.is_empty() {
-        std::fs::read_to_string(lut_path).ok().and_then(|t| CubeLut3D::parse(&t).ok())
+        load_cached_cube_lut(lut_path)
     } else {
         None
     };

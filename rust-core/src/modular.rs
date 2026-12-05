@@ -221,8 +221,8 @@ pub fn fx_spatial_switch(
         return src_rgba.to_vec();
     }
     let select_mode = strs.get("select_mode").map(|s| s.as_str()).unwrap_or("spatial");
-    let index = nums.get("index").copied().unwrap_or(0.0).clamp(0.0, 2.0);
-    let step_frames = nums.get("step_frames").copied().unwrap_or(15.0).round().clamp(1.0, 120.0) as u32;
+    let index = finite_guard(nums.get("index").copied().unwrap_or(0.0), 0.0).clamp(0.0, 2.0);
+    let step_frames = (finite_guard(nums.get("step_frames").copied().unwrap_or(15.0), 15.0).round().clamp(1.0, 120.0) as u32).max(1);
     let smooth_blend = nums.get("smooth_blend").copied().unwrap_or(0.0) >= 0.5;
 
     let sel_field = resolve_param_field(bindings, "selector", src_rgba, w, h, sources);
@@ -303,12 +303,12 @@ pub fn fx_virtual_rescan(
         return src_rgba.to_vec();
     }
     let mode = strs.get("mode").map(|s| s.as_str()).unwrap_or("rescan");
-    let triad_pitch = nums.get("triad_pitch").copied().unwrap_or(3.0).clamp(1.0, 24.0);
-    let cam_angle_deg = nums.get("cam_angle_deg").copied().unwrap_or(1.8);
-    let cam_zoom = nums.get("cam_zoom").copied().unwrap_or(1.02).clamp(0.5, 2.0);
-    let mask_depth = nums.get("mask_depth").copied().unwrap_or(0.55).clamp(0.0, 1.0);
-    let deflect_amp = nums.get("deflect_amp").copied().unwrap_or(18.0).clamp(0.0, 128.0);
-    let line_pitch = nums.get("line_pitch").copied().unwrap_or(6.0).clamp(2.0, 32.0);
+    let triad_pitch = finite_guard(nums.get("triad_pitch").copied().unwrap_or(3.0), 3.0).clamp(1.0, 24.0);
+    let cam_angle_deg = finite_guard(nums.get("cam_angle_deg").copied().unwrap_or(1.8), 1.8);
+    let cam_zoom = finite_guard(nums.get("cam_zoom").copied().unwrap_or(1.02), 1.02).clamp(0.5, 2.0);
+    let mask_depth = finite_guard(nums.get("mask_depth").copied().unwrap_or(0.55), 0.55).clamp(0.0, 1.0);
+    let deflect_amp = finite_guard(nums.get("deflect_amp").copied().unwrap_or(18.0), 18.0).clamp(0.0, 128.0);
+    let line_pitch = finite_guard(nums.get("line_pitch").copied().unwrap_or(6.0), 6.0).clamp(2.0, 32.0);
 
     // S33: Neutral identity check when rescan is flat & mask_depth == 0
     if mode != "raster_deflect"
@@ -325,7 +325,7 @@ pub fn fx_virtual_rescan(
         for i in 0..n {
             out[i * 4 + 3] = src_rgba[i * 4 + 3];
         }
-        let step_y = line_pitch.round().clamp(2.0, 32.0) as usize;
+        let step_y = (line_pitch.round().clamp(2.0, 32.0) as usize).max(2);
         for sy in (0..hi).step_by(step_y) {
             for x in 0..wi {
                 let si = (sy * wi + x) * 4;

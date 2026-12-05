@@ -508,7 +508,7 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
     local list_y = cy
     local footer_h = 38
     local list_h = math.max(60, (y + h) - list_y - footer_h)
-    local row_h = 34
+    local row_h = 36
     local row_gap = 4
     local content_h = #flat_rows * (row_h + row_gap)
     ImageWS._layer_max_scroll = math.max(0, content_h - list_h)
@@ -544,7 +544,9 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
                 or (not is_group and parent_grp == nil and target_group ~= nil)
                 or (is_group and type(l.content.children) == "table" and #l.content.children > 0)
             local grp_btn_w = has_grp_btn and (compact_l and 22 or 26) or 0
-            local r_btns = btn_w * 4 + 10 + (has_grp_btn and (grp_btn_w + 2) or 0)
+            local row_hov = UI.in_rect(rx_l, ly, rw_l, row_h)
+            local show_reorder = (not compact_l) or is_sel or row_hov
+            local r_btns = (show_reorder and (btn_w * 4 + 10) or (btn_w * 2 + 6)) + (has_grp_btn and (grp_btn_w + 2) or 0)
             local left_pad = is_group and 42 or 24
             local hov = UI.in_rect(rx_l + left_pad, ly, math.max(16, rw_l - left_pad - r_btns), row_h) and UI.active_id == nil
             if hov then UI.set_cursor("hand", 1) end
@@ -563,14 +565,14 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
             end
 
             -- Eye toggle
-            if UI.button("ly_vis_" .. tostring(l.id), l.visible ~= false and "V" or "-", rx_l + 3, ly + 6, 18, 22, { active = l.visible ~= false, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle layer visibility" }) then
+            if UI.button("ly_vis_" .. tostring(l.id), l.visible ~= false and "V" or "-", rx_l + 3, ly + 7, 18, 22, { active = l.visible ~= false, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle layer visibility" }) then
                 l.visible = not (l.visible ~= false)
                 changed = true
             end
             -- Collapse/expand chevron for Group folders
             if is_group then
                 local col_g = ImageWS._collapsed_groups[l.id] == true
-                if UI.button("ly_fold_" .. tostring(l.id), col_g and ">" or "v", rx_l + 22, ly + 6, 17, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = col_g and "Expand group folder" or "Collapse group folder" }) then
+                if UI.button("ly_fold_" .. tostring(l.id), col_g and ">" or "v", rx_l + 22, ly + 7, 17, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = col_g and "Expand group folder" or "Collapse group folder" }) then
                     ImageWS._collapsed_groups[l.id] = not col_g
                 end
             end
@@ -581,12 +583,12 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
             local fx_n = (l.effects and #l.effects) or 0
             local lbl_max = math.max(14, rw_l - left_pad - r_btns - 4)
             local name_prefix = (l.locked and "[L] " or "") .. (l.field_only and "[FLD] " or "") .. (is_group and "[G] " or "")
-            love.graphics.print(UI.truncate(UI.fonts.xs, name_prefix .. (l.name or "Layer"), lbl_max), rx_l + left_pad, ly + 4)
+            love.graphics.print(UI.truncate(UI.fonts.xs, name_prefix .. (l.name or "Layer"), lbl_max), rx_l + left_pad, ly + 3)
             UI.set_color(UI.theme.text_muted)
             local mask_tag = (l.mask and l.mask.shape and l.mask.shape ~= "none") and (" · MASK") or ""
             local child_tag = is_group and (" · " .. tostring(type(l.content.children) == "table" and #l.content.children or 0) .. "L") or ""
             local meta = kind_tag .. child_tag .. (fx_n > 0 and (" · " .. fx_n .. " FX") or "") .. mask_tag .. (l.field_only and " · FIELD" or "") .. (l.guide_layer and " · GUIDE" or "")
-            love.graphics.print(UI.truncate(UI.fonts.xs, meta, lbl_max), rx_l + left_pad, ly + 18)
+            love.graphics.print(UI.truncate(UI.fonts.xs, meta, lbl_max), rx_l + left_pad, ly + 19)
 
             if hov and UI.pressed then
                 ImageWS.selected_layer_id = l.id
@@ -597,7 +599,7 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
             local bx = rx_l + rw_l - r_btns + 2
             if has_grp_btn then
                 if is_group then
-                    if UI.button("ly_ung_" .. tostring(l.id), "Ung", bx, ly + 6, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Ungroup children back to top level" }) then
+                    if UI.button("ly_ung_" .. tostring(l.id), compact_l and "U" or "Ung", bx, ly + 7, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Ungroup children back to top level" }) then
                         local ch_list = l.content.children or {}
                         for ci = 1, #ch_list do
                             table.insert(list, idx + ci, ch_list[ci])
@@ -608,7 +610,7 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
                         break
                     end
                 elseif parent_grp then
-                    if UI.button("ly_out_" .. tostring(l.id), "Out", bx, ly + 6, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer out of group to top level" }) then
+                    if UI.button("ly_out_" .. tostring(l.id), compact_l and "<" or "Out", bx, ly + 7, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer out of group to top level" }) then
                         local moved = table.remove(list, idx)
                         if moved then
                             doc.layers[#doc.layers + 1] = moved
@@ -617,7 +619,7 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
                         end
                     end
                 elseif target_group then
-                    if UI.button("ly_ing_" .. tostring(l.id), ">G", bx, ly + 6, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer inside '" .. tostring(target_group.name or "Group") .. "'" }) then
+                    if UI.button("ly_ing_" .. tostring(l.id), ">G", bx, ly + 7, grp_btn_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Move layer inside '" .. tostring(target_group.name or "Group") .. "'" }) then
                         local moved = table.remove(list, idx)
                         if moved then
                             target_group.content.children = target_group.content.children or {}
@@ -631,24 +633,26 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
                 bx = bx + grp_btn_w + 2
             end
 
-            if UI.button("ly_lk_" .. tostring(l.id), "L", bx, ly + 6, btn_w, 22, { active = l.locked == true, danger = l.locked == true, ghost = not l.locked, font = UI.fonts.xs, align = "center", tooltip = l.locked and "Unlock layer" or "Lock layer to prevent edits/movement" }) then
+            if UI.button("ly_lk_" .. tostring(l.id), "L", bx, ly + 7, btn_w, 22, { active = l.locked == true, danger = l.locked == true, ghost = not l.locked, font = UI.fonts.xs, align = "center", tooltip = l.locked and "Unlock layer" or "Lock layer to prevent edits/movement" }) then
                 l.locked = not (l.locked == true)
                 changed = true
             end
             bx = bx + btn_w + 2
-            if UI.button("ly_up_" .. tostring(l.id), "↑", bx, ly + 6, btn_w, 22, { ghost = true, disabled = (idx >= #list), font = UI.fonts.xs, align = "center", tooltip = "Move layer up" }) and idx < #list then
-                list[idx], list[idx + 1] = list[idx + 1], list[idx]
-                changed = true
-                break
+            if show_reorder then
+                if UI.button("ly_up_" .. tostring(l.id), "↑", bx, ly + 7, btn_w, 22, { ghost = true, disabled = (idx >= #list), font = UI.fonts.xs, align = "center", tooltip = "Move layer up" }) and idx < #list then
+                    list[idx], list[idx + 1] = list[idx + 1], list[idx]
+                    changed = true
+                    break
+                end
+                bx = bx + btn_w + 2
+                if UI.button("ly_dn_" .. tostring(l.id), "↓", bx, ly + 7, btn_w, 22, { ghost = true, disabled = (idx <= 1), font = UI.fonts.xs, align = "center", tooltip = "Move layer down" }) and idx > 1 then
+                    list[idx], list[idx - 1] = list[idx - 1], list[idx]
+                    changed = true
+                    break
+                end
+                bx = bx + btn_w + 2
             end
-            bx = bx + btn_w + 2
-            if UI.button("ly_dn_" .. tostring(l.id), "↓", bx, ly + 6, btn_w, 22, { ghost = true, disabled = (idx <= 1), font = UI.fonts.xs, align = "center", tooltip = "Move layer down" }) and idx > 1 then
-                list[idx], list[idx - 1] = list[idx - 1], list[idx]
-                changed = true
-                break
-            end
-            bx = bx + btn_w + 2
-            if UI.button("ly_rm_" .. tostring(l.id), "×", bx, ly + 6, btn_w + 1, 22, { danger = true, disabled = l.locked == true, font = UI.fonts.xs, align = "center", tooltip = l.locked and "Unlock layer before deleting" or "Delete layer" }) then
+            if UI.button("ly_rm_" .. tostring(l.id), "×", bx, ly + 7, btn_w + 1, 22, { danger = true, disabled = l.locked == true, font = UI.fonts.xs, align = "center", tooltip = l.locked and "Unlock layer before deleting" or "Delete layer" }) then
                 dispatch("layer.delete", l.id)
                 break
             end
@@ -662,7 +666,7 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
 
     -- UX-16 / FU-07: Bottom handoff button opens Handoff Dialog (shows mode, track, duration, actual sequence FPS)
     local by = y + h - 32
-    local send_lbl = (iw < 210) and "Send -> Video…" or "Send Editable Artwork -> Video"
+    local send_lbl = (iw < 230) and "Send -> Video…" or "Send Editable Artwork -> Video"
     if UI.button("img_send_vid", UI.truncate(UI.fonts.xs, send_lbl, iw - 10), ix, by, iw, 26, {
         primary = true,
         font = UI.fonts.xs,
@@ -682,7 +686,7 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
     local iw = w - pad * 2
     local cy = y + pad
 
-    if UI.button("bin_imp", "+ Import Media to Bin…", ix, cy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Import image, video, or audio into shared Project Bin" }) then
+    if UI.button("bin_imp", UI.truncate(UI.fonts.xs, "+ Import Media to Bin…", math.max(24, iw - 10)), ix, cy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Import image, video, or audio into shared Project Bin" }) then
         dispatch("media.import_bin")
     end
     cy = cy + 31
@@ -796,13 +800,13 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.accent or UI.theme.text)
     if ly + 16 >= list_y and ly <= list_y + list_h then
-        love.graphics.print(string.format("COMPOSITIONS (%d/%d)", #comps, #all_comps), ix, ly)
+        love.graphics.print(UI.truncate(UI.fonts.xs, string.format("COMPOSITIONS (%d/%d)", #comps, #all_comps), row_w), ix, ly)
     end
     ly = ly + 16
     if #comps == 0 then
         if ly + 22 >= list_y and ly <= list_y + list_h then
             UI.set_color(UI.theme.text_muted)
-            love.graphics.print(ImageWS.bin_query ~= "" and "No matching compositions." or "No compositions yet.", ix, ly + 2)
+            love.graphics.print(UI.truncate(UI.fonts.xs, ImageWS.bin_query ~= "" and "No matching compositions." or "No compositions yet.", row_w), ix, ly + 2)
         end
         ly = ly + 22
     else
@@ -813,9 +817,9 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
                 love.graphics.rectangle("fill", ix, ly, row_w, row_h)
                 UI.dotted_rect(ix, ly, row_w, row_h)
                 UI.set_color(UI.theme.text)
-                love.graphics.print(UI.truncate(UI.fonts.xs, c.name or c.comp_id, math.max(20, row_w - 64)), ix + 6, ly + 4)
+                love.graphics.print(UI.truncate(UI.fonts.xs, c.name or c.comp_id, math.max(0, row_w - 64)), ix + 6, ly + 4)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print(string.format("%dx%d · %dL", c.canvas_width or 0, c.canvas_height or 0, c.layers and #c.layers or 0), ix + 6, ly + 18)
+                love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%dx%d · %dL", c.canvas_width or 0, c.canvas_height or 0, c.layers and #c.layers or 0), math.max(0, row_w - 64)), ix + 6, ly + 18)
                 if UI.button("bin_op_c_" .. tostring(c.comp_id), "Open", ix + row_w - 56, ly + 6, 50, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Open composition in Image workspace" }) then
                     ImageWS.closed_comp_ids[c.comp_id] = nil
                     dispatch("comp.select", c.comp_id)
@@ -829,13 +833,13 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
     if ly + 16 >= list_y and ly <= list_y + list_h then
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_dim)
-        love.graphics.print(string.format("MEDIA ASSETS (%d/%d)", #assets, #all_assets), ix, ly)
+        love.graphics.print(UI.truncate(UI.fonts.xs, string.format("MEDIA ASSETS (%d/%d)", #assets, #all_assets), row_w), ix, ly)
     end
     ly = ly + 16
     if #assets == 0 then
         if ly + 24 >= list_y and ly <= list_y + list_h then
             UI.set_color(UI.theme.text_muted)
-            love.graphics.print(ImageWS.bin_query ~= "" and "No matching media assets." or "No media assets registered yet.", ix, ly + 4)
+            love.graphics.print(UI.truncate(UI.fonts.xs, ImageWS.bin_query ~= "" and "No matching media assets." or "No media assets registered yet.", row_w), ix, ly + 4)
         end
         ly = ly + 24
     else
@@ -861,7 +865,7 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
     ly = ly + 8
     local ot_hdr = (ImageWS.other_tabs_open and "v " or "> ") .. string.format("From Other Tabs (%d)", #other_tab_items)
     if ly + 24 >= list_y and ly <= list_y + list_h then
-        if UI.button("img_bin_ot_tog", ot_hdr, ix, ly, row_w, 22, { active = ImageWS.other_tabs_open, ghost = not ImageWS.other_tabs_open, font = UI.fonts.xs, align = "left", tooltip = "Assets & videos from other open/recent project tabs (closed by default)" }) then
+        if UI.button("img_bin_ot_tog", UI.truncate(UI.fonts.xs, ot_hdr, math.max(20, row_w - 10)), ix, ly, row_w, 22, { active = ImageWS.other_tabs_open, ghost = not ImageWS.other_tabs_open, font = UI.fonts.xs, align = "left", tooltip = "Assets & videos from other open/recent project tabs (closed by default)" }) then
             ImageWS.other_tabs_open = not ImageWS.other_tabs_open
         end
     end
@@ -871,10 +875,13 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
             if ly + 22 >= list_y and ly <= list_y + list_h then
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print("No assets from other tabs yet.", ix + 4, ly + 4)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "No assets from other tabs yet.", math.max(20, row_w - 8)), ix + 4, ly + 4)
             end
             ly = ly + 24
         else
+            local ot_compact = (row_w < 170)
+            local ot_bw = ot_compact and 44 or 58
+            local ot_lbl = ot_compact and "+Add" or "+Import"
             for oi, ot in ipairs(other_tab_items) do
                 if ly + row_h >= list_y and ly <= list_y + list_h then
                     UI.set_color(UI.theme.bg)
@@ -882,10 +889,10 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
                     UI.dotted_rect(ix + 4, ly, math.max(30, row_w - 4), row_h)
                     love.graphics.setFont(UI.fonts.xs)
                     UI.set_color(UI.theme.text)
-                    love.graphics.print(UI.truncate(UI.fonts.xs, ot.name or "Media", math.max(20, row_w - 70)), ix + 10, ly + 4)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, ot.name or "Media", math.max(20, row_w - ot_bw - 18)), ix + 10, ly + 4)
                     UI.set_color(UI.theme.text_muted)
-                    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%s · %s", tostring(ot.kind or "media"), tostring(ot.source_tab or "Other Tab")), math.max(20, row_w - 70)), ix + 10, ly + 18)
-                    if UI.button("img_ot_imp_" .. tostring(oi), "+Import", ix + row_w - 58, ly + 6, 54, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Cross-import asset from '" .. tostring(ot.source_tab or "Other Tab") .. "' into this tab" }) then
+                    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("%s · %s", tostring(ot.kind or "media"), tostring(ot.source_tab or "Other Tab")), math.max(20, row_w - ot_bw - 18)), ix + 10, ly + 18)
+                    if UI.button("img_ot_imp_" .. tostring(oi), ot_lbl, ix + row_w - ot_bw - 4, ly + 6, ot_bw, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Cross-import asset from '" .. tostring(ot.source_tab or "Other Tab") .. "' into this tab" }) then
                         dispatch("media.cross_import", { path = ot.path, target = "image" })
                     end
                 end
@@ -945,7 +952,7 @@ local function draw_comp_overflow_dropdown(open_comps, closed_comps, active_id, 
 
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.accent or UI.theme.text_dim)
-    love.graphics.print(string.format("OPEN COMPOSITIONS (%d)", #open_comps), px + 8, py + 6)
+    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("OPEN COMPOSITIONS (%d)", #open_comps), pw - 16), px + 8, py + 6)
     UI.dotted_hline(px + 1, py + 22, pw - 2)
 
     local list_x = px + 6
@@ -1009,7 +1016,7 @@ local function draw_comp_overflow_dropdown(open_comps, closed_comps, active_id, 
         if ry + 20 >= list_y and ry <= list_y + body_h then
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
-            love.graphics.print(string.format("CLOSED TABS (%d — click to reopen)", #closed_comps), list_x + 2, ry + 4)
+            love.graphics.print(UI.truncate(UI.fonts.xs, string.format("CLOSED TABS (%d — click to reopen)", #closed_comps), math.max(20, rw - 4)), list_x + 2, ry + 4)
         end
         ry = ry + 22
         for _, comp in ipairs(closed_comps) do
@@ -1062,7 +1069,7 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     UI.dotted_vline(cx - 1, y, h)
 
     local tab_w = math.max(36, math.floor((lw - 16) / 3))
-    local short_lt = (tab_w < 54)
+    local short_lt = (tab_w < 62)
     for i, t in ipairs({
         { "layers",  short_lt and "Lyr" or "Layers" },
         { "assets",  short_lt and "Bin" or "Assets" },
@@ -1091,26 +1098,28 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     love.graphics.rectangle("fill", cx, y, cw, top_strip_h)
     UI.dotted_hline(cx, y + top_strip_h - 1, cw)
     local tx = cx + 6
+    local open_comps, closed_comps, active_comp_id = collect_open_comps(state)
+    local ultra_tools = (cw < 340 and #open_comps > 0)
     local compact_tools = (cw < 580)
     local tool_defs = {
-        { id = "select",     lbl = compact_tools and "Sel" or "Select", tip = "Select & Move Layer [V]" },
-        { id = "hand",       lbl = compact_tools and "Hnd" or "Hand",   tip = "Pan Canvas (or hold Space / Middle-Mouse)" },
-        { id = "zoom",       lbl = compact_tools and "Zm"  or "Zoom",   tip = "Click to Zoom In at Cursor (Alt/Shift+Click to Zoom Out)" },
-        { id = "brush",      lbl = compact_tools and "Br"  or "Brush",  tip = "Paint Non-Destructive Layer Mask" },
-        { id = "eyedropper", lbl = compact_tools and "Eye" or "Pick",   tip = "Sample Canvas Pixel Color" },
-        { id = "text",       lbl = compact_tools and "Txt" or "Text",   tip = "Edit or Place Text Layer" },
-        { id = "crop",       lbl = compact_tools and "Crp" or "Crop",   tip = "Drag Rectangular Crop Mask on Layer" },
+        { id = "select",     lbl = ultra_tools and "V" or (compact_tools and "Sel" or "Select"), tip = "Select & Move Layer [V]" },
+        { id = "hand",       lbl = ultra_tools and "H" or (compact_tools and "Hnd" or "Hand"),   tip = "Pan Canvas (or hold Space / Middle-Mouse)" },
+        { id = "zoom",       lbl = ultra_tools and "Z" or (compact_tools and "Zm"  or "Zoom"),   tip = "Click to Zoom In at Cursor (Alt/Shift+Click to Zoom Out)" },
+        { id = "brush",      lbl = ultra_tools and "B" or (compact_tools and "Br"  or "Brush"),  tip = "Paint Non-Destructive Layer Mask" },
+        { id = "eyedropper", lbl = ultra_tools and "I" or (compact_tools and "Eye" or "Pick"),   tip = "Sample Canvas Pixel Color" },
+        { id = "text",       lbl = ultra_tools and "T" or (compact_tools and "Txt" or "Text"),   tip = "Edit or Place Text Layer" },
+        { id = "crop",       lbl = ultra_tools and "C" or (compact_tools and "Crp" or "Crop"),   tip = "Drag Rectangular Crop Mask on Layer" },
     }
     -- Reserve room for at least the active composition tab + overflow button
-    local open_comps, closed_comps, active_comp_id = collect_open_comps(state)
     local tool_limit = cx + cw - ((#open_comps > 0) and math.min(140, math.floor(cw * 0.34)) or 6)
+    local tool_gap = ultra_tools and 2 or 3
     for _, tool in ipairs(tool_defs) do
-        local bw = UI.fonts.xs:getWidth(tool.lbl) + (compact_tools and 9 or 13)
+        local bw = UI.fonts.xs:getWidth(tool.lbl) + (ultra_tools and 7 or (compact_tools and 9 or 13))
         if tx + bw > tool_limit then break end
         if UI.button("itool_" .. tool.id, tool.lbl, tx, y + 4, bw, 22, { active = ImageWS.tool == tool.id, font = UI.fonts.xs, align = "center", tooltip = tool.tip }) then
             ImageWS.tool = tool.id
         end
-        tx = tx + bw + 3
+        tx = tx + bw + tool_gap
     end
 
     -- UX-11: Dynamically-sized, individually closable composition/project tabs (closing last tab returns to Home!)
@@ -1240,7 +1249,11 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     if not st.has_user_media then
         -- Clean Empty Canvas State (HOME-01: zero hidden demo sphere! Responsive at 200% scale)
         local card_w = math.min(340, math.max(180, vw - 16))
-        local card_h = 128
+        local empty_sub = "Drop an image onto the window or pick an action:"
+        local _, sub_lines = UI.fonts.xs:getWrap(empty_sub, math.max(40, card_w - 20))
+        local sub_h = math.max(1, #sub_lines) * UI.fonts.xs:getHeight()
+        local btn_y_off = math.max(76, 38 + sub_h + 12)
+        local card_h = btn_y_off + 28 + 16
         local bx, by = math.floor(vx + (vw - card_w) * 0.5), math.floor(vy + (vh - card_h) * 0.5)
         UI.set_color(UI.theme.surface)
         love.graphics.rectangle("fill", bx, by, card_w, card_h)
@@ -1250,15 +1263,15 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
         love.graphics.printf("No Image Loaded", bx, by + 16, card_w, "center")
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_dim)
-        love.graphics.printf("Drop an image onto the window or pick an action:", bx + 10, by + 38, card_w - 20, "center")
+        love.graphics.printf(empty_sub, bx + 10, by + 38, card_w - 20, "center")
         local b3w = math.max(50, math.floor((card_w - 28) / 3))
-        if UI.button("emp_open", UI.truncate(UI.fonts.xs, "Open…", b3w - 4), bx + 8, by + 76, b3w, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("emp_open", UI.truncate(UI.fonts.xs, "Open…", b3w - 4), bx + 8, by + btn_y_off, b3w, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
             dispatch("media.open_image")
         end
-        if UI.button("emp_new", UI.truncate(UI.fonts.xs, "New", b3w - 4), bx + 14 + b3w, by + 76, b3w, 28, { font = UI.fonts.xs, align = "center" }) then
+        if UI.button("emp_new", UI.truncate(UI.fonts.xs, "New", b3w - 4), bx + 14 + b3w, by + btn_y_off, b3w, 28, { font = UI.fonts.xs, align = "center" }) then
             dispatch("project.create_template", { template = "blank" })
         end
-        if UI.button("emp_smp", UI.truncate(UI.fonts.xs, "Sample", b3w - 4), bx + 20 + b3w * 2, by + 76, card_w - 28 - b3w * 2, 28, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("emp_smp", UI.truncate(UI.fonts.xs, "Sample", b3w - 4), bx + 20 + b3w * 2, by + btn_y_off, card_w - 28 - b3w * 2, 28, { ghost = true, font = UI.fonts.xs, align = "center" }) then
             dispatch("help.load_sample")
         end
     else
@@ -1443,6 +1456,12 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                         Inspector.tab = "props"
                         UI.focused_input_id = "layer_text_edit"
                     end
+                elseif state.labs and state.labs.brush and state.labs.brush.enabled and dw > 0 and dh > 0 then
+                    ImageWS._drag_mode = "labs_brush"
+                    local nx = clamp((UI.mx - dx) / math.max(1, dw), 0, 1)
+                    local ny = clamp((UI.my - dy) / math.max(1, dh), 0, 1)
+                    ImageWS._labs_stroke_pts = { { x = nx, y = ny, pressure = 1.0 } }
+                    ImageWS._drag_moved = true
                 elseif ImageWS.tool == "brush" and target and target.layer then
                     if target.layer.locked then
                         dispatch("ui.notify_err", "Selected layer is locked — unlock it to paint mask")
@@ -1540,6 +1559,16 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                         ImageWS._drag_moved = true
                         dispatch("nle.preview_live")
                     end
+                elseif ImageWS._drag_mode == "labs_brush" and ImageWS._labs_stroke_pts then
+                    local nx = clamp((UI.mx - dx) / math.max(1, dw), 0, 1)
+                    local ny = clamp((UI.my - dy) / math.max(1, dh), 0, 1)
+                    local last = ImageWS._labs_stroke_pts[#ImageWS._labs_stroke_pts]
+                    if not last or math.abs(nx - last.x) * dw + math.abs(ny - last.y) * dh >= 2.0 then
+                        ImageWS._labs_stroke_pts[#ImageWS._labs_stroke_pts + 1] = { x = nx, y = ny, pressure = 1.0 }
+                    end
+                    UI.set_color(UI.theme.accent or { 0.4, 0.8, 1.0, 0.9 })
+                    local r_sc = ((state.labs and state.labs.brush and state.labs.brush.radius) or 32) * (ImageWS.zoom or 1.0)
+                    love.graphics.circle("line", UI.mx, UI.my, math.max(3, r_sc))
                 elseif ImageWS._drag_mode == "crop" and ImageWS._crop_rect then
                     ImageWS._crop_rect.x2 = UI.mx
                     ImageWS._crop_rect.y2 = UI.my
@@ -1569,6 +1598,17 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                         final_mask = copy_mask(drag_layer.mask),
                         label = "Paint Layer Mask",
                     })
+                elseif ImageWS._drag_mode == "labs_brush" and ImageWS._labs_stroke_pts and #ImageWS._labs_stroke_pts > 0 then
+                    local b = (state.labs and state.labs.brush) or {}
+                    dispatch("labs.brush_add_stroke", {
+                        mode = b.mode or "effect",
+                        radius = b.radius or 32,
+                        hardness = b.hardness or 0.6,
+                        opacity = b.opacity or 1.0,
+                        value = 1.0,
+                        points = ImageWS._labs_stroke_pts,
+                    })
+                    ImageWS._labs_stroke_pts = nil
                 elseif ImageWS._drag_mode == "crop" and ImageWS._drag_moved and ImageWS._crop_rect and drag_layer and dw > 0 and dh > 0 then
                     local rx1 = math.min(ImageWS._crop_rect.x1, ImageWS._crop_rect.x2)
                     local ry1 = math.min(ImageWS._crop_rect.y1, ImageWS._crop_rect.y2)
@@ -1632,26 +1672,29 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", cx, by, cw, bot_strip_h)
     UI.dotted_hline(cx, by, cw)
+    local ultra_vp = (cw < 360)
     local compact_vp = (cw < 540)
-    local anim_w = compact_vp and 82 or 126
-    local anim_lbl = compact_vp and "Animate…" or "Animate Artwork…"
+    local anim_lbl = ultra_vp and "Anim…" or (compact_vp and "Animate…" or "Animate Artwork…")
+    local anim_w = ultra_vp and math.max(50, UI.fonts.xs:getWidth(anim_lbl) + 10) or (compact_vp and 82 or 126)
     local right_limit = cx + cw - anim_w - 10
     local bx = cx + 6
 
     if UI.button("vp_fit", "Fit", bx, by + 5, 32, 22, { active = ImageWS.fit_mode, font = UI.fonts.xs, align = "center", tooltip = "Fit artwork to viewport [0]" }) then
         ImageWS.reset_view()
     end
-    bx = bx + 36
+    bx = bx + (ultra_vp and 34 or 36)
     if UI.button("vp_100", "1:1", bx, by + 5, 32, 22, { active = (not ImageWS.fit_mode and math.abs(ImageWS.zoom - 1.0) < 0.02), font = UI.fonts.xs, align = "center", tooltip = "Zoom to 100% pixel-accurate view [1]" }) then
         ImageWS.fit_mode = false; ImageWS.zoom = 1.0; ImageWS.pan_x = 0; ImageWS.pan_y = 0
     end
-    bx = bx + 36
+    bx = bx + (ultra_vp and 34 or 36)
 
     -- UX-15: Explicit Compare mode selector (Off | Orig vs Proc | Bypass FX)
     local cmp_labels = { off = "Compare: Off", split = "Orig vs Proc", bypass = "Bypass FX" }
     local cmp_short  = { off = "Cmp:Off", split = "Orig/Proc", bypass = "Bypass" }
-    local cmp_lbl = compact_vp and (cmp_short[ImageWS.compare_variant] or "Cmp:Off") or (cmp_labels[ImageWS.compare_variant] or "Compare: Off")
-    local cmp_w = math.max(compact_vp and 66 or 96, UI.fonts.xs:getWidth(cmp_lbl) + 12)
+    local cmp_ultra  = { off = "Cmp", split = "Cmp:S", bypass = "Cmp:B" }
+    local cmp_lbl = ultra_vp and (cmp_ultra[ImageWS.compare_variant] or "Cmp")
+        or (compact_vp and (cmp_short[ImageWS.compare_variant] or "Cmp:Off") or (cmp_labels[ImageWS.compare_variant] or "Compare: Off"))
+    local cmp_w = math.max(ultra_vp and 36 or (compact_vp and 66 or 96), UI.fonts.xs:getWidth(cmp_lbl) + (ultra_vp and 8 or 12))
     if bx + cmp_w <= right_limit then
         if UI.button("vp_cmp", cmp_lbl, bx, by + 5, cmp_w, 22, {
             active = (ImageWS.compare_variant ~= "off"),
@@ -1667,12 +1710,24 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                 set_compare_variant("off")
             end
         end
-        bx = bx + cmp_w + 4
+        bx = bx + cmp_w + (ultra_vp and 3 or 4)
     end
 
     -- UX-15: Explicit Scopes selector (Off | Hist | Wave | Vec)
     local scp_state_lbl
-    if not ImageWS.show_scopes then
+    if ultra_vp then
+        if not ImageWS.show_scopes then
+            scp_state_lbl = "Scp"
+        elseif ImageWS.scope_kind == 0 then
+            scp_state_lbl = "Scp:H"
+        elseif ImageWS.scope_kind == 1 then
+            scp_state_lbl = "Scp:W"
+        elseif ImageWS.scope_kind == 2 then
+            scp_state_lbl = "Scp:P"
+        else
+            scp_state_lbl = "Scp:V"
+        end
+    elseif not ImageWS.show_scopes then
         scp_state_lbl = compact_vp and "Scp:Off" or "Scopes: Off"
     elseif ImageWS.scope_kind == 0 then
         scp_state_lbl = compact_vp and "Scp:Hist" or "Scopes: Hist"
@@ -1683,7 +1738,7 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
     else
         scp_state_lbl = compact_vp and "Scp:Vec" or "Scopes: Vec"
     end
-    local scp_w = math.max(compact_vp and 62 or 90, UI.fonts.xs:getWidth(scp_state_lbl) + 12)
+    local scp_w = math.max(ultra_vp and 36 or (compact_vp and 62 or 90), UI.fonts.xs:getWidth(scp_state_lbl) + (ultra_vp and 8 or 12))
     if bx + scp_w <= right_limit then
         if UI.button("vp_scp", scp_state_lbl, bx, by + 5, scp_w, 22, {
             active = ImageWS.show_scopes,

@@ -110,9 +110,11 @@ ffi.cdef[[
     char* ds_certify_loop_json(DitherEngine* engine, uint32_t period_frames);
     char* ds_analyze_flash_json(DitherEngine* engine, uint32_t sample_frames);
     char* ds_validate_shader_pkg_json(const char* pkg_json);
+    char* ds_execute_custom_shader_json(DitherEngine* engine, const char* pkg_json);
     char* ds_compile_signal_graph_json(const char* graph_json);
     char* ds_signal_stats_json(DitherEngine* engine);
     char* ds_export_diagnostics_json(DitherEngine* engine);
+    char* ds_studio_labs_command_json(DitherEngine* engine, const char* cmd_json);
 ]]
 
 local function load_lib()
@@ -178,10 +180,15 @@ local Bridge = {}
 Bridge.__index = Bridge
 Bridge.lib_path = lib_path
 
+local function release_obj(obj)
+    if obj and obj.release then pcall(obj.release, obj) end
+end
+
 function Bridge.new()
     local self = setmetatable({}, Bridge)
-    self.ptr = C.ds_engine_new()
-    assert(self.ptr ~= nil, "Failed to allocate Rust DitherEngine")
+    local ptr = C.ds_engine_new()
+    assert(ptr ~= nil, "Failed to allocate Rust DitherEngine")
+    self.ptr = ffi.gc(ptr, C.ds_engine_free)
     self.out_data = nil
     self.out_img = nil
     self._out_pool = {}
@@ -212,9 +219,25 @@ function Bridge:set_interactive_drag(dragging)
 end
 
 function Bridge:destroy()
+    if self._out_pool then
+        for _, slot in pairs(self._out_pool) do
+            release_obj(slot.img)
+            release_obj(slot.data)
+        end
+        self._out_pool = {}
+    end
+    self.out_img, self.out_data = nil, nil
+    release_obj(self.orig_img); release_obj(self.orig_data)
+    self.orig_img, self.orig_data = nil, nil
+    release_obj(self.scope_img); release_obj(self.scope_data)
+    self.scope_img, self.scope_data = nil, nil
+    release_obj(self.src_prev_img); release_obj(self.src_prev_data)
+    self.src_prev_img, self.src_prev_data = nil, nil
     if self.ptr ~= nil then
-        C.ds_engine_free(self.ptr)
+        local ptr = self.ptr
         self.ptr = nil
+        ffi.gc(ptr, nil)
+        C.ds_engine_free(ptr)
     end
 end
 
@@ -263,15 +286,23 @@ local function normalize_effect_list(list)
     end
 end
 
+local function normalize_image_layers(layers)
+    if type(layers) ~= "table" then return end
+    json.array(layers)
+    for _, il in ipairs(layers) do
+        if type(il) == "table" then
+            normalize_effect_list(il.effects)
+            if type(il.content) == "table" and il.content.type == "group" and type(il.content.children) == "table" then
+                normalize_image_layers(il.content.children)
+            end
+        end
+    end
+end
+
 local function normalize_doc_shapes(doc)
     if type(doc) ~= "table" then return end
     normalize_effect_list(doc.master_fx)
-    if type(doc.layers) == "table" then
-        json.array(doc.layers)
-        for _, il in ipairs(doc.layers) do
-            if type(il) == "table" then normalize_effect_list(il.effects) end
-        end
-    end
+    normalize_image_layers(doc.layers)
 end
 
 local function normalize_nle_shapes(nle)
@@ -313,6 +344,12 @@ local function safe_encode(tbl)
     local ok, encoded = pcall(json.encode, tbl)
     if not ok then return nil, tostring(encoded) end
     return encoded, nil
+end
+
+local function safe_encode_obj(tbl)
+    local t = (type(tbl) == "table") and tbl or {}
+    if next(t) == nil then json.object(t) end
+    return safe_encode(t)
 end
 
 function Bridge:get_catalog() return take_json(C.ds_get_catalog_json()) end
@@ -381,7 +418,9 @@ function Bridge:nle_delete_clip(track_idx_0, clip_id, ripple)
 end
 
 function Bridge:nle_start_export(opts)
-    return C.ds_nle_start_export(self.ptr, json.encode(opts)) == 1
+    local payload = safe_encode_obj(opts)
+    if not payload then return false end
+    return C.ds_nle_start_export(self.ptr, payload) == 1
 end
 
 function Bridge:render()
@@ -400,21 +439,32 @@ function Bridge:sync_textures()
     local key = tostring(w) .. "x" .. tostring(h)
     local slot = self._out_pool and self._out_pool[key]
     if not slot then
+        local data = love.image.newImageData(w, h)
+        if C.ds_copy_output_rgba(self.ptr, ffi.cast("uint8_t*", data:getFFIPointer()), byte_len) ~= 1 then
+            release_obj(data)
+            return
+        end
+        local img = love.graphics.newImage(data)
+        img:setFilter("nearest", "nearest")
         if self._out_pool then
             local n = 0
             for _ in pairs(self._out_pool) do n = n + 1 end
-            if n >= 2 then self._out_pool = {} end
+            if n >= 2 then
+                for _, old in pairs(self._out_pool) do
+                    release_obj(old.img)
+                    release_obj(old.data)
+                end
+                self._out_pool = {}
+            end
         else
             self._out_pool = {}
         end
-        local data = love.image.newImageData(w, h)
-        C.ds_copy_output_rgba(self.ptr, ffi.cast("uint8_t*", data:getFFIPointer()), byte_len)
-        local img = love.graphics.newImage(data)
-        img:setFilter("nearest", "nearest")
         slot = { data = data, img = img }
         self._out_pool[key] = slot
     else
-        C.ds_copy_output_rgba(self.ptr, ffi.cast("uint8_t*", slot.data:getFFIPointer()), byte_len)
+        if C.ds_copy_output_rgba(self.ptr, ffi.cast("uint8_t*", slot.data:getFFIPointer()), byte_len) ~= 1 then
+            return
+        end
         slot.img:replacePixels(slot.data)
     end
     self.w = w
@@ -431,14 +481,23 @@ function Bridge:ensure_orig_texture()
     if ow > 0 and oh > 0 and (orev ~= self.orig_rev or ow ~= self.orig_w or oh ~= self.orig_h or not self.orig_img) then
         local obytes = ow * oh * 4
         if ow ~= self.orig_w or oh ~= self.orig_h or not self.orig_data then
+            release_obj(self.orig_img)
+            release_obj(self.orig_data)
+            self.orig_img, self.orig_data = nil, nil
+            local ndata = love.image.newImageData(ow, oh)
+            if C.ds_copy_original_rgba(self.ptr, ffi.cast("uint8_t*", ndata:getFFIPointer()), obytes) ~= 1 then
+                release_obj(ndata)
+                return self.orig_img
+            end
             self.orig_w = ow
             self.orig_h = oh
-            self.orig_data = love.image.newImageData(ow, oh)
-            C.ds_copy_original_rgba(self.ptr, ffi.cast("uint8_t*", self.orig_data:getFFIPointer()), obytes)
-            self.orig_img = love.graphics.newImage(self.orig_data)
+            self.orig_data = ndata
+            self.orig_img = love.graphics.newImage(ndata)
             self.orig_img:setFilter("linear", "nearest")
         else
-            C.ds_copy_original_rgba(self.ptr, ffi.cast("uint8_t*", self.orig_data:getFFIPointer()), obytes)
+            if C.ds_copy_original_rgba(self.ptr, ffi.cast("uint8_t*", self.orig_data:getFFIPointer()), obytes) ~= 1 then
+                return self.orig_img
+            end
             self.orig_img:replacePixels(self.orig_data)
         end
         self.orig_rev = orev
@@ -491,18 +550,24 @@ end
 
 function Bridge:export_palette_gpl(path, name) return C.ds_export_palette_gpl(self.ptr, path, name or "DitherStudio") == 1 end
 function Bridge:save_image(path) return C.ds_save_image(self.ptr, path) == 1 end
-function Bridge:start_video_export(opts) return C.ds_start_video_export(self.ptr, json.encode(opts)) == 1 end
+function Bridge:start_video_export(opts)
+    local payload = safe_encode_obj(opts)
+    if not payload then return false end
+    return C.ds_start_video_export(self.ptr, payload) == 1
+end
 function Bridge:cancel_video_export() C.ds_cancel_video_export(self.ptr) end
 function Bridge:get_video_export_status() return take_json(C.ds_get_video_export_status_json(self.ptr)) end
 function Bridge:get_status() return take_json(C.ds_get_status_json(self.ptr)) end
 function Bridge:get_histogram() return take_json(C.ds_get_histogram_json(self.ptr)) end
 
 function Bridge:render_algo_preview(algo_id, w, h)
-    w, h = w or 180, h or 114
+    w = math.max(16, math.min(2048, math.floor(tonumber(w) or 180)))
+    h = math.max(16, math.min(2048, math.floor(tonumber(h) or 114)))
     local data = love.image.newImageData(w, h)
     local ok = C.ds_render_algo_preview(algo_id, w, h, ffi.cast("uint8_t*", data:getFFIPointer()), w * h * 4) == 1
-    if not ok then return nil end
+    if not ok then release_obj(data); return nil end
     local img = love.graphics.newImage(data)
+    release_obj(data)
     img:setFilter("nearest", "nearest")
     return img
 end
@@ -532,7 +597,9 @@ function Bridge:redo()
 end
 
 function Bridge:nle_command(cmd_tbl)
-    local res = take_json(C.ds_nle_command_json(self.ptr, json.encode(cmd_tbl)))
+    local payload, enc_err = safe_encode_obj(cmd_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    local res = take_json(C.ds_nle_command_json(self.ptr, payload))
     if res and res.ok then self:sync_textures() end
     return res
 end
@@ -575,7 +642,8 @@ function Bridge:probe_audio(path)
 end
 
 function Bridge:render_preset_draft(preset_tbl, use_current_image, w, h)
-    w, h = w or 480, h or 320
+    w = math.max(16, math.min(2048, math.floor(tonumber(w) or 480)))
+    h = math.max(16, math.min(2048, math.floor(tonumber(h) or 320)))
     normalize_preset_shapes(preset_tbl)
     local payload = safe_encode(preset_tbl)
     if not payload then return nil end
@@ -584,19 +652,23 @@ function Bridge:render_preset_draft(preset_tbl, use_current_image, w, h)
         self.ptr, payload, use_current_image and 1 or 0,
         w, h, ffi.cast("uint8_t*", data:getFFIPointer()), w * h * 4
     ) == 1
-    if not ok then return nil end
+    if not ok then release_obj(data); return nil end
     local img = love.graphics.newImage(data)
+    release_obj(data)
     img:setFilter("nearest", "nearest")
     return img
 end
 
 function Bridge:render_scope(kind_idx, w, h, rev_key)
-    w, h = w or 220, h or 110
+    w = math.max(16, math.min(2048, math.floor(tonumber(w) or 220)))
+    h = math.max(16, math.min(2048, math.floor(tonumber(h) or 110)))
     local sig = tostring(rev_key or "") .. ":" .. tostring(kind_idx or 0) .. ":" .. tostring(w) .. "x" .. tostring(h)
     if rev_key ~= nil and self.scope_img and self._scope_sig == sig then
         return self.scope_img
     end
     if not self.scope_data or self.scope_w ~= w or self.scope_h ~= h then
+        release_obj(self.scope_img)
+        release_obj(self.scope_data)
         self.scope_w, self.scope_h = w, h
         self.scope_data = love.image.newImageData(w, h)
         self.scope_img = nil
@@ -626,7 +698,9 @@ function Bridge:get_audio_peaks(path)
 end
 
 function Bridge:enqueue_export(req_tbl)
-    return tonumber(C.ds_enqueue_export_json(self.ptr, json.encode(req_tbl)))
+    local payload = safe_encode_obj(req_tbl)
+    if not payload then return 0 end
+    return tonumber(C.ds_enqueue_export_json(self.ptr, payload))
 end
 
 function Bridge:get_export_queue()
@@ -643,7 +717,9 @@ end
 
 -- Studio v3 Bridge methods (Redesign)
 function Bridge:new_project_from_template(req_tbl)
-    local res = take_json(C.ds_new_project_from_template(self.ptr, json.encode(req_tbl or {})))
+    local payload, enc_err = safe_encode_obj(req_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    local res = take_json(C.ds_new_project_from_template(self.ptr, payload))
     if res and res.ok then self:sync_textures() end
     return res
 end
@@ -665,7 +741,9 @@ end
 function Bridge:relink_media(mapping_tbl)
     local tbl = mapping_tbl or {}
     json.object(tbl)
-    local res = take_json(C.ds_relink_media_json(self.ptr, json.encode(tbl)))
+    local payload, enc_err = safe_encode(tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    local res = take_json(C.ds_relink_media_json(self.ptr, payload))
     if res and res.ok then self:sync_textures() end
     return res
 end
@@ -712,7 +790,9 @@ function Bridge:set_preferences(prefs_tbl)
     if type(prefs_tbl) == "table" and type(prefs_tbl.shortcuts) == "table" and type(prefs_tbl.shortcuts.custom_bindings) == "table" then
         json.object(prefs_tbl.shortcuts.custom_bindings)
     end
-    return take_json(C.ds_set_preferences_json(self.ptr, json.encode(prefs_tbl or {})))
+    local payload, enc_err = safe_encode_obj(prefs_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    return take_json(C.ds_set_preferences_json(self.ptr, payload))
 end
 
 function Bridge:reset_preferences_category(cat)
@@ -724,7 +804,9 @@ function Bridge:get_gpu_info()
 end
 
 function Bridge:composition_command(cmd_tbl)
-    local res = take_json(C.ds_composition_command_json(self.ptr, json.encode(cmd_tbl or {})))
+    local payload, enc_err = safe_encode_obj(cmd_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    local res = take_json(C.ds_composition_command_json(self.ptr, payload))
     if res and res.ok then self:sync_textures() end
     return res
 end
@@ -746,7 +828,9 @@ function Bridge:validate_loop_range(req_tbl)
 end
 
 function Bridge:eval_expression(expr, ctx_tbl)
-    return take_json(C.ds_eval_expression_json(expr or "", json.encode(ctx_tbl or {})))
+    local payload, enc_err = safe_encode_obj(ctx_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    return take_json(C.ds_eval_expression_json(expr or "", payload))
 end
 
 local READONLY_ANIM_OPS = {
@@ -820,16 +904,21 @@ function Bridge:extract_palette_scoped(count, use_kmeans)
 end
 
 function Bridge:export_image_spec(spec_tbl)
-    return take_json(C.ds_export_image_spec_json(self.ptr, json.encode(spec_tbl or {})))
+    local payload, enc_err = safe_encode_obj(spec_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    return take_json(C.ds_export_image_spec_json(self.ptr, payload))
 end
 
 function Bridge:render_source_preview(source_key, frame_idx, w, h, rev_key)
-    w, h = w or 480, h or 270
+    w = math.max(16, math.min(2048, math.floor(tonumber(w) or 480)))
+    h = math.max(16, math.min(2048, math.floor(tonumber(h) or 270)))
     local sig = tostring(source_key or "") .. ":" .. tostring(frame_idx or 0) .. ":" .. tostring(rev_key or 0) .. ":" .. tostring(w) .. "x" .. tostring(h)
     if self.src_prev_img and self._src_prev_sig == sig then
         return self.src_prev_img
     end
     if not self.src_prev_data or self.src_prev_w ~= w or self.src_prev_h ~= h then
+        release_obj(self.src_prev_img)
+        release_obj(self.src_prev_data)
         self.src_prev_w, self.src_prev_h = w, h
         self.src_prev_data = love.image.newImageData(w, h)
         self.src_prev_img = nil
@@ -850,15 +939,21 @@ function Bridge:render_source_preview(source_key, frame_idx, w, h, rev_key)
 end
 
 function Bridge:export_svg(req_tbl)
-    return take_json(C.ds_export_svg_json(self.ptr, json.encode(req_tbl or {})))
+    local payload, enc_err = safe_encode_obj(req_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    return take_json(C.ds_export_svg_json(self.ptr, payload))
 end
 
 function Bridge:export_riso_plates(req_tbl)
-    return take_json(C.ds_export_riso_plates_json(self.ptr, json.encode(req_tbl or {})))
+    local payload, enc_err = safe_encode_obj(req_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    return take_json(C.ds_export_riso_plates_json(self.ptr, payload))
 end
 
 function Bridge:export_high_bitdepth(req_tbl)
-    return take_json(C.ds_export_high_bitdepth_json(self.ptr, json.encode(req_tbl or {})))
+    local payload, enc_err = safe_encode_obj(req_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    return take_json(C.ds_export_high_bitdepth_json(self.ptr, payload))
 end
 
 function Bridge:certify_loop(period_frames)
@@ -873,8 +968,24 @@ function Bridge:validate_shader_pkg(raw_json)
     return take_json(C.ds_validate_shader_pkg_json(raw_json or ""))
 end
 
+function Bridge:execute_custom_shader(raw_json)
+    local res = take_json(C.ds_execute_custom_shader_json(self.ptr, raw_json or ""))
+    if res and res.ok then self:sync_textures() end
+    return res
+end
+
+function Bridge:labs_command(cmd_tbl)
+    local payload, enc_err = safe_encode_obj(cmd_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    local res = take_json(C.ds_studio_labs_command_json(self.ptr, payload))
+    if res and res.rendered then self:sync_textures() end
+    return res
+end
+
 function Bridge:compile_signal_graph(graph_tbl)
-    return take_json(C.ds_compile_signal_graph_json(json.encode(graph_tbl or {})))
+    local payload, enc_err = safe_encode_obj(graph_tbl)
+    if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
+    return take_json(C.ds_compile_signal_graph_json(payload))
 end
 
 function Bridge:get_signal_stats()

@@ -169,13 +169,27 @@ pub fn probe_audio_info(path: &str) -> AudioProbeInfo {
             error: format!("Audio file not found: {path}"),
         };
     }
+    let safe_path = match crate::video::safe_local_media_arg(path) {
+        Ok(p) => p,
+        Err(err) => {
+            return AudioProbeInfo {
+                ok: false,
+                has_audio: false,
+                duration_sec: 0.0,
+                sample_rate: 48_000,
+                channels: 0,
+                error: err,
+            };
+        }
+    };
     let out = crate::video::host_command("ffprobe")
         .args([
             "-v", "error",
             "-select_streams", "a:0",
             "-show_entries", "stream=sample_rate,channels,duration:format=duration",
             "-of", "json",
-            path,
+            "--",
+            &safe_path,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -251,13 +265,11 @@ pub fn probe_audio_info(path: &str) -> AudioProbeInfo {
 /// Decode any audio/video file's first audio stream to 48 kHz stereo f32le PCM via FFmpeg
 /// (zero shell string concatenation — Doc 3 §7.4 / §9.2).
 pub fn decode_audio_pcm_48k(path: &str) -> Result<AudioBuffer, String> {
-    if path.is_empty() || !Path::new(path).exists() {
-        return Err(format!("Audio file not found: {path}"));
-    }
+    let safe_path = crate::video::safe_local_media_arg(path)?;
     let out = crate::video::host_command("ffmpeg")
         .args([
             "-v", "error",
-            "-i", path,
+            "-i", &safe_path,
             "-vn",
             "-ac", "2",
             "-ar", "48000",
@@ -342,18 +354,20 @@ pub fn mix_audio_block(
     }
     let any_solo = tracks.iter().any(|t| t.solo);
     let sr = sample_rate.max(1);
-    let block_end = start_sample + sample_count as i64;
+    let block_end = start_sample.saturating_add(sample_count as i64);
 
     for tr in tracks {
         if tr.muted || (any_solo && !tr.solo) {
             continue;
         }
-        let tr_gain = db_to_linear(tr.gain_db);
+        let tr_gain_db = if tr.gain_db.is_finite() { tr.gain_db } else { 0.0 };
+        let tr_gain = db_to_linear(tr_gain_db);
         if tr_gain <= 1e-6 {
             continue;
         }
         // Equal-power pan law: pan = -1 => L=1, R=0; pan = 0 => L=R=0.7071; pan = +1 => L=0, R=1
-        let pan_angle = (tr.pan.clamp(-1.0, 1.0) * 0.5 + 0.5) * FRAC_PI_2;
+        let pan_safe = if tr.pan.is_finite() { tr.pan.clamp(-1.0, 1.0) } else { 0.0 };
+        let pan_angle = (pan_safe * 0.5 + 0.5) * FRAC_PI_2;
         let pan_l = pan_angle.cos();
         let pan_r = pan_angle.sin();
 
@@ -372,7 +386,7 @@ pub fn mix_audio_block(
             let clip_start_s = RationalTime::from_frames(clip.timeline_start as i64, project_rate)
                 .to_audio_sample(sr, RoundPolicy::Nearest);
             let clip_end_s = RationalTime::from_frames(
-                (clip.timeline_start + dur_frames) as i64,
+                clip.timeline_start.saturating_add(dur_frames) as i64,
                 project_rate,
             )
             .to_audio_sample(sr, RoundPolicy::Nearest);
@@ -381,7 +395,8 @@ pub fn mix_audio_block(
                 continue;
             }
 
-            let clip_gain = tr_gain * db_to_linear(clip.gain_db);
+            let clip_gain_db = if clip.gain_db.is_finite() { clip.gain_db } else { 0.0 };
+            let clip_gain = tr_gain * db_to_linear(clip_gain_db);
             let src_rate = Rate::from_f64(clip.source_fps);
             let src_in_s = RationalTime::from_frames(clip.in_frame as i64, src_rate)
                 .to_audio_sample(buf.sample_rate as i64, RoundPolicy::Nearest)
@@ -396,7 +411,8 @@ pub fn mix_audio_block(
                 .to_audio_sample(sr, RoundPolicy::Nearest)
                 .max(0) as f32;
 
-            let rate_ratio = (buf.sample_rate as f64 / sr as f64) * (clip.speed.clamp(0.1, 16.0) as f64);
+            let safe_speed = if clip.speed.is_finite() { clip.speed.clamp(0.1, 16.0) } else { 1.0 };
+            let rate_ratio = (buf.sample_rate as f64 / sr as f64) * (safe_speed as f64);
             let ov_start = clip_start_s.max(start_sample);
             let ov_end = clip_end_s.min(block_end);
             let last_src_idx = (src_frames - 1) as f64;
@@ -419,7 +435,7 @@ pub fn mix_audio_block(
                 } else {
                     src_in_s + rel_s * rate_ratio
                 };
-                if src_pos < 0.0 || src_pos > last_src_idx {
+                if !src_pos.is_finite() || src_pos < 0.0 || src_pos > last_src_idx {
                     continue;
                 }
                 let i0 = src_pos.floor() as usize;
@@ -458,33 +474,63 @@ pub fn mix_audio_block(
     (out, meter)
 }
 
-/// Write an exact stereo 16-bit PCM WAV file for lossless FFmpeg muxing.
+/// Write an exact stereo 16-bit PCM WAV file atomically via streaming `BufWriter`.
 pub fn write_wav_s16(path: &str, stereo_f32: &[f32], sample_rate: u32) -> Result<(), String> {
-    let mut f = std::fs::File::create(path).map_err(|e| format!("create wav failed: {e}"))?;
-    let data_bytes = (stereo_f32.len() * 2) as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
-    let byte_rate = sample_rate * 2 * 2;
+    let data_bytes_u64 = (stereo_f32.len() as u64).saturating_mul(2);
+    if data_bytes_u64 > (u32::MAX as u64).saturating_sub(36) {
+        return Err("Audio exceeds 4 GiB RIFF WAV container limit".into());
+    }
+    let data_bytes = data_bytes_u64 as u32;
+    let riff_size = 36u32 + data_bytes;
+    let byte_rate = sample_rate
+        .checked_mul(4)
+        .ok_or_else(|| format!("Invalid sample_rate {sample_rate}"))?;
     let block_align = 4u16;
 
-    f.write_all(b"RIFF").map_err(|e| e.to_string())?;
-    f.write_all(&riff_size.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(b"WAVEfmt ").map_err(|e| e.to_string())?;
-    f.write_all(&16u32.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?; // PCM
-    f.write_all(&2u16.to_le_bytes()).map_err(|e| e.to_string())?; // stereo
-    f.write_all(&sample_rate.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&byte_rate.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&block_align.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&16u16.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(b"data").map_err(|e| e.to_string())?;
-    f.write_all(&data_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
-
-    let mut pcm = Vec::with_capacity(stereo_f32.len() * 2);
-    for &s in stereo_f32 {
-        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        pcm.extend_from_slice(&q.to_le_bytes());
+    let dest = Path::new(path);
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create wav dir failed: {e}"))?;
+        }
     }
-    f.write_all(&pcm).map_err(|e| e.to_string())?;
+    static WAV_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = WAV_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = dest.file_name().and_then(|s| s.to_str()).unwrap_or("audio.wav");
+    let tmp = dest.with_file_name(format!(".{fname}.tmp-{}-{seq}.wav", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("create wav failed: {e}"))?;
+        let mut f = std::io::BufWriter::with_capacity(64 * 1024, file);
+        f.write_all(b"RIFF").map_err(|e| e.to_string())?;
+        f.write_all(&riff_size.to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(b"WAVEfmt ").map_err(|e| e.to_string())?;
+        f.write_all(&16u32.to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?; // PCM
+        f.write_all(&2u16.to_le_bytes()).map_err(|e| e.to_string())?; // stereo
+        f.write_all(&sample_rate.to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&byte_rate.to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&block_align.to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&16u16.to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(b"data").map_err(|e| e.to_string())?;
+        f.write_all(&data_bytes.to_le_bytes()).map_err(|e| e.to_string())?;
+
+        for &s in stereo_f32 {
+            let safe = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            let q = (safe * 32767.0).round() as i16;
+            f.write_all(&q.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        f.flush().map_err(|e| e.to_string())?;
+        f.get_ref().sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("commit wav failed: {e}")
+    })?;
     Ok(())
 }
 
@@ -740,7 +786,12 @@ pub fn evaluate_driver(
             }
         }
         DriverSource::SeededNoise { rate_hz, stepped } => {
-            let pos = time_sec * (rate_hz.max(0.01) as f64);
+            let safe_rate = if rate_hz.is_finite() { rate_hz.max(0.01) as f64 } else { 1.0 };
+            let pos = if time_sec.is_finite() {
+                (time_sec * safe_rate).clamp(-1e15, 1e15)
+            } else {
+                0.0
+            };
             let i0 = pos.floor() as i64;
             let s = project_seed ^ drv.seed ^ drv.id.wrapping_mul(0x517C_C1B7_2722_0A95);
             if *stepped {
@@ -749,7 +800,7 @@ pub fn evaluate_driver(
                 let f = (pos - i0 as f64) as f32;
                 let u = f * f * (3.0 - 2.0 * f);
                 let v0 = hash_1d_signed(i0, s);
-                let v1 = hash_1d_signed(i0 + 1, s);
+                let v1 = hash_1d_signed(i0.saturating_add(1), s);
                 v0 + (v1 - v0) * u
             }
         }
@@ -785,7 +836,11 @@ pub fn evaluate_driver(
         DriverBlend::Replace => signal,
     };
     let _ = PI; // silence unused if needed
-    combined.clamp(drv.clamp_min, drv.clamp_max)
+    let lo = if drv.clamp_min.is_finite() { drv.clamp_min } else { -1e6 };
+    let hi = if drv.clamp_max.is_finite() { drv.clamp_max } else { 1e6 };
+    let (cmin, cmax) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let safe_combined = if combined.is_finite() { combined } else { base_val };
+    safe_combined.clamp(cmin, cmax)
 }
 
 #[cfg(test)]

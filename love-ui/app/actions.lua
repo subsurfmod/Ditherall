@@ -85,9 +85,13 @@ Actions.MENUS = {
             { id = "fx.add_spectral",      label = "Add Spectral Phosphor Pass", shortcut = "" },
             { id = "fx.add_rutt_etra",     label = "Add Rutt/Etra Scanlines",    shortcut = "" },
             { id = "fx.add_crt",           label = "Add CRT Scanlines",          shortcut = "" },
+            { id = "fx.add_vhs_overlay",   label = "Add VHS Camcorder Overlay",  shortcut = "" },
+            { id = "fx.add_screen_shake",  label = "Add Screen Shake & Skew",    shortcut = "" },
             { id = "fx.add_bloom",         label = "Add Halation / Bloom",       shortcut = "" },
             { id = "fx.add_grain",         label = "Add Film Grain",             shortcut = "" },
             { id = "fx.add_grade",         label = "Add Color Grade",            shortcut = "" },
+            { sep = true },
+            { id = "labs.open",            label = "Studio Labs (Graph / Matrix / Brush / Live)…", shortcut = "Ctrl+Shift+L" },
         },
     },
     {
@@ -105,6 +109,8 @@ Actions.MENUS = {
     },
     {
         id = "help", label = "Help", items = {
+            { id = "help.user_manual",     label = "User Manual (HTML)…",        shortcut = "F1" },
+            { sep = true },
             { id = "help.load_sample",     label = "Load Studio Sample Pattern", shortcut = "" },
             { id = "palette.open",         label = "Command Palette…",           shortcut = "Ctrl+K" },
             { id = "prefs.open",           label = "Keyboard Shortcuts…",        shortcut = "Ctrl+," },
@@ -328,20 +334,38 @@ function Actions.draw_topbar(W, state, dispatch)
             UI.set_tooltip(title .. (is_dirty and " (Unsaved changes — Ctrl+S to save)" or " (Saved)"))
         end
     elseif is_dirty then
-        -- Explicit compact amber `*` dirty badge guaranteed visible even at 200% scale!
-        local bx = math.max(tx + 2, rx - dirty_pill_w - 4)
-        UI.set_color(UI.theme.warn_bg)
-        love.graphics.rectangle("fill", bx, 7, dirty_pill_w, 22)
-        UI.solid_rect_outline(bx, 7, dirty_pill_w, 22, UI.theme.warn)
-        love.graphics.setFont(f_xs)
-        UI.set_color(UI.theme.warn)
-        love.graphics.print("*", bx + math.floor((dirty_pill_w - f_xs:getWidth("*")) * 0.5), 11)
-        if UI.in_rect(bx, 7, dirty_pill_w, 22) then
-            UI.set_tooltip(tostring(st.title or "Untitled") .. " — Unsaved changes (Ctrl+S to save)")
+        -- Explicit compact amber `*` dirty badge guaranteed never to overlap right controls
+        local avail_bw = rx - (tx + 4)
+        if avail_bw >= 12 then
+            local bw = math.min(dirty_pill_w, avail_bw)
+            local bx = math.min(rx - bw - 2, math.max(tx + 2, rx - bw - 4))
+            UI.set_color(UI.theme.warn_bg)
+            love.graphics.rectangle("fill", bx, 7, bw, 22)
+            UI.solid_rect_outline(bx, 7, bw, 22, UI.theme.warn)
+            love.graphics.setFont(f_xs)
+            UI.set_color(UI.theme.warn)
+            love.graphics.print("*", bx + math.floor((bw - f_xs:getWidth("*")) * 0.5), 11)
+            if UI.in_rect(bx, 7, bw, 22) then
+                UI.set_tooltip(tostring(st.title or "Untitled") .. " — Unsaved changes (Ctrl+S to save)")
+            end
         end
     end
 
     return H
+end
+
+local function measure_menu_width(menu_obj)
+    local f = UI.fonts.xs
+    local max_w = 0
+    for _, it in ipairs((menu_obj and menu_obj.items) or {}) do
+        if not it.sep then
+            local lw = f:getWidth(tostring(it.label or ""))
+            local sw = (it.shortcut and it.shortcut ~= "") and (f:getWidth(it.shortcut) + 12) or 0
+            local row_w = lw + sw + 24
+            if row_w > max_w then max_w = row_w end
+        end
+    end
+    return max_w
 end
 
 local function draw_menu_items_panel(menu_obj, mx, my, mw, W, H, dispatch)
@@ -370,7 +394,7 @@ local function draw_menu_items_panel(menu_obj, mx, my, mw, W, H, dispatch)
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(hov and UI.theme.text or UI.theme.text_dim)
             local sw = (it.shortcut and it.shortcut ~= "") and (UI.fonts.xs:getWidth(it.shortcut) + 12) or 0
-            love.graphics.print(UI.truncate(UI.fonts.xs, it.label, math.max(40, mw - 20 - sw)), mx + 10, iy + 6)
+            love.graphics.print(UI.truncate(UI.fonts.xs, it.label, math.max(0, mw - 20 - sw)), mx + 10, iy + 6)
             if it.shortcut and it.shortcut ~= "" then
                 UI.set_color(UI.theme.text_muted)
                 love.graphics.print(it.shortcut, mx + mw - UI.fonts.xs:getWidth(it.shortcut) - 10, iy + 6)
@@ -433,8 +457,9 @@ function Actions.draw_overlays(W, H, state, dispatch)
             local sub_clicked = false
             local smx, smy, smw, smh = 0, 0, 0, 0
             if active_sub then
-                smw = math.min(256, math.max(176, W - cat_w - 16))
-                local preferred_x = (ox + cat_w + smw + 4 <= W) and (ox + cat_w - 1) or math.max(4, ox - smw + 1)
+                local measured_w = math.max(220, measure_menu_width(active_sub))
+                smw = math.min(measured_w, math.max(140, W - (ox + cat_w) - 6))
+                local preferred_x = ox + cat_w - 1
                 smx, smy, smw, smh, sub_clicked = draw_menu_items_panel(active_sub, preferred_x, active_sub_y, smw, W, H, dispatch)
             end
 
@@ -453,7 +478,9 @@ function Actions.draw_overlays(W, H, state, dispatch)
             local anchor = Actions._menu_rects and Actions._menu_rects[Actions.open_menu]
             if menu_obj and anchor then
                 UI.register_scroll_region("menu_dropdown_catch", 0, 0, W, H, 160, function() return true end)
-                local mx, my, mw, mh, clicked_inside = draw_menu_items_panel(menu_obj, anchor.x, anchor.y, 268, W, H, dispatch)
+                local measured_w = measure_menu_width(menu_obj)
+                local target_mw = math.min(math.max(268, measured_w), math.max(176, W - 8))
+                local mx, my, mw, mh, clicked_inside = draw_menu_items_panel(menu_obj, anchor.x, anchor.y, target_mw, W, H, dispatch)
                 if UI.pressed and not clicked_inside and not UI.in_rect(mx, my, mw, mh) and not UI.in_rect(0, 0, W, 36) then
                     Actions.open_menu = nil
                 end
@@ -471,6 +498,7 @@ function Actions.draw_overlays(W, H, state, dispatch)
         local ph = math.min(410, math.max(200, H - 64))
         local px = math.floor((W - pw) * 0.5)
         local py = math.max(44, math.floor((H - ph) * 0.24))
+        py = math.min(py, math.max(4, H - ph - 4))
 
         UI.set_color(UI.theme.bg)
         love.graphics.rectangle("fill", px, py, pw, ph)
@@ -538,7 +566,7 @@ function Actions.draw_overlays(W, H, state, dispatch)
                     love.graphics.print("[" .. cmd.category .. "]", list_x + 8, ly + 6)
                     local sw = (cmd.shortcut ~= "") and (UI.fonts.xs:getWidth(cmd.shortcut) + 12) or 0
                     UI.set_color(UI.theme.text)
-                    love.graphics.print(UI.truncate(UI.fonts.xs, cmd.label, math.max(40, inner_w - 104 - sw)), list_x + 96, ly + 6)
+                    love.graphics.print(UI.truncate(UI.fonts.xs, cmd.label, math.max(0, inner_w - 104 - sw)), list_x + 96, ly + 6)
                     if cmd.shortcut ~= "" then
                         UI.set_color(UI.theme.text_dim)
                         love.graphics.print(cmd.shortcut, list_x + inner_w - UI.fonts.xs:getWidth(cmd.shortcut) - 6, ly + 6)

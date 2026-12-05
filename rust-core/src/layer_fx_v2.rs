@@ -646,8 +646,46 @@ pub fn fx_glitch_slice_v2(
 }
 
 // ---------------------------------------------------------------------------
-// 6. VHS Analog Warp V2 (Seconds-Based Tracking, Head-Switch, Dropouts — Audit §8.6)
+// 6. VHS Analog Warp V2 — Physical 6-Stage Magnetic Tape Degradation Engine
+//    (1. Magnetic Decay YIQ Blur/Shift & Luma Clamp, 2. Print-Through High-Pass Ghost,
+//     3. Binder Breakdown / Sticky Shed / FM White->Black Dropouts / Head Switch,
+//     4. Heat & Tape Stretching Top-Edge Flagging & Scanline Jitter,
+//     5. Humidity & Mold X-Stretched Clustered Bursts & Head-Clog Cycle,
+//     6. Stray Magnetic Fields Periodic Reel-Rotation Decay Envelope)
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn rgb_to_yiq(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let y = 0.299 * r + 0.587 * g + 0.114 * b;
+    let i = 0.595716 * r - 0.274453 * g - 0.321263 * b;
+    let q = 0.211456 * r - 0.522591 * g + 0.311135 * b;
+    (y, i, q)
+}
+
+#[inline]
+fn yiq_to_rgb(y: f32, i: f32, q: f32) -> (f32, f32, f32) {
+    let r = (y + 0.9563 * i + 0.6210 * q).clamp(0.0, 1.0);
+    let g = (y - 0.2721 * i - 0.6474 * q).clamp(0.0, 1.0);
+    let b = (y - 1.1070 * i + 1.7046 * q).clamp(0.0, 1.0);
+    (r, g, b)
+}
+
+#[inline]
+fn smooth_noise_2d(fx: f32, fy: f32, seed: u64) -> f32 {
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let ux = tx * tx * (3.0 - 2.0 * tx);
+    let uy = ty * ty * (3.0 - 2.0 * ty);
+    let n00 = krita_noise_2d(x0, y0, seed);
+    let n10 = krita_noise_2d(x0 + 1, y0, seed);
+    let n01 = krita_noise_2d(x0, y0 + 1, seed);
+    let n11 = krita_noise_2d(x0 + 1, y0 + 1, seed);
+    let a = n00 + (n10 - n00) * ux;
+    let b = n01 + (n11 - n01) * ux;
+    a + (b - a) * uy
+}
 
 pub fn fx_vhs_warp_v2(
     src: &[u8],
@@ -657,75 +695,601 @@ pub fn fx_vhs_warp_v2(
     strs: &HashMap<String, String>,
     ctx: &RenderContext,
 ) -> Vec<u8> {
-    let wave_amp = p_f32(nums, "wave_amp", 6.0).clamp(0.0, 40.0);
-    let wave_freq = p_f32(nums, "wave_freq", 0.04).clamp(0.002, 0.35);
-    let tracking = p_f32(nums, "tracking", 0.35).clamp(0.0, 1.0);
-    let chroma_bleed = p_f32(nums, "chroma_bleed", 4.0).clamp(0.0, 32.0);
-    let head_switch = p_f32(nums, "head_switch", 0.25).clamp(0.0, 1.0);
-    let dropouts = p_f32(nums, "dropouts", 0.15).clamp(0.0, 1.0);
-    let band_speed = p_f32(nums, "band_speed", 0.18).clamp(-2.0, 2.0);
-    let seed = parse_seed_u64(p_str(strs, "seed", "1989"), 1989);
-
-    if wave_amp < 1e-4 && tracking < 1e-4 && chroma_bleed < 1e-4 && head_switch < 1e-4 && dropouts < 1e-4 {
+    let wi = w as usize;
+    let hi = h as usize;
+    if wi == 0 || hi == 0 || src.len() < wi * hi * 4 {
         return src.to_vec();
     }
 
-    let wi = w as usize;
-    let hi = h as usize;
+    // Legacy + New 6-Stage Physical VHS Controls
+    let wave_amp = p_f32(nums, "wave_amp", 3.5).clamp(0.0, 40.0);
+    let wave_freq = p_f32(nums, "wave_freq", 0.04).clamp(0.002, 0.35);
+    let tracking = p_f32(nums, "tracking", 0.35).clamp(0.0, 1.0);
+    let chroma_bleed = p_f32(nums, "chroma_bleed", 4.5).clamp(0.0, 24.0);
+    let chroma_blur = p_f32(nums, "chroma_blur", 10.0).clamp(0.0, 32.0);
+    let magnetic_decay = p_f32(nums, "magnetic_decay", 0.45).clamp(0.0, 1.0);
+    let luma_soften = p_f32(nums, "luma_soften", 0.35).clamp(0.0, 1.0);
+
+    let print_through = p_f32(nums, "print_through", 0.12).clamp(0.0, 0.45);
+    let ghost_shift = p_f32(nums, "ghost_shift", 22.0).clamp(-80.0, 80.0);
+
+    let head_switch = p_f32(nums, "head_switch", 0.38).clamp(0.0, 1.0);
+    let dropouts = p_f32(nums, "dropouts", 0.28).clamp(0.0, 1.0);
+    let band_speed = p_f32(nums, "band_speed", 0.18).clamp(-2.0, 2.0);
+
+    let top_flagging = p_f32(nums, "top_flagging", 0.42).clamp(0.0, 1.0);
+    let scanline_jitter = p_f32(nums, "scanline_jitter", 1.8).clamp(0.0, 10.0);
+
+    let mold_bursts = p_f32(nums, "mold_bursts", 0.22).clamp(0.0, 1.0);
+    let head_clog = p_f32(nums, "head_clog", 0.18).clamp(0.0, 1.0);
+
+    let stray_magnet = p_f32(nums, "stray_magnet", 0.25).clamp(0.0, 1.0);
+    let magnet_hz = p_f32(nums, "magnet_hz", 0.45).clamp(0.1, 2.0);
+
+    // 14 Named VHS Tape Damage Effects (Subtle / Medium / Severe — Enchanted Studios WvFfV5xDtSg suite)
+    let flecks = p_f32(nums, "flecks", 0.0).clamp(0.0, 1.0);
+    let color_loss = p_f32(nums, "color_loss", 0.0).clamp(0.0, 1.0);
+    let rgb_split = p_f32(nums, "rgb_split", 0.0).clamp(0.0, 20.0);
+    let rolling_lines = p_f32(nums, "rolling_lines", 0.0).clamp(0.0, 1.0);
+    let ripple_smear = p_f32(nums, "ripple_smear", 0.0).clamp(0.0, 1.0);
+    let damaged_tape = p_f32(nums, "damaged_tape", 0.0).clamp(0.0, 1.0);
+    let bad_tracking = p_f32(nums, "bad_tracking", 0.0).clamp(0.0, 1.0);
+    let warped_distortion = p_f32(nums, "warped_distortion", 0.0).clamp(0.0, 1.0);
+    let gaussian_lines = p_f32(nums, "gaussian_lines", 0.0).clamp(0.0, 1.0);
+    let frame_jitter = p_f32(nums, "frame_jitter", 0.0).clamp(0.0, 1.0);
+    let severe_rgb_bars = p_f32(nums, "severe_rgb_bars", 0.0).clamp(0.0, 1.0);
+
+    let seed = parse_seed_u64(p_str(strs, "seed", "1989"), 1989);
+
+    if wave_amp < 1e-4
+        && tracking < 1e-4
+        && chroma_bleed < 1e-4
+        && chroma_blur < 1e-4
+        && magnetic_decay < 1e-4
+        && luma_soften < 1e-4
+        && print_through < 1e-4
+        && head_switch < 1e-4
+        && dropouts < 1e-4
+        && top_flagging < 1e-4
+        && scanline_jitter < 1e-4
+        && mold_bursts < 1e-4
+        && head_clog < 1e-4
+        && stray_magnet < 1e-4
+        && flecks < 1e-4
+        && color_loss < 1e-4
+        && rgb_split < 1e-4
+        && rolling_lines < 1e-4
+        && ripple_smear < 1e-4
+        && damaged_tape < 1e-4
+        && bad_tracking < 1e-4
+        && warped_distortion < 1e-4
+        && gaussian_lines < 1e-4
+        && frame_jitter < 1e-4
+        && severe_rgb_bars < 1e-4
+    {
+        return src.to_vec();
+    }
+
     let t = ctx.time_seconds as f32;
+    let res_scale = (wi as f32 / 640.0).clamp(0.4, 3.0);
     let track_pos = (t * band_speed).rem_euclid(1.0) * hi as f32;
-    let phase = t * 5.2;
-    let frame_salt = seed ^ ((t * 24.0).floor() as i64 as u64).wrapping_mul(0xBF58_476D);
+    let track_pos2 = (t * band_speed * -0.53 + 0.61).rem_euclid(1.0) * hi as f32;
+    let phase = t * 4.4;
+    let frame_idx_24 = (t * 24.0).floor() as i64;
+    let frame_salt = seed ^ (frame_idx_24 as u64).wrapping_mul(0xBF58_476D);
+
+    // Frame Jitter (Effect #13): erratic whole-frame vertical + horizontal VCR sync hop + field bounce
+    let (fj_dx, fj_dy, fj_field_dx) = if frame_jitter > 1e-4 {
+        let jf = (t * 30.0).floor() as i32;
+        let hop_y = (krita_noise_2d(jf, 19, seed ^ 0xF177) * 2.0 - 1.0) * 18.0 * frame_jitter * res_scale;
+        let hop_x = (krita_noise_2d(jf, 53, seed ^ 0xF178) * 2.0 - 1.0) * 12.0 * frame_jitter * res_scale;
+        let field_x = (krita_noise_2d(jf, 97, seed ^ 0xF179) * 2.0 - 1.0) * 5.0 * frame_jitter * res_scale;
+        (hop_x, hop_y, field_x)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    // Ripple Smear (Effect #8): rolling horizontal band vertically smearing scanlines into a wavy curtain
+    let smear_h = (hi as f32 * (0.16 + 0.14 * ripple_smear)).max(12.0);
+    let smear_top = ((t * 0.26).rem_euclid(1.0) * (hi as f32 + smear_h) - smear_h * 0.85).clamp(0.0, (hi as f32 - smear_h * 0.5).max(0.0));
+    let smear_bot = (smear_top + smear_h).min((hi - 1) as f32);
+
+    // Rolling Lines (Effect #7): crisp 1-2px dashed white horizontal lines steadily scrolling down screen
+    let roll_line_y0 = ((t * 0.34 + 0.30).rem_euclid(1.0)) * hi as f32;
+    let roll_line_y1 = ((t * 0.34 + 0.54).rem_euclid(1.0)) * hi as f32;
+    let roll_line_y2 = ((t * 0.21 + 0.78).rem_euclid(1.0)) * hi as f32;
+
+    // Color Loss (Effect #3): flickering / rolling chroma-killer dropout
+    let color_loss_global = if color_loss > 1e-4 {
+        let pulse = 0.5 + 0.5 * (t * 5.5 + (seed % 11) as f32).sin();
+        let drop_gate = if krita_noise_2d(frame_idx_24 as i32, 7, seed ^ 0xC010) < color_loss * 0.72 {
+            1.0
+        } else {
+            pulse * 0.85
+        };
+        (color_loss * (0.65 + 0.35 * drop_gate)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Severe Damaged Tape RGB Bars (Effect #14): gently drifting red/green/blue horizontal interference stripes
+    let rgb_bar_center = (0.58 + 0.06 * (t * 1.4).sin()) * hi as f32;
+    let rgb_bar_h = (hi as f32 * (0.042 + 0.025 * severe_rgb_bars)).max(6.0);
+
+    // Stage 6: Stray Magnetic Fields periodic reel-rotation decay envelope (0.3..1.0 Hz)
+    let mag_wave = if stray_magnet > 1e-4 {
+        let s = 0.5 + 0.5 * (std::f32::consts::TAU * t * magnet_hz + (seed % 31) as f32 * 0.2).sin();
+        s * s * s.sqrt() * stray_magnet
+    } else {
+        0.0
+    };
+
+    // Stage 5b: Progressive Head-Clog ramp (gradual 3.2s buildup then crisp snap-clear; non-zero phase at t=0 so still images respond too!)
+    let clog_env = if head_clog > 1e-4 {
+        let cycle = (t / 3.2 + 0.62 + (seed % 19) as f32 * 0.012).rem_euclid(1.0);
+        // Builds smoothly over 0..0.88, snaps clear during 0.88..1.0
+        let ramp = if cycle < 0.88 {
+            (cycle / 0.88).powf(2.2)
+        } else {
+            (1.0 - (cycle - 0.88) / 0.12).max(0.0) * 0.15
+        };
+        ramp * head_clog
+    } else {
+        0.0
+    };
+
+    // Effective magnetic decay & chroma/luma filter radii (boosted smoothly by stray magnet & head clog)
+    let eff_decay = (magnetic_decay + mag_wave * 0.55).clamp(0.0, 1.0);
+    let eff_chroma_r = ((chroma_blur * res_scale) * (0.45 + 0.55 * eff_decay.max(0.4))).round() as usize;
+    let eff_chroma_shift = (chroma_bleed * res_scale).round() as i32;
+    let eff_luma_r = ((luma_soften * 2.5 + clog_env * 6.0 + damaged_tape * 2.2) * res_scale).round() as usize;
+    let ghost_dx = (ghost_shift * res_scale).round() as i32;
+    let eff_jitter = (scanline_jitter + mag_wave * 3.2 + damaged_tape * 2.5) * res_scale;
+    let clog_darken = 1.0 - clog_env * 0.34;
+    let black_floor = eff_decay * 0.068;
+    let white_ceil = 1.0 - eff_decay * 0.085;
+    let base_chroma_sat = (1.0 - eff_decay * 0.42 - mag_wave * 0.35 - damaged_tape * 0.35).clamp(0.12, 1.0);
+    let eff_rgb_split = rgb_split * res_scale;
 
     let mut out = vec![0u8; src.len()];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
         let yf = y as f32;
-        let mut dx = (yf * wave_freq + phase).sin() * wave_amp;
-        // Bottom-of-frame VHS head switching skew (Audit §8.6!)
-        let bottom_frac = (yf / hi.max(1) as f32 - 0.92) / 0.08;
-        if head_switch > 0.01 && bottom_frac > 0.0 {
-            dx += bottom_frac * bottom_frac * head_switch * 26.0;
+        let y_norm = yf / (hi.max(1) as f32);
+
+        // --- Horizontal & Vertical geometry displacement ---
+        let mut dx = (yf * wave_freq + phase).sin() * wave_amp * res_scale + fj_dx;
+        if frame_jitter > 1e-4 && (y & 1) == 1 {
+            dx += fj_field_dx;
         }
-        // Rolling tracking band in seconds (not frame count!)
-        let band_h = (hi as f32 * 0.045 * tracking).max(2.0);
-        let in_track = tracking > 0.02 && (yf - track_pos).abs() < band_h;
-        if in_track {
-            dx += (krita_noise_2d(y as i32, 3, frame_salt) - 0.5) * 32.0 * tracking;
+        let mut sample_y = (yf + fj_dy).clamp(0.0, (hi - 1) as f32);
+
+        // Effect #8: Ripple Smear — vertical curtain stretch with sinusoidal horizontal ripple
+        let in_ripple_smear = ripple_smear > 1e-4 && yf >= smear_top && yf <= smear_bot;
+        if in_ripple_smear {
+            let sm_t = ((yf - smear_top) / smear_h.max(1.0)).clamp(0.0, 1.0);
+            sample_y = (smear_bot + (sm_t - 1.0) * 2.0).clamp(0.0, (hi - 1) as f32);
+            let rip = (yf * 0.085 + t * 5.2).sin() * 14.0
+                + (yf * 0.21 - t * 3.7).cos() * 6.0;
+            dx += rip * (1.0 - sm_t * 0.35) * ripple_smear * res_scale;
         }
-        // Horizontal white dropout streak trigger per scanline
-        let drop_row = dropouts > 0.01 && krita_noise_2d(y as i32, 91, frame_salt ^ 0xD00D) > (1.0 - dropouts * 0.06);
-        let drop_x0 = (krita_noise_2d(y as i32, 11, frame_salt) * wi as f32) as usize;
-        let drop_len = (16.0 + krita_noise_2d(y as i32, 23, frame_salt) * 80.0 * dropouts) as usize;
+
+        // Effect #11: Warped Distortion — organic multi-wave magnetic bend across frame
+        if warped_distortion > 1e-4 {
+            let w1 = (y_norm * 7.5 + t * 2.2).sin() * 24.0;
+            let w2 = (y_norm * 17.0 - t * 4.1).cos() * 10.0;
+            let w3 = (smooth_noise_2d(t * 0.8, y_norm * 5.0, seed ^ 0x7A99) - 0.5) * 32.0;
+            dx += (w1 + w2 + w3) * warped_distortion * res_scale;
+            let wy = (y_norm * 6.0 + t * 1.9).cos() * 8.0 * warped_distortion * res_scale;
+            sample_y = (sample_y + wy).clamp(0.0, (hi - 1) as f32);
+        }
+
+        // Stage 4a: Top-Edge Flagging (exponentially decaying horizontal bend across top 15% of frame!)
+        if top_flagging > 1e-4 && y_norm < 0.22 {
+            let env = (-y_norm * 19.0).exp();
+            let flag_wave = (t * 3.8 + (seed % 19) as f32).sin() * 0.72
+                + (t * 7.1 + 1.3).cos() * 0.28;
+            dx += flag_wave * env * top_flagging * 34.0 * res_scale;
+        }
+
+        // Stage 4b: Per-scanline jitter seeded by (scanline_y + time)
+        if eff_jitter > 1e-3 {
+            let jn = krita_noise_2d(y as i32, (t * 30.0).floor() as i32, frame_salt ^ 0x4A17) * 2.0 - 1.0;
+            dx += jn * eff_jitter;
+        }
+
+        // Stage 3a: Bottom 3–5% VHS Head-Switching heavy horizontal skew + noise
+        let head_zone = (0.032 + 0.022 * head_switch).clamp(0.03, 0.055);
+        let bottom_frac = ((y_norm - (1.0 - head_zone)) / head_zone).clamp(0.0, 1.0);
+        let in_head_switch = head_switch > 0.01 && bottom_frac > 0.0;
+        if in_head_switch {
+            let hs_jitter = (krita_noise_2d(y as i32, 71, frame_salt ^ 0x5EED) - 0.35) * 24.0;
+            dx += (bottom_frac * bottom_frac * 36.0 + hs_jitter * bottom_frac) * head_switch * res_scale;
+        }
+
+        // Effect #10: Bad Tracking — thick sparkling white snow ribbon across bottom 12–18% of frame
+        let bad_tr_env = if bad_tracking > 1e-4 {
+            let center_y = 0.88 + 0.025 * (t * 2.7).sin();
+            let half_h = 0.045 + 0.055 * bad_tracking;
+            let dist = (y_norm - center_y).abs();
+            let band = (1.0 - dist / half_h).clamp(0.0, 1.0);
+            band * band * (3.0 - 2.0 * band) * bad_tracking
+        } else {
+            0.0
+        };
+        if bad_tr_env > 0.04 {
+            let bt_tear = (krita_noise_2d(y as i32, 131, frame_salt ^ 0xBAAD) - 0.5) * 32.0 * res_scale;
+            dx += bt_tear * bad_tr_env;
+        }
+
+        // Stage 3c: Rolling Tracking Bars (thick drifting horizontal static bands)
+        let band_h = (hi as f32 * 0.055 * tracking).max(2.0);
+        let raw_tr1 = (yf - track_pos).abs();
+        let d_tr1 = raw_tr1.min(hi as f32 - raw_tr1);
+        let raw_tr2 = (yf - track_pos2).abs();
+        let d_tr2 = raw_tr2.min(hi as f32 - raw_tr2);
+        let track_env = if tracking > 0.01 {
+            let e1 = (1.0 - d_tr1 / band_h).clamp(0.0, 1.0);
+            let e2 = (1.0 - d_tr2 / (band_h * 0.65)).clamp(0.0, 1.0) * 0.7;
+            e1.max(e2) * tracking
+        } else {
+            0.0
+        };
+        if track_env > 0.02 {
+            let tear = (krita_noise_2d(y as i32, 3, frame_salt) - 0.5) * 40.0 * res_scale;
+            dx += tear * track_env;
+        }
+
+        // Effect #9: Damaged Tape top/bottom heavy tear zones + mid horizontal stretch
+        let dmg_top_env = if damaged_tape > 1e-4 || severe_rgb_bars > 1e-4 {
+            let eff_dmg = damaged_tape.max(severe_rgb_bars * 0.95);
+            let top_w = (1.0 - y_norm / (0.24 + 0.10 * eff_dmg)).clamp(0.0, 1.0);
+            let bot_w = ((y_norm - (0.90 - 0.05 * eff_dmg)) / (0.10 + 0.05 * eff_dmg)).clamp(0.0, 1.0);
+            top_w.max(bot_w * 0.85) * eff_dmg
+        } else {
+            0.0
+        };
+        if dmg_top_env > 0.05 {
+            let dt_tear = (krita_noise_2d(y as i32 / 2, 199, frame_salt ^ 0xDA4A) - 0.5) * 42.0 * res_scale;
+            dx += dt_tear * dmg_top_env;
+        }
+
+        // Effect #7: Rolling Lines (is this row on one of the scrolling 1-2px dashed white lines?)
+        let roll_line_hit = if rolling_lines > 1e-4 {
+            let hit = (yf - roll_line_y0).abs() < 1.25
+                || (yf - roll_line_y1).abs() < 1.15
+                || (yf - roll_line_y2).abs() < 1.0;
+            hit
+        } else {
+            false
+        };
+
+        // Effect #3: Row-local Color Loss band modulation
+        let row_chroma_sat = if color_loss_global > 1e-4 {
+            let band_drop = 0.5 + 0.5 * (y_norm * 9.0 + t * 3.1).sin();
+            let loss = (color_loss_global * (0.72 + 0.28 * band_drop)).clamp(0.0, 1.0);
+            base_chroma_sat * (1.0 - loss)
+        } else {
+            base_chroma_sat
+        };
+
+        // --- Sample displaced row into Y, I, Q + Alpha buffers & build O(1) prefix sums ---
+        let mut y_row = vec![0.0f32; wi];
+        let mut i_row = vec![0.0f32; wi];
+        let mut q_row = vec![0.0f32; wi];
+        let mut a_row = vec![1.0f32; wi];
+
+        let row_flicker = if top_flagging > 1e-4 || eff_jitter > 1e-3 || frame_jitter > 1e-4 {
+            1.0 + (krita_noise_2d(y as i32 / 2, 13, frame_salt) - 0.5)
+                * (0.04 * top_flagging + 0.04 * mag_wave + 0.06 * frame_jitter)
+        } else {
+            1.0
+        };
 
         for x in 0..wi {
-            let sx = x as f32 + dx;
-            let base = sample_rgba_bilinear(src, w, h, sx, yf, BorderMode::Clamp);
-            let bleed_c = if chroma_bleed > 0.1 {
-                sample_rgba_bilinear(src, w, h, sx + chroma_bleed, yf, BorderMode::Clamp)
+            let sx_f = if warped_distortion > 1e-4 {
+                let x_norm = x as f32 / (wi.max(1) as f32);
+                let bulge = (x_norm * std::f32::consts::PI).sin() * (y_norm * 9.0 - t * 2.5).sin() * 10.0 * warped_distortion * res_scale;
+                x as f32 + dx + bulge
             } else {
-                base
+                x as f32 + dx
             };
-            // Blend chroma difference only so neutral grayscale stays neutral!
-            let y_base = luma_rec709(base[0], base[1], base[2]);
-            let y_bleed = luma_rec709(bleed_c[0], bleed_c[1], bleed_c[2]);
-            let mut r = (y_base + (base[0] - y_base) * 0.55 + (bleed_c[0] - y_bleed) * 0.45).clamp(0.0, 1.0);
-            let mut g = (y_base + (base[1] - y_base) * 0.55 + (bleed_c[1] - y_bleed) * 0.45).clamp(0.0, 1.0);
-            let mut b = (y_base + (base[2] - y_base) * 0.55 + (bleed_c[2] - y_bleed) * 0.45).clamp(0.0, 1.0);
+            let p = if eff_rgb_split > 0.1 {
+                let pr = sample_rgba_bilinear(src, w, h, sx_f - eff_rgb_split, sample_y, BorderMode::Clamp);
+                let pg = sample_rgba_bilinear(src, w, h, sx_f, sample_y, BorderMode::Clamp);
+                let pb = sample_rgba_bilinear(src, w, h, sx_f + eff_rgb_split, sample_y, BorderMode::Clamp);
+                [pr[0], pg[1], pb[2], pg[3]]
+            } else {
+                sample_rgba_bilinear(src, w, h, sx_f, sample_y, BorderMode::Clamp)
+            };
+            let (yy, ii, qq) = rgb_to_yiq(p[0], p[1], p[2]);
+            y_row[x] = yy * row_flicker;
+            i_row[x] = ii;
+            q_row[x] = qq;
+            a_row[x] = p[3];
+        }
 
-            if in_track && krita_noise_2d(x as i32, y as i32, frame_salt) > (0.94 - tracking * 0.25) {
-                r = 0.96; g = 0.96; b = 0.94;
+        // Prefix sums for exact O(1) box-blur on I/Q (chroma) and Y (luma softening + print-through HPF)
+        let mut py = vec![0.0f32; wi + 1];
+        let mut pi = vec![0.0f32; wi + 1];
+        let mut pq = vec![0.0f32; wi + 1];
+        for x in 0..wi {
+            py[x + 1] = py[x] + y_row[x];
+            pi[x + 1] = pi[x] + i_row[x];
+            pq[x + 1] = pq[x] + q_row[x];
+        }
+        let box_avg = |pref: &[f32], cx: i32, rad: usize| -> f32 {
+            let r = rad as i32;
+            let x0 = (cx - r).clamp(0, wi as i32 - 1) as usize;
+            let x1 = (cx + r).clamp(0, wi as i32 - 1) as usize;
+            (pref[x1 + 1] - pref[x0]) / ((x1 - x0 + 1) as f32)
+        };
+
+        // Stage 3b: Binder Breakdown FM-Demodulator Dropout Streaks (pure white Y=1.0 -> black tail Y=0.0!)
+        let drop_chance = (dropouts * 0.075 + mag_wave * 0.04 + damaged_tape * 0.14).clamp(0.0, 0.45);
+        let drop_row = drop_chance > 0.002 && krita_noise_2d(y as i32, 91, frame_salt ^ 0xD00D) > (1.0 - drop_chance);
+        let drop_x0 = (krita_noise_2d(y as i32, 11, frame_salt) * wi as f32) as usize;
+        let drop_white_len = ((10.0 + krita_noise_2d(y as i32, 23, frame_salt) * 140.0 * dropouts.max(damaged_tape).max(0.2)) * res_scale) as usize;
+        let drop_black_len = (drop_white_len / 3).clamp(6, 42);
+
+        // Optional 2nd shorter dropout on heavy binder wear
+        let drop2_row = (dropouts > 0.45 || damaged_tape > 0.35)
+            && krita_noise_2d(y as i32, 173, frame_salt ^ 0xBEEF) > (1.0 - dropouts.max(damaged_tape) * 0.065);
+        let drop2_x0 = (krita_noise_2d(y as i32, 37, frame_salt) * wi as f32) as usize;
+        let drop2_white_len = ((8.0 + krita_noise_2d(y as i32, 41, frame_salt) * 65.0) * res_scale) as usize;
+        let drop2_black_len = (drop2_white_len / 3).clamp(4, 24);
+
+        // Stage 5a: Mold X-stretched 2D noise coordinate
+        let mold_y = yf / (2.4 * res_scale) + (t * 0.35);
+        let mold_thresh = 0.84 - mold_bursts * 0.26;
+
+        // Effect #14: Severe Damaged Tape — black signal-drop & vivid Red / Green / Blue interference stripes
+        let (sev_mode, sev_strength) = if severe_rgb_bars > 1e-4 {
+            let rel = (yf - rgb_bar_center) / rgb_bar_h;
+            if rel.abs() < 4.2 {
+                // Sequence of bold horizontal bands: black gap, red bar, black bar, green bar, blue bar
+                if rel >= -2.5 && rel < -1.45 {
+                    (1u8, severe_rgb_bars) // Crimson Red interference bar
+                } else if rel >= -1.45 && rel < -0.15 {
+                    (4u8, severe_rgb_bars) // Deep Black signal blackout bar
+                } else if rel >= -0.15 && rel < 0.90 {
+                    (2u8, severe_rgb_bars) // Phosphor Green interference bar
+                } else if rel >= 0.90 && rel < 1.35 {
+                    (4u8, severe_rgb_bars * 0.85) // Narrow Black gap
+                } else if rel >= 1.35 && rel < 2.45 {
+                    (3u8, severe_rgb_bars) // Royal Blue interference bar
+                } else {
+                    (0u8, 0.0)
+                }
+            } else {
+                (0u8, 0.0)
             }
-            if drop_row && x >= drop_x0 && x < drop_x0 + drop_len {
-                let fade = 1.0 - (x - drop_x0) as f32 / drop_len.max(1) as f32;
-                r = (r + fade * 0.85).min(1.0);
-                g = (g + fade * 0.85).min(1.0);
-                b = (b + fade * 0.85).min(1.0);
+        } else {
+            (0u8, 0.0)
+        };
+
+        let hpf_rad = (3.0 * res_scale).round().max(2.0) as usize;
+
+        for x in 0..wi {
+            // Stage 1a: YIQ Luma softening + dynamic range clamping (muddy blacks, crushed highlights)
+            let y_raw = if eff_luma_r > 0 {
+                let y_lp = box_avg(&py, x as i32, eff_luma_r);
+                let mix = (luma_soften * 0.55 + clog_env * 0.75 + damaged_tape * 0.35).clamp(0.0, 0.92);
+                y_row[x] * (1.0 - mix) + y_lp * mix
+            } else {
+                y_row[x]
+            };
+            let mut yy = (black_floor + y_raw.clamp(0.0, 1.0) * (white_ceil - black_floor)) * clog_darken;
+
+            // Stage 1b: Heavy horizontal YIQ chroma blur + rightward chroma delay shift + desaturation
+            let cx = x as i32 - eff_chroma_shift;
+            let mut ii = if eff_chroma_r > 0 {
+                box_avg(&pi, cx, eff_chroma_r)
+            } else {
+                i_row[cx.clamp(0, wi as i32 - 1) as usize]
+            };
+            let mut qq = if eff_chroma_r > 0 {
+                box_avg(&pq, cx, eff_chroma_r)
+            } else {
+                q_row[cx.clamp(0, wi as i32 - 1) as usize]
+            };
+            ii *= row_chroma_sat;
+            qq *= row_chroma_sat;
+
+            // Stage 2 / Effect #1: Print-Through & Multipath Ghosting (Screen / Linear Dodge blend)
+            if print_through > 1e-4 {
+                let gx = (x as i32 - ghost_dx).clamp(0, wi as i32 - 1);
+                let gy_val = y_row[gx as usize];
+                let gy_lp = box_avg(&py, gx, hpf_rad);
+                let edge_hi = (gy_val - gy_lp).max(0.0);
+                let bright_gate = ((gy_val - 0.25) / 0.75).clamp(0.0, 1.0);
+                let ghost = (edge_hi * 2.6 + bright_gate * 0.45) * print_through;
+                // Screen blend on luma
+                yy = 1.0 - (1.0 - yy.clamp(0.0, 1.0)) * (1.0 - ghost.clamp(0.0, 0.85));
             }
+
+            // Effect #12: Gaussian Lines — iconic tilted ~70° diagonal sinusoidal RF herringbone interference
+            if gaussian_lines > 1e-4 {
+                let xf = x as f32;
+                let bend = (y_norm * 5.2 + t * 1.3).sin() * 14.0 * res_scale;
+                let diag = (xf * 0.94 + yf * 0.34 + bend) / (4.2 * res_scale);
+                let wave = (diag * std::f32::consts::TAU + t * 3.5).sin();
+                let rf_mod = wave * 0.22 * gaussian_lines;
+                yy = (yy + rf_mod).clamp(0.0, 1.0);
+                // Subtle RF cross-color herringbone tint
+                ii += wave * 0.055 * gaussian_lines;
+                qq -= wave * 0.045 * gaussian_lines;
+            }
+
+            // Stage 6: Stray Magnetic Field surging luma noise
+            if mag_wave > 0.02 || eff_decay > 0.1 {
+                let ln = (krita_noise_2d(x as i32, y as i32, frame_salt ^ 0x7711) - 0.5)
+                    * (mag_wave * 0.34 + eff_decay * 0.07);
+                yy = (yy + ln).clamp(0.0, 1.0);
+            }
+
+            // Effect #2: Flecks — crisp scattered 3-16px white & black horizontal tape oxide dust flecks
+            if flecks > 1e-4 {
+                let cell = x as i32 / 14;
+                let fl = krita_noise_2d(cell, (y / 2) as i32, frame_salt ^ 0xF1EC);
+                if fl > (1.0 - flecks * 0.026) {
+                    let sub_x = (x % 14) as f32 / 14.0;
+                    let sub_len = 0.22 + krita_noise_2d(cell, y as i32 + 5, frame_salt) * 0.68;
+                    if sub_x < sub_len && (y & 1) == 0 {
+                        let bright = krita_noise_2d(cell, y as i32 + 13, frame_salt) > 0.30;
+                        let k = 0.65 + 0.35 * flecks;
+                        if bright {
+                            yy = yy * (1.0 - k) + 0.96 * k;
+                            ii *= 1.0 - k;
+                            qq *= 1.0 - k;
+                        } else {
+                            yy *= 1.0 - k * 0.85;
+                        }
+                    }
+                }
+            }
+
+            // Effect #7: Rolling Lines — dashed/dotted crisp white horizontal interference lines scrolling down
+            if roll_line_hit {
+                let dash = krita_noise_2d(x as i32 / 7, y as i32, frame_salt ^ 0x7011);
+                if dash > (0.62 - rolling_lines * 0.42) {
+                    let k = (0.55 + 0.45 * rolling_lines).min(1.0);
+                    yy = yy * (1.0 - k) + 0.97 * k;
+                    ii *= 1.0 - k;
+                    qq *= 1.0 - k;
+                }
+            }
+
+            // Effect #10: Bad Tracking — thick sparkling bright-white snow band across bottom 12-18%
+            if bad_tr_env > 0.04 {
+                let spk1 = krita_noise_2d(x as i32 / 5, y as i32, frame_salt ^ 0xBA55);
+                let spk2 = krita_noise_2d(x as i32, y as i32, frame_salt ^ 0xBA77);
+                if spk1 > (0.86 - bad_tr_env * 0.62) {
+                    let k = (0.60 + 0.40 * spk2) * bad_tr_env;
+                    yy = yy * (1.0 - k) + 0.98 * k;
+                    ii *= 1.0 - k;
+                    qq *= 1.0 - k;
+                } else if spk1 < bad_tr_env * 0.14 {
+                    yy *= 1.0 - bad_tr_env * 0.72;
+                }
+            }
+
+            // Effect #9: Damaged Tape — dense horizontal white streak clusters top/bottom + scattered mid streaks
+            if dmg_top_env > 0.04 {
+                let st_l = krita_noise_2d(x as i32 / 16, y as i32, frame_salt ^ 0xD901);
+                let st_s = krita_noise_2d(x as i32 / 4, y as i32, frame_salt ^ 0xD902);
+                let row_g = krita_noise_2d(y as i32, 307, frame_salt ^ 0xD903);
+                if st_l > (0.84 - dmg_top_env * 0.64) && row_g > 0.18 {
+                    let k = (0.55 + 0.45 * st_s) * dmg_top_env.min(1.0);
+                    yy = yy * (1.0 - k) + 0.97 * k;
+                    ii *= 1.0 - k;
+                    qq *= 1.0 - k;
+                } else if st_l < dmg_top_env * 0.18 {
+                    yy *= 1.0 - dmg_top_env * 0.78;
+                }
+            }
+            if damaged_tape > 0.15 {
+                let mid_st = krita_noise_2d(x as i32 / 12, y as i32, frame_salt ^ 0xD911);
+                let mid_row = krita_noise_2d(y as i32 / 2, 419, frame_salt ^ 0xD912);
+                if mid_row > (0.86 - damaged_tape * 0.45) && mid_st > (0.88 - damaged_tape * 0.35) {
+                    yy = 0.96;
+                    ii *= 0.15;
+                    qq *= 0.15;
+                }
+            }
+
+            // Stage 3c: Rolling tracking snow bursts
+            if track_env > 0.05 {
+                let spk = krita_noise_2d(x as i32 / 2, y as i32, frame_salt ^ 0x33AA);
+                if spk > (0.94 - track_env * 0.42) {
+                    yy = 0.96;
+                    ii *= 0.2;
+                    qq *= 0.2;
+                } else if spk < track_env * 0.14 {
+                    yy = 0.04;
+                }
+            }
+
+            // Stage 3a: Head-switching static snow in bottom 3–5%
+            if in_head_switch && bottom_frac > 0.25 {
+                let hsp = krita_noise_2d(x as i32, y as i32, frame_salt ^ 0x1234);
+                if hsp > (1.0 - bottom_frac * head_switch * 0.55) {
+                    yy = (yy + hsp * 0.85).min(1.0);
+                    ii = (hsp - 0.5) * 0.35;
+                    qq = (0.5 - hsp) * 0.35;
+                }
+            }
+
+            // Stage 5a: Humidity & Mold clustered X-stretched horizontal dropout bursts
+            if mold_bursts > 0.01 {
+                let mx = x as f32 / (46.0 * res_scale);
+                let clump = smooth_noise_2d(mx, mold_y, frame_salt ^ 0x4D01);
+                if clump > mold_thresh {
+                    let strength = ((clump - mold_thresh) / (1.0 - mold_thresh).max(0.05)).clamp(0.0, 1.0);
+                    let grain = krita_noise_2d(x as i32, y as i32, frame_salt ^ 0x9988);
+                    if grain > 0.22 {
+                        let static_y = 0.65 + grain * 0.35;
+                        yy = yy * (1.0 - strength) + static_y * strength;
+                        ii *= 1.0 - strength;
+                        qq *= 1.0 - strength;
+                    } else {
+                        yy *= 1.0 - strength * 0.85;
+                    }
+                }
+            }
+
+            // Stage 3b / Effect #6: FM-Demodulator Dropout Streaks / Popping Lines (white Y=1.0 -> black tail Y=0.0)
+            if drop_row && x >= drop_x0 {
+                let dx_d = x - drop_x0;
+                if dx_d < drop_white_len {
+                    let f = 1.0 - (dx_d as f32 / drop_white_len.max(1) as f32) * 0.25;
+                    yy = yy.max(f);
+                    ii *= 0.1;
+                    qq *= 0.1;
+                } else if dx_d < drop_white_len + drop_black_len {
+                    let tb = (dx_d - drop_white_len) as f32 / drop_black_len.max(1) as f32;
+                    yy *= tb * tb;
+                    ii *= tb;
+                    qq *= tb;
+                }
+            }
+            if drop2_row && x >= drop2_x0 {
+                let dx_d = x - drop2_x0;
+                if dx_d < drop2_white_len {
+                    yy = 0.98;
+                    ii *= 0.1;
+                    qq *= 0.1;
+                } else if dx_d < drop2_white_len + drop2_black_len {
+                    let tb = (dx_d - drop2_white_len) as f32 / drop2_black_len.max(1) as f32;
+                    yy *= tb;
+                }
+            }
+
+            let (mut r, mut g, mut b) = yiq_to_rgb(yy.clamp(0.0, 1.0), ii, qq);
+
+            // Effect #14: Severe Damaged Tape — black signal-drop bars & vivid R/G/B horizontal interference stripes
+            if sev_mode != 0 {
+                let s_line = krita_noise_2d(x as i32 / 14, y as i32, frame_salt ^ 0x5E77);
+                let s_fine = krita_noise_2d(x as i32, y as i32, frame_salt ^ 0x5E88);
+                let k = (sev_strength * (0.72 + 0.28 * s_line)).clamp(0.0, 0.97);
+                let (br, bg, bb) = match sev_mode {
+                    1 => (0.85 + 0.15 * s_fine, 0.08 + 0.18 * s_line, 0.08 + 0.10 * s_fine), // Red bar
+                    2 => (0.10 + 0.15 * s_fine, 0.80 + 0.20 * s_line, 0.14 + 0.15 * s_fine), // Green bar
+                    3 => (0.10 + 0.12 * s_fine, 0.16 + 0.18 * s_line, 0.86 + 0.14 * s_fine), // Blue bar
+                    _ => {
+                        let v = if s_line > 0.88 { 0.85 * s_fine } else { 0.03 + 0.05 * s_fine };
+                        (v, v, v)
+                    }
+                };
+                r = r * (1.0 - k) + br * k;
+                g = g * (1.0 - k) + bg * k;
+                b = b * (1.0 - k) + bb * k;
+            }
+
             let o = x * 4;
-            row[o] = (r * 255.0).round() as u8;
-            row[o + 1] = (g * 255.0).round() as u8;
-            row[o + 2] = (b * 255.0).round() as u8;
-            row[o + 3] = (base[3] * 255.0).round() as u8;
+            row[o] = (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[o + 1] = (g * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[o + 2] = (b * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[o + 3] = (a_row[x] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
     });
     out
@@ -1510,5 +2074,66 @@ mod tests {
         let f_24 = fx_film_grain_v2(&src, w, h, &fg_nums, &s_24, &ctx1);
         let f_ev = fx_film_grain_v2(&src, w, h, &fg_nums, &s_every, &ctx1);
         assert_ne!(f_24, f_ev, "FilmGrain cadence24 vs every_frame must differ at frame 1 (30fps)");
+    }
+
+    #[test]
+    fn vhs_warp_all_14_tape_damage_effects_work_distinctly() {
+        let w = 240u32;
+        let h = 160u32;
+        let src = generate_test_image(w, h);
+        let ctx = RenderContext::for_frame(18, 30.0, w, h);
+
+        let zero_all = || {
+            let mut m = HashMap::new();
+            for k in [
+                "magnetic_decay", "chroma_blur", "chroma_bleed", "rgb_split", "color_loss",
+                "luma_soften", "print_through", "flecks", "dropouts", "rolling_lines",
+                "gaussian_lines", "head_switch", "bad_tracking", "tracking", "damaged_tape",
+                "severe_rgb_bars", "ripple_smear", "warped_distortion", "frame_jitter",
+                "top_flagging", "scanline_jitter", "wave_amp", "mold_bursts", "head_clog",
+                "stray_magnet",
+            ] {
+                m.insert(k.into(), 0.0);
+            }
+            m
+        };
+
+        let id = fx_vhs_warp_v2(&src, w, h, &zero_all(), &HashMap::new(), &ctx);
+        assert_eq!(id, src, "All-zero VhsWarp must be exact identity");
+
+        for &(param, val) in &[
+            ("print_through", 0.35),
+            ("flecks", 0.85),
+            ("color_loss", 0.95),
+            ("rgb_split", 7.0),
+            ("wave_amp", 10.0),
+            ("dropouts", 0.80),
+            ("rolling_lines", 0.90),
+            ("ripple_smear", 0.85),
+            ("damaged_tape", 0.88),
+            ("bad_tracking", 0.90),
+            ("warped_distortion", 0.82),
+            ("gaussian_lines", 0.88),
+            ("frame_jitter", 0.85),
+            ("severe_rgb_bars", 0.95),
+        ] {
+            let mut m = zero_all();
+            m.insert(param.into(), val);
+            let out = fx_vhs_warp_v2(&src, w, h, &m, &HashMap::new(), &ctx);
+            let diff_px = out
+                .chunks_exact(4)
+                .zip(src.chunks_exact(4))
+                .filter(|(a, b)| {
+                    (a[0] as i32 - b[0] as i32).abs()
+                        + (a[1] as i32 - b[1] as i32).abs()
+                        + (a[2] as i32 - b[2] as i32).abs()
+                        > 15
+                })
+                .count();
+            assert!(
+                diff_px > 50,
+                "VHS damage effect '{param}={val}' only changed {diff_px} pixels!"
+            );
+        }
     }
 }

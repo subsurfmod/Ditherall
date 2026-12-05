@@ -1,3 +1,12 @@
+undithered (2.1.0-1) trixie; urgency=medium
+
+  * VHS Camcorder Overlay (6 styles, custom OSD, fixed CRT scanlines, 2-pass phosphor bloom, popping lines & flecks, FF/REW twin static bars, V-Sync frame roll, and Tape/CRT bezels).
+  * Physical 6-Stage VHS Analog Warp plus all 14 named Subtle/Medium/Severe VHS tape damage presets and controls.
+  * Smooth C2 Perlin handheld Screen Shake & Skew (skewing OFF by default), bottom transport timecode + frame count + Go-to-Last-Frame button, grabbable Timeline/Keyframes playhead handle, and offline HTML User Manual (Help -> User Manual / F1).
+  * Completed engineering audit: GPU 2D FFT, OpenEXR export, interactive Brush Masks, Studio Labs, Live I/O (MIDI/OSC/NDI), and full UI/UX overflow polish.
+
+ -- Undithered Maintainers <maintainers@undithered.local>  Sat, 05 Dec 2026 15:20:00 +0530
+
 undithered (2.0.0-1) trixie; urgency=medium
 
   * Procedural Graphics & Analog Video Synthesis: 15 procedural generators, spatial Field Map modulation, Signal Oscillator/Wavefolder/Color Encoder/Mixer, Analog Filter, Circuit Bend, NTSC/PAL Composite, Geometric Warp, Flow Engraving, Topographic Contours, Risograph Print, OKLCH/.cube LUT Color Lab, Temporal Echo/Time Displacement/Optical Flow, and Vector SVG / Riso Plate / 16-bit PNG / Linear HDR export.

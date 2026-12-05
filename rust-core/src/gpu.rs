@@ -152,10 +152,22 @@ pub enum GpuOp {
         radius: f32,
         wide_weight: f32,
         exposure_ev: f32,
-        threshold_mode: u32, // 0=max_channel, 1=luma, 2=unthresholded
+        threshold_mode: u32, // 0=max_channel, 1=luma, 2=unthresholded, 3=channel_independent
         tonemap: u32,        // 0=shoulder, 1=peak_preserving, 2=legacy_clip
         alpha_policy: u32,   // 0=preserve, 1=expanded_glow, 2=opaque_canvas
         glow_only: bool,
+        glare_mode: u32,     // 0=legacy/multiscale, 1=fog_glow, 2=streaks, 3=starburst, 4=halation
+        extract_mode: u32,   // 0=excess, 1=gated_full, 2=unthresholded
+        composite_mode: u32, // 0=add, 1=lighten, 2=scatter
+        tint: [f32; 3],
+        source_gain: f32,
+        highlight_limit: f32,
+        fog_tail: f32,
+        streak_count: u32,
+        streak_angle_rad: f32,
+        streak_length: f32,
+        streak_decay: f32,
+        halation_spread: f32,
     },
     Sharpen {
         opacity: f32,
@@ -287,7 +299,7 @@ pub fn try_build_gpu_op(
     ctx: &RenderContext,
     eval_base: &RenderConfig,
 ) -> Option<GpuOp> {
-    if layer.mask.is_active() {
+    if layer.mask.is_active() || layer.has_active_field_bindings() {
         return None;
     }
     let blend = blend_to_u32(layer.blend_mode);
@@ -341,54 +353,110 @@ pub fn try_build_gpu_op(
                 _ => 0,
             },
         }),
-        EffectKind::CrtScanlines => Some(GpuOp::Crt {
-            opacity: op,
-            blend,
-            scanlines: p_f32(eval_nums, "scanlines", 0.45).clamp(0.0, 1.0),
-            pitch: p_f32(eval_nums, "pitch", 3.0).clamp(1.5, 12.0),
-            curvature: p_f32(eval_nums, "curvature", 0.12).clamp(0.0, 0.70),
-            bloom: p_f32(eval_nums, "bloom", 0.35).clamp(0.0, 2.5),
-            mask_type: match p_str(strs, "mask_type", "aperture_grille") {
-                "none" => 0,
-                "slot_mask" => 2,
-                "shadow_dot" => 3,
-                _ => 1,
-            },
-            mask_strength: p_f32(eval_nums, "mask_strength", 0.22).clamp(0.0, 1.0),
-            mask_pitch: p_f32(eval_nums, "mask_pitch", 3.0).clamp(2.0, 12.0),
-            beam_width: p_f32(eval_nums, "beam_width", 0.72).clamp(0.25, 1.5),
-            conv_x: p_f32(eval_nums, "convergence_x", 0.6).clamp(-8.0, 8.0),
-            conv_y: p_f32(eval_nums, "convergence_y", 0.0).clamp(-8.0, 8.0),
-            corner_radius: p_f32(eval_nums, "corner_radius", 0.04).clamp(0.0, 0.25),
-            vignette: p_f32(eval_nums, "vignette", 0.25).clamp(0.0, 1.0),
-            phase_turns: p_f32(eval_nums, "phase_turns", 0.0).rem_euclid(1.0),
-        }),
-        EffectKind::Bloom if !crate::glare::bloom_uses_glare_v3(eval_nums, strs) => Some(GpuOp::Bloom {
-            opacity: op,
-            blend,
-            threshold: p_f32(eval_nums, "threshold", 0.55).clamp(0.0, 4.0),
-            knee: p_f32(eval_nums, "knee", 0.20).clamp(0.0, 2.0),
-            intensity: p_f32(eval_nums, "intensity", 0.85).clamp(0.0, 6.0),
-            radius: p_f32(eval_nums, "radius", 5.0).clamp(0.5, 48.0),
-            wide_weight: p_f32(eval_nums, "wide_weight", 0.20).clamp(0.0, 1.0),
-            exposure_ev: p_f32(eval_nums, "exposure_ev", 0.0).clamp(-4.0, 4.0),
-            threshold_mode: match p_str(strs, "threshold_mode", "max_channel") {
-                "luma" => 1,
-                "unthresholded" => 2,
+        EffectKind::CrtScanlines => {
+            let bloom_val = p_f32(eval_nums, "bloom", 0.35).clamp(0.0, 2.5);
+            // When bloom > 0.02 and layer opacity/blend is non-default, fall back to CPU so blend applies to pre-CRT source!
+            if bloom_val > 0.02 && (op < 0.999 || blend != 0) {
+                return None;
+            }
+            Some(GpuOp::Crt {
+                opacity: op,
+                blend,
+                scanlines: p_f32(eval_nums, "scanlines", 0.45).clamp(0.0, 1.0),
+                pitch: p_f32(eval_nums, "pitch", 3.0).clamp(1.5, 12.0),
+                curvature: p_f32(eval_nums, "curvature", 0.12).clamp(0.0, 0.70),
+                bloom: bloom_val,
+                mask_type: match p_str(strs, "mask_type", "aperture_grille") {
+                    "none" => 0,
+                    "slot_mask" => 2,
+                    "shadow_dot" => 3,
+                    _ => 1,
+                },
+                mask_strength: p_f32(eval_nums, "mask_strength", 0.22).clamp(0.0, 1.0),
+                mask_pitch: p_f32(eval_nums, "mask_pitch", 3.0).clamp(2.0, 12.0),
+                beam_width: p_f32(eval_nums, "beam_width", 0.72).clamp(0.25, 1.5),
+                conv_x: p_f32(eval_nums, "convergence_x", 0.6).clamp(-8.0, 8.0),
+                conv_y: p_f32(eval_nums, "convergence_y", 0.0).clamp(-8.0, 8.0),
+                corner_radius: p_f32(eval_nums, "corner_radius", 0.04).clamp(0.0, 0.25),
+                vignette: p_f32(eval_nums, "vignette", 0.25).clamp(0.0, 1.0),
+                phase_turns: p_f32(eval_nums, "phase_turns", 0.0).rem_euclid(1.0),
+            })
+        }
+        EffectKind::Bloom if {
+            let gm = p_str(strs, "glare_mode", "legacy");
+            let pv = p_str(strs, "preview_view", "combined");
+            !crate::glare::bloom_uses_glare_v3(eval_nums, strs)
+                || (matches!(gm, "legacy" | "multiscale" | "fog_glow" | "streaks" | "starburst" | "halation")
+                    && matches!(pv, "combined" | "final" | "glare_only"))
+        } => {
+            let gm_str = p_str(strs, "glare_mode", "legacy");
+            let gm = match gm_str {
+                "fog_glow" => 1,
+                "streaks" => 2,
+                "starburst" => 3,
+                "halation" => 4,
                 _ => 0,
-            },
-            tonemap: match p_str(strs, "tonemap", "shoulder") {
-                "peak_preserving" => 1,
-                "legacy_clip" => 2,
-                _ => 0,
-            },
-            alpha_policy: match p_str(strs, "alpha_policy", "preserve") {
-                "expanded_glow" => 1,
-                "opaque_canvas" => 2,
-                _ => 0,
-            },
-            glow_only: p_f32(eval_nums, "glow_only", 0.0) >= 0.5,
-        }),
+            };
+            let pv = p_str(strs, "preview_view", "combined");
+            let nw = p_f32(eval_nums, "near_weight", 0.55).max(0.0);
+            let mw = p_f32(eval_nums, "medium_weight", 0.30).max(0.0);
+            let ww = p_f32(eval_nums, "wide_weight", 0.20).max(0.0);
+            let aw = p_f32(eval_nums, "air_weight", 0.10).max(0.0);
+            let wsum = (nw + mw + ww + aw).max(1e-5);
+            let eff_wide = ((ww + aw * 1.5) / wsum).clamp(0.0, 1.5);
+            let zero_weights = gm_str == "multiscale" && (nw + mw + ww + aw) <= 1e-6;
+            Some(GpuOp::Bloom {
+                opacity: op,
+                blend,
+                threshold: p_f32(eval_nums, "threshold", 0.55).clamp(0.0, 4.0),
+                knee: p_f32(eval_nums, "knee", 0.20).clamp(0.0, 2.0),
+                intensity: if zero_weights { 0.0 } else { p_f32(eval_nums, "intensity", 0.85).clamp(0.0, 6.0) },
+                radius: p_f32(eval_nums, "radius", 5.0).clamp(0.5, 64.0),
+                wide_weight: eff_wide,
+                exposure_ev: p_f32(eval_nums, "exposure_ev", 0.0).clamp(-4.0, 4.0),
+                threshold_mode: match p_str(strs, "threshold_mode", "max_channel") {
+                    "luma" => 1,
+                    "unthresholded" => 2,
+                    "channel_independent" => 3,
+                    _ => 0,
+                },
+                tonemap: match p_str(strs, "tonemap", "shoulder") {
+                    "peak_preserving" => 1,
+                    "legacy_clip" => 2,
+                    _ => 0,
+                },
+                alpha_policy: match p_str(strs, "alpha_policy", "preserve") {
+                    "expanded_glow" => 1,
+                    "opaque_canvas" => 2,
+                    _ => 0,
+                },
+                glow_only: p_f32(eval_nums, "glow_only", 0.0) >= 0.5 || pv == "glare_only",
+                glare_mode: gm,
+                extract_mode: match p_str(strs, "extract_mode", "excess") {
+                    "gated_full" => 1,
+                    "unthresholded" => 2,
+                    _ => 0,
+                },
+                composite_mode: match p_str(strs, "composite_mode", "add") {
+                    "lighten" => 1,
+                    "scatter" => 2,
+                    _ => 0,
+                },
+                tint: [
+                    p_f32(eval_nums, "tint_r", 1.0).clamp(0.0, 4.0),
+                    p_f32(eval_nums, "tint_g", 1.0).clamp(0.0, 4.0),
+                    p_f32(eval_nums, "tint_b", 1.0).clamp(0.0, 4.0),
+                ],
+                source_gain: 2.0f32.powf(p_f32(eval_nums, "source_gain_ev", 0.0).clamp(-4.0, 6.0)),
+                highlight_limit: p_f32(eval_nums, "highlight_limit", 0.0).clamp(0.0, 64.0),
+                fog_tail: p_f32(eval_nums, "fog_tail", 0.65).clamp(0.0, 2.0),
+                streak_count: p_f32(eval_nums, "streak_count", if gm == 3 { 6.0 } else { 2.0 }).round().clamp(1.0, 12.0) as u32,
+                streak_angle_rad: p_f32(eval_nums, "streak_angle_deg", 0.0).to_radians(),
+                streak_length: p_f32(eval_nums, "streak_length", 64.0).clamp(2.0, 240.0),
+                streak_decay: p_f32(eval_nums, "streak_decay", 0.92).clamp(0.5, 0.995),
+                halation_spread: p_f32(eval_nums, "halation_spread", 18.0).clamp(1.0, 96.0),
+            })
+        }
         EffectKind::Sharpen => Some(GpuOp::Sharpen {
             opacity: op,
             blend,
@@ -592,18 +660,24 @@ struct GpuDeviceState {
     p_blur_h: wgpu::ComputePipeline,
     p_blur_v: wgpu::ComputePipeline,
     p_bloom_combine: wgpu::ComputePipeline,
+    p_glare_streaks: wgpu::ComputePipeline,
     p_sharpen_combine: wgpu::ComputePipeline,
     p_dither_ordered: wgpu::ComputePipeline,
 }
 
 impl GpuDeviceState {
-    fn ensure_buffers(&mut self, pixels: usize) {
+    fn ensure_buffers(&mut self, pixels: usize) -> bool {
+        let bytes = (pixels * 4) as u64;
+        let max_bind = self.device.limits().max_storage_buffer_binding_size as u64;
+        if bytes > max_bind {
+            return false;
+        }
         if let Some(ref b) = self.buffers {
-            if b.pixel_cap >= pixels {
-                return;
+            // Reallocate down if an earlier 8K render pinned >4x current working size (>64 MB wasted VRAM)
+            if b.pixel_cap >= pixels && !(b.pixel_cap > pixels.saturating_mul(4) && b.pixel_cap > 4_000_000) {
+                return true;
             }
         }
-        let bytes = (pixels * 4) as u64;
         let mk_storage = |label: &str, extra: wgpu::BufferUsages| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -627,6 +701,7 @@ impl GpuDeviceState {
             staging,
             bind_groups: HashMap::with_capacity(16),
         });
+        true
     }
 }
 
@@ -845,6 +920,7 @@ impl GpuManager {
         let p_blur_h = mk_pipe("cs_blur_h");
         let p_blur_v = mk_pipe("cs_blur_v");
         let p_bloom_combine = mk_pipe("cs_bloom_combine");
+        let p_glare_streaks = mk_pipe("cs_glare_streaks");
         let p_sharpen_combine = mk_pipe("cs_sharpen_combine");
         let p_dither_ordered = mk_pipe("cs_dither_ordered");
 
@@ -868,6 +944,7 @@ impl GpuManager {
             p_blur_h,
             p_blur_v,
             p_bloom_combine,
+            p_glare_streaks,
             p_sharpen_combine,
             p_dither_ordered,
         });
@@ -949,14 +1026,20 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
         guard.init_device();
     }
     let st = guard.active.as_mut()?;
-    st.ensure_buffers(pixels);
+    if !st.ensure_buffers(pixels) {
+        return None;
+    }
 
-    // Upload any DitherOrdered palette LUT once (only first DitherOrdered in batch; batch builder splits if >1)
+    // Reject batches with >1 DitherOrdered op (caller must split) or oversized LUT/palette slices
+    let mut seen_dither = false;
     for op in ops {
         if let GpuOp::DitherOrdered { lut_packed, palette_rgba, .. } = op {
+            if seen_dither || lut_packed.len() > 8192 || palette_rgba.len() > 256 {
+                return None;
+            }
+            seen_dither = true;
             st.queue.write_buffer(&st.extra_buf, 4096 * 4, bytemuck::cast_slice(lut_packed));
             st.queue.write_buffer(&st.extra_buf, 12288 * 4, bytemuck::cast_slice(palette_rgba));
-            break;
         }
     }
 
@@ -978,6 +1061,7 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
         BlurH,
         BlurV,
         BloomCombine,
+        GlareStreaks,
         SharpenCombine,
         DitherOrdered,
     }
@@ -1114,11 +1198,17 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
             GpuOp::Bloom {
                 opacity, blend, threshold, knee, intensity, radius, wide_weight,
                 exposure_ev, threshold_mode, tonemap, alpha_policy, glow_only,
+                glare_mode, extract_mode, composite_mode, tint, source_gain,
+                highlight_limit, fog_tail, streak_count, streak_angle_rad,
+                streak_length, streak_decay, halation_spread,
             } => {
-                // Blend near + wide effective sigma cleanly inside GPU Gaussian passes
-                let eff_sigma = (radius * (0.95 + wide_weight * 1.15)).clamp(0.5, 24.0);
-                // Half-res bloom blur on large images when sigma >= 2.5 (8x fewer GPU taps, visually identical!)
-                let half_b = w >= 512 && h >= 512 && eff_sigma >= 2.5;
+                let res_scale = (h as f32 / 1080.0).clamp(0.25, 4.0);
+                let eff_sigma = match *glare_mode {
+                    1 => (radius * (1.1 + fog_tail * 0.9)).clamp(0.8, 28.0),
+                    4 => (halation_spread * res_scale).clamp(1.0, 28.0),
+                    _ => (radius * (0.95 + wide_weight * 1.15)).clamp(0.5, 24.0),
+                };
+                let half_b = w >= 512 && h >= 512 && (eff_sigma >= 2.5 || matches!(*glare_mode, 2 | 3));
                 let (bw, bh, bsig) = if half_b {
                     (((w + 1) / 2).max(2), ((h + 1) / 2).max(2), eff_sigma * 0.5)
                 } else {
@@ -1126,24 +1216,46 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
                 };
                 let ext_p = GpuParams {
                     u0: [bw, bh, *threshold_mode, *alpha_policy],
-                    u1: [w, h, 0, 0],
-                    f0: [1.0, *threshold, *knee, 0.0],
+                    u1: [w, h, *extract_mode, 0],
+                    f0: [1.0, *threshold, *knee, *source_gain],
+                    f1: [*highlight_limit, 0.0, 0.0, 0.0],
                     ..Default::default()
                 };
-                let bh_p = GpuParams { u0: [bw, bh, 0, 0], f0: [1.0, bsig, 0.0, 0.0], ..Default::default() };
-                let bv_p = GpuParams { u0: [bw, bh, 0, 0], f0: [1.0, bsig, 0.0, 0.0], ..Default::default() };
+                let combine_tint = if *glare_mode == 4 {
+                    [tint[0] * 1.15, tint[1] * 0.42, tint[2] * 0.12]
+                } else {
+                    *tint
+                };
                 let cb_p = GpuParams {
                     u0: [w, h, *tonemap, *blend],
-                    u1: [*alpha_policy, if *glow_only { 1 } else { 0 }, bw, bh],
+                    u1: [*alpha_policy, (if *glow_only { 1 } else { 0 }) | ((*composite_mode & 3) << 1), bw, bh],
                     f0: [*opacity, *intensity, 2.0f32.powf(*exposure_ev), 0.0],
+                    f1: [combine_tint[0], combine_tint[1], combine_tint[2], 0.0],
                     ..Default::default()
                 };
-                if !push_pass_dim(&mut uniforms, &mut passes, PassKind::BloomExtract, cur, 2, 3, ext_p, bw, bh)
-                    || !push_pass_dim(&mut uniforms, &mut passes, PassKind::BlurH, 2, 3, 2, bh_p, bw, bh)
-                    || !push_pass_dim(&mut uniforms, &mut passes, PassKind::BlurV, 3, 2, 3, bv_p, bw, bh)
-                    || !push_pass(&mut uniforms, &mut passes, PassKind::BloomCombine, cur, nxt, 2, cb_p)
-                {
-                    return None;
+                if matches!(*glare_mode, 2 | 3) {
+                    let s_len = (streak_length * res_scale * if half_b { 0.5 } else { 1.0 }).clamp(2.0, 120.0);
+                    let st_p = GpuParams {
+                        u0: [bw, bh, *streak_count, 0],
+                        f0: [1.0, *streak_angle_rad, s_len, *streak_decay],
+                        ..Default::default()
+                    };
+                    if !push_pass_dim(&mut uniforms, &mut passes, PassKind::BloomExtract, cur, 2, 3, ext_p, bw, bh)
+                        || !push_pass_dim(&mut uniforms, &mut passes, PassKind::GlareStreaks, 2, 3, 2, st_p, bw, bh)
+                        || !push_pass(&mut uniforms, &mut passes, PassKind::BloomCombine, cur, nxt, 3, cb_p)
+                    {
+                        return None;
+                    }
+                } else {
+                    let bh_p = GpuParams { u0: [bw, bh, 0, 0], f0: [1.0, bsig, 0.0, 0.0], ..Default::default() };
+                    let bv_p = GpuParams { u0: [bw, bh, 0, 0], f0: [1.0, bsig, 0.0, 0.0], ..Default::default() };
+                    if !push_pass_dim(&mut uniforms, &mut passes, PassKind::BloomExtract, cur, 2, 3, ext_p, bw, bh)
+                        || !push_pass_dim(&mut uniforms, &mut passes, PassKind::BlurH, 2, 3, 2, bh_p, bw, bh)
+                        || !push_pass_dim(&mut uniforms, &mut passes, PassKind::BlurV, 3, 2, 3, bv_p, bw, bh)
+                        || !push_pass(&mut uniforms, &mut passes, PassKind::BloomCombine, cur, nxt, 2, cb_p)
+                    {
+                        return None;
+                    }
                 }
                 cur = nxt;
             }
@@ -1314,6 +1426,7 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
             PassKind::BlurH => &st.p_blur_h,
             PassKind::BlurV => &st.p_blur_v,
             PassKind::BloomCombine => &st.p_bloom_combine,
+            PassKind::GlareStreaks => &st.p_glare_streaks,
             PassKind::SharpenCombine => &st.p_sharpen_combine,
             PassKind::DitherOrdered => &st.p_dither_ordered,
         };
@@ -1343,6 +1456,121 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
     drop(data);
     bufs.staging.unmap();
     Some(out)
+}
+
+/// Report which backend (`"gpu"` vs `"cpu"`) will execute a given `EffectLayer` (IMP-003 diagnostics).
+pub fn effect_layer_gpu_backend(layer: &EffectLayer, base_cfg: &RenderConfig, ctx: &RenderContext) -> &'static str {
+    if is_gpu_active() && try_build_gpu_op(layer, &layer.params, &layer.string_params, layer.opacity, ctx, base_cfg).is_some() {
+        "gpu"
+    } else {
+        "cpu"
+    }
+}
+
+/// Opt-in, Naga-validated custom WGSL compute shader execution on the shared wgpu device (BUG-009 / A35).
+/// Expects bindings `@group(0) @binding(0)` src_buf (`array<u32>`), `@binding(1)` dst_buf (`array<u32>`),
+/// `@binding(2)` aux_buf (`array<u32>`), `@binding(3)` uniform `GpuParams`, `@binding(4)` extra_buf.
+pub fn execute_custom_wgsl_shader(
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    raw_pkg_json: &str,
+    user_params: &[f32],
+) -> Result<Vec<u8>, String> {
+    let report = crate::graph::validate_custom_shader_package_json(raw_pkg_json);
+    if !report.valid {
+        return Err(format!("Custom shader rejected: {}", report.errors.join("; ")));
+    }
+    let pkg: crate::graph::CustomShaderPackage =
+        serde_json::from_str(raw_pkg_json).map_err(|e| format!("Manifest parse error: {e}"))?;
+    let pixels = (w as usize).checked_mul(h as usize).ok_or_else(|| "Image dimensions overflow".to_string())?;
+    if pixels == 0 || pixels > MAX_GPU_PIXELS || src_rgba.len() != pixels * 4 {
+        return Err("Invalid image dimensions or buffer size for custom shader".into());
+    }
+    let mut g = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    if !g.initialized {
+        g.init_device();
+    }
+    let Some(ref mut st) = g.active else {
+        return Err("No hardware GPU adapter active for custom WGSL execution".into());
+    };
+    if !st.ensure_buffers(pixels) {
+        return Err("Image exceeds GPU storage buffer limits".into());
+    }
+    st.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = st.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(&pkg.id),
+        source: wgpu::ShaderSource::Wgsl(pkg.wgsl_source.into()),
+    });
+    let pl_layout = st.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("custom_wgsl_pl"),
+        bind_group_layouts: &[&st.bgl],
+        push_constant_ranges: &[],
+    });
+    let pipe = st.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(&pkg.id),
+        layout: Some(&pl_layout),
+        module: &module,
+        entry_point: Some(pkg.entry_point.trim()),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    if let Some(err) = pollster::block_on(st.device.pop_error_scope()) {
+        return Err(format!("GPU pipeline validation failed: {err}"));
+    }
+
+    let mut params = GpuParams::default();
+    params.u0 = [w, h, user_params.len() as u32, 0];
+    let p_at = |i: usize| user_params.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+    params.f0 = [1.0, p_at(0), p_at(1), p_at(2)];
+    params.f1 = [p_at(3), p_at(4), p_at(5), p_at(6)];
+    st.queue.write_buffer(&st.uniform_buf, 0, bytemuck::bytes_of(&params));
+
+    let bufs_mut = st.buffers.as_mut().ok_or_else(|| "Missing GPU buffers".to_string())?;
+    let byte_len = (pixels * 4) as u64;
+    st.queue.write_buffer(&bufs_mut.buf_a, 0, src_rgba);
+    let bg = st.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("custom_wgsl_bg"),
+        layout: &st.bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: bufs_mut.buf_a.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: bufs_mut.buf_b.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: bufs_mut.buf_aux1.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &st.uniform_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(UNIFORM_SLOT_BYTES as u64),
+                }),
+            },
+            wgpu::BindGroupEntry { binding: 4, resource: st.extra_buf.as_entire_binding() },
+        ],
+    });
+    let mut encoder = st.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("custom_wgsl_enc"),
+    });
+    {
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        cpass.set_pipeline(&pipe);
+        cpass.set_bind_group(0, &bg, &[0]);
+        cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
+    }
+    encoder.copy_buffer_to_buffer(&bufs_mut.buf_b, 0, &bufs_mut.staging, 0, byte_len);
+    st.queue.submit(Some(encoder.finish()));
+
+    let slice = bufs_mut.staging.slice(0..byte_len);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    st.device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|_| "GPU readback channel dropped".to_string())?
+        .map_err(|e| format!("GPU readback map error: {e}"))?;
+    let out = slice.get_mapped_range().to_vec();
+    bufs_mut.staging.unmap();
+    Ok(out)
 }
 
 const EFFECTS_WGSL: &str = r#"
@@ -1423,7 +1651,13 @@ fn blend_ch(df: f32, sf: f32, mode: u32) -> f32 {
         case 6u: { return min(df, sf); }
         case 7u: { return abs(df - sf); }
         case 8u: { return max(df - sf, 0.0); }
-        case 9u: { return (1.0 - 2.0 * sf) * df * df + 2.0 * sf * df; }
+        case 9u: {
+            if (sf <= 0.5) {
+                return df - (1.0 - 2.0 * sf) * df * (1.0 - df);
+            }
+            let d = select(sqrt(max(df, 0.0)), ((16.0 * df - 12.0) * df + 4.0) * df, df <= 0.25);
+            return df + (2.0 * sf - 1.0) * (d - df);
+        }
         case 10u: { return select(1.0 - 2.0 * (1.0 - df) * (1.0 - sf), 2.0 * df * sf, sf < 0.5); }
         case 11u: { return select(min(df / max(1.0 - sf, 0.001), 1.0), 1.0, sf >= 0.999); }
         case 12u: { return select(1.0 - min((1.0 - df) / max(sf, 0.001), 1.0), 0.0, sf <= 0.001); }
@@ -1435,13 +1669,20 @@ fn apply_layer_blend(orig: vec4<f32>, proc_c: vec4<f32>, opacity: f32, mode: u32
     if (opacity >= 0.9999 && mode == 0u) {
         return proc_c;
     }
-    let sa = proc_c.w * opacity;
+    let sa = clamp(proc_c.w * opacity, 0.0, 1.0);
     if (sa <= 1e-4) { return orig; }
-    let r = orig.x * (1.0 - sa) + blend_ch(orig.x, proc_c.x, mode) * sa;
-    let g = orig.y * (1.0 - sa) + blend_ch(orig.y, proc_c.y, mode) * sa;
-    let b = orig.z * (1.0 - sa) + blend_ch(orig.z, proc_c.z, mode) * sa;
-    let a = clamp(orig.w + (1.0 - orig.w) * sa, 0.0, 1.0);
-    return vec4<f32>(r, g, b, a);
+    let da = clamp(orig.w, 0.0, 1.0);
+    let ao = clamp(sa + da * (1.0 - sa), 0.0, 1.0);
+    if (ao <= 1e-4) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
+    let inv_ao = 1.0 / ao;
+    let dst_w = da * (1.0 - sa);
+    let cr = (1.0 - da) * proc_c.x + da * blend_ch(orig.x, proc_c.x, mode);
+    let cg = (1.0 - da) * proc_c.y + da * blend_ch(orig.y, proc_c.y, mode);
+    let cb = (1.0 - da) * proc_c.z + da * blend_ch(orig.z, proc_c.z, mode);
+    let r = (sa * cr + dst_w * orig.x) * inv_ao;
+    let g = (sa * cg + dst_w * orig.y) * inv_ao;
+    let b = (sa * cb + dst_w * orig.z) * inv_ao;
+    return vec4<f32>(clamp(r, 0.0, 1.0), clamp(g, 0.0, 1.0), clamp(b, 0.0, 1.0), ao);
 }
 
 fn map_coord(v: i32, len: i32, border: u32) -> i32 {
@@ -1707,21 +1948,44 @@ fn cs_crt(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_buf[idx] = pack_rgba(apply_layer_blend(orig, vec4<f32>(out_rgb, out_a), u.f0.x, u.u0.w));
 }
 
-// 5. Bloom Extract (with optional 2x linear box downsample) + Separable Blur H/V + Bloom Combine
-fn bloom_extract_pixel(c: vec4<f32>, tmode: u32, apol: u32, thresh: f32, knee: f32) -> vec3<f32> {
-    var lin = srgb_to_lin3(c.xyz);
-    if (apol != 2u) { lin = lin * c.w; }
-    if (tmode == 2u) { return lin; }
-    let b = select(luma709(lin), max(lin.x, max(lin.y, lin.z)), tmode == 0u);
-    var contrib: f32;
+// 5. Bloom / Glare v3 Extract (with optional 2x linear box downsample) + Blur / Streaks + Combine
+fn soft_knee_excess(v: f32, thresh: f32, knee: f32) -> f32 {
     if (knee <= 1e-5) {
-        contrib = max(b - thresh, 0.0);
-    } else {
-        let s = clamp(b - thresh + knee, 0.0, 2.0 * knee);
-        contrib = max(max(b - thresh, s * s / (4.0 * knee)), 0.0);
+        return max(v - thresh, 0.0);
     }
-    let sc = clamp(contrib / max(b, 1e-6), 0.0, 1.0);
-    return lin * sc;
+    let s = clamp(v - thresh + knee, 0.0, 2.0 * knee);
+    return max(max(v - thresh, s * s / (4.0 * knee)), 0.0);
+}
+
+fn bloom_extract_pixel(c: vec4<f32>, tmode: u32, apol: u32, emode: u32, thresh: f32, knee: f32, src_gain: f32, hl_lim: f32) -> vec3<f32> {
+    var lin = srgb_to_lin3(c.xyz) * max(src_gain, 0.0);
+    if (apol != 2u) { lin = lin * c.w; }
+    var res: vec3<f32>;
+    if (tmode == 2u || emode == 2u) {
+        res = lin;
+    } else if (tmode == 3u) {
+        // channel_independent soft knee (exact CPU parity)
+        let rx = soft_knee_excess(lin.x, thresh, knee);
+        let ry = soft_knee_excess(lin.y, thresh, knee);
+        let rz = soft_knee_excess(lin.z, thresh, knee);
+        if (emode == 1u) {
+            let sx = select(0.0, clamp(rx / max(lin.x - thresh + knee, 1e-5), 0.0, 1.0), lin.x > thresh - knee);
+            let sy = select(0.0, clamp(ry / max(lin.y - thresh + knee, 1e-5), 0.0, 1.0), lin.y > thresh - knee);
+            let sz = select(0.0, clamp(rz / max(lin.z - thresh + knee, 1e-5), 0.0, 1.0), lin.z > thresh - knee);
+            res = vec3<f32>(lin.x * sx, lin.y * sy, lin.z * sz);
+        } else {
+            res = vec3<f32>(rx, ry, rz);
+        }
+    } else {
+        let b = select(luma709(lin), max(lin.x, max(lin.y, lin.z)), tmode == 0u);
+        let contrib = soft_knee_excess(b, thresh, knee);
+        let sc = select(clamp(contrib / max(b, 1e-6), 0.0, 1.0), select(0.0, clamp(contrib / max(b - thresh + knee, 1e-5), 0.0, 1.0), b > thresh - knee), emode == 1u);
+        res = lin * sc;
+    }
+    if (hl_lim > 1e-4) {
+        res = min(res, vec3<f32>(hl_lim));
+    }
+    return res;
 }
 
 @compute @workgroup_size(16, 16)
@@ -1730,24 +1994,62 @@ fn cs_bloom_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= dw || gid.y >= dh) { return; }
     let sw = select(dw, u.u1.x, u.u1.x > 0u);
     let sh = select(dh, u.u1.y, u.u1.y > 0u);
-    let tmode = u.u0.z; let apol = u.u0.w;
+    let tmode = u.u0.z; let apol = u.u0.w; let emode = u.u1.z;
     let thresh = u.f0.y; let knee = u.f0.z;
+    let src_gain = select(1.0, u.f0.w, u.f0.w > 1e-5);
+    let hl_lim = u.f1.x;
     var out_lin: vec3<f32>;
     if (sw == dw && sh == dh) {
         let c = unpack_rgba(src_buf[gid.y * sw + gid.x]);
-        out_lin = bloom_extract_pixel(c, tmode, apol, thresh, knee);
+        out_lin = bloom_extract_pixel(c, tmode, apol, emode, thresh, knee, src_gain, hl_lim);
     } else {
         let sx0 = min(gid.x * 2u, sw - 1u);
         let sx1 = min(sx0 + 1u, sw - 1u);
         let sy0 = min(gid.y * 2u, sh - 1u);
         let sy1 = min(sy0 + 1u, sh - 1u);
-        let e00 = bloom_extract_pixel(unpack_rgba(src_buf[sy0 * sw + sx0]), tmode, apol, thresh, knee);
-        let e10 = bloom_extract_pixel(unpack_rgba(src_buf[sy0 * sw + sx1]), tmode, apol, thresh, knee);
-        let e01 = bloom_extract_pixel(unpack_rgba(src_buf[sy1 * sw + sx0]), tmode, apol, thresh, knee);
-        let e11 = bloom_extract_pixel(unpack_rgba(src_buf[sy1 * sw + sx1]), tmode, apol, thresh, knee);
+        let e00 = bloom_extract_pixel(unpack_rgba(src_buf[sy0 * sw + sx0]), tmode, apol, emode, thresh, knee, src_gain, hl_lim);
+        let e10 = bloom_extract_pixel(unpack_rgba(src_buf[sy0 * sw + sx1]), tmode, apol, emode, thresh, knee, src_gain, hl_lim);
+        let e01 = bloom_extract_pixel(unpack_rgba(src_buf[sy1 * sw + sx0]), tmode, apol, emode, thresh, knee, src_gain, hl_lim);
+        let e11 = bloom_extract_pixel(unpack_rgba(src_buf[sy1 * sw + sx1]), tmode, apol, emode, thresh, knee, src_gain, hl_lim);
         out_lin = (e00 + e10 + e01 + e11) * 0.25;
     }
     dst_buf[gid.y * dw + gid.x] = pack_rgba(vec4<f32>(lin_to_srgb3(out_lin), 1.0));
+}
+
+@compute @workgroup_size(16, 16)
+fn cs_glare_streaks(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = i32(u.u0.x); let h = i32(u.u0.y);
+    if (i32(gid.x) >= w || i32(gid.y) >= h) { return; }
+    let count = max(u.u0.z, 1u);
+    let base_ang = u.f0.y;
+    let len_px = max(u.f0.z, 2.0);
+    let decay = clamp(u.f0.w, 0.5, 0.995);
+    let steps = clamp(i32(round(len_px)), 4, 48);
+    let step_len = max(len_px / f32(steps), 1.0);
+    var acc = vec3<f32>(0.0);
+    for (var k = 0u; k < count; k = k + 1u) {
+        let ang = base_ang + f32(k) * 3.14159265 / f32(count);
+        let dx = cos(ang) * step_len;
+        let dy = sin(ang) * step_len;
+        var wgt = 1.0;
+        var sum = vec3<f32>(0.0);
+        for (var s = 1; s <= steps; s = s + 1) {
+            wgt = wgt * decay;
+            let sf = f32(s);
+            let x1 = i32(round(f32(gid.x) + dx * sf));
+            let y1 = i32(round(f32(gid.y) + dy * sf));
+            if (x1 >= 0 && x1 < w && y1 >= 0 && y1 < h) {
+                sum = sum + srgb_to_lin3(unpack_rgba(src_buf[u32(y1) * u.u0.x + u32(x1)]).xyz) * wgt;
+            }
+            let x2 = i32(round(f32(gid.x) - dx * sf));
+            let y2 = i32(round(f32(gid.y) - dy * sf));
+            if (x2 >= 0 && x2 < w && y2 >= 0 && y2 < h) {
+                sum = sum + srgb_to_lin3(unpack_rgba(src_buf[u32(y2) * u.u0.x + u32(x2)]).xyz) * wgt;
+            }
+        }
+        acc = acc + sum / (f32(count) * 4.0);
+    }
+    dst_buf[gid.y * u.u0.x + gid.x] = pack_rgba(vec4<f32>(lin_to_srgb3(acc), 1.0));
 }
 
 @compute @workgroup_size(16, 16)
@@ -1863,19 +2165,34 @@ fn cs_bloom_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c11 = srgb_to_lin3(unpack_rgba(aux_buf[cy1 * gw + cx1]).xyz);
         g = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
     }
-    let tmap = u.u0.z; let apol = u.u1.x; let glow_only = u.u1.y != 0u;
+    let tmap = u.u0.z; let apol = u.u1.x;
+    let glow_only = (u.u1.y & 1u) != 0u;
+    let comp_mode = (u.u1.y >> 1u) & 3u;
     let intensity = u.f0.y; let gain = u.f0.z;
+    let tint_sum = u.f1.x + u.f1.y + u.f1.z;
+    let tint = select(vec3<f32>(1.0), u.f1.xyz, tint_sum > 1e-4);
     if (apol == 0u && orig.w <= 1e-4) {
         dst_buf[idx] = 0u;
         return;
     }
     let e = srgb_to_lin3(orig.xyz);
-    let lin = select(e + g * intensity, g * intensity, glow_only);
+    let gt = g * intensity * tint;
+    var lin: vec3<f32>;
+    if (glow_only) {
+        lin = gt;
+    } else if (comp_mode == 1u) {
+        lin = max(e, gt);
+    } else if (comp_mode == 2u) {
+        let f = clamp(intensity, 0.0, 1.0);
+        lin = max(e * (1.0 - f * 0.25) + gt, vec3<f32>(0.0));
+    } else {
+        lin = e + gt;
+    }
     let mapped = tonemap_vec(lin, gain, tmap);
     var out_a = orig.w;
     if (apol == 2u) { out_a = 1.0; }
     else if (apol == 1u) {
-        let ga = clamp(max(g.x, max(g.y, g.z)) * intensity, 0.0, 1.0);
+        let ga = clamp(max(gt.x, max(gt.y, gt.z)), 0.0, 1.0);
         out_a = max(orig.w, ga);
     }
     dst_buf[idx] = pack_rgba(apply_layer_blend(orig, vec4<f32>(lin_to_srgb3(mapped), out_a), u.f0.x, u.u0.w));
@@ -2027,12 +2344,50 @@ fn cs_pixelate(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // 10. Ordered / Matrix / Blue Noise / Halftone Dithering (RGB555 LUT Quantization + Pixel Scale!)
-fn bayer2(x: u32, y: u32) -> f32 {
-    let idx = ((y & 1u) << 1u) | (x & 1u);
-    var v = 0u;
-    if (idx == 1u) { v = 2u; } else if (idx == 2u) { v = 3u; } else if (idx == 3u) { v = 1u; }
-    return (f32(v) + 0.5) * 0.25;
-}
+const CLUSTERED_DOT_4 = array<u32, 16>(
+    12u, 5u, 6u, 13u,
+    4u, 0u, 1u, 7u,
+    11u, 3u, 2u, 8u,
+    15u, 10u, 9u, 14u
+);
+const CLUSTERED_DOT_8 = array<u32, 64>(
+    24u, 10u, 12u, 26u, 35u, 47u, 49u, 37u,
+    8u, 0u, 2u, 14u, 45u, 59u, 61u, 51u,
+    22u, 6u, 4u, 16u, 43u, 57u, 63u, 53u,
+    30u, 20u, 18u, 28u, 33u, 41u, 55u, 39u,
+    34u, 46u, 48u, 36u, 25u, 11u, 13u, 27u,
+    44u, 58u, 60u, 50u, 9u, 1u, 3u, 15u,
+    42u, 56u, 62u, 52u, 23u, 7u, 5u, 17u,
+    32u, 40u, 54u, 38u, 31u, 21u, 19u, 29u
+);
+const DIAGONAL_4 = array<u32, 16>(
+    0u, 4u, 8u, 12u,
+    13u, 1u, 5u, 9u,
+    10u, 14u, 2u, 6u,
+    7u, 11u, 15u, 3u
+);
+const HORIZ_4 = array<u32, 16>(
+    0u, 1u, 2u, 3u,
+    8u, 9u, 10u, 11u,
+    4u, 5u, 6u, 7u,
+    12u, 13u, 14u, 15u
+);
+const VERT_4 = array<u32, 16>(
+    0u, 8u, 4u, 12u,
+    1u, 9u, 5u, 13u,
+    2u, 10u, 6u, 14u,
+    3u, 11u, 7u, 15u
+);
+const CROSSHATCH_8 = array<u32, 64>(
+    0u, 16u, 32u, 48u, 4u, 20u, 36u, 52u,
+    56u, 8u, 24u, 40u, 60u, 12u, 28u, 44u,
+    40u, 56u, 1u, 17u, 44u, 60u, 5u, 21u,
+    24u, 48u, 57u, 9u, 28u, 52u, 61u, 13u,
+    18u, 34u, 50u, 2u, 22u, 38u, 54u, 6u,
+    10u, 26u, 42u, 58u, 14u, 30u, 46u, 62u,
+    3u, 19u, 35u, 51u, 7u, 23u, 39u, 55u,
+    59u, 11u, 27u, 43u, 63u, 15u, 31u, 47u
+);
 
 fn bayer_rec(x: u32, y: u32, bits: u32) -> f32 {
     let yx = y ^ x;
@@ -2071,6 +2426,12 @@ fn sample_dither_threshold(px: i32, py: i32, algo: u32, pscale: i32, ox: i32, oy
             let fy = (uy + u32(fract(f32(frame) * 0.5698403) * 64.0)) & 63u;
             return (f32(extra_buf[fy * 64u + fx]) + 0.5) / 65536.0;
         }
+        case 7u: { return (f32(CLUSTERED_DOT_4[(uy & 3u) * 4u + (ux & 3u)]) + 0.5) / 16.0; }
+        case 8u: { return (f32(CLUSTERED_DOT_8[(uy & 7u) * 8u + (ux & 7u)]) + 0.5) / 64.0; }
+        case 9u: { return (f32(DIAGONAL_4[(uy & 3u) * 4u + (ux & 3u)]) + 0.5) / 16.0; }
+        case 10u: { return (f32(HORIZ_4[(uy & 3u) * 4u + (ux & 3u)]) + 0.5) / 16.0; }
+        case 11u: { return (f32(VERT_4[(uy & 3u) * 4u + (ux & 3u)]) + 0.5) / 16.0; }
+        case 12u: { return (f32(CROSSHATCH_8[(uy & 7u) * 8u + (ux & 7u)]) + 0.5) / 64.0; }
         case 13u: {
             let fxf = f32(sx) + f32(frame % 64u) * 5.588238;
             let fyf = f32(sy) + f32(frame % 64u) * 5.588238;

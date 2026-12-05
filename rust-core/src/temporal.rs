@@ -52,11 +52,11 @@ pub fn fx_temporal_echo(
         return src_rgba.to_vec();
     }
     let mode = strs.get("mode").map(|s| s.as_str()).unwrap_or("echo");
-    let decay = nums.get("decay").copied().unwrap_or(0.75).clamp(0.0, 0.98);
-    let delay_frames = nums.get("delay_frames").copied().unwrap_or(1.0).round().clamp(1.0, 24.0) as usize;
-    let window_frames = nums.get("window_frames").copied().unwrap_or(6.0).round().clamp(2.0, 24.0) as usize;
-    let gain = nums.get("feedback_gain").copied().unwrap_or(0.82).clamp(0.0, 0.99);
-    let motion_thresh = nums.get("motion_thresh").copied().unwrap_or(0.08).clamp(0.01, 0.5);
+    let decay = finite_guard(nums.get("decay").copied().unwrap_or(0.75), 0.75).clamp(0.0, 0.98);
+    let delay_frames = (finite_guard(nums.get("delay_frames").copied().unwrap_or(1.0), 1.0).round().clamp(1.0, 24.0) as usize).max(1);
+    let window_frames = (finite_guard(nums.get("window_frames").copied().unwrap_or(6.0), 6.0).round().clamp(2.0, 24.0) as usize).max(2);
+    let gain = finite_guard(nums.get("feedback_gain").copied().unwrap_or(0.82), 0.82).clamp(0.0, 0.99);
+    let motion_thresh = finite_guard(nums.get("motion_thresh").copied().unwrap_or(0.08), 0.08).clamp(0.01, 0.5);
 
     // R15: zero feedback/decay in recursive_feedback or echo must be exact identity
     if (mode == "recursive_feedback" && gain <= 1e-6) || (mode == "echo" && decay <= 1e-6) {
@@ -66,19 +66,38 @@ pub fn fx_temporal_echo(
     let Some(st) = state else {
         return src_rgba.to_vec();
     };
-    push_ring_idempotent(st, w, h, ctx, src_rgba, window_frames.max(delay_frames + 2));
-
-    let ring_len = st.ring.len();
-    if ring_len <= 1 && mode != "recursive_feedback" {
-        return src_rgba.to_vec();
+    if mode != "recursive_feedback" {
+        push_ring_idempotent(st, w, h, ctx, src_rgba, window_frames.max(delay_frames + 2));
+        if st.ring.len() <= 1 {
+            return src_rgba.to_vec();
+        }
     }
 
     let mut out = vec![0u8; n * 4];
     match mode {
         "recursive_feedback" => {
-            // Explicit delayed return + clamped half-life feedback gain (R15 / R31 / R32)
+            // Reset ring cleanly on resize or backward seek
+            if st.w != w || st.h != h
+                || st.ring.back().map(|(f, _, _)| ctx.frame_idx < *f).unwrap_or(false)
+            {
+                st.ring.clear();
+                st.prev_output = None;
+                st.prev_prev_output = None;
+                st.w = w;
+                st.h = h;
+            }
             let is_same_frame = st.prev_output.as_ref().map(|(f, _)| *f == ctx.frame_idx).unwrap_or(false);
-            let prev_buf = if is_same_frame {
+            // Tap recursive OUTPUT history at `delay_frames` frames ago (never raw input!)
+            let prev_buf: Option<&[u8]> = if delay_frames > 1 {
+                let base_len = if is_same_frame { st.ring.len().saturating_sub(1) } else { st.ring.len() };
+                if base_len >= delay_frames {
+                    st.ring.get(base_len - delay_frames).map(|(_, _, b)| b.as_slice())
+                } else if is_same_frame {
+                    st.prev_prev_output.as_ref().map(|(_, b)| b.as_slice())
+                } else {
+                    st.prev_output.as_ref().map(|(_, b)| b.as_slice())
+                }
+            } else if is_same_frame {
                 st.prev_prev_output.as_ref().map(|(_, b)| b.as_slice())
             } else {
                 st.prev_output.as_ref().map(|(_, b)| b.as_slice())
@@ -106,6 +125,11 @@ pub fn fx_temporal_echo(
             if !is_same_frame {
                 st.prev_prev_output = st.prev_output.take();
                 st.prev_output = Some((ctx.frame_idx, out.clone()));
+                st.ring.push_back((ctx.frame_idx, ctx.time_seconds, out.clone()));
+                let cap = delay_frames.max(window_frames) + 2;
+                while st.ring.len() > cap {
+                    st.ring.pop_front();
+                }
             }
         }
         "median" => {
@@ -309,14 +333,15 @@ pub fn fx_optical_flow(
         return src_rgba.to_vec();
     }
     let mode = strs.get("mode").map(|s| s.as_str()).unwrap_or("flow_feedback");
-    let strength = nums.get("strength").copied().unwrap_or(0.85).clamp(0.0, 3.0);
-    let block_sz = nums.get("block_size").copied().unwrap_or(12.0).round().clamp(6.0, 32.0) as usize;
-    let search_r = nums.get("search_radius").copied().unwrap_or(6.0).round().clamp(2.0, 14.0) as i32;
+    let strength = finite_guard(nums.get("strength").copied().unwrap_or(0.85), 0.85).clamp(0.0, 3.0);
+    let block_sz = (finite_guard(nums.get("block_size").copied().unwrap_or(12.0), 12.0).round().clamp(6.0, 32.0) as usize).max(6);
+    let search_r = (finite_guard(nums.get("search_radius").copied().unwrap_or(6.0), 6.0).round().clamp(2.0, 14.0) as i32).max(2);
 
     let Some(st) = state else {
         return src_rgba.to_vec();
     };
-    if st.w != w || st.h != h {
+    let backward_seek = st.prev_input.as_ref().map(|(f, _)| ctx.frame_idx < *f).unwrap_or(false);
+    if st.w != w || st.h != h || backward_seek {
         st.clear();
         st.w = w;
         st.h = h;
@@ -513,21 +538,33 @@ pub fn eval_spring_step(pos: f32, vel: f32, target: f32, stiffness: f32, damping
 }
 
 pub fn eval_adsr_envelope(t: f32, a: f32, d: f32, s: f32, r: f32, gate_dur: f32) -> f32 {
-    if t < 0.0 {
+    if t < 0.0 || !t.is_finite() {
         return 0.0;
     }
+    let a = finite_guard(a, 0.01).max(1e-4);
+    let d = finite_guard(d, 0.01).max(1e-4);
+    let s = finite_guard(s, 0.7).clamp(0.0, 1.0);
+    let r = finite_guard(r, 0.01).max(1e-4);
+    let gate_dur = finite_guard(gate_dur, 0.0).max(0.0);
+    let eval_active = |x: f32| -> f32 {
+        if x < a {
+            (x / a).clamp(0.0, 1.0)
+        } else {
+            let td = x - a;
+            if td < d {
+                1.0 + (s - 1.0) * (td / d).clamp(0.0, 1.0)
+            } else {
+                s
+            }
+        }
+    };
     if t < gate_dur {
-        if t < a.max(1e-4) {
-            return (t / a.max(1e-4)).clamp(0.0, 1.0);
-        }
-        let td = t - a;
-        if td < d.max(1e-4) {
-            return 1.0 + (s - 1.0) * (td / d.max(1e-4)).clamp(0.0, 1.0);
-        }
-        s.clamp(0.0, 1.0)
+        eval_active(t)
     } else {
+        // Release continuously from the actual envelope level at `gate_dur` (no jump when gate_dur < a + d!)
+        let start_lvl = eval_active(gate_dur.max(0.0));
         let tr = t - gate_dur;
-        (s * (1.0 - (tr / r.max(1e-4)).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+        (start_lvl * (1.0 - (tr / r).clamp(0.0, 1.0))).clamp(0.0, 1.0)
     }
 }
 

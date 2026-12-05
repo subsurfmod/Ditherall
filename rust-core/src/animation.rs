@@ -1862,6 +1862,8 @@ fn effect_kind_name(kind: EffectKind) -> &'static str {
         EffectKind::ChromaticAberration => "ChromaticAberration",
         EffectKind::GlitchSlice => "GlitchSlice",
         EffectKind::VhsWarp => "VhsWarp",
+        EffectKind::VhsOverlay => "VhsOverlay",
+        EffectKind::ScreenShake => "ScreenShake",
         EffectKind::SobelEdge => "SobelEdge",
         EffectKind::Blur => "Blur",
         EffectKind::Sharpen => "Sharpen",

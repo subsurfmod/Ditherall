@@ -21,6 +21,8 @@ Welcome.wizard = {
 }
 
 -- Independent scroll & confirmation state (UX-39)
+Welcome.page_scroll = 0
+Welcome._page_max_scroll = 0
 Welcome.recents_scroll = 0
 Welcome._recents_max_scroll = 0
 Welcome.templates_scroll = 0
@@ -60,7 +62,38 @@ function Welcome.draw(x, y, w, h, state, dispatch)
     local pad = math.min(28, math.max(12, math.floor(w * 0.025)))
     local inner_w = math.min(1180, math.max(280, w - pad * 2))
     local ox = math.floor(x + (w - inner_w) * 0.5)
-    local cy = y + 18
+    local _, full_H = UI.logical_dimensions()
+
+    -- Pre-check tight heights when New Project Wizard is open so nothing overflows off screen
+    local gap = 10
+    local cols = (inner_w >= 1160) and 6 or ((inner_w >= 540) and 3 or 2)
+    local card_h = 58
+    local rows_actions = math.ceil(6 / cols)
+    local compact_wiz = (inner_w < 820)
+    local wh = compact_wiz and 200 or 170
+    local recs_preview = state.recovery_sessions or {}
+    local est_top = 18 + 48 + 12 + (#recs_preview > 0 and 68 or 0)
+    local actions_h = rows_actions * (card_h + gap) + 6
+    local wiz_h = Welcome.wizard_open and (wh + 12) or 0
+    local est_rem_with_actions = h - (est_top + actions_h + wiz_h) - 12
+    local collapse_actions = Welcome.wizard_open and (full_H < 520 or est_rem_with_actions < 140)
+    local min_bottom_h = 140
+    local min_content_h = est_top + (collapse_actions and 0 or actions_h) + wiz_h + min_bottom_h + 12
+    local need_page_scroll = (min_content_h > h + 1)
+    if need_page_scroll then
+        Welcome._page_max_scroll = math.max(0, min_content_h - h)
+        Welcome.page_scroll = math.max(0, math.min(Welcome._page_max_scroll, Welcome.page_scroll or 0))
+        UI.register_scroll_region("welcome_page", x, y, w, h, 5, function(dy)
+            Welcome.page_scroll = math.max(0, math.min(Welcome._page_max_scroll or 0, (Welcome.page_scroll or 0) - dy * 36))
+            return true
+        end)
+    else
+        Welcome._page_max_scroll = 0
+        Welcome.page_scroll = 0
+    end
+
+    UI.push_clip(x, y, w, h)
+    local cy = y + 18 - (Welcome.page_scroll or 0)
 
     -- Header
     love.graphics.setFont(UI.fonts.title)
@@ -72,7 +105,7 @@ function Welcome.draw(x, y, w, h, state, dispatch)
     love.graphics.print(UI.truncate(UI.fonts.xs, "Image Dithering · Multi-Track Video NLE · Seamless Motion & Composition Studio", sub_max), ox, cy + 24)
     if state.status and state.status.has_user_media then
         local rw = math.min(220, math.max(120, math.floor(inner_w * 0.34)))
-        local rlbl = (rw < 180) and "Resume Project →" or "Return to Current Project →"
+        local rlbl = (rw < 210) and "Resume Project →" or "Return to Current Project →"
         if UI.button("home_resume", rlbl, ox + inner_w - rw, cy + 2, rw, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
             dispatch("workspace." .. (state.last_editor_tab or "image"))
         end
@@ -138,62 +171,58 @@ function Welcome.draw(x, y, w, h, state, dispatch)
         Welcome._confirm_dismiss_key = nil
     end
 
-    -- Row 1: Primary Quick-Action Cards (6 clear entry points)
-    local actions = {
-        { id = "media.open_image",   title = "Open Image…",        sub = "Edit photo in Image Studio", primary = true },
-        { id = "media.import_video", title = "Import Video…",      sub = "Cut & process in Video NLE", primary = false },
-        { id = "home.wizard_image",  title = "New Image",          sub = "Custom canvas & layers",     primary = false },
-        { id = "home.wizard_video",  title = "New Video Sequence", sub = "Multi-track A/V timeline",   primary = false },
-        { id = "home.wizard_motion", title = "New Seamless Loop",  sub = "Exact phase-loop artwork",   primary = false },
-        { id = "project.open",       title = "Open .dith Project…",sub = "Supports .dith & .undither", primary = false },
-    }
-    local gap = 10
-    local cols = (inner_w >= 960) and 6 or ((inner_w >= 540) and 3 or 2)
-    local card_w = math.floor((inner_w - gap * (cols - 1)) / cols)
-    local card_h = 58
-    for i, a in ipairs(actions) do
-        local col = (i - 1) % cols
-        local row = math.floor((i - 1) / cols)
-        local cx = ox + col * (card_w + gap)
-        local ry = cy + row * (card_h + gap)
-        local card_id = "home_act_" .. a.id
-        local hov = UI.in_rect(cx, ry, card_w, card_h) and UI.active_id == nil and (UI.press_id == nil or UI.press_id == card_id)
-        if hov and UI.pressed then UI.press_id = card_id end
-        local clicked = hov and UI.released and UI.press_id == card_id
-        UI.set_color(a.primary and (hov and UI.theme.primary_hover or UI.theme.primary_bg) or (hov and UI.theme.surface_hi or UI.theme.surface))
-        love.graphics.rectangle("fill", cx, ry, card_w, card_h)
-        if a.primary then
-            UI.solid_rect_outline(cx, ry, card_w, card_h, UI.theme.primary_bg)
-        elseif hov then
-            UI.solid_rect_outline(cx, ry, card_w, card_h, UI.theme.border_solid)
-        else
-            UI.dotted_rect(cx, ry, card_w, card_h)
-        end
-        love.graphics.setFont(UI.fonts.sm)
-        UI.set_color(a.primary and UI.theme.primary_text or UI.theme.text)
-        love.graphics.print(UI.truncate(UI.fonts.sm, a.title, card_w - 16), cx + 10, ry + 10)
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(a.primary and UI.theme.primary_text or UI.theme.text_dim)
-        love.graphics.print(UI.truncate(UI.fonts.xs, a.sub, card_w - 16), cx + 10, ry + 32)
-        if clicked then
-            if a.id == "home.wizard_image" then
-                Welcome.wizard_open = true; Welcome.wizard.workspace = "image"
-            elseif a.id == "home.wizard_video" then
-                Welcome.wizard_open = true; Welcome.wizard.workspace = "video"
-            elseif a.id == "home.wizard_motion" then
-                Welcome.wizard_open = true; Welcome.wizard.workspace = "motion"
+    -- Row 1: Primary Quick-Action Cards (6 clear entry points; collapsed on tight heights when Wizard is open)
+    if not collapse_actions then
+        local actions = {
+            { id = "media.open_image",   title = "Open Image…",        sub = "Edit photo in Image Studio", primary = true },
+            { id = "media.import_video", title = "Import Video…",      sub = "Cut & process in Video NLE", primary = false },
+            { id = "home.wizard_image",  title = "New Image",          sub = "Custom canvas & layers",     primary = false },
+            { id = "home.wizard_video",  title = "New Video Sequence", sub = "Multi-track A/V timeline",   primary = false },
+            { id = "home.wizard_motion", title = "New Seamless Loop",  sub = "Exact phase-loop artwork",   primary = false },
+            { id = "project.open",       title = "Open .dith Project…",sub = "Supports .dith & .undither", primary = false },
+        }
+        local card_w = math.floor((inner_w - gap * (cols - 1)) / cols)
+        for i, a in ipairs(actions) do
+            local col = (i - 1) % cols
+            local row = math.floor((i - 1) / cols)
+            local cx = ox + col * (card_w + gap)
+            local ry = cy + row * (card_h + gap)
+            local card_id = "home_act_" .. a.id
+            local hov = UI.in_rect(cx, ry, card_w, card_h) and UI.active_id == nil and (UI.press_id == nil or UI.press_id == card_id)
+            if hov and UI.pressed then UI.press_id = card_id end
+            local clicked = hov and UI.released and UI.press_id == card_id
+            UI.set_color(a.primary and (hov and UI.theme.primary_hover or UI.theme.primary_bg) or (hov and UI.theme.surface_hi or UI.theme.surface))
+            love.graphics.rectangle("fill", cx, ry, card_w, card_h)
+            if a.primary then
+                UI.solid_rect_outline(cx, ry, card_w, card_h, UI.theme.primary_bg)
+            elseif hov then
+                UI.solid_rect_outline(cx, ry, card_w, card_h, UI.theme.border_solid)
             else
-                dispatch(a.id)
+                UI.dotted_rect(cx, ry, card_w, card_h)
+            end
+            love.graphics.setFont(UI.fonts.sm)
+            UI.set_color(a.primary and UI.theme.primary_text or UI.theme.text)
+            love.graphics.print(UI.truncate(UI.fonts.sm, a.title, math.max(20, card_w - 20)), cx + 10, ry + 10)
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(a.primary and UI.theme.primary_text or UI.theme.text_dim)
+            love.graphics.print(UI.truncate(UI.fonts.xs, a.sub, math.max(20, card_w - 20)), cx + 10, ry + 32)
+            if clicked then
+                if a.id == "home.wizard_image" then
+                    Welcome.wizard_open = true; Welcome.wizard.workspace = "image"
+                elseif a.id == "home.wizard_video" then
+                    Welcome.wizard_open = true; Welcome.wizard.workspace = "video"
+                elseif a.id == "home.wizard_motion" then
+                    Welcome.wizard_open = true; Welcome.wizard.workspace = "motion"
+                else
+                    dispatch(a.id)
+                end
             end
         end
+        cy = cy + rows_actions * (card_h + gap) + 6
     end
-    local rows_actions = math.ceil(#actions / cols)
-    cy = cy + rows_actions * (card_h + gap) + 6
 
     -- Optional Technical New Project Wizard Drawer (separated cleanly from starter templates!)
     if Welcome.wizard_open then
-        local compact_wiz = (inner_w < 820)
-        local wh = compact_wiz and 188 or 150
         UI.set_color(UI.theme.surface)
         love.graphics.rectangle("fill", ox, cy, inner_w, wh)
         UI.solid_rect_outline(ox, cy, inner_w, wh, UI.theme.accent or UI.theme.border_solid)
@@ -256,15 +285,19 @@ function Welcome.draw(x, y, w, h, state, dispatch)
         end
 
         wy = wy + 34
-        local tbg, _ = UI.toggle("wiz_tbg", "Transparent BG", Welcome.wizard.transparent_bg, ox + 12, wy, math.min(176, math.floor(inner_w * 0.30)))
+        local t_avail = math.max(180, inner_w - 36)
+        local tbg_w = math.min(176, math.floor(t_avail * 0.48))
+        local smp_w = math.min(196, math.max(80, t_avail - tbg_w - 12))
+        local tbg, _ = UI.toggle("wiz_tbg", "Transparent BG", Welcome.wizard.transparent_bg, ox + 12, wy, tbg_w)
         Welcome.wizard.transparent_bg = tbg
-        local smp, _ = UI.toggle("wiz_smp", "Load Studio Sample", Welcome.wizard.load_sample, ox + math.min(204, math.floor(inner_w * 0.34)), wy, math.min(196, math.floor(inner_w * 0.32)))
+        local smp, _ = UI.toggle("wiz_smp", "Load Studio Sample", Welcome.wizard.load_sample, ox + 12 + tbg_w + 12, wy, smp_w)
         Welcome.wizard.load_sample = smp
 
-        if UI.button("wiz_cancel", "Cancel", ox + inner_w - 208, cy + wh - 36, 88, 26, { font = UI.fonts.xs, align = "center" }) then
+        local btn_y = math.max(wy + 34, cy + wh - 36)
+        if UI.button("wiz_cancel", "Cancel", ox + inner_w - 222, btn_y, 88, 26, { font = UI.fonts.xs, align = "center" }) then
             Welcome.wizard_open = false
         end
-        if UI.button("wiz_create", "Create Project", ox + inner_w - 112, cy + wh - 36, 102, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("wiz_create", "Create Project", ox + inner_w - 126, btn_y, 116, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
             Welcome.wizard_open = false
             dispatch("project.create_template", {
                 template = "blank",
@@ -283,7 +316,7 @@ function Welcome.draw(x, y, w, h, state, dispatch)
     end
 
     -- Bottom split: Left = Scrollable Recent Projects (42%) | Right = Scrollable Starter Templates (58%)
-    local rem_h = math.max(120, (y + h) - cy - 12)
+    local rem_h = need_page_scroll and min_bottom_h or math.max(80, (y + h) - cy - 12)
     local left_w = math.floor(inner_w * 0.42)
     local right_x = ox + left_w + 18
     local right_w = math.max(160, inner_w - left_w - 18)
@@ -295,7 +328,7 @@ function Welcome.draw(x, y, w, h, state, dispatch)
     -- =========================================================================
     love.graphics.setFont(UI.fonts.sm)
     UI.set_color(UI.theme.text)
-    love.graphics.print(string.format("RECENT PROJECTS (%d)", #recents), ox, cy)
+    love.graphics.print(UI.truncate(UI.fonts.sm, string.format("RECENT PROJECTS (%d)", #recents), left_w), ox, cy)
     UI.dotted_hline(ox, cy + 20, left_w)
 
     local rec_list_y = cy + 26
@@ -362,7 +395,7 @@ function Welcome.draw(x, y, w, h, state, dispatch)
     -- =========================================================================
     love.graphics.setFont(UI.fonts.sm)
     UI.set_color(UI.theme.text)
-    love.graphics.print(string.format("STARTER TEMPLATES (%d)", #Welcome.TEMPLATES), right_x, cy)
+    love.graphics.print(UI.truncate(UI.fonts.sm, string.format("STARTER TEMPLATES (%d)", #Welcome.TEMPLATES), right_w), right_x, cy)
     UI.dotted_hline(right_x, cy + 20, right_w)
 
     local tpl_list_y = cy + 26
@@ -374,7 +407,7 @@ function Welcome.draw(x, y, w, h, state, dispatch)
 
     UI.push_clip(right_x, tpl_list_y, right_w, tpl_list_h)
     local tpl_inner_w = math.max(120, right_w - 10)
-    local tcols = (tpl_inner_w >= 340) and 2 or 1
+    local tcols = (tpl_inner_w >= 460) and 2 or 1
     local tgap = 10
     local tw = math.floor((tpl_inner_w - tgap * (tcols - 1)) / tcols)
     local th = 52
@@ -400,10 +433,12 @@ function Welcome.draw(x, y, w, h, state, dispatch)
             if hov then UI.solid_rect_outline(cx, cy_t, tw, th, UI.theme.border_solid) else UI.dotted_rect(cx, cy_t, tw, th) end
 
             love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(UI.theme.text)
-            love.graphics.print(UI.truncate(UI.fonts.xs, tpl.name, math.max(40, tw - 76)), cx + 10, cy_t + 8)
             local badge = (tpl.ws == "motion") and "LOOP" or tpl.ws:upper()
-            UI.pill(badge, cx + tw - 60, cy_t + 6, UI.theme.surface_active, UI.theme.accent or UI.theme.text_dim)
+            local badge_w = UI.fonts.xs:getWidth(badge) + 10
+            local badge_x = cx + tw - badge_w - 8
+            UI.set_color(UI.theme.text)
+            love.graphics.print(UI.truncate(UI.fonts.xs, tpl.name, math.max(30, badge_x - (cx + 10) - 6)), cx + 10, cy_t + 8)
+            UI.pill(badge, badge_x, cy_t + 6, UI.theme.surface_active, UI.theme.accent or UI.theme.text_dim)
             UI.set_color(UI.theme.text_muted)
             love.graphics.print(UI.truncate(UI.fonts.xs, tpl.meta, math.max(40, tw - 20)), cx + 10, cy_t + 28)
 
@@ -419,6 +454,12 @@ function Welcome.draw(x, y, w, h, state, dispatch)
     Welcome._templates_max_scroll = math.max(0, tpl_content_h - tpl_list_h)
     local ns_tpl = UI.draw_scrollbar("welcome_templates_sb", right_x, tpl_list_y, right_w, tpl_list_h, Welcome.templates_scroll, tpl_content_h)
     Welcome.templates_scroll = math.max(0, math.min(Welcome._templates_max_scroll, ns_tpl))
+
+    UI.pop_clip()
+    if need_page_scroll then
+        local ns_p = UI.draw_scrollbar("welcome_page_sb", x, y, w, h, Welcome.page_scroll, min_content_h)
+        Welcome.page_scroll = math.max(0, math.min(Welcome._page_max_scroll, ns_p))
+    end
 end
 
 function Welcome.handle_text(t)

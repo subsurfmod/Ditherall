@@ -162,6 +162,7 @@ fn probe_decoded_frame_count(path: &str) -> Option<u32> {
             "stream=nb_read_frames",
             "-of",
             "default=nokey=1:noprint_wrappers=1",
+            "--",
             path,
         ])
         .output()
@@ -220,7 +221,7 @@ pub fn build_job_temp_output_path(
         .unwrap_or_else(|| profile.default_extension());
     Some(
         parent
-            .join(format!("{stem}.part-job{job_id}.{ext}"))
+            .join(format!("{stem}.part-job{job_id}-p{}.{ext}", std::process::id()))
             .display()
             .to_string(),
     )
@@ -407,7 +408,7 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
     }
     let expects_video = path_expects_video_stream(path);
     let out = crate::video::host_command("ffprobe")
-        .args(["-v", "error", "-show_streams", "-show_format", "-of", "json", path])
+        .args(["-v", "error", "-show_streams", "-show_format", "-of", "json", "--", path])
         .output();
     let Ok(out) = out else {
         return ExportVerification {
@@ -707,6 +708,8 @@ pub struct ExportJobSummary {
     pub label: String,
     pub output_path: String,
     pub profile: ExportProfileId,
+    #[serde(default = "default_source_mode_eq")]
+    pub source_mode: String,
     pub status: ExportJobStatus,
     pub phase: String,
     pub progress: f32,
@@ -731,6 +734,9 @@ fn default_fit_mode_eq() -> String {
 fn default_sampling_eq() -> String {
     "smooth".into()
 }
+fn default_source_mode_eq() -> String {
+    "sequence".into()
+}
 
 struct QueuedJob {
     summary: ExportJobSummary,
@@ -739,11 +745,20 @@ struct QueuedJob {
     pattern_snapshot: Option<CustomThresholdPattern>,
     keep_audio: bool,
     crf: u32,
+    hardware_encoder: String,
     handle: Option<VideoRenderHandle>,
     started_at: Option<Instant>,
     cancel_flag: Arc<AtomicBool>,
     temp_output_path: Option<String>,
     temp_cleaned: bool,
+}
+
+impl QueuedJob {
+    fn release_heavy_snapshots(&mut self) {
+        self.handle = None;
+        self.nle_snapshot = NleProject::default();
+        self.pattern_snapshot = None;
+    }
 }
 
 /// Manages immutable queued export jobs cleanly across preview edits.
@@ -832,6 +847,7 @@ impl ExportQueue {
             keep_audio,
             crf,
             project_revision,
+            None,
         )
     }
 
@@ -854,16 +870,23 @@ impl ExportQueue {
         keep_audio: bool,
         crf: u32,
         project_revision: u64,
+        hardware_encoder_override: Option<&str>,
     ) -> u64 {
         let id = self.next_job_id;
         self.next_job_id += 1;
         let fit_mode = if fit_mode.trim().is_empty() { "fit".into() } else { fit_mode.trim().to_ascii_lowercase() };
         let sampling = if sampling.trim().is_empty() { "smooth".into() } else { sampling.trim().to_ascii_lowercase() };
+        let hw_enc = match hardware_encoder_override.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("cpu" | "software") => "cpu".to_string(),
+            Some("auto" | "gpu" | "nvenc") => "auto".to_string(),
+            _ => self.hardware_encoder.clone(),
+        };
         let summary = ExportJobSummary {
             job_id: id,
             label,
             output_path,
             profile,
+            source_mode: "sequence".into(),
             status: ExportJobStatus::Queued,
             phase: "queued".into(),
             progress: 0.0,
@@ -886,6 +909,7 @@ impl ExportQueue {
             pattern_snapshot: pattern.cloned(),
             keep_audio,
             crf,
+            hardware_encoder: hw_enc,
             handle: None,
             started_at: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -902,17 +926,20 @@ impl ExportQueue {
             if let Some(ref h) = job.handle {
                 h.cancel_flag.store(true, Ordering::Relaxed);
                 // Wait briefly for worker thread to terminate FFmpeg and release the `.part-job<id>` handle
-                for _ in 0..80 {
+                for _ in 0..200 {
                     if h.status().done {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                if h.status().done && !job.temp_cleaned {
-                    if let Some(ref tp) = job.temp_output_path {
-                        let _ = std::fs::remove_file(tp);
+                if h.status().done {
+                    if !job.temp_cleaned {
+                        if let Some(ref tp) = job.temp_output_path {
+                            let _ = std::fs::remove_file(tp);
+                        }
+                        job.temp_cleaned = true;
                     }
-                    job.temp_cleaned = true;
+                    job.handle = None;
                 }
             } else if !job.temp_cleaned {
                 if let Some(ref tp) = job.temp_output_path {
@@ -933,15 +960,19 @@ impl ExportQueue {
         let mut any_running = false;
         for job in &mut self.jobs {
             // Sweep deferred temp cleanup on any cancelled/failed job whose background thread just exited
-            if matches!(job.summary.status, ExportJobStatus::Cancelled | ExportJobStatus::Failed)
-                && !job.temp_cleaned
-            {
+            if matches!(job.summary.status, ExportJobStatus::Cancelled | ExportJobStatus::Failed) {
                 let handle_done = job.handle.as_ref().map(|h| h.status().done).unwrap_or(true);
-                if handle_done {
-                    if let Some(ref tp) = job.temp_output_path {
-                        let _ = std::fs::remove_file(tp);
+                if !handle_done {
+                    // Don't start another queued job concurrently while a cancelled worker is still finishing
+                    any_running = true;
+                } else {
+                    if !job.temp_cleaned {
+                        if let Some(ref tp) = job.temp_output_path {
+                            let _ = std::fs::remove_file(tp);
+                        }
+                        job.temp_cleaned = true;
                     }
-                    job.temp_cleaned = true;
+                    job.handle = None;
                 }
             }
 
@@ -973,28 +1004,6 @@ impl ExportQueue {
                             job.summary.phase = "failed".into();
                             job.summary.error = Some(st.error);
                         } else {
-                            // ENG-T27: Only atomically replace `output_path` AFTER encoding succeeds!
-                            if let Some(ref tp) = job.temp_output_path {
-                                if let Err(re) = std::fs::rename(tp, &job.summary.output_path) {
-                                    let _ = std::fs::remove_file(tp);
-                                    job.temp_cleaned = true;
-                                    job.summary.status = ExportJobStatus::Failed;
-                                    job.summary.phase = "failed".into();
-                                    job.summary.error = Some(format!(
-                                        "Failed finalizing export '{}': {re}",
-                                        job.summary.output_path
-                                    ));
-                                    continue;
-                                }
-                                if let Some(parent) = Path::new(&job.summary.output_path).parent() {
-                                    let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
-                                }
-                            }
-                            job.temp_cleaned = true;
-                            job.summary.status = ExportJobStatus::Done;
-                            job.summary.phase = "verified".into();
-                            job.summary.progress = 1.0;
-
                             let total_proj = job.nle_snapshot.total_frames().max(1);
                             let start_f = job.summary.start_frame.min(total_proj.saturating_sub(1));
                             let end_f = if job.summary.end_frame == 0 || job.summary.end_frame > total_proj {
@@ -1015,15 +1024,11 @@ impl ExportQueue {
                             } else {
                                 proj_span
                             };
-                            let exp_w = if job.summary.width >= 16 {
-                                (job.summary.width / 2).max(1) * 2
+                            // Match video.rs:867 width/height rule (both >= 16 required for explicit override)
+                            let (exp_w, exp_h) = if job.summary.width >= 16 && job.summary.height >= 16 {
+                                ((job.summary.width / 2).max(1) * 2, (job.summary.height / 2).max(1) * 2)
                             } else {
-                                0
-                            };
-                            let exp_h = if job.summary.height >= 16 {
-                                (job.summary.height / 2).max(1) * 2
-                            } else {
-                                0
+                                (0, 0)
                             };
 
                             let expects_audio = job.keep_audio
@@ -1040,8 +1045,13 @@ impl ExportQueue {
                                     })
                                 });
 
+                            // Verify temp file BEFORE replacing pre-existing user output_path!
+                            let verify_target = job
+                                .temp_output_path
+                                .as_deref()
+                                .unwrap_or(job.summary.output_path.as_str());
                             let ver = verify_export_against_spec(
-                                &job.summary.output_path,
+                                verify_target,
                                 job.summary.profile,
                                 exp_w,
                                 exp_h,
@@ -1049,11 +1059,49 @@ impl ExportQueue {
                                 expects_audio,
                             );
                             if !ver.verified {
+                                if let Some(ref tp) = job.temp_output_path {
+                                    let _ = std::fs::remove_file(tp);
+                                }
+                                job.temp_cleaned = true;
+                                job.summary.status = ExportJobStatus::Failed;
                                 job.summary.phase = "verification_failed".into();
                                 job.summary.error = ver.notes.last().cloned();
+                                job.summary.verification = Some(ver);
+                                job.release_heavy_snapshots();
+                                continue;
                             }
+
+                            if let Some(ref tp) = job.temp_output_path {
+                                if let Ok(f) = std::fs::File::open(tp) {
+                                    let _ = f.sync_all();
+                                }
+                                #[cfg(windows)]
+                                if Path::new(&job.summary.output_path).exists() {
+                                    let _ = std::fs::remove_file(&job.summary.output_path);
+                                }
+                                if let Err(re) = std::fs::rename(tp, &job.summary.output_path) {
+                                    let _ = std::fs::remove_file(tp);
+                                    job.temp_cleaned = true;
+                                    job.summary.status = ExportJobStatus::Failed;
+                                    job.summary.phase = "failed".into();
+                                    job.summary.error = Some(format!(
+                                        "Failed finalizing export '{}': {re}",
+                                        job.summary.output_path
+                                    ));
+                                    job.release_heavy_snapshots();
+                                    continue;
+                                }
+                                if let Some(parent) = Path::new(&job.summary.output_path).parent() {
+                                    let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+                                }
+                            }
+                            job.temp_cleaned = true;
+                            job.summary.status = ExportJobStatus::Done;
+                            job.summary.phase = "verified".into();
+                            job.summary.progress = 1.0;
                             job.summary.verification = Some(ver);
                         }
+                        job.release_heavy_snapshots();
                     } else {
                         job.summary.phase = if st.total_frames > 0 && st.current_frame >= st.total_frames {
                             "finalizing".into()
@@ -1113,21 +1161,54 @@ impl ExportQueue {
 
             if job.summary.profile == ExportProfileId::AudioWavOnly {
                 let rate = job.nle_snapshot.project_rate();
-                let s0 = RationalTime::from_frames(job.summary.start_frame as i64, rate)
+                let total_proj = job.nle_snapshot.total_frames().max(1);
+                let start_f = job.summary.start_frame.min(total_proj.saturating_sub(1));
+                let end_f = if job.summary.end_frame == 0 || job.summary.end_frame > total_proj {
+                    total_proj
+                } else {
+                    job.summary.end_frame.max(start_f + 1)
+                };
+                let s0 = RationalTime::from_frames(start_f as i64, rate)
                     .to_audio_sample(PROJECT_SAMPLE_RATE, RoundPolicy::Floor);
-                let s1 = RationalTime::from_frames(job.summary.end_frame as i64, rate)
+                let s1 = RationalTime::from_frames(end_f as i64, rate)
                     .to_audio_sample(PROJECT_SAMPLE_RATE, RoundPolicy::Ceil);
                 let count = (s1 - s0).max(0) as usize;
                 let eff_tracks = job.nle_snapshot.effective_audio_tracks();
-                let mut cache = self.audio_cache.lock().unwrap();
+                let mut cache = self.audio_cache.lock().unwrap_or_else(|p| p.into_inner());
+                // Cap cached PCM buffers to 128 MB so long sessions don't leak RAM
+                let total_pcm_bytes: usize = cache.values().map(|b| b.samples.len() * 4).sum();
+                if total_pcm_bytes > 128 * 1024 * 1024 {
+                    cache.clear();
+                }
+                let mut decode_err: Option<String> = None;
                 for atr in &eff_tracks {
                     for ac in &atr.clips {
                         if !ac.path.is_empty() && !cache.contains_key(&ac.path) {
-                            if let Ok(buf) = decode_audio_pcm_48k(&ac.path) {
-                                cache.insert(ac.path.clone(), buf);
+                            match decode_audio_pcm_48k(&ac.path) {
+                                Ok(buf) => {
+                                    cache.insert(ac.path.clone(), buf);
+                                }
+                                Err(e) => {
+                                    decode_err = Some(format!("Audio decode failed for '{}': {e}", ac.path));
+                                    break;
+                                }
                             }
                         }
                     }
+                    if decode_err.is_some() {
+                        break;
+                    }
+                }
+                if let Some(err_msg) = decode_err {
+                    if let Some(ref tp) = job.temp_output_path {
+                        let _ = std::fs::remove_file(tp);
+                    }
+                    job.temp_cleaned = true;
+                    job.summary.status = ExportJobStatus::Failed;
+                    job.summary.phase = "failed".into();
+                    job.summary.error = Some(err_msg);
+                    job.release_heavy_snapshots();
+                    return;
                 }
                 let (pcm, _meter) = mix_audio_block(
                     &eff_tracks,
@@ -1144,26 +1225,13 @@ impl ExportQueue {
                     job.temp_cleaned = true;
                     job.summary.status = ExportJobStatus::Cancelled;
                     job.summary.phase = "cancelled".into();
+                    job.release_heavy_snapshots();
                     return;
                 }
                 match write_wav_s16(&encode_dest, &pcm, PROJECT_SAMPLE_RATE as u32) {
                     Ok(()) => {
-                        if let Some(ref tp) = job.temp_output_path {
-                            if let Err(re) = std::fs::rename(tp, &job.summary.output_path) {
-                                let _ = std::fs::remove_file(tp);
-                                job.temp_cleaned = true;
-                                job.summary.status = ExportJobStatus::Failed;
-                                job.summary.phase = "failed".into();
-                                job.summary.error = Some(format!("WAV atomic rename failed: {re}"));
-                                return;
-                            }
-                        }
-                        job.temp_cleaned = true;
-                        job.summary.status = ExportJobStatus::Done;
-                        job.summary.phase = "verified".into();
-                        job.summary.progress = 1.0;
                         let ver = verify_export_against_spec(
-                            &job.summary.output_path,
+                            &encode_dest,
                             ExportProfileId::AudioWavOnly,
                             0,
                             0,
@@ -1171,8 +1239,36 @@ impl ExportQueue {
                             true,
                         );
                         if !ver.verified {
+                            if let Some(ref tp) = job.temp_output_path {
+                                let _ = std::fs::remove_file(tp);
+                            }
+                            job.temp_cleaned = true;
+                            job.summary.status = ExportJobStatus::Failed;
                             job.summary.phase = "verification_failed".into();
+                            job.summary.error = ver.notes.last().cloned();
+                            job.summary.verification = Some(ver);
+                            job.release_heavy_snapshots();
+                            return;
                         }
+                        if let Some(ref tp) = job.temp_output_path {
+                            #[cfg(windows)]
+                            if Path::new(&job.summary.output_path).exists() {
+                                let _ = std::fs::remove_file(&job.summary.output_path);
+                            }
+                            if let Err(re) = std::fs::rename(tp, &job.summary.output_path) {
+                                let _ = std::fs::remove_file(tp);
+                                job.temp_cleaned = true;
+                                job.summary.status = ExportJobStatus::Failed;
+                                job.summary.phase = "failed".into();
+                                job.summary.error = Some(format!("WAV atomic rename failed: {re}"));
+                                job.release_heavy_snapshots();
+                                return;
+                            }
+                        }
+                        job.temp_cleaned = true;
+                        job.summary.status = ExportJobStatus::Done;
+                        job.summary.phase = "verified".into();
+                        job.summary.progress = 1.0;
                         job.summary.verification = Some(ver);
                     }
                     Err(e) => {
@@ -1185,6 +1281,7 @@ impl ExportQueue {
                         job.summary.error = Some(e);
                     }
                 }
+                job.release_heavy_snapshots();
                 return;
             }
 
@@ -1195,7 +1292,7 @@ impl ExportQueue {
                 ExportProfileId::High444H264 => "mp4_x264_444",
                 ExportProfileId::PixelPerfectMasterFfv1 => "mkv_ffv1",
                 _ => {
-                    if self.hardware_encoder == "cpu" {
+                    if job.hardware_encoder == "cpu" {
                         "mp4_x264"
                     } else {
                         "mp4_nvenc"
@@ -1226,13 +1323,22 @@ impl ExportQueue {
         }
     }
 
+    pub fn set_job_source_mode(&mut self, job_id: u64, mode: &str) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.summary.job_id == job_id) {
+            j.summary.source_mode = if mode == "loop" { "loop".into() } else { "sequence".into() };
+        }
+    }
+
     pub fn summaries(&self) -> Vec<ExportJobSummary> {
         self.jobs.iter().map(|j| j.summary.clone()).collect()
     }
 
     pub fn clear_finished(&mut self) {
-        self.jobs
-            .retain(|j| matches!(j.summary.status, ExportJobStatus::Queued | ExportJobStatus::Running));
+        // Keep cancelled/failed jobs whose temp file hasn't been swept yet so `.part-job*` files don't leak
+        self.jobs.retain(|j| {
+            matches!(j.summary.status, ExportJobStatus::Queued | ExportJobStatus::Running)
+                || !j.temp_cleaned
+        });
     }
 }
 

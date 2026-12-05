@@ -28,6 +28,8 @@ pub struct LayerCheckpoint {
     pub rd_gw: usize,
     pub rd_gh: usize,
     pub rd_last_frame: Option<u32>,
+    pub held_frame: Option<(u32, Vec<u8>)>,
+    pub ring_tail: Vec<(u32, f64, Vec<u8>)>,
 }
 
 impl LayerCheckpoint {
@@ -36,6 +38,8 @@ impl LayerCheckpoint {
             + self.prev_output.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
             + self.prev_prev_input.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
             + self.prev_prev_output.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
+            + self.held_frame.as_ref().map(|(_, b)| b.len()).unwrap_or(0)
+            + self.ring_tail.iter().map(|(_, _, b)| b.len()).sum::<usize>()
             + (self.rd_a.len() + self.rd_b.len()) * std::mem::size_of::<f32>()
     }
 }
@@ -96,6 +100,7 @@ impl LayerTemporalState {
         while self.checkpoints.len() >= max_checkpoints.max(1) {
             self.checkpoints.pop_front();
         }
+        let ring_skip = self.ring.len().saturating_sub(8);
         self.checkpoints.push_back(LayerCheckpoint {
             frame_idx,
             w: self.w,
@@ -109,6 +114,8 @@ impl LayerTemporalState {
             rd_gw: self.rd_gw,
             rd_gh: self.rd_gh,
             rd_last_frame: self.rd_last_frame,
+            held_frame: self.held_frame.clone(),
+            ring_tail: self.ring.iter().skip(ring_skip).cloned().collect(),
         });
     }
 
@@ -134,7 +141,8 @@ impl LayerTemporalState {
         self.rd_gw = best.rd_gw;
         self.rd_gh = best.rd_gh;
         self.rd_last_frame = best.rd_last_frame;
-        self.ring.clear();
+        self.held_frame = best.held_frame;
+        self.ring = best.ring_tail.into_iter().collect();
         Some(cf)
     }
 
@@ -266,6 +274,87 @@ impl LayerTemporalState {
     }
 }
 
+/// Canonical stateful-temporal effect predicate shared by preview seek and offline export (`BUG-006`, `A25`, `A26`).
+pub fn effect_layer_is_temporal(
+    l: &crate::nle::EffectLayer,
+    base_cfg: &crate::config::RenderConfig,
+) -> bool {
+    if !l.enabled {
+        return false;
+    }
+    match l.kind {
+        crate::nle::EffectKind::SlitScan
+        | crate::nle::EffectKind::Datamosh
+        | crate::nle::EffectKind::VideoFeedback
+        | crate::nle::EffectKind::RgbTimeSplit
+        | crate::nle::EffectKind::FrameHold
+        | crate::nle::EffectKind::TemporalEcho
+        | crate::nle::EffectKind::TimeDisplacement
+        | crate::nle::EffectKind::OpticalFlowFx => true,
+        crate::nle::EffectKind::ReactionDiffusion => {
+            l.string_params.get("sim_mode").map(|s| s.as_str()) == Some("gray_scott_live")
+        }
+        crate::nle::EffectKind::Bloom => {
+            l.string_params.get("glare_mode").map(|s| s.as_str()) == Some("phosphor")
+                && l.params.get("persistence").copied().unwrap_or(0.0) > 1e-4
+        }
+        crate::nle::EffectKind::Dither => {
+            let algo = l.dither_config.as_ref().unwrap_or(base_cfg).dither.algorithm;
+            matches!(
+                algo,
+                crate::config::Algorithm::DatamoshSmear | crate::config::Algorithm::SlitScanTime
+            )
+        }
+        _ => false,
+    }
+}
+
+/// True when any procedural driver OR effect animated channel references audio analysis (`A56`).
+pub fn nle_has_audio_drivers(proj: &crate::nle::NleProject) -> bool {
+    if !proj.procedural_drivers.is_empty() {
+        return true;
+    }
+    let fx_has_audio = |fx: &crate::nle::EffectLayer| {
+        fx.animated_channels.iter().any(|ch| {
+            ch.enabled
+                && matches!(
+                    ch.driver,
+                    Some(crate::animation::MotionDriver::AudioEnvelope { .. })
+                )
+        })
+    };
+    if proj.effect_layers.iter().any(fx_has_audio)
+        || proj.image_effect_layers.iter().any(fx_has_audio)
+        || proj.tracks.iter().any(|t| {
+            t.effects.iter().any(fx_has_audio)
+                || t.clips.iter().any(|c| c.effects.iter().any(fx_has_audio))
+        })
+    {
+        return true;
+    }
+    fn walk_layers(layers: &[crate::compositor::ImageLayer], pred: &dyn Fn(&crate::nle::EffectLayer) -> bool) -> bool {
+        for l in layers {
+            if l.effects.iter().any(pred) {
+                return true;
+            }
+            if let crate::compositor::ImageLayerContent::Group { children } = &l.content {
+                if walk_layers(children, pred) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    if let Some(ref doc) = proj.image_doc {
+        if doc.master_fx.iter().any(fx_has_audio) || walk_layers(&doc.layers, &fx_has_audio) {
+            return true;
+        }
+    }
+    proj.compositions
+        .iter()
+        .any(|c| c.master_fx.iter().any(fx_has_audio) || walk_layers(&c.layers, &fx_has_audio))
+}
+
 /// Multi-layer temporal state store with strict global memory budget (exact byte accounting).
 pub struct LayerHistoryStore {
     pub layers: HashMap<u64, LayerTemporalState>,
@@ -312,11 +401,11 @@ impl LayerHistoryStore {
             .collect()
     }
 
-    /// Evict oldest ring frames across layers until total memory fits strictly under `budget_bytes`.
+    /// Evict oldest ring frames, checkpoints, and oversized prev buffers until memory fits under `budget_bytes`.
     pub fn enforce_budget(&mut self) {
         let mut total = self.total_bytes();
         while total > self.budget_bytes {
-            // Find layer with largest ring (> 2 frames) and pop its oldest frame
+            // 1. Pop oldest ring frame from layer with largest ring (> 2 frames)
             let victim = self
                 .layers
                 .iter()
@@ -329,6 +418,30 @@ impl LayerHistoryStore {
                         total = total.saturating_sub(popped.len());
                         continue;
                     }
+                }
+            }
+            // 2. Evict oldest checkpoint if checkpoints exceed budget
+            let ck_victim = self
+                .layers
+                .iter()
+                .filter(|(_, st)| !st.checkpoints.is_empty())
+                .max_by_key(|(_, st)| st.checkpoints.len())
+                .map(|(&id, _)| id);
+            if let Some(id) = ck_victim {
+                if let Some(st) = self.layers.get_mut(&id) {
+                    if !st.checkpoints.is_empty() {
+                        st.checkpoints.remove(0);
+                        total = self.total_bytes();
+                        continue;
+                    }
+                }
+            }
+            // 3. Evict largest layer entry if still over budget (> 1 layer)
+            if self.layers.len() > 1 {
+                if let Some((&id, _)) = self.layers.iter().max_by_key(|(_, st)| st.memory_bytes()) {
+                    self.layers.remove(&id);
+                    total = self.total_bytes();
+                    continue;
                 }
             }
             break;

@@ -29,7 +29,7 @@ fn print_help() {
         concat!(
             "Undithered CLI v",
             env!("CARGO_PKG_VERSION"),
-            r#" (Rust Core — 53 Algorithms, 31 Layered Effects, 27 v2 Recipes)
+            r#" (Rust Core — 53 Algorithms, 62 Layered Effects, 53 v2 Recipes)
 
 USAGE:
   dither-cli --version
@@ -699,13 +699,13 @@ fn main() {
                     if pf.nle.image_effect_layers.is_empty() {
                         (src_rgba, sw, sh)
                     } else {
-                        let ctx = RenderContext::for_frame(0, 30.0, sw, sh);
+                        let ctx = RenderContext::for_frame(opts.frame, pf.nle.fps.max(1.0), sw, sh);
                         let out = apply_effect_layers_v2(
                             &src_rgba,
                             sw,
                             sh,
                             &ctx,
-                            false,
+                            opts.frame > 0,
                             &pf.image_config,
                             &pf.nle.image_effect_layers,
                             None,
@@ -714,13 +714,13 @@ fn main() {
                         (out, sw, sh)
                     }
                 } else if !pf.nle.image_effect_layers.is_empty() {
-                    let ctx = RenderContext::for_frame(0, 30.0, sw, sh);
+                    let ctx = RenderContext::for_frame(opts.frame, pf.nle.fps.max(1.0), sw, sh);
                     let out = apply_effect_layers_v2(
                         &src_rgba,
                         sw,
                         sh,
                         &ctx,
-                        false,
+                        opts.frame > 0,
                         &pf.image_config,
                         &pf.nle.image_effect_layers,
                         None,
@@ -728,7 +728,7 @@ fn main() {
                     );
                     (out, sw, sh)
                 } else {
-                    let out = process_frame(&src_rgba, sw, sh, &pf.image_config, 0, None);
+                    let out = process_frame(&src_rgba, sw, sh, &pf.image_config, opts.frame, None);
                     (out.rgba, out.width, out.height)
                 }
             };
@@ -793,6 +793,23 @@ fn main() {
                     Err(e)
                 } else {
                     proj.effect_layers = rec.evaluate_stages_with_macros();
+                    for l in &mut proj.effect_layers {
+                        if l.kind == dither_core::nle::EffectKind::Dither {
+                            let dcfg = l.dither_config.get_or_insert_with(|| opts_parsed.config.clone());
+                            if opts_parsed.has_algo_override {
+                                dcfg.dither.algorithm = opts_parsed.config.dither.algorithm;
+                            }
+                            if opts_parsed.has_palette_override {
+                                dcfg.palette = opts_parsed.config.palette.clone();
+                            }
+                            if opts_parsed.has_scale_override {
+                                dcfg.adjust.pixel_scale = opts_parsed.config.adjust.pixel_scale;
+                            }
+                            if opts_parsed.has_spread_override {
+                                dcfg.dither.spread = opts_parsed.config.dither.spread;
+                            }
+                        }
+                    }
                     dither_core::video::render_nle_video_sync(
                         &proj,
                         &opts_parsed.config,
@@ -875,10 +892,35 @@ fn main() {
             let mut i = 4usize;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--mode" => { opts.mode = require_value(&args, i, "--mode").unwrap_or("flow_engraving").into(); i += 2; }
-                    "--spacing" => { opts.spacing = require_value(&args, i, "--spacing").ok().and_then(|s| s.parse().ok()).unwrap_or(7.0); i += 2; }
-                    "--ppi" => { opts.ppi = require_value(&args, i, "--ppi").ok().and_then(|s| s.parse().ok()).unwrap_or(300.0); i += 2; }
-                    _ => { i += 1; }
+                    "--mode" => {
+                        let v = require_value(&args, i, "--mode").unwrap_or_else(|e| { eprintln!("Error: {e}"); std::process::exit(2); });
+                        opts.mode = v.into();
+                        i += 2;
+                    }
+                    "--spacing" => {
+                        let v = require_value(&args, i, "--spacing").unwrap_or_else(|e| { eprintln!("Error: {e}"); std::process::exit(2); });
+                        let parsed: f32 = v.parse().unwrap_or(f32::NAN);
+                        if !parsed.is_finite() || parsed <= 0.0 {
+                            eprintln!("Error: Invalid --spacing '{v}'");
+                            std::process::exit(2);
+                        }
+                        opts.spacing = parsed;
+                        i += 2;
+                    }
+                    "--ppi" => {
+                        let v = require_value(&args, i, "--ppi").unwrap_or_else(|e| { eprintln!("Error: {e}"); std::process::exit(2); });
+                        let parsed: f32 = v.parse().unwrap_or(f32::NAN);
+                        if !parsed.is_finite() || parsed <= 0.0 {
+                            eprintln!("Error: Invalid --ppi '{v}'");
+                            std::process::exit(2);
+                        }
+                        opts.ppi = parsed;
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("Error: Unknown argument '{other}' for export-svg");
+                        std::process::exit(2);
+                    }
                 }
             }
             let img = image::open(inp).unwrap_or_else(|e| { eprintln!("Failed to open '{inp}': {e}"); std::process::exit(1); }).to_rgba8();
@@ -899,9 +941,17 @@ fn main() {
             let mut i = 4usize;
             while i < args.len() {
                 if args[i] == "--inks" {
-                    inks = require_value(&args, i, "--inks").unwrap_or("pink_blue_yellow").into();
+                    let v = require_value(&args, i, "--inks").unwrap_or_else(|e| { eprintln!("Error: {e}"); std::process::exit(2); });
+                    if !matches!(v, "pink_blue_yellow" | "pink_teal" | "sunflower_blue_black") {
+                        eprintln!("Error: Unsupported --inks '{v}'");
+                        std::process::exit(2);
+                    }
+                    inks = v.into();
                     i += 2;
-                } else { i += 1; }
+                } else {
+                    eprintln!("Error: Unknown argument '{}' for export-plates", args[i]);
+                    std::process::exit(2);
+                }
             }
             let img = image::open(inp).unwrap_or_else(|e| { eprintln!("Failed to open '{inp}': {e}"); std::process::exit(1); }).to_rgba8();
             let (w, h) = img.dimensions();
@@ -937,6 +987,10 @@ fn main() {
             }
             if args.len() > 4 {
                 eprintln!("Error: Unexpected argument '{}'", args[4]);
+                std::process::exit(2);
+            }
+            if w == 0 || h == 0 || w > 8192 || h > 8192 {
+                eprintln!("Error: Invalid dimensions {}x{} (must be 1..8192)", w, h);
                 std::process::exit(2);
             }
             let raw = generate_test_image(w, h);

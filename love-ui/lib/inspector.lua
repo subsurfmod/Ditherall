@@ -6,6 +6,7 @@ local UI = require("lib.ui")
 local json = require("lib.json")
 
 local Inspector = {}
+Inspector._text_inputs = {}
 
 Inspector.state = {
     advanced_by_key = {},
@@ -230,15 +231,30 @@ local function format_unit_suffix(unit)
 end
 
 local function check_condition(cond, get_str)
-    if not cond or not cond.key then return true end
-    local raw = get_str(cond.key)
-    local cur
-    if type(raw) == "boolean" then
-        cur = raw and "true" or "false"
-    else
-        cur = tostring(raw or "")
+    if not cond then return true end
+    if type(cond.all) == "table" then
+        for _, sub in ipairs(cond.all) do
+            if not check_condition(sub, get_str) then return false end
+        end
+        return true
     end
+    if type(cond.any) == "table" then
+        for _, sub in ipairs(cond.any) do
+            if check_condition(sub, get_str) then return true end
+        end
+        return false
+    end
+    if not cond.key then return true end
+    local raw = get_str(cond.key)
+    local cur = (type(raw) == "boolean") and (raw and "true" or "false") or tostring(raw or "")
     local cur_lo = cur:lower()
+    if type(cond.not_values) == "table" then
+        for _, v in ipairs(cond.not_values) do
+            local vs = tostring(v)
+            if cur == vs or cur_lo == vs:lower() then return false end
+        end
+        if type(cond.values) ~= "table" or #cond.values == 0 then return true end
+    end
     for _, v in ipairs(cond.values or {}) do
         local vs = tostring(v)
         if cur == vs or cur_lo == vs:lower() then return true end
@@ -302,7 +318,11 @@ function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_color
         local t = i / (segs - 1)
         local r, g, b = sample_stops_rgb(stops, t)
         love.graphics.setColor(r, g, b, 1)
-        love.graphics.rectangle("fill", x + i * seg_w, cy, seg_w + 1, bar_h)
+        local sx = x + i * seg_w
+        local sw = math.min(seg_w + 1, (x + w) - sx)
+        if sw > 0 then
+            love.graphics.rectangle("fill", sx, cy, sw, bar_h)
+        end
     end
     UI.dotted_rect(x, cy, w, bar_h)
     cy = cy + bar_h + 2
@@ -318,9 +338,25 @@ function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_color
     end
     cy = cy + pin_h + 4
 
-    -- Stop action buttons
-    local b4 = math.floor((w - 9) / 4)
-    if UI.button(id_prefix .. "_add", "+ stop", x, cy, b4, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+    -- Stop action buttons (2x2 grid when narrow so none overflow)
+    local bx1, by1, bw1, bx2, by2, bw2, bx3, by3, bw3, bx4, by4, bw4, btn_advance
+    if w < 252 then
+        local b2 = math.floor((w - 4) / 2)
+        local b2r = w - b2 - 4
+        bx1, by1, bw1 = x, cy, b2
+        bx2, by2, bw2 = x + b2 + 4, cy, b2r
+        bx3, by3, bw3 = x, cy + 25, b2
+        bx4, by4, bw4 = x + b2 + 4, cy + 25, b2r
+        btn_advance = 53
+    else
+        local b4 = math.floor((w - 9) / 4)
+        bx1, by1, bw1 = x, cy, b4
+        bx2, by2, bw2 = x + (b4 + 3), cy, b4
+        bx3, by3, bw3 = x + (b4 + 3) * 2, cy, b4
+        bx4, by4, bw4 = x + (b4 + 3) * 3, cy, w - (b4 + 3) * 3
+        btn_advance = 28
+    end
+    if UI.button(id_prefix .. "_add", "+ stop", bx1, by1, bw1, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
         local cur = stops[Inspector.state.selected_stop]
         local np = math.min(0.99, math.max(0.01, (cur.position + 0.5) * 0.5))
         local r, g, b = sample_stops_rgb(stops, np)
@@ -336,17 +372,17 @@ function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_color
         end
         changed = true
     end
-    if UI.button(id_prefix .. "_del", "- del", x + (b4 + 3), cy, b4, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) and #stops > 2 then
+    if UI.button(id_prefix .. "_del", "- del", bx2, by2, bw2, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) and #stops > 2 then
         table.remove(stops, Inspector.state.selected_stop)
         Inspector.state.selected_stop = math.max(1, math.min(#stops, Inspector.state.selected_stop))
         changed = true
     end
-    if UI.button(id_prefix .. "_flr", "floral", x + (b4 + 3) * 2, cy, b4, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+    if UI.button(id_prefix .. "_flr", "floral", bx3, by3, bw3, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
         stops = copy_stops(FLORAL_STOPS)
         Inspector.state.selected_stop = 1
         changed = true
     end
-    if UI.button(id_prefix .. "_pal", "from pal", x + (b4 + 3) * 3, cy, w - (b4 + 3) * 3, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+    if UI.button(id_prefix .. "_pal", "from pal", bx4, by4, bw4, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
         if palette_colors and #palette_colors >= 2 then
             local ns = {}
             local n = math.min(#palette_colors, 12)
@@ -363,7 +399,7 @@ function Inspector.draw_gradient_editor(id_prefix, stops, x, y, w, palette_color
             changed = true
         end
     end
-    cy = cy + 28
+    cy = cy + btn_advance
 
     -- Selected stop position + RGB + quick chips (with optional [◇] keyframe & [f] driver triggers!)
     local sel_idx = Inspector.state.selected_stop
@@ -548,11 +584,13 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
 
     if adv_count > 0 then
         local bw = math.floor((w - 6) * 0.44)
+        local adv_w = w - bw - 6
+        local adv_lbl = (adv_w < 110) and ("Adv (+" .. tostring(adv_count) .. ")") or ("Advanced (+" .. tostring(adv_count) .. ")")
         if UI.button(adv_key .. "_bas", "Basic", x, cy, bw, 22, { active = not show_adv, ghost = show_adv, font = UI.fonts.xs, align = "center" }) then
             Inspector.state.advanced_by_key[adv_key] = false
             show_adv = false
         end
-        if UI.button(adv_key .. "_adv", "Advanced (+" .. tostring(adv_count) .. ")", x + bw + 6, cy, w - bw - 6, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
+        if UI.button(adv_key .. "_adv", adv_lbl, x + bw + 6, cy, adv_w, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
             Inspector.state.advanced_by_key[adv_key] = true
             show_adv = true
         end
@@ -574,16 +612,162 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 cur_group = p.group
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print("-- " .. cur_group:upper(), x, cy + 2)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "-- " .. cur_group:upper(), math.max(0, w)), x, cy + 2)
                 cy = cy + 16
             end
 
             local uid = "sp_" .. tostring(layer.id) .. "_" .. p.id
             if p.kind == "choice" then
-                local cur_v = layer.string_params[p.id] or p.default_str or (p.choices[1] and p.choices[1].value)
-                local nv, c, h = UI.switcher(uid, p.label, p.choices or {}, cur_v, x, cy, w)
+                local choices = p.choices or {}
+                local cur_v = layer.string_params[p.id] or p.default_str or (choices[1] and choices[1].value)
+                local nv, c, h
+                if #choices > 6 and UI.select_list then
+                    nv, c, h = UI.select_list(uid, p.label, choices, cur_v, x, cy, w)
+                else
+                    nv, c, h = UI.switcher(uid, p.label, choices, cur_v, x, cy, w)
+                end
                 if c then
                     layer.string_params[p.id] = nv
+                    -- Apply complete layout preset immediately when switching VHS Overlay Style!
+                    if layer.kind == "VhsOverlay" and p.id == "style" then
+                        if nv == "camcorder_90s" then
+                            layer.params.show_status = 1.0
+                            layer.string_params.status_mode = "play"
+                            layer.string_params.status_corner = "top_left"
+                            layer.params.show_channel = 1.0
+                            layer.string_params.channel_text = "SP  CH-03"
+                            layer.string_params.channel_corner = "top_right"
+                            layer.params.show_battery = 1.0
+                            layer.params.show_viewfinder = 1.0
+                            layer.params.viewfinder_crosshair = 1.0
+                            layer.params.show_tape_bar = 0.0
+                            layer.params.show_date = 1.0
+                            layer.params.show_timecode = 1.0
+                            layer.string_params.tc_format = "hh_mm_ss"
+                            layer.string_params.date_corner = "bottom_left"
+                            layer.string_params.crt_frame = "off"
+                            layer.params.ff_rew_bars = 0.0
+                        elseif nv == "retro_80s_tape" then
+                            layer.params.show_status = 1.0
+                            layer.string_params.status_mode = "play"
+                            layer.string_params.status_corner = "top_left"
+                            layer.params.show_channel = 0.0
+                            layer.params.show_battery = 0.0
+                            layer.params.show_viewfinder = 0.0
+                            layer.params.show_tape_bar = 0.0
+                            layer.params.show_date = 1.0
+                            layer.params.show_timecode = 1.0
+                            layer.string_params.tc_format = "am_pm"
+                            layer.string_params.date_corner = "bottom_left"
+                            layer.string_params.crt_frame = "tape_edges"
+                            layer.params.tape_damage = 0.48
+                            layer.params.vhs_grade = 0.42
+                            layer.params.scanlines = 0.35
+                            layer.params.head_switch_bar = 0.50
+                            layer.params.ff_rew_bars = 0.0
+                        elseif nv == "vcr_deck" then
+                            layer.params.show_status = 1.0
+                            layer.string_params.status_mode = "play"
+                            layer.string_params.status_corner = "top_left"
+                            layer.params.show_channel = 1.0
+                            layer.string_params.channel_text = "HI-FI  CH-03"
+                            layer.string_params.channel_corner = "top_right"
+                            layer.params.show_battery = 0.0
+                            layer.params.show_viewfinder = 0.0
+                            layer.params.show_tape_bar = 1.0
+                            layer.params.show_date = 1.0
+                            layer.params.show_timecode = 1.0
+                            layer.string_params.tc_format = "tape_counter"
+                            layer.string_params.date_corner = "bottom_left"
+                            layer.string_params.crt_frame = "crt_bezel"
+                        elseif nv == "security_cctv" then
+                            layer.params.show_status = 1.0
+                            layer.string_params.status_mode = "rec"
+                            layer.string_params.status_corner = "top_right"
+                            layer.params.show_channel = 1.0
+                            layer.string_params.channel_text = "CAM 01"
+                            layer.string_params.channel_corner = "top_left"
+                            layer.params.show_battery = 0.0
+                            layer.params.show_viewfinder = 1.0
+                            layer.params.viewfinder_crosshair = 1.0
+                            layer.params.show_tape_bar = 0.0
+                            layer.params.show_date = 1.0
+                            layer.params.show_timecode = 1.0
+                            layer.string_params.tc_format = "hh_mm_ss_ff"
+                            layer.string_params.date_corner = "bottom_left"
+                            layer.string_params.crt_frame = "off"
+                        elseif nv == "minimal_stamp" then
+                            layer.params.show_status = 0.0
+                            layer.params.show_channel = 0.0
+                            layer.params.show_battery = 0.0
+                            layer.params.show_viewfinder = 0.0
+                            layer.params.show_tape_bar = 0.0
+                            layer.params.show_date = 1.0
+                            layer.params.show_timecode = 1.0
+                            layer.string_params.tc_format = "am_pm"
+                            layer.string_params.date_corner = "bottom_right"
+                            layer.string_params.crt_frame = "off"
+                        end
+                    elseif layer.kind == "VhsOverlay" and p.id == "status_mode" then
+                        -- Automatically engage authentic FF/REW twin static tracking bars when picking FF/REW
+                        if nv == "ff" or nv == "rew" then
+                            if (layer.params.ff_rew_bars or 0) < 0.05 then
+                                layer.params.ff_rew_bars = 0.72
+                            end
+                        elseif (layer.params.ff_rew_bars or 0) > 0.70 and (layer.params.ff_rew_bars or 0) < 0.74 then
+                            layer.params.ff_rew_bars = 0.0
+                        end
+                    elseif layer.kind == "VhsWarp" and p.id == "damage_preset" then
+                        -- Zero out all 25 VHS Warp sliders first, then populate exact preset cleanly
+                        local zero_keys = {
+                            "magnetic_decay", "chroma_blur", "chroma_bleed", "rgb_split", "color_loss", "luma_soften",
+                            "print_through", "flecks", "dropouts", "rolling_lines", "gaussian_lines",
+                            "head_switch", "bad_tracking", "tracking", "damaged_tape", "severe_rgb_bars",
+                            "ripple_smear", "warped_distortion", "frame_jitter", "top_flagging", "scanline_jitter",
+                            "wave_amp", "mold_bursts", "head_clog", "stray_magnet",
+                        }
+                        for _, zk in ipairs(zero_keys) do layer.params[zk] = 0.0 end
+                        if nv == "physical_tape" then
+                            layer.params.magnetic_decay = 0.45; layer.params.chroma_blur = 10.0; layer.params.chroma_bleed = 4.5
+                            layer.params.luma_soften = 0.35; layer.params.print_through = 0.12; layer.params.head_switch = 0.38
+                            layer.params.dropouts = 0.28; layer.params.tracking = 0.35; layer.params.top_flagging = 0.42
+                            layer.params.scanline_jitter = 1.8; layer.params.wave_amp = 3.5; layer.params.mold_bursts = 0.22
+                            layer.params.head_clog = 0.18; layer.params.stray_magnet = 0.25
+                        elseif nv == "ghosting" then
+                            layer.params.print_through = 0.34; layer.params.ghost_shift = 26.0
+                            layer.params.magnetic_decay = 0.18; layer.params.chroma_bleed = 2.0
+                        elseif nv == "flecks" then
+                            layer.params.flecks = 0.75; layer.params.magnetic_decay = 0.15; layer.params.luma_soften = 0.15
+                        elseif nv == "color_loss" then
+                            layer.params.color_loss = 0.92; layer.params.magnetic_decay = 0.28; layer.params.chroma_blur = 6.0
+                        elseif nv == "chromatic" then
+                            layer.params.rgb_split = 6.5; layer.params.chroma_bleed = 5.0; layer.params.chroma_blur = 6.0
+                        elseif nv == "magnetic_ripple" then
+                            layer.params.wave_amp = 10.0; layer.params.wave_freq = 0.055; layer.params.scanline_jitter = 1.2
+                            layer.params.magnetic_decay = 0.18
+                        elseif nv == "popping_lines" then
+                            layer.params.dropouts = 0.78; layer.params.flecks = 0.25; layer.params.scanline_jitter = 1.5
+                        elseif nv == "rolling_lines" then
+                            layer.params.rolling_lines = 0.90; layer.params.scanline_jitter = 1.2; layer.params.magnetic_decay = 0.15
+                        elseif nv == "ripple_smear" then
+                            layer.params.ripple_smear = 0.85; layer.params.wave_amp = 3.0; layer.params.chroma_bleed = 3.5
+                        elseif nv == "damaged_tape" then
+                            layer.params.damaged_tape = 0.88; layer.params.dropouts = 0.48; layer.params.tracking = 0.35
+                            layer.params.chroma_bleed = 5.0; layer.params.magnetic_decay = 0.38
+                        elseif nv == "bad_tracking" then
+                            layer.params.bad_tracking = 0.92; layer.params.head_switch = 0.65; layer.params.scanline_jitter = 2.2
+                        elseif nv == "warped_distortion" then
+                            layer.params.warped_distortion = 0.82; layer.params.top_flagging = 0.55; layer.params.wave_amp = 6.0
+                            layer.params.chroma_bleed = 4.0
+                        elseif nv == "gaussian_lines" then
+                            layer.params.gaussian_lines = 0.88; layer.params.magnetic_decay = 0.20; layer.params.chroma_blur = 6.0
+                        elseif nv == "frame_jitter" then
+                            layer.params.frame_jitter = 0.85; layer.params.scanline_jitter = 3.0; layer.params.dropouts = 0.22
+                        elseif nv == "severe_damaged" then
+                            layer.params.severe_rgb_bars = 0.95; layer.params.damaged_tape = 0.85; layer.params.dropouts = 0.65
+                            layer.params.bad_tracking = 0.60; layer.params.scanline_jitter = 4.0; layer.params.magnetic_decay = 0.50
+                        end
+                    end
                     changed = true
                 end
                 cy = cy + h
@@ -597,22 +781,38 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                     changed = true
                 end
                 cy = cy + h
+            elseif p.kind == "text" then
+                local cur_t = layer.string_params[p.id]
+                if cur_t == nil then cur_t = p.default_str or "" end
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print(UI.truncate(UI.fonts.xs, p.label, math.max(0, w)), x, cy + 1)
+                Inspector._text_inputs[uid] = { layer = layer, key = p.id, default = p.default_str or "" }
+                local _, cleared = UI.text_box(uid, tostring(cur_t), p.default_str or "", x, cy + 16, w, 24, {
+                    font = UI.fonts.xs,
+                    tooltip = p.help,
+                })
+                if cleared then
+                    layer.string_params[p.id] = ""
+                    changed = true
+                end
+                cy = cy + 44
             elseif p.kind == "seed" then
                 local cur_s = layer.string_params[p.id] or p.default_str or "42"
-                love.graphics.setFont(UI.fonts.sm)
+                love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_dim)
-                love.graphics.print(UI.truncate(UI.fonts.sm, p.label .. ": " .. tostring(cur_s), w - 108), x, cy + 4)
-                if UI.button(uid .. "_m", "-1", x + w - 102, cy, 28, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                love.graphics.print(UI.truncate(UI.fonts.xs, p.label .. ": " .. tostring(cur_s), math.max(24, w - 94)), x, cy + 4)
+                if UI.button(uid .. "_m", "-1", x + w - 88, cy, 24, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                     local n = math.max(0, (tonumber(cur_s) or 42) - 1)
                     layer.string_params[p.id] = tostring(math.floor(n))
                     changed = true
                 end
-                if UI.button(uid .. "_p", "+1", x + w - 70, cy, 28, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                if UI.button(uid .. "_p", "+1", x + w - 61, cy, 24, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                     local n = (tonumber(cur_s) or 42) + 1
                     layer.string_params[p.id] = tostring(math.floor(n))
                     changed = true
                 end
-                if UI.button(uid .. "_r", "rnd", x + w - 38, cy, 38, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                if UI.button(uid .. "_r", "rnd", x + w - 34, cy, 34, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                     layer.string_params[p.id] = tostring(math.random(1, 999999))
                     changed = true
                 end
@@ -641,19 +841,20 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 if drvc and open_drv_fn then
                     open_drv_fn(layer, p.id, p.label, p.min, p.max, def, { x = x + w - 22, y = cy, w = 22, h = 22 }, format_unit_suffix(p.unit))
                 elseif kfc then
-                    local kf_val = (type(ev_num) == "number") and ev_num or shown
+                    local kf_val = (kstate == "on" or kstate == "between") and ((type(ev_num) == "number") and ev_num or shown) or shown
                     toggle_kf_fn(layer, p.id, kf_val)
                     if not callbacks.authoritative_kf then
                         changed = true
                     end
                 elseif c then
                     if callbacks.on_param_edit then
-                        callbacks.on_param_edit(layer, p.id, nv, kstate)
+                        local handled = callbacks.on_param_edit(layer, p.id, nv, kstate)
+                        if not handled then changed = true end
                     else
                         layer.params[p.id] = nv
                         on_param_drag_fn(layer, p.id, nv, kstate)
+                        changed = true
                     end
-                    changed = true
                 end
                 cy = cy + h
             end
@@ -737,11 +938,13 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
     local adv_key = "dither_spectral_" .. id_tag
     local show_adv = Inspector.state.advanced_by_key[adv_key] == true
     local bw = math.floor((w - 6) * 0.44)
+    local adv_w = w - bw - 6
+    local adv_lbl = (adv_w < 110) and ("Adv (+" .. tostring(adv_count) .. ")") or ("Advanced (+" .. tostring(adv_count) .. ")")
     if UI.button(id_tag .. "_bas", "Basic", x, cy, bw, 22, { active = not show_adv, ghost = show_adv, font = UI.fonts.xs, align = "center" }) then
         Inspector.state.advanced_by_key[adv_key] = false
         show_adv = false
     end
-    if UI.button(id_tag .. "_adv", "Advanced (+" .. tostring(adv_count) .. ")", x + bw + 6, cy, w - bw - 6, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
+    if UI.button(id_tag .. "_adv", adv_lbl, x + bw + 6, cy, adv_w, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
         Inspector.state.advanced_by_key[adv_key] = true
         show_adv = true
     end
@@ -760,7 +963,7 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
                 cur_group = p.group
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print("-- " .. cur_group:upper(), x, cy + 2)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "-- " .. cur_group:upper(), math.max(0, w)), x, cy + 2)
                 cy = cy + 16
             end
             local uid = id_tag .. "_" .. p.id
@@ -778,16 +981,16 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
                 cy = cy + h
             elseif p.kind == "seed" then
                 local cur_s = tostring(read_spectral_field(spec, p.id, nil, "42"))
-                love.graphics.setFont(UI.fonts.sm)
+                love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_dim)
-                love.graphics.print(UI.truncate(UI.fonts.sm, p.label .. ": " .. cur_s, w - 108), x, cy + 4)
-                if UI.button(uid .. "_m", "-1", x + w - 102, cy, 28, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                love.graphics.print(UI.truncate(UI.fonts.xs, p.label .. ": " .. cur_s, math.max(24, w - 94)), x, cy + 4)
+                if UI.button(uid .. "_m", "-1", x + w - 88, cy, 24, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                     write_spectral_field(spec, p.id, tostring(math.max(0, (tonumber(cur_s) or 42) - 1))); changed = true
                 end
-                if UI.button(uid .. "_p", "+1", x + w - 70, cy, 28, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                if UI.button(uid .. "_p", "+1", x + w - 61, cy, 24, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                     write_spectral_field(spec, p.id, tostring((tonumber(cur_s) or 42) + 1)); changed = true
                 end
-                if UI.button(uid .. "_r", "rnd", x + w - 38, cy, 38, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                if UI.button(uid .. "_r", "rnd", x + w - 34, cy, 34, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                     write_spectral_field(spec, p.id, tostring(math.random(1, 999999))); changed = true
                 end
                 cy = cy + 28
@@ -816,7 +1019,7 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
                 if drvc and open_drv_fn then
                     open_drv_fn(p.id, p.label, p.min, p.max, def, { x = x + w - 22, y = cy, w = 22, h = 22 }, format_unit_suffix(p.unit))
                 elseif kfc then
-                    local kf_val = (type(ev_num) == "number") and ev_num or cur_v
+                    local kf_val = (kstate == "on" or kstate == "between") and ((type(ev_num) == "number") and ev_num or cur_v) or cur_v
                     toggle_kf_fn(p.id, kf_val)
                     if not callbacks.authoritative_kf then
                         changed = true
@@ -824,11 +1027,14 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
                 elseif c then
                     if callbacks.on_param_edit then
                         local handled = callbacks.on_param_edit(p.id, nv, kstate)
-                        if not handled then write_spectral_field(spec, p.id, nv) end
+                        if not handled then
+                            write_spectral_field(spec, p.id, nv)
+                            changed = true
+                        end
                     else
                         write_spectral_field(spec, p.id, nv)
+                        changed = true
                     end
-                    changed = true
                 end
                 cy = cy + h
             end

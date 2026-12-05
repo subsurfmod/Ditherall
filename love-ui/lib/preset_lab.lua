@@ -222,11 +222,21 @@ local function draw_apply_actions(id_prefix, st, cb, rec, x, y, w)
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(tgt.ok and UI.theme.text_dim or UI.theme.danger)
     local t_line = (tgt.ok and "TARGET: " or "NO TARGET: ") .. tostring(tgt.label or "")
-    local _, tl_lines = UI.fonts.xs:getWrap(t_line, w)
-    love.graphics.printf(t_line, x, cy, w, "left")
-    cy = cy + math.max(1, #tl_lines) * (UI.fonts.xs:getHeight() + 2) + 5
+    local wrap_w = math.max(40, w)
+    local _, tl_lines = UI.fonts.xs:getWrap(t_line, wrap_w)
+    local shown_tl = math.max(1, math.min(2, #tl_lines))
+    local draw_t_line = t_line
+    if #tl_lines > 2 then
+        draw_t_line = tl_lines[1] .. "\n" .. UI.truncate(UI.fonts.xs, tl_lines[2] .. "…", math.max(0, wrap_w))
+    end
+    local tl_h = shown_tl * (UI.fonts.xs:getHeight() + 2) + 5
+    love.graphics.printf(draw_t_line, x, cy, w, "left")
+    if UI.in_rect(x, cy, w, tl_h) then
+        UI.set_tooltip(t_line)
+    end
+    cy = cy + tl_h
 
-    if UI.button(id_prefix .. "_append", "Append to Stack", x, cy, w, 26, {
+    if UI.button(id_prefix .. "_append", UI.truncate(UI.fonts.xs, "Append to Stack", math.max(0, w - 10)), x, cy, w, 26, {
         primary = tgt.ok, ghost = not tgt.ok, align = "center", font = UI.fonts.xs,
         tooltip = "Append preset stages to the end of the active FX stack",
     }) then
@@ -234,7 +244,7 @@ local function draw_apply_actions(id_prefix, st, cb, rec, x, y, w)
     end
     cy = cy + 30
 
-    if UI.button(id_prefix .. "_ins_after", "Insert After Selected", x, cy, w, 24, {
+    if UI.button(id_prefix .. "_ins_after", UI.truncate(UI.fonts.xs, "Insert After Selected", math.max(0, w - 10)), x, cy, w, 24, {
         ghost = true, align = "center", font = UI.fonts.xs,
         tooltip = "Insert preset stages immediately after the currently selected effect",
     }) then
@@ -256,7 +266,7 @@ local function draw_apply_actions(id_prefix, st, cb, rec, x, y, w)
         end
     else
         local rep_lbl = string.format("Replace Stack (%d fx)", cur_count)
-        if UI.button(id_prefix .. "_rep", rep_lbl, x, cy, w, 26, {
+        if UI.button(id_prefix .. "_rep", UI.truncate(UI.fonts.xs, rep_lbl, math.max(0, w - 10)), x, cy, w, 26, {
             ghost = true, align = "center", font = UI.fonts.xs,
             tooltip = string.format("Replace all %d existing effect(s) on target (asks confirmation first)", cur_count),
         }) then
@@ -396,36 +406,22 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
     UI.set_color(UI.theme.bg)
     love.graphics.rectangle("fill", gx, gy, gw, gh)
 
-    -- Header bar
+    -- Header bar (right buttons measured first so left title / name input NEVER collide)
     local hh = 46
     UI.dotted_hline(gx, gy + hh, gw)
-    love.graphics.setFont(UI.fonts.title)
-    UI.set_color(UI.theme.text)
-    if st.draft then
-        love.graphics.print("PRESET LAB:", gx + 16, gy + 12)
-        local name_x = gx + 142
-        local name_w = math.max(120, math.min(260, gw - 490))
-        UI.text_box("pl_draft_name", st.draft.name or "", "Preset name…", name_x, gy + 9, name_w, 28, {
-            font = UI.fonts.sm,
-            tooltip = "Click to rename this custom preset",
-            on_change = function(nv)
-                st.draft.name = nv
-                st.draft_dirty = true
-            end,
-        })
-    else
-        love.graphics.print("PRESET LIBRARY (" .. tostring(#st.records) .. ")", gx + 16, gy + 12)
-    end
-
     local bx = gx + gw - 16
     if st.draft then
-        if UI.button("pl_close_d", "Back to Library", bx - 122, gy + 9, 122, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        local narrow_hdr = (gw < 660)
+        local w_back = narrow_hdr and 62 or 122
+        local w_copy = narrow_hdr and 56 or 84
+        local w_save = narrow_hdr and 60 or 96
+        if UI.button("pl_close_d", narrow_hdr and "Back" or "Back to Library", bx - w_back, gy + 9, w_back, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
             st.draft = nil
             st.draft_dirty = false
             st.confirm_replace_key = nil
         end
-        bx = bx - 130
-        if UI.button("pl_save_new", "Save Copy", bx - 84, gy + 9, 84, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        bx = bx - w_back - 8
+        if UI.button("pl_save_new", narrow_hdr and "Copy" or "Save Copy", bx - w_copy, gy + 9, w_copy, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
             local copy = deep_copy(st.draft)
             copy.builtin = false
             copy.revision = 1
@@ -441,8 +437,8 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
                 cb.notify("save failed: " .. tostring(res and res.error), true)
             end
         end
-        bx = bx - 90
-        if UI.button("pl_save", "Save Preset", bx - 96, gy + 9, 96, 28, { primary = true, align = "center", font = UI.fonts.xs }) then
+        bx = bx - w_copy - 6
+        if UI.button("pl_save", narrow_hdr and "Save" or "Save Preset", bx - w_save, gy + 9, w_save, 28, { primary = true, align = "center", font = UI.fonts.xs }) then
             st.draft.builtin = false
             if not st.draft.name or st.draft.name == "" then st.draft.name = "My Custom Preset" end
             st.draft.revision = (st.draft.revision or 0) + 1
@@ -455,8 +451,30 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
                 cb.notify("save failed: " .. tostring(res and res.error), true)
             end
         end
+        local right_start_x = bx - w_save
+        if st.draft then
+            love.graphics.setFont(UI.fonts.title)
+            UI.set_color(UI.theme.text)
+            local hdr_lbl = (gw < 560) and "LAB:" or "PRESET LAB:"
+            local hdr_w = UI.fonts.title:getWidth(hdr_lbl)
+            love.graphics.print(hdr_lbl, gx + 16, gy + 12)
+            local name_x = gx + 16 + hdr_w + 10
+            local name_w = math.max(56, math.min(260, right_start_x - name_x - 12))
+            UI.text_box("pl_draft_name", st.draft.name or "", "Preset name…", name_x, gy + 9, name_w, 28, {
+                font = UI.fonts.sm,
+                tooltip = "Click to rename this custom preset",
+                on_change = function(nv)
+                    st.draft.name = nv
+                    st.draft_dirty = true
+                end,
+            })
+        end
     else
-        if UI.button("pl_imp", "Import .json", bx - 96, gy + 9, 96, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
+        local narrow_hdr = (gw < 680)
+        local w_imp = narrow_hdr and 64 or 96
+        local w_new = narrow_hdr and 64 or 104
+        local w_stk = narrow_hdr and 96 or 144
+        if UI.button("pl_imp", narrow_hdr and "Import" or "Import .json", bx - w_imp, gy + 9, w_imp, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
             local path, dlg_err = Dialogs.open_file("Import Preset JSON", "Undithered Preset", "*.json")
             if dlg_err then cb.notify(dlg_err, true)
             elseif path then
@@ -473,17 +491,22 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
                 end
             end
         end
-        bx = bx - 104
-        if UI.button("pl_new_blank", "+ New Preset", bx - 104, gy + 9, 104, 28, { ghost = true, align = "center", font = UI.fonts.xs, tooltip = "Create a brand-new blank custom preset from scratch" }) then
+        bx = bx - w_imp - 8
+        if UI.button("pl_new_blank", narrow_hdr and "+ New" or "+ New Preset", bx - w_new, gy + 9, w_new, 28, { ghost = true, align = "center", font = UI.fonts.xs, tooltip = "Create a brand-new blank custom preset from scratch" }) then
             PresetLab.create_blank_draft("My New Preset")
             UI.focused_input_id = "pl_draft_name"
         end
-        bx = bx - 112
-        if UI.button("pl_from_cur", "+ Save Active Stack", bx - 144, gy + 9, 144, 28, { primary = true, align = "center", font = UI.fonts.xs, tooltip = "Create a new preset from the currently active FX stack" }) then
+        bx = bx - w_new - 8
+        if UI.button("pl_from_cur", narrow_hdr and "+ Save Stack" or "+ Save Active Stack", bx - w_stk, gy + 9, w_stk, 28, { primary = true, align = "center", font = UI.fonts.xs, tooltip = "Create a new preset from the currently active FX stack" }) then
             local stack = cb.get_active_stack()
             PresetLab.create_draft_from_stack("My Custom Look", stack)
             UI.focused_input_id = "pl_draft_name"
         end
+        local right_start_x = bx - w_stk
+        love.graphics.setFont(UI.fonts.title)
+        UI.set_color(UI.theme.text)
+        local lib_title = "PRESET LIBRARY (" .. tostring(#st.records) .. ")"
+        love.graphics.print(UI.truncate(UI.fonts.title, lib_title, math.max(40, right_start_x - (gx + 16) - 12)), gx + 16, gy + 12)
     end
 
     local body_y = gy + hh + 6
@@ -500,16 +523,20 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             st.draft_needs_render = true
         end
 
-        local col1_w = 248
-        local col3_w = 326
-        local col2_w = math.max(200, gw - col1_w - col3_w - 28)
+        local col1_w = (gw < 820) and math.min(248, math.floor(gw * 0.27)) or 248
+        local col3_w = (gw < 820) and math.min(326, math.floor(gw * 0.36)) or 326
+        local col2_w = math.max(120, gw - col1_w - col3_w - 36)
         local c1x = gx + 10
         local c2x = c1x + col1_w + 8
         local c3x = c2x + col2_w + 8
 
         -- Column 1: Recipe Stages + Macros (scrollable above fixed Apply footer!)
         UI.dotted_rect(c1x, body_y, col1_w, body_h)
-        local footer_h = 136
+        local c1_tgt_ok, c1_tgt_res = validate_preset_target(cb)
+        local c1_t_line = (c1_tgt_ok and "TARGET: " or "NO TARGET: ") .. tostring((c1_tgt_ok and c1_tgt_res.label) or c1_tgt_res or "No Target")
+        local _, c1_tl_lines = UI.fonts.xs:getWrap(c1_t_line, math.max(40, col1_w - 16))
+        local c1_tl_h = math.max(1, math.min(2, #c1_tl_lines)) * (UI.fonts.xs:getHeight() + 2) + 5
+        local footer_h = c1_tl_h + 94
         local c1_scroll_y = body_y + 4
         local c1_scroll_h = math.max(80, body_h - footer_h - 8)
         local c1_inner_w = col1_w - 22 -- leave 6px gutter for scrollbar
@@ -524,7 +551,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         local cy = c1_y0
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
-        love.graphics.print("RECIPE STAGES (" .. tostring(#(st.draft.stages or {})) .. ")", c1x + 10, cy)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "RECIPE STAGES (" .. tostring(#(st.draft.stages or {})) .. ")", math.max(0, c1_inner_w - 4)), c1x + 10, cy)
         cy = cy + 18
 
         local stages = st.draft.stages or {}
@@ -585,8 +612,8 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         -- Macros section with interactive authoring (+ Add Macro / Delete — QA-014!)
         UI.dotted_hline(c1x + 8, cy, c1_inner_w); cy = cy + 8
         love.graphics.setFont(UI.fonts.xs); UI.set_color(UI.theme.kf_active)
-        love.graphics.print("MACRO KNOBS (" .. tostring(#(st.draft.macros or {})) .. ")", c1x + 10, cy)
-        if UI.button("pl_mac_add", "+ Macro", c1x + 8 + c1_inner_w - 56, cy - 2, 56, 18, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+        love.graphics.print(UI.truncate(UI.fonts.xs, "MACRO KNOBS (" .. tostring(#(st.draft.macros or {})) .. ")", math.max(0, c1_inner_w - 66)), c1x + 10, cy)
+        if UI.button("pl_mac_add", "+ Macro", c1x + 8 + c1_inner_w - 60, cy - 2, 60, 18, { ghost = true, font = UI.fonts.xs, align = "center" }) then
             st.draft.macros = st.draft.macros or json.array()
             local sel_s = stages[st.draft_stage_idx]
             if sel_s and sel_s.layer then
@@ -652,19 +679,32 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             st.draft_needs_render = true
         end
         local src_t_y = body_y + 8
-        local cur_btn_w = math.min(116, math.max(88, math.floor((col2_w - 30) * 0.34)))
-        local tst_btn_w = math.min(96, math.max(76, math.floor((col2_w - 30) * 0.28)))
-        if UI.button("pl_src_cur", "Current Frame", c2x + 10, src_t_y, cur_btn_w, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
+        local cur_x, cur_w, tst_x, tst_w, exp_x, exp_w
+        local cur_lbl, tst_lbl, exp_lbl
+        if col2_w < 310 then
+            local inner2 = math.max(60, col2_w - 20)
+            local gap2 = 4
+            local bw3 = math.floor((inner2 - gap2 * 2) / 3)
+            cur_x, cur_w, cur_lbl = c2x + 10, bw3, "Frame"
+            tst_x, tst_w, tst_lbl = cur_x + bw3 + gap2, bw3, "Chart"
+            exp_x, exp_w, exp_lbl = tst_x + bw3 + gap2, inner2 - bw3 * 2 - gap2 * 2, "Export"
+        else
+            cur_w = math.min(116, math.max(88, math.floor((col2_w - 30) * 0.34)))
+            tst_w = math.min(96, math.max(76, math.floor((col2_w - 30) * 0.28)))
+            cur_x, cur_lbl = c2x + 10, "Current Frame"
+            tst_x, tst_lbl = cur_x + cur_w + 5, "Test Chart"
+            exp_x = tst_x + tst_w + 8
+            exp_w = (c2x + col2_w - 10) - exp_x
+            exp_lbl = exp_w >= 176 and "Export .undither-preset.json" or "Export .json"
+        end
+        if UI.button("pl_src_cur", cur_lbl, cur_x, src_t_y, cur_w, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = true; st.draft_needs_render = true
         end
-        if UI.button("pl_src_tst", "Test Chart", c2x + 10 + cur_btn_w + 5, src_t_y, tst_btn_w, 22, { active = not st.use_current_image, ghost = st.use_current_image, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("pl_src_tst", tst_lbl, tst_x, src_t_y, tst_w, 22, { active = not st.use_current_image, ghost = st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = false; st.draft_needs_render = true
         end
-        local exp_x = c2x + 10 + cur_btn_w + 5 + tst_btn_w + 8
-        local exp_w = math.max(64, (c2x + col2_w - 10) - exp_x)
-        if exp_w >= 64 then
-            local exp_lbl = exp_w >= 176 and "Export .undither-preset.json" or "Export .json"
-            if UI.button("pl_exp_json", UI.truncate(UI.fonts.xs, exp_lbl, exp_w - 8), exp_x, src_t_y, exp_w, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+        if exp_w >= 36 then
+            if UI.button("pl_exp_json", UI.truncate(UI.fonts.xs, exp_lbl, math.max(0, exp_w - 6)), exp_x, src_t_y, exp_w, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                 local p, dlg_err = Dialogs.save_file("Export Preset v2", "look.undither-preset.json", "Undithered Preset", "*.json")
                 if dlg_err then cb.notify(dlg_err, true)
                 elseif p then
@@ -675,6 +715,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         end
 
         if st.draft_needs_render then
+            if st.draft_img and st.draft_img.release then pcall(st.draft_img.release, st.draft_img) end
             st.draft_img = engine:render_preset_draft(st.draft, st.use_current_image, 480, 320)
             st.draft_needs_render = false
         end
@@ -697,7 +738,12 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             and (is_vid_ws and ("PREVIEW SOURCE: Current Frame #" .. tostring(pctx.frame or 0) .. (src_base ~= "" and (" · " .. src_base) or "") .. " (480x320 draft)")
                  or ("PREVIEW SOURCE: Current Frame" .. (src_base ~= "" and (" · " .. src_base) or "") .. " (480x320 draft)"))
             or "PREVIEW SOURCE: Test Chart (480x320 draft)"
-        love.graphics.printf(src_note, c2x + 12, body_y + body_h - 22, col2_w - 24, "center")
+        local src_w = math.max(0, col2_w - 24)
+        local src_y = body_y + body_h - 20
+        love.graphics.printf(UI.truncate(UI.fonts.xs, src_note, src_w), c2x + 12, src_y, src_w, "center")
+        if UI.in_rect(c2x + 12, src_y - 2, src_w, 18) then
+            UI.set_tooltip(src_note)
+        end
 
         -- Column 3: Schema-Driven Inspector for Selected Stage (Visible scroll region + scrollbar!)
         UI.dotted_rect(c3x, body_y, col3_w, body_h)
@@ -786,7 +832,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             if isch then st.insp_scroll = nis end
         else
             love.graphics.setFont(UI.fonts.xs); UI.set_color(UI.theme.text_muted)
-            love.graphics.print("Select or add a stage on the left.", c3x + 12, body_y + 16)
+            love.graphics.printf("Select or add a stage on the left.", c3x + 12, body_y + 16, math.max(40, col3_w - 24), "left")
         end
         return
     end
@@ -814,10 +860,10 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
 
     local list_y = fy + 32
     local list_h = body_h - 40
-    local detail_w = 298
-    local grid_w = math.max(220, gw - detail_w - 32)
+    local detail_w = (gw < 560) and math.min(298, math.floor(gw * 0.42)) or 298
+    local grid_w = math.max(160, gw - detail_w - 28)
     local grid_inner_w = grid_w - 10 -- reserve space for scrollbar
-    local cols = math.max(2, math.floor((grid_inner_w - 16) / 210))
+    local cols = (grid_inner_w < 360) and 1 or math.max(2, math.floor((grid_inner_w - 16) / 210))
     local gap = 10
     local card_w = math.floor((grid_inner_w - gap * (cols + 1)) / cols)
     local card_h = 98
@@ -857,12 +903,13 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             UI.set_color(is_sel and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.surface))
             love.graphics.rectangle("fill", cx, cy, card_w, card_h)
             if is_sel then UI.solid_rect_outline(cx, cy, card_w, card_h, UI.theme.kf_active) else UI.dotted_rect(cx, cy, card_w, card_h) end
+            UI.push_clip(cx + 1, cy + 1, card_w - 2, card_h - 2)
             love.graphics.setFont(UI.fonts.sm)
             UI.set_color(is_sel and UI.theme.kf_active or UI.theme.text)
             local nm = UI.truncate(UI.fonts.sm, rec.name or rec.preset_id, math.max(24, card_w - 42))
             love.graphics.print(nm, cx + 10, cy + 8)
-            -- Persistent Favorite star button on every preset card!
-            if UI.button("pl_fav_" .. tostring(rec.preset_id), rec.favorite and "★" or "☆", fav_x, fav_y, 22, 20, {
+            -- Persistent Favorite toggle button on every preset card (crisp ASCII glyph!)
+            if UI.button("pl_fav_" .. tostring(rec.preset_id), rec.favorite and "*" or "+", fav_x, fav_y, 22, 20, {
                 active = rec.favorite == true,
                 ghost = not rec.favorite,
                 font = UI.fonts.sm,
@@ -880,8 +927,15 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             UI.set_color(UI.theme.text_muted)
             local meta = string.format("%d pass%s · %s · r%d", #(rec.stages or {}), (#(rec.stages or {}) == 1 and "" or "es"), rec.builtin and "factory" or "user", rec.revision or 1)
             love.graphics.print(UI.truncate(UI.fonts.xs, meta, math.max(24, card_w - 20)), cx + 10, cy + 30)
-            local desc = UI.truncate(UI.fonts.xs, rec.description or "", math.max(40, (card_w - 20) * 1.9))
-            love.graphics.printf(desc, cx + 10, cy + 50, card_w - 20)
+            local desc_w = math.max(40, card_w - 20)
+            local desc_raw = rec.description or ""
+            local _, dlines = UI.fonts.xs:getWrap(desc_raw, desc_w)
+            local desc_draw = desc_raw
+            if #dlines > 2 then
+                desc_draw = dlines[1] .. "\n" .. UI.truncate(UI.fonts.xs, dlines[2] .. "…", math.max(0, desc_w))
+            end
+            love.graphics.printf(desc_draw, cx + 10, cy + 50, desc_w, "left")
+            UI.pop_clip()
         end
     end
     UI.pop_clip()
@@ -927,6 +981,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         local prev_w, prev_h = inner_w, 124
         local lib_sig = tostring(sel_rec.preset_id) .. "|" .. tostring(sel_rec.revision or 1) .. "|" .. tostring(st.use_current_image) .. "|" .. tostring(pctx.workspace) .. "|" .. tostring(pctx.frame or 0) .. "|" .. tostring(pctx.state_rev or 0)
         if st.lib_preview_sig ~= lib_sig and engine and engine.render_preset_draft then
+            if st.lib_preview_img and st.lib_preview_img.release then pcall(st.lib_preview_img.release, st.lib_preview_img) end
             st.lib_preview_img = engine:render_preset_draft(sel_rec, st.use_current_image, 264, 152)
             st.lib_preview_sig = lib_sig
         end
@@ -953,7 +1008,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         local _, id_lines = UI.fonts.xs:getWrap(id_str, inner_w)
         love.graphics.printf(id_str, dx + 12, dy, inner_w)
         dy = dy + math.max(1, #id_lines) * (UI.fonts.xs:getHeight() + 1) + 4
-        love.graphics.print(string.format("Stages: %d | Temporal: %s", #(sel_rec.stages or {}), sel_rec.requires_temporal and "yes" or "no"), dx + 12, dy); dy = dy + 20
+        love.graphics.print(UI.truncate(UI.fonts.xs, string.format("Stages: %d | Temporal: %s", #(sel_rec.stages or {}), sel_rec.requires_temporal and "yes" or "no"), math.max(0, inner_w)), dx + 12, dy); dy = dy + 20
 
         for idx, s in ipairs(sel_rec.stages or {}) do
             love.graphics.setColor(0.85, 0.85, 0.85, 1)
@@ -962,8 +1017,8 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         end
         dy = dy + 8
 
-        local fav_lbl = sel_rec.favorite and "★ Favorited (Click to Unstar)" or "☆ Add to Favorites"
-        if UI.button("pl_det_fav", fav_lbl, dx + 12, dy, inner_w, 24, { active = sel_rec.favorite == true, ghost = not sel_rec.favorite, align = "center", font = UI.fonts.xs }) then
+        local fav_lbl = sel_rec.favorite and "[*] Favorited" or "[ ] Add to Favorites"
+        if UI.button("pl_det_fav", UI.truncate(UI.fonts.xs, fav_lbl, math.max(0, inner_w - 10)), dx + 12, dy, inner_w, 24, { active = sel_rec.favorite == true, ghost = not sel_rec.favorite, align = "center", font = UI.fonts.xs }) then
             local nf = engine and engine.toggle_preset_favorite and engine:toggle_preset_favorite(sel_rec.preset_id)
             if nf ~= nil then sel_rec.favorite = nf else sel_rec.favorite = not (sel_rec.favorite == true) end
         end

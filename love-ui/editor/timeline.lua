@@ -16,6 +16,8 @@ KTimeline.scroll_x = 0
 KTimeline.scroll_y = 0
 KTimeline._max_scroll_x = 0
 KTimeline._max_scroll_y = 0
+KTimeline.mixer_scroll = 0
+KTimeline._mixer_max_scroll = 0
 KTimeline._hsb_grab_off = 0
 KTimeline.selected_track_idx = 1
 KTimeline.selected_clip_id = nil
@@ -161,7 +163,12 @@ local function draw_edit_overflow_menu()
     local anc = KTimeline._edit_menu_anchor
     local items = KTimeline._edit_menu_items
     local row_h = 26
-    local pw = 186
+    local max_w = 0
+    for _, it in ipairs(items) do
+        local w_it = UI.fonts.xs:getWidth(tostring(it.menu_lbl or it.lbl or ""))
+        if w_it > max_w then max_w = w_it end
+    end
+    local pw = math.min(math.max(120, W - 16), math.min(260, math.max(186, max_w + 26)))
     local ph = #items * (row_h + 2) + 10
     local px = math.floor(clamp(anc.x, 8, W - pw - 8))
     local py = math.floor(anc.y - ph - 2)
@@ -182,7 +189,8 @@ local function draw_edit_overflow_menu()
 
     local ry = py + 5
     for idx, it in ipairs(items) do
-        if UI.button("kt_ov_" .. tostring(it.id or idx), it.menu_lbl or it.lbl, px + 5, ry, pw - 10, row_h, {
+        local mlbl = UI.truncate(UI.fonts.xs, tostring(it.menu_lbl or it.lbl or ""), math.max(40, pw - 20))
+        if UI.button("kt_ov_" .. tostring(it.id or idx), mlbl, px + 5, ry, pw - 10, row_h, {
             active = it.active == true,
             ghost = not it.active,
             font = UI.fonts.xs,
@@ -221,7 +229,7 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
         local is_rev = (live_clip.reverse == true)
         local has_link = (live_clip.sync_group ~= nil)
 
-        local pw = 224
+        local pw = 232
         local row_h = 25
         local item_count = 6 + (is_comp and 2 or 0)
         local ph = 24 + item_count * (row_h + 2) + 36 -- extra 36px for Clip Color palette row
@@ -296,7 +304,7 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_dim)
         love.graphics.print("Color:", bx + 2, ry + 3)
-        local cx_sw = bx + 44
+        local cx_sw = bx + 48
         local clip_palette = {
             { 36, 178, 152 }, -- Teal
             { 66, 135, 245 }, -- Cobalt
@@ -381,7 +389,7 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
 
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.accent or UI.theme.text)
-        love.graphics.print("TRACK: " .. tostring(tr.name or ("V" .. tostring(cm.track_i))), px + 7, py + 5)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "TRACK: " .. tostring(tr.name or ("V" .. tostring(cm.track_i))), pw - 14), px + 7, py + 5)
         UI.dotted_hline(px + 1, py + 21, pw - 2)
 
         local ry = py + 25
@@ -457,8 +465,9 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
     local scope_defs = ultra_tb
         and { { "master", "Mst", "Master FX Scope" }, { "track", "Trk", "Track FX Scope" }, { "clip", "Clp", "Clip FX Scope" } }
         or  { { "master", "Master", "Inspect Sequence Master FX" }, { "track", "Track", "Inspect Selected Track FX" }, { "clip", "Clip", "Inspect Selected Clip FX" } }
-    local sw = ultra_tb and 34 or (compact_tb and 48 or 54)
+    local sw_base = ultra_tb and 34 or (compact_tb and 48 or 54)
     for _, sc in ipairs(scope_defs) do
+        local sw = (compact_tb and not ultra_tb and sc[1] == "master") and 52 or sw_base
         rx = rx - sw - 2
         if UI.button("kt_sc_" .. sc[1], sc[2], rx, ty, sw, 24, {
             active = KTimeline.selected_scope == sc[1],
@@ -709,9 +718,18 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
 
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.accent or UI.theme.text)
-    love.graphics.print(UI.truncate(UI.fonts.xs, st.smpte_tc or "00:00:00:00", math.max(24, head_w - 12)), x + 6, ruler_y + 4)
+    local tc_corner = string.format("%s · %df", st.smpte_tc or "00:00:00:00", cur_f)
+    love.graphics.print(UI.truncate(UI.fonts.xs, tc_corner, math.max(24, head_w - 12)), x + 6, ruler_y + 4)
 
-    -- Ruler ticks
+    -- Ruler ticks + Playhead grabbable head handle
+    local ph_x = math.floor(frame_to_x(cur_f, lane_x))
+    local ph_visible = (ph_x >= lane_x - 8 and ph_x <= lane_x + lane_w + 8)
+    local is_scrubbing = (KTimeline.drag and KTimeline.drag.mode == "scrub")
+    local hov_ph_head = (not menu_blocking) and ph_visible
+        and UI.in_rect(ph_x - 11, ruler_y - 2, 22, RULER_H + 6)
+        and (UI.active_id == nil)
+    local hov_ruler = (not menu_blocking) and UI.in_rect(lane_x, ruler_y, lane_w, RULER_H) and (UI.active_id == nil)
+
     UI.push_clip(lane_x, ruler_y, lane_w, RULER_H)
     local step_f = math.max(1, math.floor(60 / math.max(0.05, KTimeline.px_per_frame)))
     step_f = math.max(1, math.floor((step_f + 4) / 5) * 5)
@@ -736,9 +754,45 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             love.graphics.rectangle("fill", math.floor(wx2 - 2), ruler_y, 2, 10)
         end
     end
+
+    -- Grabbable Playhead Head (inverted pentagon shield handle right on top of the playhead stem!)
+    if ph_visible then
+        local hx = ph_x + 1 -- aligned to the 2px stem center (ph_x .. ph_x+1)
+        local top_y = ruler_y + 1
+        local mid_y = ruler_y + 13
+        local tip_y = ruler_y + RULER_H
+        local hw = 7
+        local ph_poly = {
+            hx - hw, top_y,
+            hx + hw, top_y,
+            hx + hw, mid_y,
+            hx,      tip_y,
+            hx - hw, mid_y,
+        }
+        -- Fill with bright accent (brightens further on hover or active scrub)
+        if is_scrubbing or hov_ph_head then
+            UI.set_color(UI.theme.text)
+        else
+            UI.set_color(UI.theme.accent or UI.theme.border_solid)
+        end
+        love.graphics.polygon("fill", ph_poly)
+        UI.set_color(UI.theme.bg, 0.85)
+        love.graphics.setLineWidth(1)
+        love.graphics.polygon("line", ph_poly)
+        -- Tactile vertical grip notch inside the cap
+        UI.set_color(UI.theme.bg, 0.75)
+        love.graphics.rectangle("fill", hx - 1, top_y + 3, 2, 7)
+    end
     UI.pop_clip()
 
-    if (not menu_blocking) and UI.in_rect(lane_x, ruler_y, lane_w, RULER_H) and UI.pressed and UI.active_id == nil then
+    if is_scrubbing then
+        UI.set_cursor("sizewe", 8)
+    elseif hov_ph_head or hov_ruler then
+        UI.set_cursor("hand", 5)
+        UI.set_tooltip("Drag playhead handle or click ruler to scrub timeline")
+    end
+
+    if (not menu_blocking) and (hov_ph_head or hov_ruler) and UI.pressed and UI.active_id == nil then
         KTimeline.drag = { mode = "scrub" }
         dispatch("playback.seek", x_to_frame(UI.mx, lane_x))
     end
@@ -842,9 +896,11 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             local badge = (is_comp and "[COMP] " or "") .. (clip.sync_group and "[L] " or "") .. (clip.reverse and "[REV] " or "")
             local spd_tag = (clip.speed and math.abs(clip.speed - 1.0) > 0.01) and string.format(" %.2fx", clip.speed) or ""
             local fx_tag = (clip.effects and #clip.effects > 0) and (" [" .. #clip.effects .. " FX]") or ""
-            local lbl_pad = is_sel and 12 or 8
-            if cw > lbl_pad + 6 then
-                love.graphics.print(UI.truncate(UI.fonts.xs, badge .. (clip.name or "Clip") .. spd_tag .. fx_tag, cw - lbl_pad), math.max(lane_x + 2, cx1 + (is_sel and 6 or 4)), ry + 11)
+            local pad_r = is_sel and 6 or 4
+            local text_x = math.max(lane_x + 2, cx1 + (is_sel and 6 or 4))
+            local avail_w = (cx1 + cw) - text_x - pad_r
+            if avail_w > 6 then
+                love.graphics.print(UI.truncate(UI.fonts.xs, badge .. (clip.name or "Clip") .. spd_tag .. fx_tag, avail_w), text_x, ry + 11)
             end
 
             -- Hit-test clip left-click (select / razor / drag) AND right-click (context menu — UX-24!)
@@ -1003,9 +1059,11 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             UI.dotted_rect(ax1, ry + 3, aw, ATRACK_H - 7, UI.theme.accent)
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.accent or UI.theme.text)
-            if aw > 12 then
+            local text_x = math.max(lane_x + 2, ax1 + 4)
+            local avail_w = (ax1 + aw) - text_x - 4
+            if avail_w > 6 then
                 local rev_s = ac.reverse and "[REV] " or ""
-                love.graphics.print(UI.truncate(UI.fonts.xs, (ac.sync_group and "[L] " or "[A] ") .. rev_s .. (ac.name or "Audio"), aw - 6), math.max(lane_x + 2, ax1 + 4), ry + 8)
+                love.graphics.print(UI.truncate(UI.fonts.xs, (ac.sync_group and "[L] " or "[A] ") .. rev_s .. (ac.name or "Audio"), avail_w), text_x, ry + 8)
             end
         end
         UI.pop_clip()
@@ -1019,21 +1077,21 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
         love.graphics.rectangle("fill", sx, tracks_y, 1, tracks_h)
     end
 
-    -- Playhead line across all tracks
-    local ph_x = math.floor(frame_to_x(cur_f, lane_x))
+    -- Playhead line across all tracks (matches the bright accent playhead handle above)
     if ph_x >= lane_x and ph_x <= lane_x + lane_draw_w then
-        UI.set_color(UI.theme.border_solid)
+        UI.set_color(is_scrubbing and UI.theme.text or (UI.theme.accent or UI.theme.border_solid))
         love.graphics.rectangle("fill", ph_x, tracks_y, 2, tracks_h)
     end
 
     -- Red lock-violation feedback banner
     if KTimeline.drag and KTimeline.drag.mode == "locked_flash" then
+        local bw_lk = math.min(300, math.max(80, lane_draw_w - 24))
         UI.set_color(UI.theme.danger_bg)
-        love.graphics.rectangle("fill", lane_x + 12, tracks_y + 8, 300, 26)
-        UI.solid_rect_outline(lane_x + 12, tracks_y + 8, 300, 26, UI.theme.danger)
+        love.graphics.rectangle("fill", lane_x + 12, tracks_y + 8, bw_lk, 26)
+        UI.solid_rect_outline(lane_x + 12, tracks_y + 8, bw_lk, 26, UI.theme.danger)
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.danger)
-        love.graphics.print(KTimeline.drag.locked_warn or "Track is locked!", lane_x + 20, tracks_y + 14)
+        love.graphics.print(UI.truncate(UI.fonts.xs, KTimeline.drag.locked_warn or "Track is locked!", math.max(20, bw_lk - 16)), lane_x + 20, tracks_y + 14)
     end
 
     UI.pop_clip()
@@ -1157,17 +1215,34 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
         UI.dotted_vline(mx, y + TOOLBAR_H, h - TOOLBAR_H)
         UI.set_color(UI.theme.surface)
         love.graphics.rectangle("fill", mx + 1, y + TOOLBAR_H + 1, mixer_w - 1, h - TOOLBAR_H - 1)
-        local my = y + TOOLBAR_H + 8
+        local my_hdr = y + TOOLBAR_H + 8
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.accent or UI.theme.text)
-        love.graphics.print("AUDIO MIXER", mx + 10, my)
-        my = my + 20
+        love.graphics.print(UI.truncate(UI.fonts.xs, "AUDIO MIXER", math.max(20, mixer_w - 16)), mx + 8, my_hdr)
+
+        local mlist_y = my_hdr + 20
+        local mlist_h = math.max(24, (y + h) - mlist_y - 4)
+        UI.register_scroll_region("kt_mixer", mx + 1, mlist_y, math.max(1, mixer_w - 1), mlist_h, 15, function(dy)
+            KTimeline.mixer_scroll = clamp((KTimeline.mixer_scroll or 0) - dy * 36, 0, KTimeline._mixer_max_scroll or 0)
+            return true
+        end)
+
+        local sb_res = ((KTimeline._mixer_max_scroll or 0) > 1) and 9 or 0
+        local sl_w = math.max(24, mixer_w - 20 - sb_res)
+        UI.push_clip(mx + 1, mlist_y, math.max(1, mixer_w - 1 - sb_res), mlist_h)
+        local my0 = mlist_y
+        local my = my0 - (KTimeline.mixer_scroll or 0)
         for ai, atr in ipairs(atracks) do
-            if my + 48 > y + h - 6 then break end
-            local gv, gch, gh = UI.slider("amix_g_" .. ai, (atr.name or ("A" .. ai)) .. " Gain", atr.gain_db or 0.0, -36.0, 12.0, mx + 10, my, mixer_w - 20, { default = 0.0, suffix = " dB" })
+            local gv, gch, gh = UI.slider("amix_g_" .. ai, (atr.name or ("A" .. ai)) .. " Gain", atr.gain_db or 0.0, -36.0, 12.0, mx + 10, my, sl_w, { default = 0.0, suffix = " dB" })
             if gch then atr.gain_db = gv; changed_track_flags = true end
             my = my + gh + 4
         end
+        local mixer_content_h = (my + (KTimeline.mixer_scroll or 0)) - my0 + 4
+        UI.pop_clip()
+
+        KTimeline._mixer_max_scroll = math.max(0, mixer_content_h - mlist_h)
+        local nms = UI.draw_scrollbar("kt_mixer_sb", mx + 1, mlist_y, math.max(1, mixer_w - 1), mlist_h, KTimeline.mixer_scroll, mixer_content_h)
+        KTimeline.mixer_scroll = clamp(nms, 0, KTimeline._mixer_max_scroll)
     end
 
     if changed_track_flags then

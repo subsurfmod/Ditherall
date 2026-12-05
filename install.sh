@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh
 # Optional overrides:
-#   UNDITHERED_VERSION=v2.0.0  UNDITHERED_METHOD=apt|dnf|pacman|flatpak  UNDITHERED_DRY_RUN=1
+#   UNDITHERED_VERSION=v2.1.0  UNDITHERED_METHOD=apt|dnf|pacman|flatpak  UNDITHERED_DRY_RUN=1
 
 set -eu
 
@@ -29,7 +29,7 @@ else
     TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         | head -n 1)"
-    TAG="${TAG:-v2.0.0}"
+    TAG="${TAG:-v2.1.0}"
 fi
 VER="${TAG#v}"
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"
@@ -69,20 +69,28 @@ trap 'rm -rf "$TMPDIR"' EXIT INT TERM
 echo "Installing Undithered Studio $TAG via $METHOD ($FILE)..."
 curl -fL --progress-bar "$BASE_URL/$FILE" -o "$TMPDIR/$FILE"
 
-if command -v sha256sum >/dev/null 2>&1; then
-    if curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMPDIR/SHA256SUMS.txt" 2>/dev/null; then
-        EXPECTED="$(grep "  $FILE\$" "$TMPDIR/SHA256SUMS.txt" | awk '{print $1}' | head -n 1 || true)"
-        if [ -n "$EXPECTED" ]; then
-            ACTUAL="$(sha256sum "$TMPDIR/$FILE" | awk '{print $1}')"
-            if [ "$EXPECTED" != "$ACTUAL" ]; then
-                echo "Error: SHA-256 checksum mismatch for $FILE!" >&2
-                echo "  Expected: $EXPECTED" >&2
-                echo "  Actual:   $ACTUAL" >&2
-                exit 1
-            fi
-            echo "Verified SHA-256 checksum."
-        fi
+if [ "${UNDITHERED_ALLOW_UNVERIFIED:-0}" != "1" ]; then
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        echo "Error: 'sha256sum' is required to verify download integrity (set UNDITHERED_ALLOW_UNVERIFIED=1 to bypass)." >&2
+        exit 1
     fi
+    if ! curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMPDIR/SHA256SUMS.txt"; then
+        echo "Error: Failed to download SHA256SUMS.txt for $TAG (set UNDITHERED_ALLOW_UNVERIFIED=1 to bypass)." >&2
+        exit 1
+    fi
+    EXPECTED="$(grep "  $FILE\$" "$TMPDIR/SHA256SUMS.txt" | awk '{print $1}' | head -n 1 || true)"
+    if [ -z "$EXPECTED" ]; then
+        echo "Error: No SHA-256 checksum entry found for $FILE in SHA256SUMS.txt." >&2
+        exit 1
+    fi
+    ACTUAL="$(sha256sum "$TMPDIR/$FILE" | awk '{print $1}')"
+    if [ "$EXPECTED" != "$ACTUAL" ]; then
+        echo "Error: SHA-256 checksum mismatch for $FILE!" >&2
+        echo "  Expected: $EXPECTED" >&2
+        echo "  Actual:   $ACTUAL" >&2
+        exit 1
+    fi
+    echo "Verified SHA-256 checksum."
 fi
 
 if [ "${UNDITHERED_DRY_RUN:-0}" = "1" ]; then

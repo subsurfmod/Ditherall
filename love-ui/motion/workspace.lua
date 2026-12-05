@@ -1222,7 +1222,7 @@ local function int_slider_with_steppers(id, label, value, lo, hi, x, y, w, extra
     local btn_w = 22
     local extra_w = extra_btn_lbl and (UI.fonts.xs:getWidth(extra_btn_lbl) + 10) or 0
     local right_w = btn_w * 2 + 4 + (extra_w > 0 and (extra_w + 3) or 0)
-    local sl_w = math.max(90, w - right_w - 4)
+    local sl_w = math.max(40, w - right_w - 4)
     local nv, chg, hh = UI.slider(id .. "_sl", label, v, lo, hi, x, y, sl_w, { int = true, fmt = "%d" })
     local bx = x + sl_w + 4
     local by = y + 14
@@ -1407,11 +1407,24 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
         dispatch("playback.seek", math.max(0, math.min(total_f - 1, f)))
     end
     UI.set_color(UI.theme.text_muted)
-    love.graphics.print(string.format("F:%d / %d", cur_f, total_f - 1), gx + 6, y + 4)
+    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("F:%d / %d", cur_f, total_f - 1), math.max(20, gw - 10)), gx + 6, y + 4)
 
-    local phx = gx + (cur_f / math.max(1, total_f - 1)) * gw
-    UI.set_color(UI.theme.border_solid)
-    love.graphics.rectangle("fill", math.floor(phx), y, 2, h)
+    local phx = math.floor(math.max(gx, math.min(gx + gw - 2, gx + (cur_f / math.max(1, total_f - 1)) * gw)))
+    local hov_kph = UI.in_rect(phx - 10, y - 2, 20, hdr_h + 4) and UI.active_id == nil
+    if hov_kph then
+        UI.set_cursor("hand", 5)
+        UI.set_tooltip("Drag playhead handle or click ruler to scrub")
+    end
+    UI.set_color(hov_kph and UI.theme.text or (UI.theme.accent or UI.theme.border_solid))
+    love.graphics.rectangle("fill", phx, y + hdr_h, 2, math.max(0, h - hdr_h))
+    -- Matching grabbable inverted-pentagon playhead handle on the Keyframes ruler
+    local khx = phx + 1
+    local kpoly = { khx - 7, y + 1, khx + 7, y + 1, khx + 7, y + 12, khx, y + hdr_h, khx - 7, y + 12 }
+    love.graphics.polygon("fill", kpoly)
+    UI.set_color(UI.theme.bg, 0.85)
+    love.graphics.setLineWidth(1)
+    love.graphics.polygon("line", kpoly)
+    love.graphics.rectangle("fill", khx - 1, y + 3, 2, 6)
 
     local body_y = y + hdr_h + 2
     local body_h = math.max(20, h - hdr_h - 4)
@@ -1421,10 +1434,14 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
         local msg = MotionWS.only_animated
             and "No animated channels on this target (Animated Only [U] is active). Click [+ Add Property…] or toggle [Animated Only (U)] to view all properties."
             or "No animated properties on this target yet. Click [+ Add Property…] above to animate any effect parameter."
-        love.graphics.printf(msg, x + 16, body_y + 12, math.max(80, w - 32), "center")
+        local msg_w = math.max(80, w - 32)
+        local _, mlines = UI.fonts.xs:getWrap(msg, msg_w)
+        local msg_h = math.max(1, #mlines) * UI.fonts.xs:getHeight()
+        local top_m = (body_h < 100) and 4 or 12
+        love.graphics.printf(msg, x + 16, body_y + top_m, msg_w, "center")
         local btn_w = math.min(200, math.max(140, w - 40))
         local bx = math.floor(x + (w - btn_w) * 0.5)
-        local by = body_y + 46
+        local by = body_y + top_m + msg_h + ((body_h < 100) and 6 or 10)
         if by + 24 < y + h then
             if UI.button("kf_empty_add", "+ Add Property…", bx, by, btn_w, 24, { primary = true, font = UI.fonts.xs, align = "center" }) then
                 Popovers.open_add_anim_prop({ x = bx, y = by, w = btn_w, h = 24 }, make_popover_effect_list(eligible_effects), state)
@@ -1435,7 +1452,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
         return
     end
 
-    local row_h = 34
+    local row_h = 38
     local hdr_row_h = 20
     local total_content_h = 4
     for _, r in ipairs(rows) do
@@ -1507,7 +1524,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
                 else
                     sub_txt = string.format("B:%.3f E:%.3f | %s(f=%.1f)", ev.base, ev.evaluated, dom_lbl, ev.domain_frame or cur_f)
                 end
-                love.graphics.print(UI.truncate(f_xs, sub_txt, left_w - rm_w - 14), x + 7, ry + 18)
+                love.graphics.print(UI.truncate(f_xs, sub_txt, left_w - rm_w - 14), x + 7, ry + 22)
 
                 if hov and UI.pressed then
                     dispatch("motion.select_property", {
@@ -1519,7 +1536,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
                     })
                 end
 
-                if UI.button("kf_rm_" .. idx, is_orphan and "Remove" or "×", x + left_w - rm_w - 5, ry + 6, rm_w, 22, { danger = true, font = f_xs, align = "center", tooltip = "Remove animated channel" }) then
+                if UI.button("kf_rm_" .. idx, is_orphan and "Remove" or "×", x + left_w - rm_w - 5, ry + 8, rm_w, 22, { danger = true, font = f_xs, align = "center", tooltip = "Remove animated channel" }) then
                     dispatch("anim.remove_channel", {
                         comp_id = c.comp_id, clip_id = c.clip_id,
                         scope = c.scope, owner_id = c.owner_id or 0,
@@ -1594,7 +1611,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
                 UI.set_color(UI.theme.text_muted)
                 local bval = tonumber(pr.evaluated or pr.base) or 0.0
                 local sub = string.format("Static: %.3f%s · %s", bval, tostring(pr.unit or ""), tostring(pr.path))
-                love.graphics.print(UI.truncate(f_xs, sub, left_w - act_w - 12), x + 7, ry + 18)
+                love.graphics.print(UI.truncate(f_xs, sub, left_w - act_w - 12), x + 7, ry + 22)
 
                 local spec = {
                     comp_id = ref.comp_id, clip_id = ref.clip_id,
@@ -1611,7 +1628,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
 
                 local fx_bx = x + left_w - 30
                 local ky_bx = fx_bx - 40
-                if UI.button("kf_el_k_" .. idx, "+Key", ky_bx, ry + 6, 36, 22, { ghost = true, font = f_xs, align = "center", tooltip = "Add keyframe at playhead" }) then
+                if UI.button("kf_el_k_" .. idx, "+Key", ky_bx, ry + 8, 36, 22, { ghost = true, font = f_xs, align = "center", tooltip = "Add keyframe at playhead" }) then
                     dispatch("anim.toggle_keyframe", {
                         comp_id = ref.comp_id, clip_id = ref.clip_id,
                         scope = ref.scope, owner_id = ref.owner_id or 0,
@@ -1623,9 +1640,9 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
                     pop_clip()
                     return
                 end
-                if UI.button("kf_el_f_" .. idx, "f", fx_bx, ry + 6, 24, 22, { ghost = true, font = f_xs, align = "center", tooltip = "Open property driver popover" }) then
+                if UI.button("kf_el_f_" .. idx, "f", fx_bx, ry + 8, 24, 22, { ghost = true, font = f_xs, align = "center", tooltip = "Open property driver popover" }) then
                     dispatch("motion.select_property", spec)
-                    Popovers.open_prop_driver({ x = fx_bx, y = ry + 6, w = 24, h = 22 }, spec, state)
+                    Popovers.open_prop_driver({ x = fx_bx, y = ry + 8, w = 24, h = 22 }, spec, state)
                 end
 
                 UI.dotted_hline(gx, ry + row_h, gw)
@@ -1682,6 +1699,7 @@ end
 local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_effects)
     local _, _, total_f, fps, cur_f = active_work_range(state)
 
+    push_clip(x, y, w, h)
     UI.set_color(UI.theme.bg)
     love.graphics.rectangle("fill", x, y, w, h)
 
@@ -1722,15 +1740,20 @@ local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_ef
         local empty_txt = MotionWS.active_fx_ref
             and ("No animated properties on " .. format_fx_ref_label(MotionWS.active_fx_ref) .. " yet. Click [+ Add Property…] to animate any parameter and inspect Value & Speed curves.")
             or "Select an animated property or click [+ Add Property…] to inspect authoritative Value & Speed curves."
-        love.graphics.printf(empty_txt, x + 16, y + math.max(12, h * 0.28), math.max(80, w - 32), "center")
+        local msg_w = math.max(80, w - 32)
+        local _, mlines = UI.fonts.xs:getWrap(empty_txt, msg_w)
+        local msg_h = math.max(1, #mlines) * UI.fonts.xs:getHeight()
+        local top_m = (h < 100) and 6 or math.max(12, math.floor(h * 0.24))
+        love.graphics.printf(empty_txt, x + 16, y + top_m, msg_w, "center")
         local btn_w = math.min(200, math.max(140, w - 40))
         local bx = math.floor(x + (w - btn_w) * 0.5)
-        local by = math.floor(y + math.max(48, h * 0.28 + 38))
+        local by = math.floor(y + top_m + msg_h + ((h < 100) and 6 or 10))
         if by + 24 < y + h then
             if UI.button("cg_empty_add", "+ Add Property…", bx, by, btn_w, 24, { primary = true, font = UI.fonts.xs, align = "center" }) then
                 Popovers.open_add_anim_prop({ x = bx, y = by, w = btn_w, h = 24 }, make_popover_effect_list(eligible_effects), state)
             end
         end
+        pop_clip()
         return
     end
 
@@ -1751,7 +1774,7 @@ local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_ef
     end
 
     local pad = 8
-    local axis_w = 56
+    local axis_w = 64
     local est_gw = math.max(80, w - axis_w - pad)
     local sample_count = math.min(256, math.max(64, math.floor(est_gw / 2)))
     local step = (end_f - start_f) / math.max(1, sample_count - 1)
@@ -1907,7 +1930,7 @@ local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_ef
     local gx = x + axis_w
     local gy = ty + 2
     local gw = math.max(80, w - axis_w - pad)
-    local gh = math.max(44, (y + h) - gy - 6)
+    local gh = math.max(24, (y + h) - gy - 6)
     UI.dotted_rect(gx, gy, gw, gh)
 
     -- Wheel zoom on curve graph (Fit button resets)
@@ -1930,6 +1953,7 @@ local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_ef
     if #samples < 2 then
         UI.set_color(UI.theme.text_muted)
         love.graphics.printf("No curve samples returned from Rust evaluator.", gx + 8, gy + gh * 0.4, gw - 16, "center")
+        pop_clip()
         return
     end
 
@@ -2029,15 +2053,20 @@ local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_ef
     UI.dotted_hline(gx, gy + gh * 0.5, gw, UI.theme.surface_hi)
 
     -- Y-axis labels (with explicit `units/s` label in Speed mode)
+    local f_axis = UI.fonts.xs
+    love.graphics.setFont(f_axis)
+    local axis_txt_w = math.max(20, axis_w - 6)
     UI.set_color(UI.theme.text_muted)
-    love.graphics.print(string.format("%.2f", max_v), x + 4, gy)
-    if is_speed then
+    love.graphics.print(UI.truncate(f_axis, string.format("%.2f", max_v), axis_txt_w), x + 4, gy)
+    if is_speed and gh >= 64 then
         UI.set_color(UI.theme.kf_active)
-        love.graphics.print("units/s", x + 4, gy + 13)
+        love.graphics.print(UI.truncate(f_axis, "units/s", axis_txt_w), x + 4, gy + 13)
         UI.set_color(UI.theme.text_muted)
     end
-    love.graphics.print(string.format("%.2f", (min_v + max_v) * 0.5), x + 4, gy + gh * 0.5 - 6)
-    love.graphics.print(string.format("%.2f", min_v), x + 4, gy + gh - 12)
+    if gh >= 52 then
+        love.graphics.print(UI.truncate(f_axis, string.format("%.2f", (min_v + max_v) * 0.5), axis_txt_w), x + 4, gy + gh * 0.5 - 6)
+    end
+    love.graphics.print(UI.truncate(f_axis, string.format("%.2f", min_v), axis_txt_w), x + 4, gy + gh - f_axis:getHeight())
 
     -- Plot curve segments, breaking cleanly across every discontinuity (no false diagonals!)
     local line_col = is_speed and UI.theme.kf_active or (UI.theme.accent or UI.theme.text)
@@ -2190,6 +2219,7 @@ local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_ef
         local f = math.floor(start_f + ((UI.mx - gx) / math.max(1, gw)) * (end_f - start_f) + 0.5)
         dispatch("playback.seek", math.max(0, math.min(total_f - 1, f)))
     end
+    pop_clip()
 end
 
 -- ---------------------------------------------------------------------------
@@ -2582,9 +2612,13 @@ local function draw_driver_editor_section(lx, ly, col_w, sel, fx, ch, cur_pt, wo
             if off_c then local nc = make_or_clone_channel(sel, ch); nc.driver.offset = off_v; commit_channel_cmd(sel, nc, dispatch, state) end
 
         elseif d.kind == "expression" then
+            local hint = "Expression Source (vars: base, frame, time, loop_t, tau, sin, cos, clamp, noise_periodic):"
+            local hw = math.max(40, sl_w)
+            local _, hlines = f:getWrap(hint, hw)
+            love.graphics.setFont(f)
             UI.set_color(UI.theme.kf_active)
-            love.graphics.print("Expression Source (vars: base, frame, time, loop_t, tau, sin, cos, clamp, noise_periodic):", lx, ly)
-            ly = ly + 14
+            love.graphics.printf(hint, lx, ly, hw, "left")
+            ly = ly + math.max(1, #hlines) * f:getHeight() + 3
             UI.text_box("mot_expr_box", MotionWS.expr_input, "base + sin(loop_t * tau) * 0.5", lx, ly, sl_w, 22, {
                 on_change = function(v) MotionWS.expr_input = v end,
             })
@@ -3200,7 +3234,7 @@ local function draw_recipes_and_validator_section(rx, ry, col_w, target, sel, fx
         else
             local cols = (col_w >= 320) and 2 or 1
             local bw = math.floor((col_w - (cols - 1) * 4 - 4) / cols)
-            local btn_h = 30
+            local btn_h = 34
             for idx, r in ipairs(compat_list) do
                 local c = (idx - 1) % cols
                 local row = math.floor((idx - 1) / cols)
@@ -3228,7 +3262,7 @@ local function draw_recipes_and_validator_section(rx, ry, col_w, target, sel, fx
                 UI.set_color(UI.theme.text)
                 love.graphics.print(UI.truncate(f, tostring(r.name), bw - 12), bx2 + 6, by2 + 3)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print(UI.truncate(f, paths_str ~= "" and ("-> " .. paths_str) or tostring(r.description or ""), bw - 12), bx2 + 6, by2 + 16)
+                love.graphics.print(UI.truncate(f, paths_str ~= "" and ("-> " .. paths_str) or tostring(r.description or ""), bw - 12), bx2 + 6, by2 + 17)
             end
             ry = ry + math.ceil(#compat_list / cols) * (btn_h + 4) + 2
         end
@@ -3236,7 +3270,7 @@ local function draw_recipes_and_validator_section(rx, ry, col_w, target, sel, fx
         -- Collapsed / dimmed Incompatible (N) drawer showing exact Rust `reason`
         if #incompat_list > 0 then
             local toggle_lbl = (MotionWS.show_incompat_recipes and "[-] " or "[+] ") .. "Incompatible (" .. tostring(#incompat_list) .. ")"
-            if UI.button("mot_inc_tog", toggle_lbl, rx, ry, col_w - 4, 20, { ghost = true, font = f, align = "left" }) then
+            if UI.button("mot_inc_tog", UI.truncate(f, toggle_lbl, math.max(24, col_w - 14)), rx, ry, col_w - 4, 20, { ghost = true, font = f, align = "left" }) then
                 MotionWS.show_incompat_recipes = not MotionWS.show_incompat_recipes
             end
             ry = ry + 23
@@ -3656,7 +3690,7 @@ local function draw_dock_context_bar(x, y, w, mode, target, state, dispatch, eli
         end
     else
         local remain = max_r - cx
-        if remain < 80 and bar_h >= 50 then
+        if remain < 80 then
             cx = x + pad
             cy = cy + bh + 4
             remain = max_r - cx

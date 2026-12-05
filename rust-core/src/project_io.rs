@@ -631,9 +631,20 @@ pub fn validate_nle_graph(
         }
     }
 
-    // 6. Validate top-level effect stacks
+    // 6. Validate top-level effect stacks & procedural drivers
     validate_effect_stack(&nle.effect_layers, "video master effect_layers", &mut warns)?;
     validate_effect_stack(&nle.image_effect_layers, "image_effect_layers", &mut warns)?;
+    for drv in &nle.procedural_drivers {
+        if !drv.clamp_min.is_finite() || !drv.clamp_max.is_finite() || drv.clamp_min > drv.clamp_max {
+            return Err(format!(
+                "Procedural driver '{}' has invalid clamp bounds ({}..{})",
+                drv.name, drv.clamp_min, drv.clamp_max
+            ));
+        }
+        if !drv.depth.is_finite() || !drv.offset.is_finite() {
+            return Err(format!("Procedural driver '{}' has non-finite parameters", drv.name));
+        }
+    }
 
     Ok(warns)
 }
@@ -645,6 +656,9 @@ pub fn validate_dith_project(proj: &DithProjectFile) -> Result<Vec<String>, Stri
             "Project schema_version {} is newer than supported version {} — please upgrade Undithered",
             proj.schema_version, DITH_SCHEMA_VERSION
         ));
+    }
+    if proj.project_id.contains('/') || proj.project_id.contains('\\') || proj.project_id.contains("..") {
+        return Err(format!("Invalid project_id '{}': path separators not allowed", proj.project_id));
     }
     validate_nle_graph(&proj.nle, proj.view_state.active_composition.as_deref())
 }
@@ -870,7 +884,11 @@ pub fn parse_project_str_staged(
                             map.insert("enabled".into(), serde_json::Value::Bool(false));
                         }
                     }
-                    for child in map.values_mut() {
+                    for (k, child) in map.iter_mut() {
+                        // Preserve opaque user metadata in `extra` untouched across save cycles
+                        if k == "extra" {
+                            continue;
+                        }
                         tag_unknown_effects(child);
                     }
                 }
@@ -1105,14 +1123,30 @@ pub fn collect_project_to_dir(
             .unwrap_or_default();
         let mut cand = format!("{stem}{ext}");
         let mut idx = 2u32;
-        while used_names.contains(&cand) {
+        let src_canon = std::fs::canonicalize(src).ok();
+        let mut dst = assets_dir.join(&cand);
+        let mut same_file = false;
+        loop {
+            if let (Some(sc), Ok(dc)) = (&src_canon, std::fs::canonicalize(&dst)) {
+                if *sc == dc {
+                    same_file = true;
+                    break;
+                }
+            }
+            if !used_names.contains(&cand) && !dst.exists() {
+                break;
+            }
             cand = format!("{stem}_{idx}{ext}");
+            dst = assets_dir.join(&cand);
             idx += 1;
         }
         used_names.insert(cand.clone());
-        let dst = assets_dir.join(&cand);
-        let n = std::fs::copy(src, &dst)
-            .map_err(|e| format!("copy '{}' -> '{}': {e}", src.display(), dst.display()))?;
+        let n = if same_file {
+            std::fs::metadata(src).map(|m| m.len()).unwrap_or(0)
+        } else {
+            std::fs::copy(src, &dst)
+                .map_err(|e| format!("copy '{}' -> '{}': {e}", src.display(), dst.display()))?
+        };
         total_bytes += n;
         let rel = format!("Assets/{cand}");
         copied_map.insert(raw_path.clone(), rel.clone());

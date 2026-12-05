@@ -231,6 +231,10 @@ pub enum ImageLayerContent {
         seed: u64,
         #[serde(default = "default_gen_scale")]
         scale: f32,
+        #[serde(default)]
+        phase_turns: f32,
+        #[serde(default)]
+        speed_hz: f32,
     },
     /// Processes the accumulated lower composite, then mixes back by opacity × mask.
     Adjustment,
@@ -306,6 +310,16 @@ impl Default for ImageLayer {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingFieldBinding {
+    pub owner_layer_id: u64,
+    pub owner_layer_name: String,
+    pub effect_id: u64,
+    pub effect_name: String,
+    pub param_id: String,
+    pub missing_source_layer_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImageDocument {
     pub id: u64,
@@ -348,6 +362,38 @@ impl ImageDocument {
         let id = self.next_id.max(1);
         self.next_id = id + 1;
         id
+    }
+
+    /// Collect unresolved spatial field bindings referencing missing/deleted layers (BUG-010).
+    pub fn find_missing_field_bindings(&self) -> Vec<MissingFieldBinding> {
+        let mut out = Vec::new();
+        fn check_fx(doc: &ImageDocument, owner_id: u64, owner_name: &str, effects: &[EffectLayer], out: &mut Vec<MissingFieldBinding>) {
+            for fx in effects {
+                for b in &fx.field_bindings {
+                    if b.enabled && b.source_layer_id > 0 && doc.find_layer(b.source_layer_id).is_none() {
+                        out.push(MissingFieldBinding {
+                            owner_layer_id: owner_id,
+                            owner_layer_name: owner_name.to_string(),
+                            effect_id: fx.id,
+                            effect_name: fx.name.clone(),
+                            param_id: b.param_id.clone(),
+                            missing_source_layer_id: b.source_layer_id,
+                        });
+                    }
+                }
+            }
+        }
+        fn walk(doc: &ImageDocument, layers: &[ImageLayer], out: &mut Vec<MissingFieldBinding>) {
+            for l in layers {
+                check_fx(doc, l.id, &l.name, &l.effects, out);
+                if let ImageLayerContent::Group { children, .. } = &l.content {
+                    walk(doc, children, out);
+                }
+            }
+        }
+        walk(self, &self.layers, &mut out);
+        check_fx(self, 0, "Master FX", &self.master_fx, &mut out);
+        out
     }
 
     pub fn find_layer_mut(&mut self, id: u64) -> Option<&mut ImageLayer> {
@@ -694,6 +740,43 @@ pub fn render_shape_rgba(
 }
 
 #[inline]
+fn blend_channel_linear(blend: BlendMode, cb: f32, cs: f32) -> f32 {
+    match blend {
+        BlendMode::Normal => cs,
+        BlendMode::Add => (cb + cs).min(1.0),
+        BlendMode::Screen => 1.0 - (1.0 - cb) * (1.0 - cs),
+        BlendMode::Multiply => cb * cs,
+        BlendMode::Overlay => {
+            if cb < 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
+        }
+        BlendMode::Lighten => cb.max(cs),
+        BlendMode::Darken => cb.min(cs),
+        BlendMode::Difference => (cb - cs).abs(),
+        BlendMode::Subtract => (cb - cs).max(0.0),
+        BlendMode::SoftLight => {
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                let d = if cb <= 0.25 {
+                    ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                } else {
+                    cb.sqrt()
+                };
+                cb + (2.0 * cs - 1.0) * (d - cb)
+            }
+        }
+        BlendMode::HardLight => {
+            if cs < 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
+        }
+        BlendMode::ColorDodge => {
+            if cb <= 1e-6 { 0.0 } else if cs >= 0.9999 { 1.0 } else { (cb / (1.0 - cs)).min(1.0) }
+        }
+        BlendMode::ColorBurn => {
+            if cb >= 0.9999 { 1.0 } else if cs <= 1e-6 { 0.0 } else { (1.0 - (1.0 - cb) / cs).max(0.0) }
+        }
+    }
+}
+
 fn blend_pixel_premul_linear(dpx: &mut [u8], spx: [u8; 4], op: f32, blend: BlendMode) {
     let sa_u8 = spx[3];
     if sa_u8 == 0 || op <= 1e-6 {
@@ -727,43 +810,11 @@ fn blend_pixel_premul_linear(dpx: &mut [u8], spx: [u8; 4], op: f32, blend: Blend
     let (cs_r, cs_g, cs_b) = if is_normal {
         (sr, sg, sb)
     } else {
-        let blend_ch = |cb: f32, cs: f32| -> f32 {
-            match blend {
-                BlendMode::Normal => cs,
-                BlendMode::Add => (cb + cs).min(1.0),
-                BlendMode::Screen => 1.0 - (1.0 - cb) * (1.0 - cs),
-                BlendMode::Multiply => cb * cs,
-                BlendMode::Overlay => {
-                    if cb < 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
-                }
-                BlendMode::Lighten => cb.max(cs),
-                BlendMode::Darken => cb.min(cs),
-                BlendMode::Difference => (cb - cs).abs(),
-                BlendMode::Subtract => (cb - cs).max(0.0),
-                BlendMode::SoftLight => {
-                    if cs <= 0.5 {
-                        cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
-                    } else {
-                        let d = if cb <= 0.25 {
-                            ((16.0 * cb - 12.0) * cb + 4.0) * cb
-                        } else {
-                            cb.sqrt()
-                        };
-                        cb + (2.0 * cs - 1.0) * (d - cb)
-                    }
-                }
-                BlendMode::HardLight => {
-                    if cs < 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
-                }
-                BlendMode::ColorDodge => {
-                    if cb <= 1e-6 { 0.0 } else if cs >= 0.9999 { 1.0 } else { (cb / (1.0 - cs)).min(1.0) }
-                }
-                BlendMode::ColorBurn => {
-                    if cb >= 0.9999 { 1.0 } else if cs <= 1e-6 { 0.0 } else { (1.0 - (1.0 - cb) / cs).max(0.0) }
-                }
-            }
-        };
-        (blend_ch(dr, sr), blend_ch(dg, sg), blend_ch(db, sb))
+        (
+            blend_channel_linear(blend, dr, sr),
+            blend_channel_linear(blend, dg, sg),
+            blend_channel_linear(blend, db, sb),
+        )
     };
     let inv_ao = 1.0 / ao;
     let out_r = (sa * (1.0 - da) * sr + sa * da * cs_r + (1.0 - sa) * da * dr) * inv_ao;
@@ -808,11 +859,20 @@ fn composite_shape_direct(
     let rad = tf.rotation_deg.to_radians();
     let cos_r = rad.cos();
     let sin_r = rad.sin();
-    let cx = cw as f32 * (0.5 + tf.pos_x);
-    let cy = ch as f32 * (0.5 + tf.pos_y);
+    let ax = cw as f32 * tf.anchor_x;
+    let ay = ch as f32 * tf.anchor_y;
+    let cx = ax + cw as f32 * tf.pos_x;
+    let cy = ay + ch as f32 * tf.pos_y;
+    let off_x = cw as f32 * 0.5 - ax;
+    let off_y = ch as f32 * 0.5 - ay;
 
-    // Project local bbox corners to canvas to find tight screen-space bounds
-    let corners = [(-bx, -by), (bx, -by), (-bx, by), (bx, by)];
+    // Project local bbox corners (shifted around anchor) to canvas to find tight screen-space bounds
+    let corners = [
+        (off_x - bx, off_y - by),
+        (off_x + bx, off_y - by),
+        (off_x - bx, off_y + by),
+        (off_x + bx, off_y + by),
+    ];
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut min_y = f32::INFINITY;
@@ -849,8 +909,8 @@ fn composite_shape_direct(
                 let dx = x as f32 + 0.5 - cx;
                 let rx = dx * cos_r + dy * sin_r;
                 let ry_l = -dx * sin_r + dy * cos_r;
-                let lx = rx * inv_sx * flip_x;
-                let ly = ry_l * inv_sy * flip_y;
+                let lx = rx * inv_sx * flip_x - off_x;
+                let ly = ry_l * inv_sy * flip_y - off_y;
                 if lx.abs() > bx || ly.abs() > by {
                     continue;
                 }
@@ -864,7 +924,7 @@ fn composite_shape_direct(
 
 /// W3C Compositing & Blending (Doc 3 §5.3):
 /// Premultiplied linear-light source-over + alpha-aware separable blend modes.
-/// Guarantees ZERO dark fringes on alpha edges and ZERO division by zero at `alpha == 0`.
+/// Delegates per-pixel math to `blend_pixel_premul_linear` (single source of truth).
 pub fn composite_rgba_premul_linear(
     dst: &mut [u8],
     src: &[u8],
@@ -875,113 +935,36 @@ pub fn composite_rgba_premul_linear(
     mask: Option<&[f32]>,
 ) {
     let op = opacity.clamp(0.0, 1.0);
-    if op <= 1e-6 || w == 0 || h == 0 {
+    let wi = w as usize;
+    let hi = h as usize;
+    let need = wi.checked_mul(hi).and_then(|n| n.checked_mul(4)).unwrap_or(0);
+    if op <= 1e-6 || need == 0 || dst.len() < need || src.len() < need {
         return;
     }
-    let wi = w as usize;
+    let mask_ok = mask.filter(|m| m.len() >= wi * hi);
     let row_bytes = wi * 4;
-    let is_normal = blend == BlendMode::Normal;
-    dst.par_chunks_exact_mut(row_bytes)
+    dst[..need]
+        .par_chunks_exact_mut(row_bytes)
         .enumerate()
         .for_each(|(y, drow)| {
             let srow = &src[y * row_bytes..(y + 1) * row_bytes];
-            let mrow = mask.map(|mp| &mp[y * wi..(y + 1) * wi]);
+            let mrow = mask_ok.map(|mp| &mp[y * wi..(y + 1) * wi]);
             for x in 0..wi {
                 let i = x * 4;
                 let sa_u8 = srow[i + 3];
                 if sa_u8 == 0 {
                     continue;
                 }
-                let m = mrow.map(|mr| mr[x].clamp(0.0, 1.0)).unwrap_or(1.0);
-                let eff_op = op * m;
+                let eff_op = op * mrow.map(|mr| mr[x].clamp(0.0, 1.0)).unwrap_or(1.0);
                 if eff_op <= 1e-6 {
                     continue;
                 }
-                let da_u8 = drow[i + 3];
-                // Fast opaque / empty-destination copy for BlendMode::Normal (zero powf / zero roundtrip!)
-                if is_normal && ((sa_u8 == 255 && eff_op >= 0.9999) || da_u8 == 0) {
-                    drow[i] = srow[i];
-                    drow[i + 1] = srow[i + 1];
-                    drow[i + 2] = srow[i + 2];
-                    drow[i + 3] = ((sa_u8 as f32 * eff_op) + 0.5).clamp(0.0, 255.0) as u8;
-                    continue;
-                }
-
-                let sa = (sa_u8 as f32 * (1.0 / 255.0) * eff_op).clamp(0.0, 1.0);
-                if sa <= 1e-6 {
-                    continue;
-                }
-                let da = da_u8 as f32 * (1.0 / 255.0);
-                let ao = (sa + da * (1.0 - sa)).clamp(0.0, 1.0);
-                if ao <= 1e-6 {
-                    drow[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
-                    continue;
-                }
-
-                let sr = srgb_u8_to_linear(srow[i]);
-                let sg = srgb_u8_to_linear(srow[i + 1]);
-                let sb = srgb_u8_to_linear(srow[i + 2]);
-
-                let dr = srgb_u8_to_linear(drow[i]);
-                let dg = srgb_u8_to_linear(drow[i + 1]);
-                let db = srgb_u8_to_linear(drow[i + 2]);
-
-                let (cs_r, cs_g, cs_b) = if is_normal {
-                    (sr, sg, sb)
-                } else {
-                    let blend_ch = |cb: f32, cs: f32| -> f32 {
-                        match blend {
-                            BlendMode::Normal => cs,
-                            BlendMode::Add => (cb + cs).min(1.0),
-                            BlendMode::Screen => 1.0 - (1.0 - cb) * (1.0 - cs),
-                            BlendMode::Multiply => cb * cs,
-                            BlendMode::Overlay => {
-                                if cb < 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
-                            }
-                            BlendMode::Lighten => cb.max(cs),
-                            BlendMode::Darken => cb.min(cs),
-                            BlendMode::Difference => (cb - cs).abs(),
-                            BlendMode::Subtract => (cb - cs).max(0.0),
-                            BlendMode::SoftLight => {
-                                if cs <= 0.5 {
-                                    cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
-                                } else {
-                                    let d = if cb <= 0.25 {
-                                        ((16.0 * cb - 12.0) * cb + 4.0) * cb
-                                    } else {
-                                        cb.sqrt()
-                                    };
-                                    cb + (2.0 * cs - 1.0) * (d - cb)
-                                }
-                            }
-                            BlendMode::HardLight => {
-                                if cs < 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) }
-                            }
-                            BlendMode::ColorDodge => {
-                                if cb <= 0.0 { 0.0 } else if cs >= 0.9999 { 1.0 } else { (cb / (1.0 - cs)).min(1.0) }
-                            }
-                            BlendMode::ColorBurn => {
-                                if cb >= 1.0 { 1.0 } else if cs <= 0.0001 { 0.0 } else { 1.0 - ((1.0 - cb) / cs).min(1.0) }
-                            }
-                        }
-                    };
-                    (
-                        (1.0 - da) * sr + da * blend_ch(dr, sr),
-                        (1.0 - da) * sg + da * blend_ch(dg, sg),
-                        (1.0 - da) * sb + da * blend_ch(db, sb),
-                    )
-                };
-
-                let inv_ao = 1.0 / ao;
-                let dst_w = da * (1.0 - sa);
-                let out_r = (sa * cs_r + dst_w * dr) * inv_ao;
-                let out_g = (sa * cs_g + dst_w * dg) * inv_ao;
-                let out_b = (sa * cs_b + dst_w * db) * inv_ao;
-
-                drow[i] = linear_to_srgb_u8(out_r);
-                drow[i + 1] = linear_to_srgb_u8(out_g);
-                drow[i + 2] = linear_to_srgb_u8(out_b);
-                drow[i + 3] = (ao * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                blend_pixel_premul_linear(
+                    &mut drow[i..i + 4],
+                    [srow[i], srow[i + 1], srow[i + 2], sa_u8],
+                    eff_op,
+                    blend,
+                );
             }
         });
 }
@@ -1056,10 +1039,23 @@ pub fn transform_rgba_to_canvas(
 
 /// Procedural generators (classic 5 + Milestone 1 procedural signal & pattern generators)
 pub fn render_generator_rgba(w: u32, h: u32, kind: GeneratorKind, seed: u64, scale: f32) -> Vec<u8> {
+    render_generator_rgba_with_phase(w, h, kind, seed, scale, 0.0)
+}
+
+pub fn render_generator_rgba_with_phase(
+    w: u32,
+    h: u32,
+    kind: GeneratorKind,
+    seed: u64,
+    scale: f32,
+    phase_turns: f32,
+) -> Vec<u8> {
     if kind == GeneratorKind::OpticalTestCard {
         return crate::modular::render_optical_test_card_rgba(w, h);
     }
-    if let Some(ext) = crate::signal::render_extended_generator_rgba(w, h, kind, seed, scale, 0.0) {
+    let safe_scale = if scale.is_finite() { scale } else { 16.0 };
+    let safe_phase = if phase_turns.is_finite() { phase_turns } else { 0.0 };
+    if let Some(ext) = crate::signal::render_extended_generator_rgba(w, h, kind, seed, safe_scale, safe_phase as f64) {
         return ext;
     }
     let wi = w as usize;
@@ -1068,7 +1064,7 @@ pub fn render_generator_rgba(w: u32, h: u32, kind: GeneratorKind, seed: u64, sca
     if wi == 0 || hi == 0 {
         return out;
     }
-    let cell = scale.clamp(2.0, 256.0) as u32;
+    let cell = (safe_scale.clamp(2.0, 256.0) as u32).max(2);
     let inv_w = 1.0 / (w.max(1) as f32);
     let inv_h = 1.0 / (h.max(1) as f32);
     out.par_chunks_exact_mut(wi * 4)
@@ -1205,11 +1201,15 @@ fn render_text_patch(
     let px_scale = (size_px / 7.0).clamp(1.0, 140.0).round() as i32;
     let char_w = 5 * px_scale;
     let char_h = 7 * px_scale;
-    let adv_x = char_w + (px_scale + tracking_px.round() as i32).max(1);
+    let adv_x = char_w.saturating_add(px_scale.saturating_add(tracking_px.clamp(-500.0, 500.0).round() as i32).max(1));
     let adv_y = ((char_h as f32) * line_spacing.clamp(0.8, 3.0)).round() as i32;
-    let total_h = (lines.len() as i32) * adv_y;
+    let total_h = (lines.len().min(256) as i32).saturating_mul(adv_y);
     let start_y = (h as i32 - total_h) / 2;
-    let max_line_w = lines.iter().map(|l| (l.chars().count() as i32) * adv_x).max().unwrap_or(char_w);
+    let max_line_w = lines
+        .iter()
+        .map(|l| (l.chars().count().min(4096) as i32).saturating_mul(adv_x))
+        .max()
+        .unwrap_or(char_w);
     let bg_pad = if bg_color[3] > 0 { px_scale * 2 } else { 0 };
     let out_r = if outline_color[3] > 0 { outline_px.round().clamp(0.0, 16.0) as i32 } else { 0 };
     let sh_off = shadow_px.round().clamp(0.0, 48.0) as i32;
@@ -1422,15 +1422,15 @@ fn composite_patch_direct(
     let rad = tf.rotation_deg.to_radians();
     let cos_r = rad.cos();
     let sin_r = rad.sin();
-    let cx = cw as f32 * (0.5 + tf.pos_x);
-    let cy = ch as f32 * (0.5 + tf.pos_y);
-    let half_cw = cw as f32 * 0.5;
-    let half_ch = ch as f32 * 0.5;
+    let ax = cw as f32 * tf.anchor_x;
+    let ay = ch as f32 * tf.anchor_y;
+    let cx = ax + cw as f32 * tf.pos_x;
+    let cy = ay + ch as f32 * tf.pos_y;
 
-    let lx0 = patch_x0 as f32 - half_cw;
-    let ly0 = patch_y0 as f32 - half_ch;
-    let lx1 = (patch_x0 + pw as i32) as f32 - half_cw;
-    let ly1 = (patch_y0 + ph as i32) as f32 - half_ch;
+    let lx0 = patch_x0 as f32 - ax;
+    let ly0 = patch_y0 as f32 - ay;
+    let lx1 = (patch_x0 + pw as i32) as f32 - ax;
+    let ly1 = (patch_y0 + ph as i32) as f32 - ay;
     let corners = [(lx0, ly0), (lx1, ly0), (lx0, ly1), (lx1, ly1)];
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -1470,8 +1470,8 @@ fn composite_patch_direct(
                 let dx = x as f32 + 0.5 - cx;
                 let rx = dx * cos_r + dy * sin_r;
                 let ry_l = -dx * sin_r + dy * cos_r;
-                let px = rx * inv_sx * flip_x + half_cw - patch_x0 as f32;
-                let py = ry_l * inv_sy * flip_y + half_ch - patch_y0 as f32;
+                let px = rx * inv_sx * flip_x + ax - patch_x0 as f32;
+                let py = ry_l * inv_sy * flip_y + ay - patch_y0 as f32;
                 if px < 0.0 || px >= pw_f || py < 0.0 || py >= ph_f {
                     continue;
                 }
@@ -1502,8 +1502,8 @@ pub fn render_image_document(
     media_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
     history: Option<&mut LayerHistoryStore>,
 ) -> (Vec<u8>, u32, u32) {
-    let cw = if doc.canvas_width > 0 { doc.canvas_width } else { primary_w.max(1) };
-    let ch = if doc.canvas_height > 0 { doc.canvas_height } else { primary_h.max(1) };
+    let cw = (if doc.canvas_width > 0 { doc.canvas_width } else { primary_w.max(1) }).min(16384);
+    let ch = (if doc.canvas_height > 0 { doc.canvas_height } else { primary_h.max(1) }).min(16384);
     let fps = doc.timing.as_ref().map(|t| t.fps()).unwrap_or(30.0);
     let ctx = RenderContext::for_frame(0, fps, cw, ch);
     let empty_comps: HashMap<String, &ImageDocument> = HashMap::new();
@@ -1540,8 +1540,8 @@ pub fn render_image_document_ex(
     history: Option<&mut LayerHistoryStore>,
     recursion_depth: u32,
 ) -> (Vec<u8>, u32, u32) {
-    let cw = if doc.canvas_width > 0 { doc.canvas_width } else { primary_w.max(1) };
-    let ch = if doc.canvas_height > 0 { doc.canvas_height } else { primary_h.max(1) };
+    let cw = (if doc.canvas_width > 0 { doc.canvas_width } else { primary_w.max(1) }).min(16384);
+    let ch = (if doc.canvas_height > 0 { doc.canvas_height } else { primary_h.max(1) }).min(16384);
     let canvas_len = (cw as usize) * (ch as usize) * 4;
     // Lazy canvas allocation: avoid 56+ MB OS zero-page faults when Layer 0 will overwrite the canvas!
     let mut canvas = if doc.background_rgba != [0, 0, 0, 0] {
@@ -1944,8 +1944,9 @@ pub fn render_image_document_ex(
                 cw,
                 ch,
             ),
-            ImageLayerContent::Generator { kind, seed, scale } => {
-                (render_generator_rgba(cw, ch, *kind, *seed, *scale), cw, ch)
+            ImageLayerContent::Generator { kind, seed, scale, phase_turns, speed_hz } => {
+                let eff_phase = *phase_turns + (*speed_hz * ctx.time_seconds as f32);
+                (render_generator_rgba_with_phase(cw, ch, *kind, *seed, *scale, eff_phase), cw, ch)
             }
         };
 
@@ -2145,25 +2146,47 @@ pub fn render_image_document_ex(
                         history.as_deref_mut(),
                         recursion_depth,
                     );
+                    // Alpha-preserving adjustment blend: interpolates canvas toward processed (never Source-Over stacking alpha onto itself!)
                     let op = layer.opacity.clamp(0.0, 1.0);
-                    let row_bytes = (cw as usize) * 4;
-                    let wi = cw as usize;
-                    canvas.par_chunks_exact_mut(row_bytes).enumerate().for_each(|(y, crow)| {
-                        let prow = &processed[y * row_bytes..(y + 1) * row_bytes];
-                        let mrow = mask_plane.as_ref().map(|m| &m[y * wi..(y + 1) * wi]);
-                        for x in 0..wi {
-                            let cov = op * mrow.map(|mr| mr[x]).unwrap_or(1.0);
-                            if cov <= 1e-6 {
-                                continue;
+                    let blend = layer.blend_mode;
+                    let mask_ref = mask_plane.as_deref();
+                    canvas
+                        .par_chunks_exact_mut(4)
+                        .zip(processed.par_chunks_exact(4))
+                        .enumerate()
+                        .for_each(|(i, (dpx, spx))| {
+                            let m = mask_ref.map(|mp| mp[i]).unwrap_or(1.0);
+                            let eff = (op * m).clamp(0.0, 1.0);
+                            if eff <= 1e-6 {
+                                return;
                             }
-                            let i = x * 4;
-                            for c in 0..4 {
-                                let a = crow[i + c] as f32;
-                                let b = prow[i + c] as f32;
-                                crow[i + c] = (a + (b - a) * cov + 0.5).clamp(0.0, 255.0) as u8;
+                            if blend == BlendMode::Normal {
+                                if eff >= 0.9999 {
+                                    dpx.copy_from_slice(spx);
+                                } else {
+                                    for c in 0..4 {
+                                        let v = dpx[c] as f32 + (spx[c] as f32 - dpx[c] as f32) * eff;
+                                        dpx[c] = (v + 0.5).clamp(0.0, 255.0) as u8;
+                                    }
+                                }
+                            } else {
+                                let dr = srgb_u8_to_linear(dpx[0]);
+                                let dg = srgb_u8_to_linear(dpx[1]);
+                                let db = srgb_u8_to_linear(dpx[2]);
+                                let sr = srgb_u8_to_linear(spx[0]);
+                                let sg = srgb_u8_to_linear(spx[1]);
+                                let sb = srgb_u8_to_linear(spx[2]);
+                                let br = blend_channel_linear(blend, dr, sr);
+                                let bg = blend_channel_linear(blend, dg, sg);
+                                let bb = blend_channel_linear(blend, db, sb);
+                                dpx[0] = linear_to_srgb_u8(dr + (br - dr) * eff);
+                                dpx[1] = linear_to_srgb_u8(dg + (bg - dg) * eff);
+                                dpx[2] = linear_to_srgb_u8(db + (bb - db) * eff);
+                                let a = dpx[3] as f32 + (spx[3] as f32 - dpx[3] as f32) * eff;
+                                dpx[3] = (a + 0.5).clamp(0.0, 255.0) as u8;
                             }
-                        }
-                    });
+                        });
+                    *canvas_empty = false;
                 }
                 // Zero-allocation direct in-place fast paths for Shape, Text & Solid layers (when unmasked & no per-layer FX):
                 // eliminates 56+ MB full-canvas allocations and cuts per-layer cost from ~270ms down to ~2-4ms on 5K!

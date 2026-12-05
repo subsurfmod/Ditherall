@@ -222,6 +222,28 @@ fn p_seed(id: &str, label: &str, group: &str, def: &str, advanced: bool, help: &
     }
 }
 
+fn p_text(id: &str, label: &str, group: &str, def: &str, advanced: bool, help: &str) -> ParamSpec {
+    ParamSpec {
+        id: id.into(),
+        label: label.into(),
+        group: group.into(),
+        kind: "text".into(),
+        default_num: None,
+        default_str: Some(def.into()),
+        min: 0.0,
+        max: 0.0,
+        hard_min: 0.0,
+        hard_max: 0.0,
+        unit: String::new(),
+        scale: "linear".into(),
+        keyframe: "step".into(),
+        choices: Vec::new(),
+        advanced,
+        show_when: None,
+        help: help.into(),
+    }
+}
+
 fn with_cond(mut p: ParamSpec, key: &str, vals: &[&str]) -> ParamSpec {
     p.show_when = Some(ParamCondition {
         key: key.into(),
@@ -667,7 +689,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_bool("lock_seed", "Lock to Seed", "Time", false, true, "Freeze glitch pattern instead of changing every frame"),
             ],
         },
-        // 9. VHS Analog Warp (§8.6)
+        // 9. VHS Analog Warp — Full 6-Stage Physical Magnetic Tape Degradation (§8.6)
         EffectSchema {
             kind: "VhsWarp".into(),
             label: "VHS Analog Warp".into(),
@@ -678,14 +700,243 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
             supports_history: false,
             has_basic_toggle: true,
             params: vec![
-                p_float("wave_amp", "Timebase Jitter", "Tape", 6.0, 0.0, 32.0, "px", false, "Horizontal row sync wobble amplitude"),
-                p_float("wave_freq", "Wave Freq", "Tape", 0.04, 0.005, 0.25, "", false, "Vertical spatial frequency of tape wobble"),
-                p_float("tracking", "Tracking Band", "Tape", 0.35, 0.0, 1.0, "", false, "Rolling tracking snow & sync tear"),
-                p_float("chroma_bleed", "Chroma Bleed", "Signal", 4.0, 0.0, 24.0, "px", false, "Horizontal YUV chroma smear"),
-                p_float("head_switch", "Head Switch", "Tape", 0.25, 0.0, 1.0, "", true, "Bottom-of-frame VHS head switching skew"),
-                p_float("dropouts", "White Streaks", "Tape", 0.15, 0.0, 1.0, "", true, "Random horizontal tape dropout streaks"),
-                p_float("band_speed", "Band Speed", "Time", 0.18, -2.0, 2.0, "", true, "FPS-independent tracking bar scroll speed"),
-                p_seed("seed", "Tape Seed", "Time", "1989", true, "Deterministic noise seed"),
+                // Preset Switcher (6-Stage Physical Tape + all 14 Subtle/Medium/Severe VHS Tape Damage presets!)
+                p_choice("damage_preset", "VHS Damage Preset", "Preset", "physical_tape", &[
+                    ("physical_tape", "6-Stage Physical"),
+                    ("ghosting", "1. Ghosting"),
+                    ("flecks", "2. Flecks"),
+                    ("color_loss", "3. Color Loss"),
+                    ("chromatic", "4. Chromatic Aberration"),
+                    ("magnetic_ripple", "5. Magnetic Ripple"),
+                    ("popping_lines", "6. Popping Lines"),
+                    ("rolling_lines", "7. Rolling Lines"),
+                    ("ripple_smear", "8. Ripple Smear"),
+                    ("damaged_tape", "9. Damaged Tape"),
+                    ("bad_tracking", "10. Bad Tracking"),
+                    ("warped_distortion", "11. Warped Distortion"),
+                    ("gaussian_lines", "12. Gaussian RF Lines"),
+                    ("frame_jitter", "13. Frame Jitter"),
+                    ("severe_damaged", "14. Severe Damaged Tape"),
+                ], false, "One-click VHS damage presets (all individual sliders remain fully editable)"),
+
+                // 1. Magnetic Decay (YIQ Chroma Blur/Shift & Luma Clamp)
+                p_float("magnetic_decay", "Magnetic Decay", "Magnetic Decay", 0.45, 0.0, 1.0, "", false, "Washed-out contrast, muddy lifted blacks, crushed highlights & chroma desaturation"),
+                p_float("chroma_blur", "Chroma Blur (YIQ)", "Magnetic Decay", 10.0, 0.0, 32.0, "px", false, "Heavy horizontal blur applied exclusively to I/Q color channels while keeping luma sharp"),
+                p_float("chroma_bleed", "Chroma Delay Shift", "Magnetic Decay", 4.5, 0.0, 24.0, "px", false, "Horizontal rightward YIQ chroma delay (2-6 px authentic VHS smear)"),
+                p_float("rgb_split", "Chromatic Aberration", "Magnetic Decay", 0.0, 0.0, 20.0, "px", false, "Crisp horizontal R-left / B-right analog RGB chromatic separation"),
+                p_float("color_loss", "Color Loss (Chroma Drop)", "Magnetic Decay", 0.0, 0.0, 1.0, "", false, "Flickering & banded VHS chroma dropout to monochrome while preserving luma"),
+                p_float("luma_soften", "Luma Softening", "Magnetic Decay", 0.35, 0.0, 1.0, "", true, "Subtle horizontal low-pass softening on sharp luminance edges"),
+
+                // 2. Print-Through & Tape Artifacts (Ghosting, Flecks, Rolling Lines, Popping Lines)
+                p_float("print_through", "Ghosting / Print-Through", "Tape Artifacts", 0.12, 0.0, 0.45, "", false, "Horizontal multipath ghost & bright high-pass magnetic echo via Screen blend"),
+                p_float("ghost_shift", "Ghost Shift", "Tape Artifacts", 22.0, -80.0, 80.0, "px", true, "Horizontal offset of magnetic print-through / multipath ghost echo"),
+                p_float("flecks", "Tape Flecks", "Tape Artifacts", 0.0, 0.0, 1.0, "", false, "Scattered 3-16px white & black horizontal VHS oxide dust flecks"),
+                p_float("dropouts", "Popping Lines / Dropouts", "Tape Artifacts", 0.28, 0.0, 1.0, "", false, "1px pure-white horizontal popping streaks followed by black FM snap-back tails"),
+                p_float("rolling_lines", "Rolling Lines", "Tape Artifacts", 0.0, 0.0, 1.0, "", false, "Crisp 1-2px dashed white horizontal interference lines steadily scrolling down screen"),
+                p_float("gaussian_lines", "Gaussian RF Lines", "Tape Artifacts", 0.0, 0.0, 1.0, "", false, "Tilted diagonal sinusoidal RF antenna herringbone interference lines"),
+
+                // 3. Binder Breakdown, Tracking & Severe Tape Damage
+                p_float("head_switch", "Head Switch Noise", "Tracking & Damage", 0.38, 0.0, 1.0, "", false, "Bottom 3-5% VHS head-switching UV skew & static tear"),
+                p_float("bad_tracking", "Bad Tracking Band", "Tracking & Damage", 0.0, 0.0, 1.0, "", false, "Thick sparkling white static tracking band across bottom 12-18% of frame"),
+                p_float("tracking", "Rolling Tracking Bars", "Tracking & Damage", 0.35, 0.0, 1.0, "", false, "Drifting horizontal snow bands & sync tearing"),
+                p_float("band_speed", "Tracking Scroll Speed", "Tracking & Damage", 0.18, -2.0, 2.0, "", true, "FPS-independent rolling tracking bar speed"),
+                p_float("damaged_tape", "Damaged Tape Streaks", "Tracking & Damage", 0.0, 0.0, 1.0, "", false, "Heavy top/bottom horizontal white snow clusters & mid-frame horizontal smear streaks"),
+                p_float("severe_rgb_bars", "Severe RGB Damage Bars", "Tracking & Damage", 0.0, 0.0, 1.0, "", false, "Heavy black signal-dropouts + vivid horizontal Red/Green/Blue interference bars"),
+
+                // 4. Heat, Ripple Smear, Warped Distortion & Frame Jitter
+                p_float("ripple_smear", "Ripple Smear Curtain", "Warp & Jitter", 0.0, 0.0, 1.0, "", false, "Rolling horizontal band stretching scanlines vertically into a wavy liquid smear"),
+                p_float("warped_distortion", "Warped Distortion", "Warp & Jitter", 0.0, 0.0, 1.0, "", false, "Strong organic 2D multi-wave magnetic bending & bulging distortion"),
+                p_float("frame_jitter", "Frame Jitter", "Warp & Jitter", 0.0, 0.0, 1.0, "", false, "Whole-frame erratic vertical/horizontal VCR sync hop & interlaced field bounce"),
+                p_float("top_flagging", "Top-Edge Flagging", "Warp & Jitter", 0.42, 0.0, 1.0, "", true, "Exponential horizontal flagging bend across top 15% of scanlines"),
+                p_float("scanline_jitter", "Scanline Jitter", "Warp & Jitter", 1.8, 0.0, 10.0, "px", true, "Per-scanline +/-1..3px frame-by-frame horizontal timing wobble"),
+                p_float("wave_amp", "Magnetic Ripple Amp", "Warp & Jitter", 3.5, 0.0, 32.0, "px", false, "Sinusoidal horizontal magnetic ripple wave amplitude"),
+                p_float("wave_freq", "Magnetic Ripple Freq", "Warp & Jitter", 0.04, 0.005, 0.25, "", true, "Vertical spatial frequency of sinusoidal magnetic ripple wave"),
+
+                // 5. Humidity, Mold & Stray Magnetic Fields
+                p_float("mold_bursts", "Mold Dropout Clusters", "Mold & Magnets", 0.22, 0.0, 1.0, "", true, "X-stretched clustered clumps of thick white/gray static dropout bursts"),
+                p_float("head_clog", "Head-Clog Blur/Dim", "Mold & Magnets", 0.18, 0.0, 1.0, "", true, "Progressive 3s blur & darkening buildup that snaps clear when head unclogs"),
+                p_float("stray_magnet", "Stray Magnet Pulse", "Mold & Magnets", 0.25, 0.0, 1.0, "", true, "Periodic reel-rotation wave pulsing desaturation, static noise & scanline jitter"),
+                p_float("magnet_hz", "Magnet Pulse Rate", "Mold & Magnets", 0.45, 0.1, 2.0, "Hz", true, "Reel-rotation stray magnetic field oscillation rate (0.3-1.0 Hz)"),
+                p_seed("seed", "Tape Seed", "Mold & Magnets", "1989", true, "Deterministic analog tape noise seed"),
+            ],
+        },
+        // 9b. VHS Camcorder / VCR OSD Overlay (fully customizable HUD + tape finish)
+        EffectSchema {
+            kind: "VhsOverlay".into(),
+            label: "VHS Camcorder Overlay".into(),
+            category: "Analog & CRT".into(),
+            renderer_version: 2,
+            supports_mask: true,
+            supports_gradient: false,
+            supports_history: false,
+            has_basic_toggle: true,
+            params: vec![
+                // OSD Style, Color & Scale
+                p_choice("style", "Overlay Style", "OSD", "camcorder_90s", &[
+                    ("camcorder_90s", "90s Camcorder"),
+                    ("retro_80s_tape", "80s Tape Deck"),
+                    ("vcr_deck", "VCR Deck"),
+                    ("security_cctv", "Security CCTV"),
+                    ("minimal_stamp", "Date/Time Only"),
+                    ("custom", "Custom"),
+                ], false, "Preset VHS HUD & tape layout (individual toggles override cleanly)"),
+                p_choice("color_preset", "OSD Color", "OSD", "vcr_white", &[
+                    ("vcr_white", "VCR White"),
+                    ("phosphor_amber", "Amber"),
+                    ("camcorder_green", "Green"),
+                    ("crt_cyan", "Cyan"),
+                    ("rec_red", "Red"),
+                    ("custom_rgb", "Custom RGB"),
+                ], false, "Phosphor ink color for text, icons, and viewfinder brackets"),
+                with_cond(p_float("custom_r", "OSD Red", "OSD", 0.95, 0.0, 1.0, "", false, "Custom OSD red channel"), "color_preset", &["custom_rgb"]),
+                with_cond(p_float("custom_g", "OSD Green", "OSD", 0.96, 0.0, 1.0, "", false, "Custom OSD green channel"), "color_preset", &["custom_rgb"]),
+                with_cond(p_float("custom_b", "OSD Blue", "OSD", 0.92, 0.0, 1.0, "", false, "Custom OSD blue channel"), "color_preset", &["custom_rgb"]),
+                p_float("osd_opacity", "OSD Opacity", "OSD", 0.92, 0.0, 1.0, "", false, "Master opacity of all VHS text, badges, and brackets"),
+                p_float("font_scale", "Font Scale", "OSD", 1.0, 0.35, 3.5, "x", false, "Proportional scale of VCR OSD text and icons"),
+                p_float("margin_x", "Safe Margin X", "OSD", 0.055, 0.01, 0.25, "", true, "Horizontal title-safe inset fraction"),
+                p_float("margin_y", "Safe Margin Y", "OSD", 0.055, 0.01, 0.25, "", true, "Vertical title-safe inset fraction"),
+
+                // Transport Status & REC Indicator
+                p_bool("show_status", "Show Transport Status", "Status", true, false, "Display PLAY/REC/PAUSE transport badge"),
+                p_choice("status_mode", "Status Badge", "Status", "play", &[
+                    ("play", "PLAY"),
+                    ("rec", "REC"),
+                    ("pause", "PAUSE"),
+                    ("ff", "FF"),
+                    ("rew", "REW"),
+                    ("stop", "STOP"),
+                    ("stby", "STBY"),
+                    ("custom", "Custom Text"),
+                ], false, "VCR transport mode badge or custom text"),
+                with_cond(p_text("status_text", "Custom Status Text", "Status", "PLAY", false, "Custom top status label text"), "status_mode", &["custom"]),
+                p_choice("status_corner", "Status Corner", "Status", "top_left", &[
+                    ("top_left", "Top-Left"),
+                    ("top_right", "Top-Right"),
+                    ("bottom_left", "Bot-Left"),
+                    ("bottom_right", "Bot-Right"),
+                ], true, "Corner placement for transport status badge"),
+                p_choice("rec_dot_color", "REC Dot Color", "Status", "red", &[
+                    ("red", "Red"),
+                    ("amber", "Amber"),
+                    ("match_osd", "Match OSD"),
+                ], true, "Color for the blinking REC indicator dot"),
+                p_float("blink_rate", "Blink Rate", "Status", 1.0, 0.0, 4.0, "Hz", false, "Blink frequency for REC dot, colon, and low-battery warning (0 = steady)"),
+
+                // Live Ticking Timecode & Date Stamp
+                p_bool("show_timecode", "Show Timecode", "Date & Time", true, false, "Display live ticking VHS timecode / counter"),
+                p_float("tc_start_sec", "Start Time (sec)", "Date & Time", 42125.0, 0.0, 86399.0, "s", false, "Initial clock offset in seconds (42125 = 11:42:05)"),
+                p_choice("tc_format", "Timecode Format", "Date & Time", "hh_mm_ss", &[
+                    ("hh_mm_ss", "HH:MM:SS"),
+                    ("hh_mm_ss_ff", "HH:MM:SS:FF"),
+                    ("am_pm", "AM/PM Clock"),
+                    ("tape_counter", "4-Digit Counter"),
+                ], true, "Formatting style for the ticking timecode"),
+                p_float("tc_speed", "Timecode Speed", "Date & Time", 1.0, -10.0, 10.0, "x", true, "Timecode advance multiplier (0 = frozen, negative = rewind)"),
+                p_bool("show_date", "Show Date Stamp", "Date & Time", true, false, "Display customizable camcorder date stamp"),
+                p_text("date_text", "Date Text", "Date & Time", "DEC. 05 1994", false, "Custom date stamp text (e.g. DEC. 05 1994)"),
+                p_choice("date_corner", "Date/Time Corner", "Date & Time", "bottom_left", &[
+                    ("bottom_left", "Bot-Left"),
+                    ("bottom_right", "Bot-Right"),
+                    ("top_left", "Top-Left"),
+                    ("top_right", "Top-Right"),
+                ], true, "Corner placement for date & timecode stack"),
+
+                // Camcorder HUD: Channel, Battery, Viewfinder, Tracking Bar
+                p_bool("show_channel", "Show Channel / Speed", "Camcorder HUD", true, false, "Display tape speed & channel/camera text"),
+                p_text("channel_text", "Channel / Camera Text", "Camcorder HUD", "SP  CH-03", false, "Custom tape speed, channel, or camera label"),
+                p_choice("channel_corner", "Channel Corner", "Camcorder HUD", "top_right", &[
+                    ("top_right", "Top-Right"),
+                    ("top_left", "Top-Left"),
+                    ("bottom_right", "Bot-Right"),
+                    ("bottom_left", "Bot-Left"),
+                ], true, "Corner placement for channel & battery HUD"),
+                p_bool("show_battery", "Show Battery Icon", "Camcorder HUD", true, false, "Display segmented camcorder battery meter"),
+                p_float("battery_level", "Battery Level", "Camcorder HUD", 0.75, 0.0, 1.0, "", false, "Battery charge level (blinks red below 22%)"),
+                p_bool("show_viewfinder", "Viewfinder Brackets", "Camcorder HUD", true, false, "Draw corner L-brackets and optional center focus crosshair"),
+                p_bool("viewfinder_crosshair", "Center Crosshair", "Camcorder HUD", true, true, "Draw center focus crosshair inside viewfinder"),
+                p_float("viewfinder_size", "Bracket Size", "Camcorder HUD", 0.08, 0.02, 0.24, "", true, "Corner viewfinder bracket arm length fraction"),
+                p_bool("show_tape_bar", "VCR Tracking Bar", "Camcorder HUD", false, true, "Display classic bottom-center stepped VCR TRACKING bar"),
+                p_float("tape_bar_level", "Tracking Bar Level", "Camcorder HUD", 0.62, 0.0, 1.0, "", true, "Filled segments on the VCR TRACKING bar"),
+
+                // Authentic CRT & Tape Finish (incl. 80s/90s Tape Flecks, Popping Lines, FF/REW Bars, V-Sync Roll & CRT Bezel)
+                p_float("outline_strength", "OSD Shadow / Outline", "CRT & Tape", 0.85, 0.0, 1.0, "", false, "Dark drop-outline behind OSD characters for legibility"),
+                p_float("osd_glow", "Phosphor Glow", "CRT & Tape", 0.35, 0.0, 1.0, "", false, "Soft 2-pass CRT phosphor bloom halo around overlay text"),
+                p_float("osd_chroma_bleed", "OSD Chroma Bleed", "CRT & Tape", 2.5, 0.0, 14.0, "px", false, "Horizontal red/cyan composite bleed on OSD ink"),
+                p_float("osd_jitter", "OSD Line Jitter", "CRT & Tape", 1.2, 0.0, 12.0, "px", true, "VHS horizontal scanline timebase wobble on the overlay"),
+                p_float("scanlines", "CRT Scanlines", "CRT & Tape", 0.28, 0.0, 1.0, "", false, "Resolution-aware horizontal CRT scanline beams"),
+                p_float("tape_noise", "Tape Grain / Snow", "CRT & Tape", 0.18, 0.0, 1.0, "", false, "Analog VHS luminance grain, snow flecks & chroma hiss"),
+                p_float("tape_damage", "Popping Lines & Flecks", "CRT & Tape", 0.28, 0.0, 1.0, "", false, "Authentic VHS white/black horizontal popping scratches, flecks & chroma pops"),
+                p_float("head_switch_bar", "Head Switch Noise", "CRT & Tape", 0.35, 0.0, 1.0, "", false, "Bottom-edge VHS head-switching skew, seam & static snow bar"),
+                p_float("tracking_lines", "Rolling Tracking Snow", "CRT & Tape", 0.22, 0.0, 1.0, "", false, "Rolling horizontal interference static ribbons & scanline tear"),
+                p_float("ff_rew_bars", "FF / REW Twin Static Bars", "CRT & Tape", 0.0, 0.0, 1.0, "", false, "Classic fast-forward/rewind twin thick fuzzy static tracking bands"),
+                p_float("vhs_grade", "80s VHS Tape Cast", "CRT & Tape", 0.22, 0.0, 1.0, "", false, "Lifted milky shadows, warm 80s analog tint & horizontal RGB tape smear"),
+                p_choice("crt_frame", "Tape / CRT Frame", "CRT & Tape", "off", &[
+                    ("off", "Full Frame"),
+                    ("tape_edges", "VHS Tape Edges"),
+                    ("crt_bezel", "Rounded CRT Tube"),
+                    ("pillarbox_43", "4:3 Retro Tape"),
+                ], false, "Optional ragged analog VHS overscan edges, rounded CRT tube bezel, or 4:3 pillarbox"),
+                p_float("vsync_roll", "V-Sync Frame Roll", "CRT & Tape", 0.0, 0.0, 1.0, "", true, "VHS vertical-hold loss rolling the picture across a dark blanking bar"),
+                p_float("vignette", "Lens Vignette", "CRT & Tape", 0.25, 0.0, 1.0, "", true, "Camcorder lens & CRT tube corner darkening"),
+                p_seed("seed", "Overlay Seed", "CRT & Tape", "1994", true, "Deterministic tape noise seed"),
+            ],
+        },
+        // 9c. Cinematic Handheld Camera / Screen Shake & Skew (Ian Hubert 2-layer smooth sway + skew)
+        EffectSchema {
+            kind: "ScreenShake".into(),
+            label: "Screen Shake & Skew".into(),
+            category: "Geometry".into(),
+            renderer_version: 2,
+            supports_mask: true,
+            supports_gradient: false,
+            supports_history: false,
+            has_basic_toggle: true,
+            params: vec![
+                // Motion Profile (Smooth 2-Layer Handheld)
+                p_choice("mode", "Camera Profile", "Shake", "handheld", &[
+                    ("handheld", "Handheld"),
+                    ("cinematic_float", "Cinematic Float"),
+                    ("impact", "Impact Hit"),
+                    ("earthquake", "Earthquake"),
+                    ("harmonic", "Harmonic Loop"),
+                ], false, "Smooth C2 Perlin handheld breathing sway, gimbal float, impact, rumble, or harmonic loop"),
+                p_float("intensity", "Master Intensity", "Shake", 1.0, 0.0, 3.0, "x", false, "Global shake multiplier (keyframe or drive with Audio Envelope)"),
+                p_float("sway_speed", "Sway Speed", "Shake", 0.85, 0.05, 8.0, "Hz", false, "Primary low-frequency human breathing sway speed (0.6-1.2 Hz = natural handheld)"),
+                p_float("micro_jitter", "Micro Tremor", "Shake", 0.20, 0.0, 1.0, "", false, "Subtle secondary fine hand-tremor layered over slow drift (Nyquist-safe)"),
+                p_float("phase_offset", "Phase Offset", "Shake", 0.0, 0.0, 1.0, "turn", true, "Manual phase offset in turns"),
+                p_float("loop_period_sec", "Seamless Loop Period", "Shake", 0.0, 0.0, 30.0, "s", true, "When > 0, repeats camera motion seamlessly every N seconds"),
+
+                // Movement Controls
+                p_float("amp_x", "Move X Amplitude", "Movement", 14.0, 0.0, 240.0, "px", false, "Horizontal camera sway travel (scaled to canvas)"),
+                p_float("amp_y", "Move Y Amplitude", "Movement", 10.0, 0.0, 240.0, "px", false, "Vertical camera sway travel (scaled to canvas)"),
+                p_float("rotation_deg", "Roll / Tilt", "Movement", 1.6, 0.0, 45.0, "deg", false, "Smooth rotational roll amplitude"),
+                p_float("zoom_punch", "Breathing Zoom", "Movement", 0.015, -0.5, 0.5, "", false, "Subtle organic camera push/pull zoom"),
+                p_float("bias_x", "Directional Bias X", "Movement", 0.0, -240.0, 240.0, "px", true, "Static directional horizontal push offset"),
+                p_float("bias_y", "Directional Bias Y", "Movement", 0.0, -240.0, 240.0, "px", true, "Static directional vertical push offset"),
+                p_float("pivot_x", "Pivot X", "Movement", 0.5, 0.0, 1.0, "", true, "Normalized horizontal pivot for rotation, skew & zoom"),
+                p_float("pivot_y", "Pivot Y", "Movement", 0.5, 0.0, 1.0, "", true, "Normalized vertical pivot for rotation, skew & zoom"),
+
+                // Skewing, 3D Perspective Tilt & Rolling Shutter (all OFF by default for clean handheld motion)
+                p_float("perspective_tilt", "3D Perspective Tilt", "Skew", 0.0, 0.0, 1.5, "", true, "Optional 3D camera yaw/pitch keystone tilt"),
+                p_float("skew_x_deg", "Skew X Amplitude", "Skew", 0.0, 0.0, 45.0, "deg", false, "Dynamic horizontal shear/skew angle (0 = off)"),
+                p_float("skew_y_deg", "Skew Y Amplitude", "Skew", 0.0, 0.0, 45.0, "deg", false, "Dynamic vertical shear/skew angle (0 = off)"),
+                p_float("skew_velocity_link", "Velocity Skew Coupling", "Skew", 0.0, 0.0, 1.0, "", true, "Couples skew lean smoothly to instantaneous camera whip velocity"),
+                p_float("rolling_shutter", "Rolling Shutter", "Skew", 0.0, 0.0, 1.0, "", true, "Optional CMOS per-scanline progressive readout slant"),
+                p_float("skew_bias_x", "Static Skew Bias X", "Skew", 0.0, -45.0, 45.0, "deg", true, "Constant horizontal shear angle"),
+                p_float("skew_bias_y", "Static Skew Bias Y", "Skew", 0.0, -45.0, 45.0, "deg", true, "Constant vertical shear angle"),
+
+                // Framing, Edge Fill & Optional Blur
+                p_choice("edge_mode", "Edge Framing", "Framing", "auto_zoom", &[
+                    ("auto_zoom", "Auto-Zoom"),
+                    ("mirror", "Mirror"),
+                    ("clamp", "Clamp Edge"),
+                    ("wrap", "Tile Wrap"),
+                    ("black", "Black"),
+                ], false, "How revealed frame borders are handled (Auto-Zoom hides edges cleanly like a real lens)"),
+                p_float("motion_blur", "Motion Blur", "Framing", 0.0, 0.0, 1.0, "", true, "Optional shutter-angle directional motion blur for fast whip shakes"),
+                p_int("blur_samples", "Blur Samples", "Framing", 4, 2, 12, "", true, "Number of sub-frame shutter samples when Motion Blur > 0"),
+                p_float("chroma_split", "Impact Chroma Split", "Framing", 0.0, 0.0, 16.0, "px", true, "Optional RGB chromatic separation aligned to shake velocity"),
+                p_seed("seed", "Camera Seed", "Framing", "707", true, "Deterministic random motion seed"),
             ],
         },
         // 10. Sobel Ink Edge (§8.7)
@@ -1941,6 +2192,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
             params: vec![
                 p_choice("mode", "Transfer Curve", "Curve", "solarize", &[
                     ("identity", "Identity (Linear)"),
+                    ("custom_curve", "Custom Curve (CSV / x:y)"),
                     ("invert", "Invert (1-x / -v)"),
                     ("power_gamma", "Power Gamma (x^p)"),
                     ("contrast_pivot", "Pivot Contrast"),

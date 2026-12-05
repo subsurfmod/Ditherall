@@ -13,9 +13,11 @@ use crate::signal::{evaluate_field_binding, finite_guard, resolve_param_field, F
 fn sample_bilinear_rgba(src: &[u8], w: u32, h: u32, fx: f32, fy: f32, wrap: bool) -> [f32; 4] {
     let wi = w as i32;
     let hi = h as i32;
-    if wi <= 0 || hi <= 0 {
+    if wi <= 0 || hi <= 0 || src.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
         return [0.0; 4];
     }
+    let fx = if fx.is_finite() { fx.clamp(-1e7, 1e7) } else { 0.0 };
+    let fy = if fy.is_finite() { fy.clamp(-1e7, 1e7) } else { 0.0 };
     let map_c = |v: i32, lim: i32| -> usize {
         if wrap {
             v.rem_euclid(lim) as usize
@@ -28,9 +30,9 @@ fn sample_bilinear_rgba(src: &[u8], w: u32, h: u32, fx: f32, fy: f32, wrap: bool
     let tx = (fx - x0 as f32).clamp(0.0, 1.0);
     let ty = (fy - y0 as f32).clamp(0.0, 1.0);
     let ix0 = map_c(x0, wi);
-    let ix1 = map_c(x0 + 1, wi);
+    let ix1 = map_c(x0.saturating_add(1), wi);
     let iy0 = map_c(y0, hi);
-    let iy1 = map_c(y0 + 1, hi);
+    let iy1 = map_c(y0.saturating_add(1), hi);
     let wu = w as usize;
     let p00 = (iy0 * wu + ix0) * 4;
     let p10 = (iy0 * wu + ix1) * 4;

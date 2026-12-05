@@ -120,7 +120,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
     love.graphics.setFont(UI.fonts.md)
     UI.set_color(UI.theme.text)
     local hdr_txt = (mw < 620) and "PREFERENCES" or "PREFERENCES  (Application-Wide · Does Not Mutate Open Project)"
-    love.graphics.print(UI.truncate(UI.fonts.md, hdr_txt, math.max(70, mw - search_w - 30)), mx + 14, my + 12)
+    love.graphics.print(UI.truncate(UI.fonts.md, hdr_txt, math.max(0, mw - search_w - 38)), mx + 14, my + 12)
     local _, cleared = UI.text_box("prefs_search", PrefsDialog.search, "Search settings…", mx + mw - search_w - 14, my + 8, search_w, 26, {
         on_change = function(nv)
             PrefsDialog.search = nv
@@ -152,7 +152,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
     local cat_h = 26
     for _, cat in ipairs(CATEGORIES) do
         local act = (PrefsDialog.category == cat.id)
-        if UI.button("pcat_" .. cat.id, UI.truncate(UI.fonts.xs, cat.label, math.max(40, nav_w - 24)), mx + 8, ny, nav_w - 18, cat_h, { active = act, font = UI.fonts.xs }) then
+        if UI.button("pcat_" .. cat.id, UI.truncate(UI.fonts.xs, cat.label, math.max(0, nav_w - 34)), mx + 8, ny, nav_w - 18, cat_h, { active = act, font = UI.fonts.xs }) then
             PrefsDialog.category = cat.id
             PrefsDialog.scroll = 0
         end
@@ -360,7 +360,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
             if (d.playback.render_backend or "auto") ~= "software" then
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_dim)
-                love.graphics.print("GPU Device (Switch GPU or Auto-Select Best Discrete GPU)", px, py)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "GPU Device (Switch GPU or Auto-Select Best Discrete GPU)", math.max(0, pw)), px, py)
                 py = py + 17
                 local cur_ad = d.playback.gpu_adapter or "auto"
                 local ad_opts = {
@@ -394,8 +394,10 @@ function PrefsDialog.draw(W, H, state, dispatch)
             else
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.printf("Software mode runs all dithering and FX on multi-threaded CPU (Rayon) without GPU compute.", px, py, pw, "left")
-                py = py + 28
+                local msg = "Software mode runs all dithering and FX on multi-threaded CPU (Rayon) without GPU compute."
+                local _, lines = UI.fonts.xs:getWrap(msg, pw)
+                love.graphics.printf(msg, px, py, pw, "left")
+                py = py + math.max(1, #lines) * (UI.fonts.xs:getHeight() + 2) + 8
             end
         end
 
@@ -427,8 +429,10 @@ function PrefsDialog.draw(W, H, state, dispatch)
         py = py + rhh + 6
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
-        love.graphics.printf("Autosaves write to XDG_STATE_HOME/undithered/recovery/ and NEVER overwrite manual .dith saves.", px, py + 4, pw, "left")
-        py = py + 34
+        local msg = "Autosaves write to XDG_STATE_HOME/undithered/recovery/ and NEVER overwrite manual .dith saves."
+        local _, lines = UI.fonts.xs:getWrap(msg, pw)
+        love.graphics.printf(msg, px, py + 4, pw, "left")
+        py = py + 4 + math.max(1, #lines) * (UI.fonts.xs:getHeight() + 2) + 8
 
     elseif cat == "export" then
         local v, ch, hh = UI.switcher("pex_img", "Default Still Image Format", {
@@ -467,33 +471,77 @@ function PrefsDialog.draw(W, H, state, dispatch)
         local legend
         if prof == "kdenlive" then
             legend = {
-                "S / X         Select / Razor Tool    Shift+R            Split Clip at Playhead",
-                "I / O         Mark Work Area In/Out  Space / J K L      Play / Shuttle",
-                "Ctrl+K        Command Palette        Ctrl+S / Shift+S   Save / Save As (.dith)",
-                "Ctrl+Z / Y    Undo / Redo            Ctrl+E             Deliver / Export Screen",
-                "U             Toggle Animated Only   0 / 1 / \\          Fit / 1:1 / Compare",
+                { "S / X",            "Select / Razor Tool" },
+                { "Shift+R",          "Split Clip at Playhead" },
+                { "I / O",            "Mark Work Area In/Out" },
+                { "Space / J K L",    "Play / Shuttle" },
+                { "Ctrl+K",           "Command Palette" },
+                { "Ctrl+S / Shift+S", "Save / Save As (.dith)" },
+                { "Ctrl+Z / Y",       "Undo / Redo" },
+                { "Ctrl+E",           "Deliver / Export Screen" },
+                { "U",                "Toggle Animated Only" },
+                { "0 / 1 / \\",       "Fit / 1:1 / Compare" },
             }
         elseif prof == "after_effects" then
             legend = {
-                "V / Ctrl+Sh+D Select / Split Layer   B / N              Mark Work Area In/Out",
-                "U             Toggle Animated Only   Space / J K L      Play / Shuttle",
-                "Ctrl+K        Command Palette        Ctrl+S / Shift+S   Save / Save As (.dith)",
-                "Ctrl+Z / Y    Undo / Redo            Ctrl+E             Deliver / Export Screen",
-                "0 / 1 / \\     Fit / 1:1 / Compare    Ctrl+,             Preferences",
+                { "V / Ctrl+Sh+D",    "Select / Split Layer" },
+                { "B / N",            "Mark Work Area In/Out" },
+                { "U",                "Toggle Animated Only" },
+                { "Space / J K L",    "Play / Shuttle" },
+                { "Ctrl+K",           "Command Palette" },
+                { "Ctrl+S / Shift+S", "Save / Save As (.dith)" },
+                { "Ctrl+Z / Y",       "Undo / Redo" },
+                { "Ctrl+E",           "Deliver / Export Screen" },
+                { "0 / 1 / \\",       "Fit / 1:1 / Compare" },
+                { "Ctrl+,",           "Preferences" },
             }
         else
             legend = {
-                "Ctrl+K        Command Palette        Ctrl+S / Shift+S   Save / Save As (.dith)",
-                "Ctrl+Z / Y    Undo / Redo            Ctrl+E             Deliver / Export Screen",
-                "Space / J K L Play / Shuttle         Left / Right       Step 1 Frame",
-                "V / X (or C)  Select / Razor Tool    S                  Split Clip at Playhead",
-                "I / O         Mark Work Area In/Out  U                  Toggle Animated Only",
-                "0 / 1 / \\     Fit / 1:1 / Compare    Ctrl+,             Preferences",
+                { "Ctrl+K",           "Command Palette" },
+                { "Ctrl+S / Shift+S", "Save / Save As (.dith)" },
+                { "Ctrl+Z / Y",       "Undo / Redo" },
+                { "Ctrl+E",           "Deliver / Export Screen" },
+                { "Space / J K L",    "Play / Shuttle" },
+                { "Left / Right",     "Step 1 Frame" },
+                { "V / X (or C)",     "Select / Razor Tool" },
+                { "S",                "Split Clip at Playhead" },
+                { "I / O",            "Mark Work Area In/Out" },
+                { "U",                "Toggle Animated Only" },
+                { "0 / 1 / \\",       "Fit / 1:1 / Compare" },
+                { "Ctrl+,",           "Preferences" },
             }
         end
-        for _, line in ipairs(legend) do
-            love.graphics.print(UI.truncate(UI.fonts.xs, line, pw), px, py)
-            py = py + 19
+        local f_xs = UI.fonts.xs
+        if pw >= 520 then
+            local col_w = math.floor((pw - 12) * 0.5)
+            local key_w = 116
+            local desc_w = math.max(0, col_w - key_w - 4)
+            for i = 1, #legend, 2 do
+                local a = legend[i]
+                local b = legend[i + 1]
+                UI.set_color(UI.theme.text)
+                love.graphics.print(UI.truncate(f_xs, a[1], key_w - 4), px, py)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print(UI.truncate(f_xs, a[2], desc_w), px + key_w, py)
+                if b then
+                    local cx2 = px + col_w + 12
+                    UI.set_color(UI.theme.text)
+                    love.graphics.print(UI.truncate(f_xs, b[1], key_w - 4), cx2, py)
+                    UI.set_color(UI.theme.text_dim)
+                    love.graphics.print(UI.truncate(f_xs, b[2], desc_w), cx2 + key_w, py)
+                end
+                py = py + 19
+            end
+        else
+            local key_w = 116
+            local desc_w = math.max(0, pw - key_w)
+            for _, item in ipairs(legend) do
+                UI.set_color(UI.theme.text)
+                love.graphics.print(UI.truncate(f_xs, item[1], key_w - 4), px, py)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print(UI.truncate(f_xs, item[2], desc_w), px + key_w, py)
+                py = py + 19
+            end
         end
     end
 
@@ -507,18 +555,37 @@ function PrefsDialog.draw(W, H, state, dispatch)
     -- Footer Bar: Restore Category Defaults | Cancel | Apply & Save
     local fy = my + mh - 46
     UI.dotted_hline(mx, fy, mw)
-    local rst_w = math.min(200, math.max(108, math.floor(mw * 0.30)))
-    local rst_lbl = (rst_w < 160) and "Reset Defaults" or "Restore Category Defaults"
-    if UI.button("p_reset_cat", rst_lbl, mx + 14, fy + 9, rst_w, 28, { font = UI.fonts.xs, align = "center" }) then
+    local f_xs = UI.fonts.xs
+    local app_need = f_xs:getWidth("Apply & Save") + 20
+    local can_need = f_xs:getWidth("Cancel") + 20
+    local app_w = math.max(app_need, math.min(116, math.floor(mw * 0.18)))
+    local can_w = math.max(can_need, math.min(92, math.floor(mw * 0.14)))
+    if app_w + can_w + 44 + 80 > mw then
+        local avail_ftr = math.max(120, mw - 44)
+        app_w = math.floor(avail_ftr * 0.36)
+        can_w = math.floor(avail_ftr * 0.28)
+    end
+    local max_rst_w = math.max(76, mw - app_w - can_w - 44)
+    local full_rst_lbl = "Restore Category Defaults"
+    local short_rst_lbl = "Reset Defaults"
+    local full_rst_need = f_xs:getWidth(full_rst_lbl) + 20
+    local short_rst_need = f_xs:getWidth(short_rst_lbl) + 20
+    local rst_lbl, rst_w
+    if full_rst_need <= max_rst_w then
+        rst_lbl = full_rst_lbl
+        rst_w = math.min(max_rst_w, math.max(full_rst_need, math.min(210, math.floor(mw * 0.32))))
+    else
+        rst_lbl = short_rst_lbl
+        rst_w = math.min(max_rst_w, math.max(math.min(short_rst_need, max_rst_w), math.min(130, math.floor(mw * 0.28))))
+    end
+    if UI.button("p_reset_cat", rst_lbl, mx + 14, fy + 9, rst_w, 28, { font = f_xs, align = "center" }) then
         dispatch("prefs.reset_category", PrefsDialog.category)
     end
-    local app_w = math.min(104, math.max(72, math.floor(mw * 0.16)))
-    local can_w = math.min(92, math.max(60, math.floor(mw * 0.14)))
-    if UI.button("p_cancel", "Cancel", mx + mw - app_w - can_w - 22, fy + 9, can_w, 28, { font = UI.fonts.xs, align = "center" }) then
+    if UI.button("p_cancel", "Cancel", mx + mw - app_w - can_w - 22, fy + 9, can_w, 28, { font = f_xs, align = "center" }) then
         PrefsDialog.close(state.prefs)
         return true
     end
-    if UI.button("p_apply", "Apply & Save", mx + mw - app_w - 14, fy + 9, app_w, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
+    if UI.button("p_apply", "Apply & Save", mx + mw - app_w - 14, fy + 9, app_w, 28, { primary = true, font = f_xs, align = "center" }) then
         local to_save = d
         PrefsDialog.open = false
         PrefsDialog.snapshot = nil

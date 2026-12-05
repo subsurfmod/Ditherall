@@ -235,8 +235,8 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
     local cur_f = (state.status and state.status.current_frame) or 0
 
     local bw = math.floor((iw - 4) * 0.5)
-    local imp_lbl = (bw < 98) and "+ Import" or "+ Import Media"
-    if UI.button("vbin_imp", imp_lbl, ix, cy, bw, 24, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Import video, image, or audio file into shared Project Bin" }) then
+    local imp_lbl = (bw < 112) and "+ Import" or "+ Import Media"
+    if UI.button("vbin_imp", UI.truncate(UI.fonts.xs, imp_lbl, math.max(20, bw - 8)), ix, cy, bw, 24, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Import video, image, or audio file into shared Project Bin" }) then
         dispatch("media.import_bin")
     end
     local add_top_lbl = (iw - bw - 4 < 88) and ("+ " .. tgt_name) or ("+ Add to " .. tgt_name)
@@ -298,6 +298,16 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
     local asset_h = 46
     local asset_step = asset_h + 5
 
+    local empty_txt = nil
+    local empty_h = 0
+    if #assets == 0 then
+        empty_txt = (VideoWS.bin_query ~= "")
+            and ("No media assets match \"" .. tostring(VideoWS.bin_query) .. "\".")
+            or "Project Bin is empty.\nImport video/images or open an image in Image Workspace — it automatically appears here!"
+        local _, elines = UI.fonts.xs:getWrap(empty_txt, math.max(40, iw - 9))
+        empty_h = math.max(28, #elines * UI.fonts.xs:getHeight() + 10)
+    end
+
     -- Exact total content height for scrollbar & scroll bounds (ZERO truncating breaks!)
     local content_h = 0
     if #all_comps > 0 then
@@ -311,7 +321,7 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
     end
     content_h = content_h + 16 -- MEDIA ASSETS header
     if #assets == 0 then
-        content_h = content_h + 46
+        content_h = content_h + empty_h
     else
         content_h = content_h + #assets * asset_step
     end
@@ -354,11 +364,11 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
             if ly + 22 >= list_y and ly <= list_y + list_h then
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print("No matching compositions.", ix, ly + 2)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "No matching compositions.", row_w), ix, ly + 2)
             end
             ly = ly + 22
         else
-            local narrow_cards = (row_w < 210)
+            local narrow_cards = (row_w < 238)
             for _, comp in ipairs(comps) do
                 if ly + comp_h >= list_y and ly <= list_y + list_h then
                     UI.set_color(UI.theme.bg)
@@ -403,7 +413,8 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
                     local lbl_ed = narrow_cards and "+Edit" or "+Editable"
                     local lbl_or = narrow_cards and "+Orig" or "+Original"
                     local lbl_sn = narrow_cards and "+Snap" or "+Snapshot"
-                    if UI.button("vbin_ce_" .. tostring(comp.comp_id), lbl_ed, ix + 4, ly + 39, b3w, 20, {
+                    local b3_last_w = row_w - 8 - (b3w + 3) * 2
+                    if UI.button("vbin_ce_" .. tostring(comp.comp_id), UI.truncate(UI.fonts.xs, lbl_ed, math.max(16, b3w - 4)), ix + 4, ly + 39, b3w, 20, {
                         primary = true,
                         font = UI.fonts.xs,
                         align = "center",
@@ -411,14 +422,14 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
                     }) then
                         dispatch("comp.add_mode", { comp_id = comp.comp_id, mode = "editable" })
                     end
-                    if UI.button("vbin_co_" .. tostring(comp.comp_id), lbl_or, ix + 4 + b3w + 3, ly + 39, b3w, 20, {
+                    if UI.button("vbin_co_" .. tostring(comp.comp_id), UI.truncate(UI.fonts.xs, lbl_or, math.max(16, b3w - 4)), ix + 4 + b3w + 3, ly + 39, b3w, 20, {
                         font = UI.fonts.xs,
                         align = "center",
                         tooltip = "Original Source Media: inserts raw unedited source without Image workspace layers",
                     }) then
                         dispatch("comp.add_mode", { comp_id = comp.comp_id, mode = "original" })
                     end
-                    if UI.button("vbin_cs_" .. tostring(comp.comp_id), lbl_sn, ix + 4 + (b3w + 3) * 2, ly + 39, row_w - 8 - (b3w + 3) * 2, 20, {
+                    if UI.button("vbin_cs_" .. tostring(comp.comp_id), UI.truncate(UI.fonts.xs, lbl_sn, math.max(16, b3_last_w - 4)), ix + 4 + (b3w + 3) * 2, ly + 39, b3_last_w, 20, {
                         font = UI.fonts.xs,
                         align = "center",
                         tooltip = "Rendered Snapshot: flattens current artwork into a standalone frozen clip",
@@ -441,14 +452,14 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
     ly = ly + 16
 
     if #assets == 0 then
-        if ly + 44 >= list_y and ly <= list_y + list_h then
+        local _, elines_row = UI.fonts.xs:getWrap(empty_txt, math.max(40, row_w))
+        local draw_empty_h = math.max(empty_h, #elines_row * UI.fonts.xs:getHeight() + 10)
+        if ly + draw_empty_h >= list_y and ly <= list_y + list_h then
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
-            local empty_txt = (VideoWS.bin_query ~= "")
-                and ("No media assets match \"" .. tostring(VideoWS.bin_query) .. "\".")
-                or "Project Bin is empty.\nImport video/images or open an image in Image Workspace — it automatically appears here!"
             love.graphics.printf(empty_txt, ix, ly + 4, row_w, "left")
         end
+        ly = ly + draw_empty_h
     else
         local add_btn_w = (row_w < 196) and 42 or 50
         local src_btn_w = (row_w < 196) and 34 or 38
@@ -528,7 +539,7 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
     ly = ly + 8
     local ot_hdr = (VideoWS.other_tabs_open and "v " or "> ") .. string.format("From Other Tabs (%d)", #other_tab_items)
     if ly + 24 >= list_y and ly <= list_y + list_h then
-        if UI.button("vbin_ot_tog", ot_hdr, ix, ly, row_w, 22, { active = VideoWS.other_tabs_open, ghost = not VideoWS.other_tabs_open, font = UI.fonts.xs, align = "left", tooltip = "Assets & videos from other open/recent project tabs (closed by default)" }) then
+        if UI.button("vbin_ot_tog", UI.truncate(UI.fonts.xs, ot_hdr, math.max(20, row_w - 10)), ix, ly, row_w, 22, { active = VideoWS.other_tabs_open, ghost = not VideoWS.other_tabs_open, font = UI.fonts.xs, align = "left", tooltip = "Assets & videos from other open/recent project tabs (closed by default)" }) then
             VideoWS.other_tabs_open = not VideoWS.other_tabs_open
         end
     end
@@ -538,7 +549,7 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
             if ly + 22 >= list_y and ly <= list_y + list_h then
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print("No assets from other tabs yet.", ix + 4, ly + 4)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "No assets from other tabs yet.", math.max(20, row_w - 8)), ix + 4, ly + 4)
             end
             ly = ly + 24
         else
@@ -567,6 +578,58 @@ local function draw_project_bin(x, y, w, h, state, dispatch)
     VideoWS._bin_rect = { x = x, y = list_y, w = w, h = list_h }
 end
 
+-- Clean 1-line inline scrub track strictly inside [sy, sy + sh] (never floats over video preview!)
+local function draw_inline_scrubber(id, val, max_v, sx, sy, sw, sh)
+    local max_f = math.max(1, math.floor(max_v or 1))
+    local cur = clamp(math.floor(val or 0), 0, max_f)
+    local hov = UI.in_rect(sx, sy, sw, sh) and (UI.active_id == nil or UI.active_id == id)
+    if hov then
+        UI.hot_id = id
+        UI.set_cursor("hand", 2)
+        UI.set_tooltip("Scrub source preview frame")
+    end
+    if hov and UI.pressed then
+        UI.active_id = id
+    end
+    local pad_x = 4
+    local track_x = sx + pad_x
+    local track_w = math.max(8, sw - pad_x * 2)
+    local changed = false
+    if UI.active_id == id and UI.down then
+        local t = clamp((UI.mx - track_x) / track_w, 0, 1)
+        local nf = math.floor(t * max_f + 0.5)
+        if nf ~= cur then
+            cur = nf
+            changed = true
+        end
+    end
+    UI.set_color((UI.active_id == id) and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.bg))
+    love.graphics.rectangle("fill", sx, sy, sw, sh)
+    UI.dotted_rect(sx, sy, sw, sh, (UI.active_id == id or hov) and UI.theme.border_solid or nil)
+
+    local frac = cur / max_f
+    local track_y = math.floor(sy + sh - 5)
+    UI.set_color(UI.theme.border_dotted)
+    love.graphics.rectangle("fill", track_x, track_y, track_w, 2)
+    UI.set_color(UI.theme.accent or UI.theme.border_solid)
+    love.graphics.rectangle("fill", track_x, track_y, math.max(1, math.floor(track_w * frac)), 2)
+
+    local px = math.floor(track_x + track_w * frac)
+    UI.set_color(UI.theme.text)
+    love.graphics.rectangle("fill", px - 1, sy + 2, 2, sh - 4)
+
+    if sw >= 28 then
+        local lbl = "f" .. tostring(cur) .. "/" .. tostring(max_f)
+        if UI.fonts.xs:getWidth(lbl) + 8 > sw then
+            lbl = "f" .. tostring(cur)
+        end
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print(UI.truncate(UI.fonts.xs, lbl, sw - 8), sx + 4, sy + 2)
+    end
+    return cur, changed
+end
+
 -- UX-20: Source Monitor with adaptive 1-row (wide) / 2-row (narrow) I/O bar so Mark In/Out, Duration, Insert & Overwrite NEVER collide!
 local function draw_source_monitor(x, y, w, h, state, dispatch)
     UI.set_color(UI.theme.bg)
@@ -587,6 +650,7 @@ local function draw_source_monitor(x, y, w, h, state, dispatch)
     love.graphics.print(UI.truncate(UI.fonts.xs, src_hdr, math.max(40, w - 16)), x + 8, y + 5)
 
     local vy, vh = y + bar_h, math.max(36, h - bar_h - ctrl_h)
+    UI.push_clip(x + 1, vy + 1, math.max(1, w - 2), math.max(1, vh - 2))
     if src and state.bridge then
         local rev_key = (src.kind == "comp") and (state.status and state.status.state_revision or 0) or 0
         local prev_w = math.min(480, math.max(240, state.bridge.preview_max_width or 480))
@@ -599,9 +663,15 @@ local function draw_source_monitor(x, y, w, h, state, dispatch)
             love.graphics.draw(img, math.floor(x + (w - dw) * 0.5), math.floor(vy + (vh - dh) * 0.5), 0, sc, sc)
         end
     else
+        love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_muted)
-        love.graphics.printf("Select [Src] on any Project Bin item to preview, mark In/Out, and 3-point Insert/Overwrite.", x + 16, vy + vh * 0.42, math.max(40, w - 32), "center")
+        local sm_msg = "Select [Src] on any Project Bin item to preview, mark In/Out, and 3-point Insert/Overwrite."
+        local sm_tw = math.max(40, w - 32)
+        local _, sm_lines = UI.fonts.xs:getWrap(sm_msg, sm_tw)
+        local sm_h = math.max(1, #sm_lines) * UI.fonts.xs:getHeight()
+        love.graphics.printf(sm_msg, x + 16, math.max(vy + 6, math.floor(vy + (vh - sm_h) * 0.5)), sm_tw, "center")
     end
+    UI.pop_clip()
 
     -- Source monitor bottom controls: Mark In | Mark Out | Duration | Scrub | Insert | Overwrite
     local cy = y + h - ctrl_h
@@ -638,8 +708,8 @@ local function draw_source_monitor(x, y, w, h, state, dispatch)
             local dur_x = math.max(bx, row1_right - dur_w)
             local sc_w = dur_x - bx - 4
             if sc_w >= 40 then
-                local nf, ch = UI.slider("sm_scrub", "", VideoWS.source_frame, 0, math.max(1, src.duration - 1), bx, cy - 10, sc_w, { int = true, tooltip = "Scrub source preview frame" })
-                if ch then VideoWS.source_frame = math.floor(nf) end
+                local nf, ch = draw_inline_scrubber("sm_scrub", VideoWS.source_frame, math.max(1, src.duration - 1), bx, cy + 4, sc_w, 22)
+                if ch then VideoWS.source_frame = nf end
             end
             if dur_x + dur_w <= row1_right + 1 then
                 UI.pill(dur_txt, dur_x, cy + 6, UI.theme.surface_hi, UI.theme.text_dim, UI.fonts.xs)
@@ -677,8 +747,8 @@ local function draw_source_monitor(x, y, w, h, state, dispatch)
 
             local sc_w = right_act_x - bx - 6
             if sc_w >= 40 then
-                local nf, ch = UI.slider("sm_scrub", "", VideoWS.source_frame, 0, math.max(1, src.duration - 1), bx, cy - 9, sc_w, { int = true, tooltip = "Scrub source preview frame" })
-                if ch then VideoWS.source_frame = math.floor(nf) end
+                local nf, ch = draw_inline_scrubber("sm_scrub", VideoWS.source_frame, math.max(1, src.duration - 1), bx, cy + 4, sc_w, 22)
+                if ch then VideoWS.source_frame = nf end
             end
 
             if UI.button("sm_ins", "Insert", right_act_x, cy + 5, act_ins_w, 22, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "3-Point Insert at playhead (shifts following clips)" }) then
@@ -730,7 +800,7 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
         VideoWS.show_scopes = not VideoWS.show_scopes
     end
 
-    local pm_hdr = string.format("PROJECT  (%s · %dx%d)", st.smpte_tc or "00:00:00:00", st.out_w or 0, st.out_h or 0)
+    local pm_hdr = string.format("PROJECT  (%dx%d)", st.out_w or 0, st.out_h or 0)
     love.graphics.print(UI.truncate(UI.fonts.xs, pm_hdr, math.max(30, rx - x - 12)), x + 8, y + 5)
 
     local vy, vh = y + bar_h, math.max(40, h - bar_h - ctrl_h)
@@ -764,6 +834,7 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
         VideoWS.pan_y = VideoWS._pan_oy + (UI.my - VideoWS._pan_my)
     end
 
+    UI.push_clip(x + 1, vy + 1, math.max(1, w - 2), math.max(1, vh - 2))
     local out_img = state.bridge and state.bridge.out_img
     if out_img and state.nle and state.nle.tracks then
         local has_clips = false
@@ -779,17 +850,23 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
             end
             local sc = VideoWS.zoom or fit_sc
             local dw, dh = out_img:getWidth() * sc, out_img:getHeight() * sc
-            UI.push_clip(x + 1, vy + 1, math.max(1, w - 2), math.max(1, vh - 2))
             love.graphics.setColor(1, 1, 1, 1)
             love.graphics.draw(out_img, math.floor(x + (w - dw) * 0.5 + (VideoWS.pan_x or 0)), math.floor(vy + (vh - dh) * 0.5 + (VideoWS.pan_y or 0)), 0, sc, sc)
-            UI.pop_clip()
         else
+            local pm_hdr_txt = "Sequence Timeline is Empty"
+            local pm_sub_txt = "Add editable artwork or video clips from the Project Bin on the left."
+            local pm_tw = math.max(40, w - 32)
+            local _, hdr_lines = UI.fonts.sm:getWrap(pm_hdr_txt, pm_tw)
+            local hdr_h = math.max(1, #hdr_lines) * UI.fonts.sm:getHeight()
+            local _, sub_lines = UI.fonts.xs:getWrap(pm_sub_txt, pm_tw)
+            local sub_h = math.max(1, #sub_lines) * UI.fonts.xs:getHeight()
+            local top_y = math.max(vy + 6, math.floor(vy + (vh - (hdr_h + 6 + sub_h)) * 0.5))
             love.graphics.setFont(UI.fonts.sm)
             UI.set_color(UI.theme.text_dim)
-            love.graphics.printf("Sequence Timeline is Empty", x, vy + vh * 0.35, w, "center")
+            love.graphics.printf(pm_hdr_txt, x + 16, top_y, pm_tw, "center")
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
-            love.graphics.printf("Add editable artwork or video clips from the Project Bin on the left.", x + 16, vy + vh * 0.35 + 24, math.max(40, w - 32), "center")
+            love.graphics.printf(pm_sub_txt, x + 16, top_y + hdr_h + 6, pm_tw, "center")
         end
     end
 
@@ -811,14 +888,16 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
             love.graphics.draw(sc_img, sx_o, sy_o)
         end
     end
+    UI.pop_clip()
 
-    -- Transport Bar: Left [Zoom -/Fit/+] | Center [|< < Play > Loop] | Right [Viewport Res: Full / 1/2 / 1/3 / 1/4]
+    -- Transport Bar: Left [Zoom -/Fit/+] [Timecode + Frame Count] | Center [|< < Play > >| Loop] | Right [Viewport Res]
     local cy = y + h - ctrl_h
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", x, cy, w, ctrl_h)
     UI.dotted_hline(x, cy, w)
-    local total_f = st.nle_total_frames or 150
-    local cur_f = st.current_frame or 0
+    local total_f = math.max(1, st.nle_total_frames or 150)
+    local last_f = math.max(0, total_f - 1)
+    local cur_f = clamp(st.current_frame or 0, 0, last_f)
 
     -- Left: Viewport Zoom controls ([-], [Fit / %], [+])
     local zx = x + 6
@@ -830,7 +909,7 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
         end
         zx = zx + 22
         local zlbl = VideoWS.fit_mode and "Fit" or string.format("%d%%", math.floor((VideoWS.zoom or 1.0) * 100 + 0.5))
-        if UI.button("pm_zfit", zlbl, zx, cy + 5, 38, 22, { active = VideoWS.fit_mode, ghost = not VideoWS.fit_mode, font = UI.fonts.xs, align = "center", tooltip = "Click to toggle Fit / 100% (scroll wheel zooms, drag pans)" }) then
+        if UI.button("pm_zfit", zlbl, zx, cy + 5, 42, 22, { active = VideoWS.fit_mode, ghost = not VideoWS.fit_mode, font = UI.fonts.xs, align = "center", tooltip = "Click to toggle Fit / 100% (scroll wheel zooms, drag pans)" }) then
             if VideoWS.fit_mode then
                 VideoWS.fit_mode = false
                 VideoWS.zoom = 1.0
@@ -840,7 +919,7 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
                 VideoWS.pan_x, VideoWS.pan_y = 0, 0
             end
         end
-        zx = zx + 40
+        zx = zx + 44
         if UI.button("pm_zin", "+", zx, cy + 5, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Zoom in viewport" }) then
             VideoWS.fit_mode = false
             VideoWS.zoom = clamp((VideoWS.zoom or 1.0) * 1.25, 0.15, 8.0)
@@ -860,7 +939,7 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
     if show_res_pills then
         for i = #res_defs, 1, -1 do
             local rd = res_defs[i]
-            local rw_b = (rd.div == 1) and 32 or 26
+            local rw_b = (rd.div == 1) and 36 or 26
             res_right = res_right - rw_b
             if UI.button("pm_res_" .. tostring(rd.div), rd.lbl, res_right, cy + 5, rw_b, 22, {
                 active = (VideoWS.res_div == rd.div),
@@ -884,24 +963,85 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
         res_right = res_right - 4
     end
 
-    -- Center: Transport controls strictly inside [zx, res_right]
-    local mid_avail = math.max(60, res_right - zx)
-    local compact_t = (mid_avail < 210)
-    local b_home = compact_t and 22 or 28
-    local b_step = compact_t and 20 or 26
-    local b_play = compact_t and 44 or 56
-    local b_loop = compact_t and 36 or 44
-    local total_tw = b_home + b_step * 2 + b_play + b_loop + 16
-    local cx = math.max(zx, math.floor(zx + (mid_avail - total_tw) * 0.5))
+    -- Compute Transport button group width first so Timecode + Frame Count fits cleanly without ever colliding!
+    local tc_str = st.smpte_tc or "00:00:00:00"
+    local f_str = string.format("F %d/%d", cur_f, last_f)
+    local tc_w = UI.fonts.xs:getWidth(tc_str)
+    local f_w = UI.fonts.xs:getWidth(f_str)
+    local full_tc_box_w = tc_w + 10 + f_w + 14
+    local compact_tc_box_w = tc_w + 12
+
+    local span_avail = math.max(60, res_right - zx)
+    local compact_t = (span_avail < 360)
+    local b_home = compact_t and 22 or 26
+    local b_step = compact_t and 20 or 24
+    local b_play = compact_t and 42 or 52
+    local b_loop = compact_t and 34 or 42
+    -- 6 buttons: |<  <  Play  >  >|  Loop (5 gaps of 3-4px)
+    local bgap = compact_t and 3 or 4
+    local total_tw = b_home * 2 + b_step * 2 + b_play + b_loop + bgap * 5
+
+    -- Bottom Timecode + Frame Count readout directly beside Zoom controls
+    local tc_right = zx
+    local free_for_tc = span_avail - total_tw - 10
+    if free_for_tc >= full_tc_box_w then
+        local bx_tc = zx + 2
+        UI.set_color(UI.theme.bg)
+        love.graphics.rectangle("fill", bx_tc, cy + 5, full_tc_box_w, 22)
+        UI.dotted_rect(bx_tc, cy + 5, full_tc_box_w, 22)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        love.graphics.print(tc_str, bx_tc + 6, cy + 9)
+        UI.set_color(UI.theme.border_dotted)
+        love.graphics.rectangle("fill", bx_tc + 6 + tc_w + 5, cy + 9, 1, 14)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print(f_str, bx_tc + 6 + tc_w + 10, cy + 9)
+        tc_right = bx_tc + full_tc_box_w + 6
+    elseif free_for_tc >= compact_tc_box_w then
+        local bx_tc = zx + 2
+        UI.set_color(UI.theme.bg)
+        love.graphics.rectangle("fill", bx_tc, cy + 5, compact_tc_box_w, 22)
+        UI.dotted_rect(bx_tc, cy + 5, compact_tc_box_w, 22)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        love.graphics.print(tc_str, bx_tc + 6, cy + 9)
+        tc_right = bx_tc + compact_tc_box_w + 6
+    elseif free_for_tc >= 58 then
+        local bx_tc = zx + 2
+        local fw_box = math.min(free_for_tc, f_w + 12)
+        UI.set_color(UI.theme.bg)
+        love.graphics.rectangle("fill", bx_tc, cy + 5, fw_box, 22)
+        UI.dotted_rect(bx_tc, cy + 5, fw_box, 22)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print(UI.truncate(UI.fonts.xs, f_str, fw_box - 8), bx_tc + 4, cy + 9)
+        tc_right = bx_tc + fw_box + 4
+    end
+
+    -- Center: Transport controls [|<] [<] [Play] [>] [>|] [Loop] strictly inside [tc_right, res_right]
+    local mid_avail = math.max(60, res_right - tc_right)
+    local cx = math.max(tc_right, math.floor(tc_right + (mid_avail - total_tw) * 0.5))
     local bx = cx
-    if UI.button("pt_home", "|<", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to frame 0" }) then dispatch("playback.seek", 0) end
-    bx = bx + b_home + 4
-    if UI.button("pt_prev", "<", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step back 1 frame [Left]" }) then dispatch("playback.seek", math.max(0, cur_f - 1)) end
-    bx = bx + b_step + 4
-    if UI.button("pt_play", state.playing and "Pause" or "Play", bx, cy + 5, b_play, 22, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Play / Pause [Space]" }) then dispatch("playback.toggle") end
-    bx = bx + b_play + 4
-    if UI.button("pt_next", ">", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step forward 1 frame [Right]" }) then dispatch("playback.seek", math.min(total_f - 1, cur_f + 1)) end
-    bx = bx + b_step + 4
+    if UI.button("pt_home", "|<", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to first frame [Home]" }) then
+        dispatch("playback.seek", 0)
+    end
+    bx = bx + b_home + bgap
+    if UI.button("pt_prev", "<", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step back 1 frame [Left]" }) then
+        dispatch("playback.seek", math.max(0, cur_f - 1))
+    end
+    bx = bx + b_step + bgap
+    if UI.button("pt_play", state.playing and "Pause" or "Play", bx, cy + 5, b_play, 22, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Play / Pause [Space]" }) then
+        dispatch("playback.toggle")
+    end
+    bx = bx + b_play + bgap
+    if UI.button("pt_next", ">", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step forward 1 frame [Right]" }) then
+        dispatch("playback.seek", math.min(last_f, cur_f + 1))
+    end
+    bx = bx + b_step + bgap
+    if UI.button("pt_end", ">|", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to last frame [End]" }) then
+        dispatch("playback.seek", last_f)
+    end
+    bx = bx + b_home + bgap
     if bx + b_loop <= res_right then
         if UI.button("pt_loop", "Loop", bx, cy + 5, b_loop, 22, { active = state.nle and state.nle.loop_work_area, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle Work Area loop playback" }) then
             if state.nle then state.nle.loop_work_area = not state.nle.loop_work_area; dispatch("nle.commit_live") end
@@ -935,7 +1075,7 @@ function VideoWS.draw(x, y, w, h, state, dispatch)
     love.graphics.rectangle("fill", x, y, lw, top_h)
     UI.dotted_vline(cx - 1, y, top_h)
     local tw = math.floor((lw - 14) * 0.5)
-    if UI.button("vlt_bin", (tw < 76) and "Bin" or "Project Bin", x + 6, y + 6, tw, 24, { active = VideoWS.left_tab == "bin", font = UI.fonts.xs, align = "center" }) then VideoWS.left_tab = "bin" end
+    if UI.button("vlt_bin", (tw < 92) and "Bin" or "Project Bin", x + 6, y + 6, tw, 24, { active = VideoWS.left_tab == "bin", font = UI.fonts.xs, align = "center" }) then VideoWS.left_tab = "bin" end
     if UI.button("vlt_fx", "Effects", x + 8 + tw, y + 6, lw - 14 - tw, 24, { active = VideoWS.left_tab == "effects", font = UI.fonts.xs, align = "center" }) then VideoWS.left_tab = "effects" end
     UI.dotted_hline(x, y + 34, lw)
 

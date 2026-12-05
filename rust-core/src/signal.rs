@@ -646,13 +646,14 @@ pub fn fx_signal_oscillator(
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
 
-    // Precompute true prefix-sum integrated spatial FM phase along scan rows when `mod_mode == "fm"` (SYN-007 / R10!)
+    // Precompute true prefix-sum integrated spatial FM phase when `mod_mode == "fm"` (respecting depth_map & angle_deg — SYN-007 / R10!)
     let fm_phase: Option<Vec<f64>> = if mod_mode == "fm" {
         let mut pbuf = vec![0.0f64; n];
         let base_f = cycles as f64 / w.max(1) as f64;
-        let df_scale = (mod_depth as f64) * base_f * 0.65;
         pbuf.par_chunks_exact_mut(wi).enumerate().for_each(|(y, prow)| {
-            let mut acc = phase_base as f64;
+            let py = (y as f32 + 0.5) - half_h;
+            let row_ang_off = (py * sin_a * inv_ref) as f64 * (cycles as f64);
+            let mut acc = phase_base as f64 + row_ang_off;
             for x in 0..wi {
                 let idx = (y * wi + x) * 4;
                 let g = if let Some((ref gf, gb)) = guide_field {
@@ -664,7 +665,13 @@ pub fn fx_signal_oscillator(
                         * (1.0 / 255.0);
                     luma * 2.0 - 1.0
                 };
-                let inst_f = (base_f + df_scale * g).max(base_f * 0.05);
+                let loc_d = if let Some((ref df, db)) = depth_map {
+                    evaluate_field_binding(mod_depth, df.sample_aligned(x as u32, y as u32, w, h, db.address), db) as f64
+                } else {
+                    mod_depth as f64
+                };
+                let step_x = cos_a.abs().max(0.15) as f64;
+                let inst_f = (base_f * step_x + (loc_d * base_f * 0.65) * g).max(base_f * 0.05);
                 acc += inst_f;
                 prow[x] = acc;
             }
@@ -909,9 +916,11 @@ pub fn fx_signal_color_encoder(
                     hsv_to_rgb(h_val, saturation.clamp(0.0, 1.0), (0.18 + 0.82 * luma * lg).clamp(0.0, 1.0))
                 }
                 "ycbcr" => {
-                    let yp = (luma * lg).clamp(0.0, 1.0);
-                    let cb = (b0 - luma) * 0.564 * chroma_gain + (h_off * 0.5);
-                    let cr = (r0 - luma) * 0.713 * chroma_gain - (h_off * 0.5);
+                    // Exact BT.601 forward & inverse Y'CbCr so unity (luma_gain=1, chroma_gain=1, h_off=0) round-trips cleanly!
+                    let y601 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
+                    let yp = (y601 * lg).clamp(0.0, 1.0);
+                    let cb = (b0 - y601) * 0.564334 * chroma_gain + (h_off * 0.5);
+                    let cr = (r0 - y601) * 0.713267 * chroma_gain - (h_off * 0.5);
                     (
                         (yp + 1.402 * cr).clamp(0.0, 1.0),
                         (yp - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 1.0),
@@ -1007,6 +1016,404 @@ pub fn fx_signal_mixer(
             row[di + 3] = src_rgba[si + 3];
         }
     });
+    out
+}
+
+/// Typed surface precision & color/alpha contracts (BUG-001, BUG-002, IMP-012, GL-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfacePrecision {
+    #[default]
+    U8,
+    U16,
+    F32Linear,
+    F32SignedField,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferFunctionKind {
+    #[default]
+    Srgb,
+    Linear,
+    Data,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaPolicy {
+    #[default]
+    Straight,
+    Premultiplied,
+    Opaque,
+}
+
+/// Typed float image surface carrying precision, transfer, alpha policy, and optional separate HDR emission (BUG-001/002, IMP-012).
+#[derive(Debug, Clone)]
+pub struct ImageSurface {
+    pub width: u32,
+    pub height: u32,
+    pub precision: SurfacePrecision,
+    pub transfer: TransferFunctionKind,
+    pub alpha: AlphaPolicy,
+    pub rgba_f32: Vec<f32>,
+    pub emission_f32: Option<Vec<f32>>,
+}
+
+impl ImageSurface {
+    pub fn from_u8_srgb(rgba: &[u8], w: u32, h: u32) -> Self {
+        let n = (w as usize).saturating_mul(h as usize);
+        let mut out = vec![0.0f32; n * 4];
+        if rgba.len() >= n * 4 {
+            out.par_chunks_exact_mut(4).enumerate().for_each(|(i, dst)| {
+                let o = i * 4;
+                dst[0] = srgb_u8_to_linear(rgba[o]);
+                dst[1] = srgb_u8_to_linear(rgba[o + 1]);
+                dst[2] = srgb_u8_to_linear(rgba[o + 2]);
+                dst[3] = rgba[o + 3] as f32 * (1.0 / 255.0);
+            });
+        }
+        Self {
+            width: w,
+            height: h,
+            precision: SurfacePrecision::U8,
+            transfer: TransferFunctionKind::Linear,
+            alpha: AlphaPolicy::Straight,
+            rgba_f32: out,
+            emission_f32: None,
+        }
+    }
+
+    pub fn from_f32_linear(rgba_f32: Vec<f32>, w: u32, h: u32, precision: SurfacePrecision) -> Self {
+        Self {
+            width: w,
+            height: h,
+            precision,
+            transfer: TransferFunctionKind::Linear,
+            alpha: AlphaPolicy::Straight,
+            rgba_f32,
+            emission_f32: None,
+        }
+    }
+
+    pub fn from_f32_srgb(rgba_f32: &[f32], w: u32, h: u32, precision: SurfacePrecision) -> Self {
+        let n = (w as usize).saturating_mul(h as usize);
+        let mut lin = vec![0.0f32; n * 4];
+        if rgba_f32.len() >= n * 4 {
+            lin.par_chunks_exact_mut(4).enumerate().for_each(|(i, dst)| {
+                let o = i * 4;
+                dst[0] = crate::render_core::srgb_to_linear(finite_guard(rgba_f32[o], 0.0));
+                dst[1] = crate::render_core::srgb_to_linear(finite_guard(rgba_f32[o + 1], 0.0));
+                dst[2] = crate::render_core::srgb_to_linear(finite_guard(rgba_f32[o + 2], 0.0));
+                dst[3] = finite_guard(rgba_f32[o + 3], 1.0).clamp(0.0, 1.0);
+            });
+        }
+        Self {
+            width: w,
+            height: h,
+            precision,
+            transfer: TransferFunctionKind::Linear,
+            alpha: AlphaPolicy::Straight,
+            rgba_f32: lin,
+            emission_f32: None,
+        }
+    }
+
+    pub fn to_srgb_f32(&self, tonemap: bool) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.rgba_f32.len()];
+        out.par_chunks_exact_mut(4)
+            .zip(self.rgba_f32.par_chunks_exact(4))
+            .for_each(|(dst, src)| {
+                let rgb = if tonemap {
+                    crate::render_core::tonemap_linear(
+                        [src[0], src[1], src[2]],
+                        0.0,
+                        crate::render_core::ToneMapMode::Shoulder,
+                    )
+                } else {
+                    [src[0], src[1], src[2]]
+                };
+                dst[0] = crate::render_core::linear_to_srgb(rgb[0]);
+                dst[1] = crate::render_core::linear_to_srgb(rgb[1]);
+                dst[2] = crate::render_core::linear_to_srgb(rgb[2]);
+                dst[3] = finite_guard(src[3], 1.0).clamp(0.0, 1.0);
+            });
+        out
+    }
+
+    pub fn to_u8_srgb(&self, tonemap: bool) -> Vec<u8> {
+        let n = (self.width as usize).saturating_mul(self.height as usize);
+        let mut out = vec![0u8; n * 4];
+        out.par_chunks_exact_mut(4)
+            .zip(self.rgba_f32.par_chunks_exact(4))
+            .for_each(|(dst, src)| {
+                let rgb = if tonemap {
+                    crate::render_core::tonemap_linear(
+                        [src[0], src[1], src[2]],
+                        0.0,
+                        crate::render_core::ToneMapMode::Shoulder,
+                    )
+                } else {
+                    [src[0], src[1], src[2]]
+                };
+                dst[0] = linear_to_srgb_u8(rgb[0]);
+                dst[1] = linear_to_srgb_u8(rgb[1]);
+                dst[2] = linear_to_srgb_u8(rgb[2]);
+                dst[3] = (finite_guard(src[3], 1.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            });
+        out
+    }
+
+    /// Extract a signed or HDR scalar field directly from `rgba_f32` without 8-bit clamping (IMP-012 / A29).
+    pub fn to_scalar_field(&self, channel: FieldChannel) -> ScalarField {
+        let n = (self.width as usize).saturating_mul(self.height as usize);
+        let mut data = vec![0.0f32; n];
+        data.par_iter_mut().enumerate().for_each(|(i, dst)| {
+            let o = i * 4;
+            if o + 3 < self.rgba_f32.len() {
+                let r = finite_guard(self.rgba_f32[o], 0.0);
+                let g = finite_guard(self.rgba_f32[o + 1], 0.0);
+                let b = finite_guard(self.rgba_f32[o + 2], 0.0);
+                let a = finite_guard(self.rgba_f32[o + 3], 1.0);
+                *dst = match channel {
+                    FieldChannel::Luma => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+                    FieldChannel::SignedLuma => (0.2126 * r + 0.7152 * g + 0.0722 * b) * 2.0 - 1.0,
+                    FieldChannel::Red => r,
+                    FieldChannel::Green => g,
+                    FieldChannel::Blue => b,
+                    FieldChannel::Alpha => a,
+                };
+            }
+        });
+        ScalarField { width: self.width, height: self.height, data }
+    }
+}
+
+/// Shared typed resource value for float signal routing & SignalGraph execution (SYN-002 / IMP-012 / A33).
+#[derive(Debug, Clone)]
+pub enum TypedSignalValue {
+    Scalar(f32),
+    ScalarField(ScalarField),
+    VectorField { width: u32, height: u32, data: Vec<[f32; 2]> },
+    Image(ImageSurface),
+}
+
+impl TypedSignalValue {
+    pub fn as_image(&self, fallback_w: u32, fallback_h: u32) -> ImageSurface {
+        match self {
+            TypedSignalValue::Image(img) => img.clone(),
+            TypedSignalValue::ScalarField(sf) => {
+                let n = sf.data.len();
+                let mut rgba = vec![0.0f32; n * 4];
+                for (i, &v) in sf.data.iter().enumerate() {
+                    let o = i * 4;
+                    rgba[o] = v;
+                    rgba[o + 1] = v;
+                    rgba[o + 2] = v;
+                    rgba[o + 3] = 1.0;
+                }
+                ImageSurface::from_f32_linear(rgba, sf.width, sf.height, SurfacePrecision::F32SignedField)
+            }
+            TypedSignalValue::VectorField { width, height, data } => {
+                let mut rgba = vec![0.0f32; data.len() * 4];
+                for (i, &[vx, vy]) in data.iter().enumerate() {
+                    let o = i * 4;
+                    rgba[o] = vx;
+                    rgba[o + 1] = vy;
+                    rgba[o + 2] = 0.0;
+                    rgba[o + 3] = 1.0;
+                }
+                ImageSurface::from_f32_linear(rgba, *width, *height, SurfacePrecision::F32SignedField)
+            }
+            TypedSignalValue::Scalar(v) => {
+                let n = (fallback_w as usize).saturating_mul(fallback_h as usize);
+                let mut rgba = vec![0.0f32; n * 4];
+                for px in rgba.chunks_exact_mut(4) {
+                    px[0] = *v;
+                    px[1] = *v;
+                    px[2] = *v;
+                    px[3] = 1.0;
+                }
+                ImageSurface::from_f32_linear(rgba, fallback_w, fallback_h, SurfacePrecision::F32SignedField)
+            }
+        }
+    }
+
+    pub fn as_scalar_field(&self, fallback_w: u32, fallback_h: u32) -> ScalarField {
+        match self {
+            TypedSignalValue::ScalarField(sf) => sf.clone(),
+            TypedSignalValue::Image(img) => img.to_scalar_field(FieldChannel::Luma),
+            TypedSignalValue::VectorField { width, height, data } => ScalarField {
+                width: *width,
+                height: *height,
+                data: data.iter().map(|&[x, y]| x.hypot(y)).collect(),
+            },
+            TypedSignalValue::Scalar(v) => ScalarField::constant(fallback_w, fallback_h, *v),
+        }
+    }
+}
+
+/// Float-native signed/HDR effect check: true when `layer` can run end-to-end on `ImageSurface` without 8-bit quantization.
+pub fn effect_layer_supports_f32(layer: &crate::nle::EffectLayer) -> bool {
+    if !layer.enabled {
+        return true;
+    }
+    if layer.mask.is_active()
+        || !layer.field_bindings.is_empty()
+        || !layer.animated_channels.is_empty()
+        || !layer.keyframes.is_empty()
+        || (layer.opacity - 1.0).abs() > 1e-3
+        || layer.blend_mode != crate::nle::BlendMode::Normal
+    {
+        return false;
+    }
+    match layer.kind {
+        crate::nle::EffectKind::Bloom => {
+            let gm = layer.string_params.get("glare_mode").map(|s| s.as_str()).unwrap_or("legacy");
+            matches!(gm, "legacy" | "multiscale" | "fog_glow" | "streaks" | "starburst" | "halation")
+        }
+        crate::nle::EffectKind::ColorGrade
+        | crate::nle::EffectKind::Vignette
+        | crate::nle::EffectKind::Wavefolder
+        | crate::nle::EffectKind::SignalMixer
+        | crate::nle::EffectKind::TransferFunction => true,
+        _ => false,
+    }
+}
+
+/// Apply a float-native effect directly to a linear/signed `ImageSurface` (preserves `<0` and `>1.0` values — BUG-001/002, IMP-012).
+pub fn apply_effect_layer_f32(
+    surface: &ImageSurface,
+    layer: &crate::nle::EffectLayer,
+    secondary: Option<&ImageSurface>,
+) -> ImageSurface {
+    if !layer.enabled {
+        return surface.clone();
+    }
+    let w = surface.width;
+    let h = surface.height;
+    let nums = &layer.params;
+    let strs = &layer.string_params;
+    let mut out = surface.clone();
+
+    match layer.kind {
+        crate::nle::EffectKind::Bloom => {
+            out.rgba_f32 = crate::glare::fx_glare_v3_f32(&surface.rgba_f32, w, h, nums, strs);
+        }
+        crate::nle::EffectKind::ColorGrade => {
+            let exposure = (2.0f32).powf(finite_guard(nums.get("exposure").copied().unwrap_or(0.0), 0.0).clamp(-8.0, 8.0));
+            let brightness = finite_guard(nums.get("brightness").copied().unwrap_or(0.0), 0.0).clamp(-2.0, 2.0);
+            let contrast = (1.0 + finite_guard(nums.get("contrast").copied().unwrap_or(0.0), 0.0).clamp(-0.95, 4.0)).max(0.01);
+            let gamma = finite_guard(nums.get("gamma").copied().unwrap_or(1.0), 1.0).clamp(0.1, 5.0);
+            let sat = (1.0 + finite_guard(nums.get("saturation").copied().unwrap_or(0.0), 0.0).clamp(-1.0, 3.0)).max(0.0);
+            let temp = finite_guard(nums.get("temperature").copied().unwrap_or(0.0), 0.0).clamp(-1.0, 1.0);
+            let tint = finite_guard(nums.get("tint").copied().unwrap_or(0.0), 0.0).clamp(-1.0, 1.0);
+            let inv_g = 1.0 / gamma;
+            out.rgba_f32.par_chunks_exact_mut(4).for_each(|px| {
+                let mut r = (finite_guard(px[0], 0.0) * exposure + brightness) * (1.0 + temp * 0.22);
+                let mut g = (finite_guard(px[1], 0.0) * exposure + brightness) * (1.0 - tint * 0.18);
+                let mut b = (finite_guard(px[2], 0.0) * exposure + brightness) * (1.0 - temp * 0.22);
+                // Contrast around 18% mid-gray pivot preserves HDR > 1.0 without clipping!
+                let pivot = 0.18f32;
+                r = (r - pivot) * contrast + pivot;
+                g = (g - pivot) * contrast + pivot;
+                b = (b - pivot) * contrast + pivot;
+                if (gamma - 1.0).abs() > 1e-4 {
+                    r = r.signum() * r.abs().powf(inv_g);
+                    g = g.signum() * g.abs().powf(inv_g);
+                    b = b.signum() * b.abs().powf(inv_g);
+                }
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                px[0] = luma + (r - luma) * sat;
+                px[1] = luma + (g - luma) * sat;
+                px[2] = luma + (b - luma) * sat;
+            });
+        }
+        crate::nle::EffectKind::Vignette => {
+            let strength = finite_guard(nums.get("strength").copied().unwrap_or(0.5), 0.5).clamp(0.0, 2.0);
+            let softness = finite_guard(nums.get("softness").copied().unwrap_or(0.5), 0.5).clamp(0.05, 2.0);
+            let cx = finite_guard(nums.get("center_x").copied().unwrap_or(0.5), 0.5);
+            let cy = finite_guard(nums.get("center_y").copied().unwrap_or(0.5), 0.5);
+            let wi = w.max(1) as f32;
+            let hi = h.max(1) as f32;
+            out.rgba_f32.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+                let x = (i as u32 % w.max(1)) as f32 / wi - cx;
+                let y = (i as u32 / w.max(1)) as f32 / hi - cy;
+                let d = (x * x + y * y).sqrt() * 2.0;
+                let fall = (1.0 - ((d - (1.0 - softness)) / softness.max(1e-4)).clamp(0.0, 1.0) * strength).max(0.0);
+                px[0] *= fall;
+                px[1] *= fall;
+                px[2] *= fall;
+            });
+        }
+        crate::nle::EffectKind::Wavefolder => {
+            let mode = strs.get("mode").map(|s| s.as_str()).unwrap_or("fold");
+            let gain = finite_guard(nums.get("gain").copied().unwrap_or(2.0), 2.0).clamp(0.0, 24.0);
+            let bias = finite_guard(nums.get("bias").copied().unwrap_or(0.0), 0.0).clamp(-4.0, 4.0);
+            let rails = finite_guard(nums.get("rails").or_else(|| nums.get("range")).copied().unwrap_or(1.0), 1.0).clamp(0.05, 8.0);
+            let levels = finite_guard(nums.get("levels").copied().unwrap_or(8.0), 8.0);
+            let thresh_lo = finite_guard(nums.get("thresh_lo").copied().unwrap_or(0.0), 0.0);
+            let thresh_hi = finite_guard(nums.get("thresh_hi").copied().unwrap_or(0.5), 0.5);
+            let softness = finite_guard(nums.get("softness").copied().unwrap_or(0.05), 0.05);
+            let stages = finite_guard(nums.get("stages").copied().unwrap_or(1.0), 1.0).round().clamp(1.0, 6.0) as usize;
+            out.precision = SurfacePrecision::F32SignedField;
+            out.rgba_f32.par_chunks_exact_mut(4).for_each(|px| {
+                for c in 0..3 {
+                    let mut v = finite_guard(px[c], 0.0);
+                    for _ in 0..stages {
+                        v = shape_scalar(v, mode, gain, bias, rails, levels, thresh_lo, thresh_hi, softness);
+                    }
+                    px[c] = v;
+                }
+            });
+        }
+        crate::nle::EffectKind::SignalMixer => {
+            let mode = strs.get("mode").map(|s| s.as_str()).unwrap_or("add");
+            let gain_a = finite_guard(nums.get("gain_a").copied().unwrap_or(1.0), 1.0);
+            let gain_b = finite_guard(nums.get("gain_b").copied().unwrap_or(0.5), 0.5);
+            let bias = finite_guard(nums.get("bias").copied().unwrap_or(0.0), 0.0);
+            let mix = finite_guard(nums.get("mix").copied().unwrap_or(0.5), 0.5).clamp(0.0, 1.0);
+            out.precision = SurfacePrecision::F32SignedField;
+            let sec = secondary.map(|s| s.rgba_f32.as_slice());
+            out.rgba_f32.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+                let o = i * 4;
+                for c in 0..3 {
+                    let a = finite_guard(px[c], 0.0) * gain_a;
+                    let b = sec.and_then(|s| s.get(o + c).copied()).unwrap_or(0.0) * gain_b;
+                    px[c] = match mode {
+                        "sub" | "subtract" => a - b + bias,
+                        "mul" | "multiply" => a * b + bias,
+                        "min" => a.min(b) + bias,
+                        "max" => a.max(b) + bias,
+                        "lerp" | "crossfade" => a + (b - a) * mix + bias,
+                        _ => a + b + bias,
+                    };
+                }
+            });
+        }
+        crate::nle::EffectKind::TransferFunction => {
+            let mode = strs.get("mode").map(|s| s.as_str()).unwrap_or("identity");
+            let gain = finite_guard(nums.get("gain").copied().unwrap_or(1.0), 1.0);
+            let bias = finite_guard(nums.get("bias").copied().unwrap_or(0.0), 0.0);
+            let gamma = finite_guard(nums.get("gamma").copied().unwrap_or(1.0), 1.0).clamp(0.05, 8.0);
+            if mode != "identity" || (gain - 1.0).abs() > 1e-5 || bias.abs() > 1e-5 {
+                out.rgba_f32.par_chunks_exact_mut(4).for_each(|px| {
+                    for c in 0..3 {
+                        let x = finite_guard(px[c], 0.0) * gain + bias;
+                        px[c] = match mode {
+                            "identity" => x,
+                            "invert" => 1.0 - x,
+                            "gamma" => x.signum() * x.abs().powf(1.0 / gamma),
+                            "soft_clip" | "tanh" => x.tanh(),
+                            "abs" => x.abs(),
+                            _ => x,
+                        };
+                    }
+                });
+            }
+        }
+        _ => {}
+    }
     out
 }
 

@@ -14,7 +14,9 @@ local PrefsDialog = require("dialogs.preferences")
 local Deliver     = require("delivery.render_dialog")
 local Library     = require("widgets.library")
 local Inspector   = require("widgets.inspector")
+local SchemaInsp  = require("lib.inspector")
 local Popovers    = require("widgets.popovers")
+local Labs        = require("widgets.studio_labs")
 local ImageWS     = require("image.workspace")
 local VideoWS     = require("editor.workspace")
 local KTimeline   = require("editor.timeline")
@@ -36,6 +38,7 @@ local state = {
     export_queue      = {},
     loop_validation   = nil,
     expr_result       = nil,
+    labs              = { status = nil, cues = {}, cue_active_idx = nil, capture_devices = {}, brush_strokes = 0, auto_armed = false, auto_fx_id = nil, auto_param = nil, capture_active = false, osc_active = false, osc_learn = false, cue_transitioning = false },
 
     workspace_tab     = "home", -- "home" | "image" | "video" | "preset_lab"
     last_editor_tab   = "image",
@@ -366,6 +369,23 @@ local function commit_nle_live(label)
         notify(err or "State sync failed", true)
         return
     end
+    -- CT-03: Capture live automation samples whenever Automation Record is armed!
+    if state.labs and state.labs.auto_armed and state.bridge.labs_command then
+        local tgt = active_fx_target()
+        local fx_list = (tgt and tgt.valid and tgt.effects) or {}
+        local rec_id = state.labs.auto_fx_id or state.selected_fx_id
+        local rec_param = state.labs.auto_param or "intensity"
+        for _, fx in ipairs(fx_list) do
+            if (rec_id == nil or fx.id == rec_id) and fx.params and fx.params[rec_param] ~= nil then
+                state.bridge:labs_command({
+                    cmd = "auto_record_sample",
+                    frame = (state.status and state.status.current_frame) or 0,
+                    value = tonumber(fx.params[rec_param]) or 0,
+                })
+                break
+            end
+        end
+    end
     if is_live_drag then
         if not state.drag_proxy_active then
             state.drag_proxy_active = true
@@ -432,6 +452,33 @@ local function switch_workspace(ws)
     end
 end
 
+local function find_image_layer_recursive(layers, layer_id)
+    if type(layers) ~= "table" or not layer_id then return nil end
+    for _, l in ipairs(layers) do
+        if l.id == layer_id then return l end
+        if l.content and l.content.type == "group" and type(l.content.children) == "table" then
+            local hit = find_image_layer_recursive(l.content.children, layer_id)
+            if hit then return hit end
+        end
+    end
+    return nil
+end
+
+local function record_cross_tab_asset(name, path, kind, source_tab, source_comp_id)
+    local list = state.cross_tab_assets
+    for i = #list, 1, -1 do
+        if list[i].path == path then table.remove(list, i) end
+    end
+    list[#list + 1] = {
+        name = name,
+        path = path,
+        kind = kind,
+        source_tab = source_tab,
+        source_comp_id = source_comp_id or "",
+    }
+    while #list > 64 do table.remove(list, 1) end
+end
+
 local function find_schema(kind)
     if not state.catalog or not state.catalog.effect_schemas then return nil end
     for _, sc in ipairs(state.catalog.effect_schemas) do
@@ -462,7 +509,9 @@ local function make_default_effect(kind, algo_id)
             if p.default_str ~= nil then fx.string_params[p.id] = p.default_str end
         end
     end
-    if kind == "Dither" then
+    if kind == "Bloom" then
+        fx.string_params.glare_mode = "multiscale"
+    elseif kind == "Dither" then
         local a = algo_id or "Bayer4"
         fx.name = (a == "SpectralPhosphor") and "Spectral Phosphor" or ("Dither · " .. a)
         fx.dither_config = {
@@ -678,7 +727,7 @@ dispatch = function(action, payload)
 
     -- Media Open / Import / Relink (FU-08 / FU-T21: full readable copyable error dialog on failure!)
     elseif action == "media.open_image" then
-        local path, err = Dialogs.open_file("Open Image", "Images", "*.png *.jpg *.jpeg *.webp *.bmp")
+        local path, err = Dialogs.open_file("Open Image", "Images", "*.png *.jpg *.jpeg *.webp *.bmp *.hdr *.exr")
         if err then UI.show_error_dialog("Import Failed", err, { retry_action = "media.open_image" })
         elseif path then
             if state.bridge:load_image(path) then
@@ -695,11 +744,7 @@ dispatch = function(action, payload)
                 local cid = (state.status and state.status.active_comp_id) or (state.nle and state.nle.active_comp_id)
                 if cid then ImageWS.closed_comp_ids[cid] = nil end
                 local fname = path:match("([^/\\]+)$") or path
-                state.cross_tab_assets[#state.cross_tab_assets + 1] = {
-                    name = fname, path = path, kind = "image",
-                    source_tab = (state.status and state.status.title) or fname,
-                    source_comp_id = cid or "",
-                }
+                record_cross_tab_asset(fname, path, "image", (state.status and state.status.title) or fname, cid or "")
                 switch_workspace("image")
                 notify("Opened " .. fname)
             else
@@ -727,12 +772,7 @@ dispatch = function(action, payload)
             if ok_add then
                 refresh_state(false)
                 local fname = path:match("([^/\\]+)$") or path
-                state.cross_tab_assets[#state.cross_tab_assets + 1] = {
-                    name = fname, path = path,
-                    kind = Dialogs.is_video_path(path) and "video" or "image",
-                    source_tab = (state.status and state.status.title) or "Video Tab",
-                    source_comp_id = (state.status and state.status.active_comp_id) or "",
-                }
+                record_cross_tab_asset(fname, path, Dialogs.is_video_path(path) and "video" or "image", (state.status and state.status.title) or "Video Tab", (state.status and state.status.active_comp_id) or "")
                 -- Honor `editor.link_audio_on_import == false` preference cleanly
                 if state.prefs and state.prefs.editor and state.prefs.editor.link_audio_on_import == false then
                     local tr1 = state.nle and state.nle.tracks and state.nle.tracks[1]
@@ -759,12 +799,7 @@ dispatch = function(action, payload)
             if res and res.ok then
                 refresh_state(false)
                 local fname = path:match("([^/\\]+)$") or path
-                state.cross_tab_assets[#state.cross_tab_assets + 1] = {
-                    name = fname, path = path,
-                    kind = Dialogs.is_video_path(path) and "video" or "media",
-                    source_tab = (state.status and state.status.title) or "Project Bin",
-                    source_comp_id = (state.status and state.status.active_comp_id) or "",
-                }
+                record_cross_tab_asset(fname, path, Dialogs.is_video_path(path) and "video" or "media", (state.status and state.status.title) or "Project Bin", (state.status and state.status.active_comp_id) or "")
                 notify("Added to Project Bin: " .. fname)
             else
                 UI.show_error_dialog("Import Failed", tostring(res and res.error or ("Failed to import asset into Project Bin: " .. tostring(path))), { retry_action = "media.import_bin" })
@@ -825,7 +860,7 @@ dispatch = function(action, payload)
     then
         local kind = payload or action:gsub("^layer%.add_", "")
         if kind == "image" or kind == "media" then
-            local path, err = Dialogs.open_file("Add Image Layer", "Images", "*.png *.jpg *.jpeg *.webp *.bmp")
+            local path, err = Dialogs.open_file("Add Image Layer", "Images", "*.png *.jpg *.jpeg *.webp *.bmp *.hdr *.exr")
             if err then
                 UI.show_error_dialog("Import Failed", err, { retry_action = "layer.add_kind", retry_payload = "image" })
                 return { ok = false, error = err }
@@ -859,44 +894,6 @@ dispatch = function(action, payload)
                 return res
             end
             return { ok = false, cancelled = true }
-        elseif kind == "group" then
-            -- Canonical ImageLayerContent::Group `{ type = "group", children = [] }`
-            if not state.nle or not state.nle.image_doc then
-                state.bridge:composition_command({ op = "add_image_layer", layer_kind = "null" })
-                refresh_state(false)
-                if state.nle and state.nle.image_doc and state.nle.image_doc.layers and #state.nle.image_doc.layers > 0 then
-                    table.remove(state.nle.image_doc.layers)
-                end
-            end
-            local doc = state.nle and state.nle.image_doc
-            if not doc then
-                return { ok = false, error = "No active image composition." }
-            end
-            doc.layers = doc.layers or {}
-            local lid = (doc.next_id or (state.nle and state.nle.next_id) or 100) + 1
-            doc.next_id = lid + 1
-            if state.nle then state.nle.next_id = math.max((state.nle.next_id or 100), lid + 1) end
-            local grp = {
-                id = lid,
-                name = "Group Layer",
-                visible = true,
-                locked = false,
-                guide_layer = false,
-                opacity = 1.0,
-                blend_mode = "Normal",
-                content = { type = "group", children = json.array({}) },
-                effects = json.array({}),
-            }
-            doc.layers[#doc.layers + 1] = grp
-            local reg_c = doc.comp_id and find_comp_in_nle(state.nle, doc.comp_id) or nil
-            if reg_c and reg_c ~= doc then
-                reg_c.layers = reg_c.layers or {}
-                reg_c.layers[#reg_c.layers + 1] = json.deep_copy(grp)
-            end
-            ImageWS.selected_layer_id = lid
-            commit_nle_live("Add Group Layer")
-            notify("Added group layer")
-            return { ok = true, layer_id = lid }
         else
             local prev_sel_id = ImageWS.selected_layer_id
             local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = kind })
@@ -1270,8 +1267,9 @@ dispatch = function(action, payload)
 
     -- Legacy/Menu Effect Add Wrappers (routed cleanly through explicit target validation!)
     elseif action == "fx.add_kind" or action == "fx.add_dither" or action == "fx.add_spectral"
-        or action == "fx.add_rutt_etra" or action == "fx.add_crt" or action == "fx.add_bloom"
-        or action == "fx.add_grain" or action == "fx.add_grade" or action == "fx.add_dither_algo"
+        or action == "fx.add_rutt_etra" or action == "fx.add_crt" or action == "fx.add_vhs_overlay"
+        or action == "fx.add_screen_shake" or action == "fx.add_bloom" or action == "fx.add_grain"
+        or action == "fx.add_grade" or action == "fx.add_dither_algo"
     then
         local tgt = active_fx_target()
         if not tgt or not tgt.valid or not tgt.effects then
@@ -1285,6 +1283,8 @@ dispatch = function(action, payload)
         elseif action == "fx.add_dither" then kind, algo_id = "Dither", "Bayer4"
         elseif action == "fx.add_rutt_etra" then kind = "RuttEtra"
         elseif action == "fx.add_crt" then kind = "CrtScanlines"
+        elseif action == "fx.add_vhs_overlay" then kind = "VhsOverlay"
+        elseif action == "fx.add_screen_shake" then kind = "ScreenShake"
         elseif action == "fx.add_bloom" then kind = "Bloom"
         elseif action == "fx.add_grain" then kind = "FilmGrain"
         elseif action == "fx.add_grade" then kind = "ColorGrade"
@@ -1429,6 +1429,9 @@ dispatch = function(action, payload)
             commit_nle_live(verb .. (pr.name or "Preset") .. " (" .. fx_word .. ")")
             notify(verb .. (pr.name or "Preset") .. " (" .. fx_word .. ") -> " .. (resolved.breadcrumb or ""))
             return { ok = true }
+        else
+            notify("Failed to apply preset: " .. tostring(inst and inst.error or "unknown"), true)
+            return { ok = false, error = inst and inst.error }
         end
     elseif action == "palette.extract_to_effect" and payload and payload.fx then
         -- UX-007: Non-mutating scoped palette extraction writing ONLY into this Dither effect!
@@ -1442,6 +1445,8 @@ dispatch = function(action, payload)
             }
             commit_nle_live("Extract Scoped Palette")
             notify("Extracted " .. tostring(#res.colors) .. " colors into selected Dither effect")
+        else
+            notify("Palette extraction failed: " .. tostring(res and res.error or "no image data"), true)
         end
 
     -- Authoritative Per-Property Animation, F-Curve Modifiers, Recipes & Loop Validation (ANI-02..10, FU-02..06!)
@@ -1491,17 +1496,21 @@ dispatch = function(action, payload)
                 value = (p.value ~= nil) and p.value or (p.default or 0.0),
                 frame = p.frame,
                 interp = p.interp or state.default_interp,
+                skip_undo = p.skip_undo == true,
             })
             if res and res.ok then
                 state.nle = state.bridge:get_nle() or state.nle
                 state.nle_state_rev = (state.nle_state_rev or 0) + 1
-                state.bridge:sync_textures()
                 state.last_edit_time = love.timer.getTime()
                 state.loop_validation = nil
-                refresh_state(true)
-                local act_s = tostring(res.action or "updated")
-                local f_s = tostring(math.floor((res.frame or p.frame or (state.status and state.status.current_frame) or 0) + 0.5))
-                notify("Keyframe " .. act_s .. " on " .. tostring(res.path or p.path) .. " @ f" .. f_s)
+                if p.skip_undo then
+                    state.status = state.bridge:get_status() or state.status
+                else
+                    refresh_state(true)
+                    local act_s = tostring(res.action or "updated")
+                    local f_s = tostring(math.floor((res.frame or p.frame or (state.status and state.status.current_frame) or 0) + 0.5))
+                    notify("Keyframe " .. act_s .. " on " .. tostring(res.path or p.path) .. " @ f" .. f_s)
+                end
             else
                 notify(tostring(res and res.error or "Keyframe failed"), true)
             end
@@ -1685,12 +1694,7 @@ dispatch = function(action, payload)
     elseif action == "nle.commit_transform_drag" and payload then
         -- Push EXACTLY ONE undo snapshot capturing pre-drag position, then commit final position!
         local doc = state.nle and state.nle.image_doc
-        local lyr = nil
-        if doc and doc.layers then
-            for _, l in ipairs(doc.layers) do
-                if l.id == payload.layer_id then lyr = l; break end
-            end
-        end
+        local lyr = find_image_layer_recursive(doc and doc.layers, payload.layer_id)
         if lyr and state.bridge then
             lyr.transform = lyr.transform or { pos_x = 0, pos_y = 0, scale_x = 1, scale_y = 1, rotation_deg = 0 }
             lyr.transform.pos_x = payload.orig_x or 0
@@ -1712,12 +1716,7 @@ dispatch = function(action, payload)
     elseif action == "nle.commit_mask_drag" and payload then
         -- Push EXACTLY ONE undo snapshot capturing pre-drag mask, then commit final mask!
         local doc = state.nle and state.nle.image_doc
-        local lyr = nil
-        if doc and doc.layers then
-            for _, l in ipairs(doc.layers) do
-                if l.id == payload.layer_id then lyr = l; break end
-            end
-        end
+        local lyr = find_image_layer_recursive(doc and doc.layers, payload.layer_id)
         if lyr and state.bridge then
             lyr.mask = payload.orig_mask
             state.bridge:set_nle(state.nle)
@@ -1876,6 +1875,14 @@ dispatch = function(action, payload)
     elseif action == "playback.toggle" then
         state.playing = not state.playing
         state.shuttle_speed = 1.0
+        if state.playing and state.status then
+            local loop_on = (state.workspace_tab == "motion") or (state.nle and state.nle.loop_work_area == true)
+            local total = (state.workspace_tab == "motion" and (state.status.active_comp_frames or 150)) or (state.status.nle_total_frames or 150)
+            if not loop_on and (state.status.current_frame or 0) >= math.max(1, total) - 1 then
+                state.bridge:seek_video_frame(0)
+                state.status = state.bridge:get_status() or state.status
+            end
+        end
     elseif action == "playback.seek" then
         local f = math.max(0, math.floor(tonumber(payload) or 0))
         state.bridge:seek_video_frame(f)
@@ -1898,10 +1905,66 @@ dispatch = function(action, payload)
         end
     elseif action == "ui.notify" and payload then
         notify(tostring(payload), false)
+    elseif action == "ui.notify_ok" and payload then
+        notify(tostring(payload), false)
     elseif action == "ui.notify_err" and payload then
         notify(tostring(payload), true)
     elseif action == "palette.open" then
         Actions.open_command_palette()
+    elseif action == "help.user_manual" then
+        local function open_html_manual()
+            local is_win = (love.system.getOS() == "Windows")
+            local src = love.filesystem.getSource() or ""
+            local is_fused = love.filesystem.isFused and love.filesystem.isFused()
+            local in_flatpak = src:sub(1, 5) == "/app/"
+            local target_path = nil
+
+            -- On native non-fused Linux/macOS/Windows checkouts, prefer direct disk path if readable
+            if not is_fused and not in_flatpak then
+                local candidates = {
+                    src .. "/docs/user-manual.html",
+                    src .. "/../docs/user-manual.html",
+                }
+                for _, cand in ipairs(candidates) do
+                    local f = io.open(cand, "rb")
+                    if f then
+                        f:close()
+                        target_path = cand
+                        break
+                    end
+                end
+            end
+
+            -- Inside fused Windows .exe or Flatpak sandbox (or fallback), extract bundled HTML into save dir
+            if not target_path then
+                local html_data = love.filesystem.read("docs/user-manual.html")
+                if html_data and #html_data > 0 then
+                    love.filesystem.write("user-manual.html", html_data)
+                    target_path = love.filesystem.getSaveDirectory() .. "/user-manual.html"
+                end
+            end
+
+            if not target_path then
+                return false, "Bundled user-manual.html not found"
+            end
+
+            local norm = target_path:gsub("\\", "/")
+            local encoded = norm:gsub(" ", "%%20")
+            local url = is_win and ("file:///" .. encoded) or ("file://" .. encoded)
+            local ok = love.system.openURL(url)
+            if not ok and not is_win then
+                -- Fallback for desktop Linux setups where openURL needs xdg-open directly
+                os.execute(string.format("xdg-open %q >/dev/null 2>&1 &", target_path))
+                ok = true
+            end
+            return ok, target_path
+        end
+        local ok, info = open_html_manual()
+        if ok then
+            notify("Opened User Manual in browser")
+        else
+            notify("Failed to open User Manual: " .. tostring(info), true)
+        end
     elseif action == "help.load_sample" then
         state.bridge:load_test_pattern(960, 640)
         ImageWS.selected_layer_id = nil
@@ -1990,7 +2053,7 @@ dispatch = function(action, payload)
         end
     elseif action == "delivery.retry_job" and type(payload) == "table" then
         local req = {
-            source_mode = (payload.profile == "gif_loop" or payload.profile == "webp_loop") and "loop" or "sequence",
+            source_mode = payload.source_mode or ((payload.profile == "gif_loop" or payload.profile == "webp_loop") and "loop" or "sequence"),
             profile = payload.profile or "web_h264",
             output_path = payload.output_path,
             width = payload.width or 0,
@@ -2023,6 +2086,69 @@ dispatch = function(action, payload)
     elseif action == "delivery.clear_queue" then
         state.bridge:clear_finished_exports()
         refresh_state(true)
+    elseif action == "labs.open" then
+        local devs = state.bridge and state.bridge:labs_command({ cmd = "live_list_devices" })
+        if devs and devs.ok and devs.capture_devices then
+            local names = {}
+            for _, d in ipairs(devs.capture_devices) do
+                names[#names + 1] = d.id or d.name
+            end
+            state.labs.capture_devices = names
+        end
+        Labs.show(type(payload) == "string" and payload or nil)
+    elseif action:sub(1, 5) == "labs." and state.bridge and state.bridge.labs_command then
+        local sub = action:sub(6)
+        local req = { cmd = sub }
+        if type(payload) == "table" then
+            for k, v in pairs(payload) do req[k] = v end
+        end
+        if sub == "brush_config" then
+            state.labs.brush = payload
+            state.labs.status = "Brush: " .. tostring(payload and payload.mode or "effect")
+        else
+            if sub == "osc_learn_toggle" or sub == "auto_record_toggle" then
+                if req.effect_id == nil and state.selected_fx_id then req.effect_id = state.selected_fx_id end
+                if req.param == nil then
+                    local p_path = (state.selected_anim_prop and state.selected_anim_prop.path) or "intensity"
+                    req.param = p_path:gsub("^param%.", "")
+                end
+                if sub == "auto_record_toggle" then
+                    state.labs.auto_fx_id = req.effect_id
+                    state.labs.auto_param = req.param
+                end
+            end
+            local res = state.bridge:labs_command(req)
+            if res and res.ok then
+                if res.cues then state.labs.cues = res.cues end
+                if res.strokes ~= nil then state.labs.brush_strokes = res.strokes end
+                if sub == "auto_record_toggle" then state.labs.auto_armed = (res.armed == true) end
+                if sub == "auto_bake" then
+                    state.labs.auto_armed = false
+                    state.nle = state.bridge:get_nle() or state.nle
+                end
+                if sub == "live_capture_toggle" then state.labs.capture_active = (res.active == true) end
+                if sub == "osc_toggle" then state.labs.osc_active = (res.running == true) end
+                if sub == "osc_learn_toggle" then state.labs.osc_learn = (res.learn_active == true) end
+                if sub == "cue_go" or sub == "cue_next" or sub == "cue_prev" then
+                    state.labs.cue_transitioning = (res.transitioning == true)
+                    if res.active_idx ~= nil then state.labs.cue_active_idx = res.active_idx end
+                    state.nle = state.bridge:get_nle() or state.nle
+                end
+                if res.sync_nle then
+                    state.nle = state.bridge:get_nle() or state.nle
+                end
+                state.labs.status = "OK: " .. sub
+                if res.rendered then
+                    state.status = state.bridge:get_status() or state.status
+                end
+            else
+                if sub == "live_capture_toggle" then state.labs.capture_active = false end
+                if sub == "osc_toggle" then state.labs.osc_active = false end
+                local emsg = tostring(res and res.error or "command failed")
+                state.labs.status = "Error: " .. emsg
+                notify("Labs " .. sub .. ": " .. emsg, true)
+            end
+        end
     end
 end
 
@@ -2087,11 +2213,23 @@ function love.update(dt)
             state.play_accum = state.play_accum - step
             local cur = state.status.current_frame or 0
             local wi = (state.nle and state.nle.work_in) or 0
-            local wo = (state.nle and state.nle.work_out) or total
-            local lo = (state.nle and state.nle.loop_work_area) and wi or 0
-            local hi = (state.nle and state.nle.loop_work_area) and math.max(lo + 1, wo) or math.max(1, total)
+            local wo = (state.nle and state.nle.work_out) or 0
+            local loop_on = (state.workspace_tab == "motion") or (state.nle and state.nle.loop_work_area == true)
+            local use_wa = (state.workspace_tab ~= "motion") and (state.nle and state.nle.loop_work_area == true) and (wo > wi)
+            local lo = use_wa and wi or 0
+            local hi = use_wa and wo or math.max(1, total)
             local nxt = cur + dir * step
-            if nxt >= hi then nxt = lo elseif nxt < lo then nxt = hi - 1 end
+            if loop_on then
+                if nxt >= hi then nxt = lo elseif nxt < lo then nxt = hi - 1 end
+            else
+                if nxt >= hi then
+                    nxt = hi - 1
+                    state.playing = false
+                elseif nxt < lo then
+                    nxt = lo
+                    state.playing = false
+                end
+            end
             state.bridge:seek_video_frame(nxt)
             -- Lightweight playback status refresh (zero missing-media scan, zero queue poll, zero window-title churn!)
             state.status = state.bridge:get_status() or state.status
@@ -2111,6 +2249,41 @@ function love.update(dt)
         end
     else
         state.queue_poll_timer = 0
+    end
+
+    -- Poll active opt-in Studio Labs live services ONLY when explicitly enabled (A58 zero idle overhead!)
+    if state.bridge and state.labs then
+        if state.labs.capture_active then
+            local r = state.bridge:labs_command({ cmd = "live_capture_poll" })
+            if r then
+                if r.connected == false and r.active == false then
+                    state.labs.capture_active = false
+                end
+                if r.rendered then state.status = state.bridge:get_status() or state.status end
+            end
+        end
+        if state.labs.osc_active then
+            local r = state.bridge:labs_command({ cmd = "osc_poll" })
+            if r then
+                if r.learn_active ~= nil then state.labs.osc_learn = (r.learn_active == true) end
+                if r.rendered then
+                    state.nle = state.bridge:get_nle() or state.nle
+                    state.status = state.bridge:get_status() or state.status
+                end
+            end
+        end
+        if state.labs.cue_transitioning then
+            local r = state.bridge:labs_command({ cmd = "cue_tick", dt = dt })
+            if r then
+                state.labs.cue_transitioning = (r.transitioning == true)
+                if r.rendered then
+                    if not state.labs.cue_transitioning then
+                        state.nle = state.bridge:get_nle() or state.nle
+                    end
+                    state.status = state.bridge:get_status() or state.status
+                end
+            end
+        end
     end
 
     -- Automatic crash recovery snapshots (REC-01: interval OR idle checkpoint, never overwriting manual saves!)
@@ -2149,12 +2322,14 @@ function love.draw()
     local mod_open   = Modals.is_blocking()
     local prefs_open = PrefsDialog.open
     local del_open   = Deliver.open
+    local labs_open  = Labs.open
     local top_layer = err_open and "error"
         or (pop_open and "popover")
         or (pal_open and "palette")
         or (menu_open and "menu")
         or (mod_open and "modals")
         or (prefs_open and "prefs")
+        or (labs_open and "labs")
         or (del_open and "deliver")
         or "workspace"
 
@@ -2215,6 +2390,9 @@ function love.draw()
     set_pointer_live(top_layer == "deliver")
     Deliver.draw(W, H, state, dispatch)
 
+    set_pointer_live(top_layer == "labs")
+    Labs.draw(W, H, state, dispatch)
+
     set_pointer_live(top_layer == "prefs")
     PrefsDialog.draw(W, H, state, dispatch)
 
@@ -2240,7 +2418,7 @@ function love.draw()
         )
         love.graphics.setFont(UI.fonts.xs)
         local hw = math.min(W - 20, UI.fonts.xs:getWidth(hud) + 14)
-        local hx, hy = W - hw - 8, top_h + 6
+        local hx, hy = 8, H - 26
         UI.set_color(UI.theme.bg, 0.86)
         love.graphics.rectangle("fill", hx, hy, hw, 20)
         UI.solid_rect_outline(hx, hy, hw, 20, UI.theme.accent or UI.theme.border_dotted)
@@ -2248,16 +2426,39 @@ function love.draw()
         love.graphics.print(UI.truncate(UI.fonts.xs, hud, hw - 10), hx + 6, hy + 3)
     end
 
-    -- 5. Subtle Non-Blocking Toast Banner (Bottom-Right)
+    -- 5. Subtle Non-Blocking Toast Banner (Top-Center below topbar, multi-line safe)
     if state.toast_msg then
-        love.graphics.setFont(UI.fonts.xs)
-        local tw = math.min(460, math.min(W - 40, UI.fonts.xs:getWidth(state.toast_msg) + 28))
-        local tx, ty = W - tw - 14, H - 38
+        local msg = tostring(state.toast_msg)
+        local f_t = UI.fonts.xs
+        love.graphics.setFont(f_t)
+        local max_tw = math.min(460, math.max(140, W - 40))
+        local _, lines = f_t:getWrap(msg, math.max(40, max_tw - 20))
+        local n_lines = math.max(1, math.min(3, #lines))
+        local widest = 0
+        for i = 1, n_lines do
+            local lw_i = f_t:getWidth(lines[i] or "")
+            if lw_i > widest then widest = lw_i end
+        end
+        local tw = math.min(max_tw, math.max(120, widest + 24))
+        local line_h = f_t:getHeight() + 2
+        local th = math.max(26, n_lines * line_h + 10)
+        local modal_up = (Deliver.open or PrefsDialog.open or Labs.open or Modals.is_blocking())
+        local tx = math.floor((W - tw) * 0.5)
+        local ty = modal_up and (H - th - 8) or (top_h + 8)
         UI.set_color(state.toast_err and UI.theme.danger_bg or UI.theme.surface_active)
-        love.graphics.rectangle("fill", tx, ty, tw, 26)
-        UI.solid_rect_outline(tx, ty, tw, 26, state.toast_err and UI.theme.danger or (UI.theme.accent or UI.theme.border_solid))
+        love.graphics.rectangle("fill", tx, ty, tw, th)
+        UI.solid_rect_outline(tx, ty, tw, th, state.toast_err and UI.theme.danger or (UI.theme.accent or UI.theme.border_solid))
+        UI.push_clip(tx + 1, ty + 1, math.max(1, tw - 2), math.max(1, th - 2))
         UI.set_color(state.toast_err and UI.theme.danger or UI.theme.text)
-        love.graphics.print(UI.truncate(UI.fonts.xs, state.toast_msg, tw - 16), tx + 10, ty + 6)
+        local draw_y = ty + math.floor((th - n_lines * line_h) * 0.5) + 1
+        for i = 1, n_lines do
+            local line_txt = lines[i] or ""
+            if i == 3 and #lines > 3 then
+                line_txt = UI.truncate(f_t, line_txt .. "…", math.max(20, tw - 20))
+            end
+            love.graphics.print(line_txt, tx + 10, draw_y + (i - 1) * line_h)
+        end
+        UI.pop_clip()
     end
 
     -- 6. Copyable Modal Error Dialog (FU-08 / FU-T21 — always above popovers & modals!)
@@ -2299,7 +2500,7 @@ function love.wheelmoved(dx, dy)
     -- UX-38 / UX-45: Route strictly via z-ordered visible scroll registry (modal/popover regions win automatically!)
     if UI.dispatch_wheel(dx, dy) then return end
     if UI.is_error_modal_open() or Popovers.is_open() or Actions.palette_open
-        or Deliver.open or PrefsDialog.open or Modals.is_blocking()
+        or Deliver.open or Labs.open or PrefsDialog.open or Modals.is_blocking()
     then
         return
     end
@@ -2316,6 +2517,7 @@ function love.textinput(t)
     if Popovers.handle_text(t) then return end
     if Actions.handle_palette_text(t) then return end
     if PrefsDialog.handle_text(t) then return end
+    if Labs.handle_text(t) then return end
     if Deliver.open or Modals.is_blocking() then return end
     if Welcome.handle_text(t) then return end
     if ImageWS.handle_text and ImageWS.handle_text(t) then return end
@@ -2327,6 +2529,22 @@ function love.textinput(t)
         local tgt = active_fx_target()
         if tgt and tgt.layer and not tgt.layer.locked and tgt.layer.content and tgt.layer.content.type == "text" then
             tgt.layer.content.text = UI.text_edit_insert("layer_text_edit", tgt.layer.content.text or "", t)
+            commit_nle_live(nil)
+        end
+    elseif UI.focused_input_id == "fx_str_edit" and Inspector._active_str_edit then
+        local ed = Inspector._active_str_edit
+        if ed.fx and ed.key then
+            ed.fx.string_params = ed.fx.string_params or {}
+            ed.fx.string_params[ed.key] = UI.text_edit_insert("fx_str_edit", ed.fx.string_params[ed.key] or "", t)
+            commit_nle_live(nil)
+        end
+    elseif UI.focused_input_id and SchemaInsp._text_inputs and SchemaInsp._text_inputs[UI.focused_input_id] then
+        local ed = SchemaInsp._text_inputs[UI.focused_input_id]
+        if ed and ed.layer and ed.key then
+            ed.layer.string_params = ed.layer.string_params or {}
+            local cur = ed.layer.string_params[ed.key]
+            if cur == nil then cur = ed.default or "" end
+            ed.layer.string_params[ed.key] = UI.text_edit_insert(UI.focused_input_id, tostring(cur), t)
             commit_nle_live(nil)
         end
     end
@@ -2343,16 +2561,21 @@ function love.keypressed(key)
     if UI.handle_numeric_key(key) then return end
     if Popovers.handle_key(key) then return end
     if Actions.handle_palette_key(key, dispatch) then return end
-    if PrefsDialog.handle_key(key, state.prefs) then return end
-    if Deliver.open then
-        if key == "escape" then Deliver.close() end
-        return
-    end
     if Modals.is_blocking() then
         if key == "escape" then
             Modals.dirty_guard = nil
             Modals.relink_open = false
         end
+        return
+    end
+    if PrefsDialog.handle_key(key, state.prefs) then return end
+    if Labs.handle_key(key) then return end
+    if Deliver.open then
+        if key == "escape" then Deliver.close() end
+        return
+    end
+    if ctrl and shift and key == "l" then
+        dispatch("labs.open")
         return
     end
     if Welcome.handle_key(key) then return end
@@ -2362,6 +2585,43 @@ function love.keypressed(key)
     if MotionWS.handle_key(key) then return end
     if PresetLab.handle_key and PresetLab.handle_key(key) then return end
 
+    if UI.focused_input_id == "fx_str_edit" then
+        local ed = Inspector._active_str_edit
+        if ed and ed.fx and ed.key then
+            ed.fx.string_params = ed.fx.string_params or {}
+            local cur = ed.fx.string_params[ed.key] or ""
+            local nt, _, submitted, cancelled = UI.text_edit_key("fx_str_edit", cur, key)
+            if nt ~= cur then
+                ed.fx.string_params[ed.key] = nt
+                commit_nle_live(nil)
+            end
+            if submitted or cancelled then
+                UI.focused_input_id = nil
+            end
+        elseif key == "escape" or key == "return" then
+            UI.focused_input_id = nil
+        end
+        return
+    elseif UI.focused_input_id and SchemaInsp._text_inputs and SchemaInsp._text_inputs[UI.focused_input_id] then
+        local ed = SchemaInsp._text_inputs[UI.focused_input_id]
+        if ed and ed.layer and ed.key then
+            ed.layer.string_params = ed.layer.string_params or {}
+            local cur = ed.layer.string_params[ed.key]
+            if cur == nil then cur = ed.default or "" end
+            local nt, _, submitted, cancelled = UI.text_edit_key(UI.focused_input_id, tostring(cur), key)
+            if nt ~= tostring(cur) then
+                ed.layer.string_params[ed.key] = nt
+                commit_nle_live(nil)
+            end
+            if submitted or cancelled then
+                UI.focused_input_id = nil
+            end
+        elseif key == "escape" or key == "return" then
+            UI.focused_input_id = nil
+        end
+        return
+    end
+
     if UI.focused_input_id == "layer_text_edit" then
         local tgt = active_fx_target()
         if tgt and tgt.layer and not tgt.layer.locked and tgt.layer.content and tgt.layer.content.type == "text" then
@@ -2369,6 +2629,24 @@ function love.keypressed(key)
             local nt, _, submitted, cancelled = UI.text_edit_key("layer_text_edit", cur, key)
             if nt ~= cur then
                 tgt.layer.content.text = nt
+                commit_nle_live(nil)
+            end
+            if submitted or cancelled then
+                UI.focused_input_id = nil
+            end
+        elseif key == "escape" or key == "return" then
+            UI.focused_input_id = nil
+        end
+        return
+    elseif UI.focused_input_id and SchemaInsp._text_inputs and SchemaInsp._text_inputs[UI.focused_input_id] then
+        local ed = SchemaInsp._text_inputs[UI.focused_input_id]
+        if ed and ed.layer and ed.key then
+            ed.layer.string_params = ed.layer.string_params or {}
+            local cur = ed.layer.string_params[ed.key]
+            if cur == nil then cur = ed.default or "" end
+            local nt, _, submitted, cancelled = UI.text_edit_key(UI.focused_input_id, tostring(cur), key)
+            if nt ~= tostring(cur) then
+                ed.layer.string_params[ed.key] = nt
                 commit_nle_live(nil)
             end
             if submitted or cancelled then
@@ -2434,6 +2712,13 @@ function love.keypressed(key)
         dispatch("playback.seek", math.max(0, (state.status and state.status.current_frame or 0) - 1))
     elseif key == "right" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
         dispatch("playback.seek", (state.status and state.status.current_frame or 0) + 1)
+    elseif key == "f1" then
+        dispatch("help.user_manual")
+    elseif key == "home" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
+        dispatch("playback.seek", 0)
+    elseif key == "end" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
+        local tf = math.max(1, (state.status and state.status.nle_total_frames) or 1)
+        dispatch("playback.seek", tf - 1)
     elseif sc_prof == "after_effects" and ctrl and shift and key == "d" and state.workspace_tab == "video" then
         dispatch("nle.split")
     elseif sc_prof == "kdenlive" and shift and key == "r" and state.workspace_tab == "video" then
@@ -2477,11 +2762,21 @@ function love.filedropped(file)
     if Dialogs.is_project_path(path) then
         dispatch("project.open_path", path)
     elseif Dialogs.is_video_path(path) then
-        local ok_add = state.bridge:load_video(path, state.preview_max_width)
+        local has_clips = false
+        for _, tr in ipairs((state.nle and state.nle.tracks) or {}) do
+            if tr.clips and #tr.clips > 0 then has_clips = true; break end
+        end
+        local ok_add
+        if has_clips then
+            local end_f = (state.status and state.status.nle_total_frames) or 0
+            ok_add = state.bridge:nle_add_clip(0, path, end_f) > 0
+        else
+            ok_add = state.bridge:load_video(path, state.preview_max_width)
+        end
         if ok_add then
             refresh_state(false)
             switch_workspace("video")
-            notify("Loaded " .. (path:match("([^/]+)$") or path))
+            notify((has_clips and "Added " or "Loaded ") .. (path:match("([^/]+)$") or path))
         else
             refresh_state(true)
             UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to load video: " .. path)))

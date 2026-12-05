@@ -740,7 +740,7 @@ fn standalone_post_fx_identities_layer_mask_and_registry_completeness() {
     assert_eq!(&masked[far_right..far_right + 4], &ramp[far_right..far_right + 4]);
 
     // Authoritative registry exports all 62 effect schemas & 53 algorithms & 6 spectral presets!
-    assert_eq!(build_effect_schemas().len(), 62);
+    assert_eq!(build_effect_schemas().len(), 64);
     assert_eq!(Algorithm::ALL.len(), 53);
     let presets = builtin_style_presets();
     assert!(presets.iter().any(|p| p.id == "spectral_phosphor_floral_v1"));

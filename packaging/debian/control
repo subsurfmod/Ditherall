@@ -12,5 +12,5 @@ Depends: love (>= 11.4), libc6 (>= 2.34), libgcc-s1
 Recommends: ffmpeg, libvulkan1
 Description: Non-destructive dithering, spectral phosphor, video NLE & loop studio
  Undithered Studio combines a parallel Rust dithering, spectral phosphor, and
- signal-processing engine (53 dithering/signal algorithms, 31 stackable effects,
- multi-track NLE, and exact seamless loop certification) with a LOVE 11.5 UI.
+ signal-processing engine (53 dithering/signal algorithms, 64 stackable effects,
+ multi-track NLE, VHS/CRT synthesis, and exact seamless loop certification) with a LOVE 11.5 UI.

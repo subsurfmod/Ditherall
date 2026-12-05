@@ -323,6 +323,8 @@ function UI.begin_frame()
     UI._scroll_regions = {}
     UI._visible_inputs = {}
     UI._focus_at_frame_start = UI.focused_input_id
+    UI._pressed_raw = UI.pressed
+    UI._text_box_clicked = false
     if QA_INTROSPECT then
         UI.qa_controls = {}
     end
@@ -406,6 +408,12 @@ function UI.prune_hidden_focus()
 end
 
 function UI.end_frame()
+    -- Clicking anywhere outside a text input releases keyboard focus immediately!
+    if UI._pressed_raw and UI.focused_input_id ~= nil and UI.focused_input_id ~= "__num_edit__"
+        and UI.focused_input_id == UI._focus_at_frame_start and not UI._text_box_clicked
+    then
+        UI.focused_input_id = nil
+    end
     UI.prune_hidden_focus()
     apply_desired_cursor()
     if UI.released then
@@ -633,11 +641,13 @@ function UI.drawer_link(id, label, active, x, y, w, opts)
     love.graphics.print(ind, math.floor(x), ty)
 
     local ind_w = f:getWidth(ind .. " ")
+    local badge_w = opts.badge and (UI.fonts.xs:getWidth(opts.badge) + 8) or 0
     local lx = math.floor(x + ind_w)
-    love.graphics.print(label, lx, ty)
+    local disp = UI.truncate(f, tostring(label or ""), math.max(0, w - ind_w - badge_w))
+    love.graphics.print(disp, lx, ty)
 
     if hovered and not active then
-        local lw = f:getWidth(label)
+        local lw = f:getWidth(disp)
         love.graphics.rectangle("fill", lx, ty + f:getHeight(), lw, 1)
     end
 
@@ -719,23 +729,34 @@ function UI.button(id, label, x, y, w, h, opts)
     end
 
     local f = opts.font or UI.fonts.md
+    local has_shortcut = false
+    local kw, kh = 0, 0
+    if opts.shortcut and opts.shortcut ~= "" then
+        kw = UI.fonts.xs:getWidth(opts.shortcut) + 10
+        kh = math.min(20, math.max(14, h - 4))
+        has_shortcut = (kw + 14 <= w)
+    end
+
     love.graphics.setFont(f)
     local is_inverted = (variant == "primary") or (variant == "secondary" and opts.active)
     UI.set_color(disabled and UI.theme.text_muted or (is_inverted and UI.theme.primary_text or UI.theme.text))
     local th = f:getHeight()
     local ty = math.floor(y + (h - th) * 0.5) + (is_down and 1 or 0)
 
-    if opts.align == "center" and not opts.shortcut then
-        local tw = f:getWidth(label)
-        love.graphics.print(label, math.floor(x + (w - tw) * 0.5), ty)
+    local is_centered = (opts.align == "center" and not has_shortcut)
+    local pad_x = (w <= 36) and 2 or (is_centered and 6 or 14)
+    local avail_w = has_shortcut and (w - kw - 22) or (w - pad_x)
+    local disp = UI.truncate(f, tostring(label or ""), math.max(0, avail_w))
+    if is_centered then
+        local tw = f:getWidth(disp)
+        love.graphics.print(disp, math.floor(x + (w - tw) * 0.5), ty)
     else
-        love.graphics.print(label, x + 9, ty)
+        local lx = (w <= 36) and (x + 2) or (x + 9)
+        love.graphics.print(disp, lx, ty)
     end
 
-    if opts.shortcut then
+    if has_shortcut then
         love.graphics.setFont(UI.fonts.xs)
-        local kw = UI.fonts.xs:getWidth(opts.shortcut) + 10
-        local kh = 20
         local kx = x + w - kw - 7
         local ky = math.floor(y + (h - kh) * 0.5) + (is_down and 1 or 0)
         UI.set_color(is_inverted and UI.theme.primary_keycap or UI.theme.keycap)
@@ -785,7 +806,7 @@ function UI.toggle(id, label, value, x, y, w, opts)
     local box = value and "[*]" or "[ ]"
     local bw = f:getWidth(box)
     UI.set_color(disabled and UI.theme.text_muted or (hovered and UI.theme.text or UI.theme.text_dim))
-    love.graphics.print(UI.truncate(f, label, math.max(24, w - bw - 8)), math.floor(x), ty)
+    love.graphics.print(UI.truncate(f, label, math.max(0, w - bw - 8)), math.floor(x), ty)
 
     UI.set_color(disabled and UI.theme.text_muted or ((value or hovered) and UI.theme.text or UI.theme.text_dim))
     love.graphics.print(box, math.floor(x + w - bw), ty)
@@ -1003,14 +1024,15 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
 
     love.graphics.setFont(UI.fonts.sm)
     local fmt = opts.fmt or (opts.int and "%d" or "%.2f")
-    local val_str = string.format(fmt, value) .. (opts.suffix or "")
+    local val_str = UI.truncate(UI.fonts.sm, string.format(fmt, value) .. (opts.suffix or ""), math.max(0, readout_right - x))
     local vw = UI.fonts.sm:getWidth(val_str)
     local val_hit_w = math.max(36, vw + 8)
     local val_x = math.max(x, readout_right - val_hit_w)
     local val_w = math.max(0, readout_right - val_x)
 
     -- Compute edit box rect when active
-    local edit_w = math.max(54, math.min(math.max(54, readout_right - x - 12), UI.fonts.sm:getWidth((UI.num_edit_buf or "") .. "|") + 12))
+    local max_edit_w = math.max(24, readout_right - x)
+    local edit_w = math.min(max_edit_w, math.max(54, UI.fonts.sm:getWidth((UI.num_edit_buf or "") .. "|") + 12))
     local edit_x = math.max(x, math.floor(readout_right - edit_w))
     local edit_y = math.floor(y)
     local edit_h = 16
@@ -1185,7 +1207,8 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
     local readout_left_edge
     if is_editing then
         local buf_disp = (UI.num_edit_buf or "") .. "|"
-        edit_w = math.max(54, math.min(math.max(54, readout_right - x - 12), UI.fonts.sm:getWidth(buf_disp) + 12))
+        local max_edit_w = math.max(24, readout_right - x)
+        edit_w = math.min(max_edit_w, math.max(54, UI.fonts.sm:getWidth(buf_disp) + 12))
         edit_x = math.max(x, math.floor(readout_right - edit_w))
         UI.set_color(UI.theme.surface_active)
         love.graphics.rectangle("fill", edit_x, edit_y, edit_w, edit_h)
@@ -1196,10 +1219,10 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
         end
         UI.solid_rect_outline(edit_x, edit_y, edit_w, edit_h, UI.theme.accent or UI.theme.border_solid)
         UI.set_color(UI.theme.text)
-        love.graphics.print(UI.truncate(UI.fonts.sm, buf_disp, edit_w - 6), edit_x + 4, edit_y + 1)
+        love.graphics.print(UI.truncate(UI.fonts.sm, buf_disp, math.max(0, edit_w - 6)), edit_x + 4, edit_y + 1)
         readout_left_edge = edit_x
     else
-        val_str = string.format(fmt, value) .. (opts.suffix or "")
+        val_str = UI.truncate(UI.fonts.sm, string.format(fmt, value) .. (opts.suffix or ""), math.max(0, readout_right - x))
         vw = UI.fonts.sm:getWidth(val_str)
         if is_flash then
             UI.set_color(UI.theme.danger_bg)
@@ -1217,9 +1240,9 @@ function UI.slider(id, label, value, min_v, max_v, x, y, w, opts)
         readout_left_edge = readout_right - vw
     end
 
-    local max_lbl_w = math.max(16, (readout_left_edge - 6) - x)
+    local max_lbl_w = (readout_left_edge - 6) - x
     UI.set_color(disabled and UI.theme.text_muted or (active and UI.theme.text or UI.theme.text_dim))
-    if label and label ~= "" then
+    if label and label ~= "" and max_lbl_w > 12 then
         love.graphics.print(UI.truncate(UI.fonts.sm, label, max_lbl_w), math.floor(x), math.floor(y + 2))
     end
 
@@ -1252,7 +1275,7 @@ function UI.switcher(id, label, options, current_val, x, y, w, opts)
 
     if label and label ~= "" then
         UI.set_color(UI.theme.text_dim)
-        love.graphics.print(UI.truncate(f, label, math.max(24, w)), math.floor(x), math.floor(y + 2))
+        love.graphics.print(UI.truncate(f, label, math.max(0, w)), math.floor(x), math.floor(y + 2))
         y = y + 18
         top_pad = 18
     end
@@ -1263,7 +1286,8 @@ function UI.switcher(id, label, options, current_val, x, y, w, opts)
     local rows = 1
     local any_hov = false
     for i, opt in ipairs(options) do
-        local tw = f:getWidth(opt.label)
+        local disp = UI.truncate(f, tostring(opt.label or ""), math.max(0, w))
+        local tw = f:getWidth(disp)
         if cx > x and (cx + tw) > (x + w) then
             cx = x
             cy = cy + line_h
@@ -1288,7 +1312,7 @@ function UI.switcher(id, label, options, current_val, x, y, w, opts)
         end
         local is_down = (UI.press_id == opt_id and hov)
         UI.set_color((active or hov or is_down) and UI.theme.text or UI.theme.text_muted)
-        love.graphics.print(opt.label, math.floor(cx), math.floor(cy) + (is_down and 1 or 0))
+        love.graphics.print(disp, math.floor(cx), math.floor(cy) + (is_down and 1 or 0))
         if active or hov then
             love.graphics.rectangle("fill", math.floor(cx), math.floor(cy + f:getHeight() + 1), tw, 1)
         end
@@ -1316,7 +1340,7 @@ function UI.dropdown(id, label, options, current_val, x, y, w, opts)
     if label and label ~= "" then
         love.graphics.setFont(UI.fonts.sm)
         UI.set_color(disabled and UI.theme.text_muted or UI.theme.text_dim)
-        love.graphics.print(UI.truncate(UI.fonts.sm, label, math.max(24, w)), math.floor(x), math.floor(y + 1))
+        love.graphics.print(UI.truncate(UI.fonts.sm, label, math.max(0, w)), math.floor(x), math.floor(y + 1))
         y = y + 18
         top_pad = 18
     end
@@ -1354,7 +1378,7 @@ function UI.dropdown(id, label, options, current_val, x, y, w, opts)
     love.graphics.setFont(f)
     UI.set_color(disabled and UI.theme.text_muted or UI.theme.text)
     local ty = math.floor(ry + (rh - f:getHeight()) * 0.5)
-    love.graphics.print(UI.truncate(f, cur_lbl, math.max(16, rw - 24)), rx + 7, ty)
+    love.graphics.print(UI.truncate(f, cur_lbl, math.max(0, rw - 24)), rx + 7, ty)
     UI.set_color(UI.theme.text_dim)
     love.graphics.print("v", rx + rw - 14, ty)
     local total_h = top_pad + rh + 4
@@ -1377,7 +1401,7 @@ function UI.select_list(id, label, options, current_val, x, y, w, opts)
     if label and label ~= "" then
         love.graphics.setFont(UI.fonts.sm)
         UI.set_color(disabled and UI.theme.text_muted or UI.theme.text_dim)
-        love.graphics.print(UI.truncate(UI.fonts.sm, label, math.max(24, w)), math.floor(x), math.floor(y + 1))
+        love.graphics.print(UI.truncate(UI.fonts.sm, label, math.max(0, w)), math.floor(x), math.floor(y + 1))
         y = y + 18
         top_pad = 18
     end
@@ -1417,7 +1441,7 @@ function UI.select_list(id, label, options, current_val, x, y, w, opts)
     love.graphics.setFont(f)
     UI.set_color(disabled and UI.theme.text_muted or UI.theme.text)
     local ty = math.floor(ry + (rh - f:getHeight()) * 0.5)
-    love.graphics.print(UI.truncate(f, cur_lbl, math.max(16, rw - 24)), rx + 8, ty)
+    love.graphics.print(UI.truncate(f, cur_lbl, math.max(0, rw - 24)), rx + 8, ty)
     UI.set_color(is_open and (UI.theme.accent or UI.theme.text) or UI.theme.text_dim)
     love.graphics.print(is_open and "^" or "v", rx + rw - 14, ty)
 
@@ -1460,11 +1484,12 @@ function UI.select_list(id, label, options, current_val, x, y, w, opts)
             local rty = math.floor(oy + (row_h - f:getHeight()) * 0.5)
             local prefix = is_act and "[*] " or "    "
             UI.set_color(is_act and (UI.theme.accent or UI.theme.text) or UI.theme.text)
-            local sub_w = sub and (f:getWidth(sub) + 10) or 0
-            love.graphics.print(UI.truncate(f, prefix .. ol, math.max(16, rw - 14 - sub_w)), rx + 6, rty)
-            if sub and sub ~= "" then
+            local sub_disp = (sub and sub ~= "" and rw >= 120) and UI.truncate(f, sub, math.max(0, math.floor(rw * 0.42))) or nil
+            local sub_w = (sub_disp and sub_disp ~= "") and (f:getWidth(sub_disp) + 10) or 0
+            love.graphics.print(UI.truncate(f, prefix .. ol, math.max(0, rw - 14 - sub_w)), rx + 6, rty)
+            if sub_disp and sub_disp ~= "" then
                 UI.set_color(UI.theme.text_muted)
-                love.graphics.print(sub, rx + rw - f:getWidth(sub) - 8, rty)
+                love.graphics.print(sub_disp, rx + rw - f:getWidth(sub_disp) - 8, rty)
             end
         end
         list_h = total_list_h + 2
@@ -1492,7 +1517,9 @@ function UI.group_header(id, title, expanded, x, y, w)
 
     love.graphics.setFont(UI.fonts.sm)
     local f = UI.fonts.sm
-    local up = title:upper()
+    local btn = expanded and "[-]" or "[+]"
+    local bw = f:getWidth(btn)
+    local up = UI.truncate(f, tostring(title or ""):upper(), math.max(0, w - bw - 12))
     local tw = f:getWidth(up)
     local ty = math.floor(y + (h - f:getHeight()) * 0.5)
 
@@ -1501,8 +1528,6 @@ function UI.group_header(id, title, expanded, x, y, w)
     UI.set_color(hovered and UI.theme.text or UI.theme.text_dim)
     love.graphics.print(up, math.floor(x), ty)
 
-    local btn = expanded and "[-]" or "[+]"
-    local bw = f:getWidth(btn)
     UI.set_color(UI.theme.bg)
     love.graphics.rectangle("fill", math.floor(x + w - bw - 4), ty - 1, bw + 6, f:getHeight() + 2)
     UI.set_color(hovered and UI.theme.text or UI.theme.text_dim)
@@ -1628,8 +1653,7 @@ end
 
 function UI.truncate(font, str, max_w)
     str = tostring(str or "")
-    if str == "" then return "" end
-    if max_w <= 12 then return "" end
+    if str == "" or max_w <= 0 then return "" end
     if font:getWidth(str) <= max_w then return str end
     local ell = "…"
     local ew = font:getWidth(ell)
@@ -1817,6 +1841,7 @@ function UI.text_box(id, value, placeholder, x, y, w, h, opts)
     end
     if clr_hov and UI.pressed then
         UI.press_id = clr_id
+        UI._text_box_clicked = true
     end
     if clr_hov and UI.released and UI.press_id == clr_id then
         cleared = true
@@ -1851,6 +1876,7 @@ function UI.text_box(id, value, placeholder, x, y, w, h, opts)
     local clicked = false
     if hovered and UI.pressed then
         UI.focused_input_id = id
+        UI._text_box_clicked = true
         clicked = true
         -- Position caret at nearest UTF-8 boundary to click x
         local target_px = UI.mx - text_x + (m.scroll_x or 0)
@@ -1981,9 +2007,10 @@ function UI.draw_error_dialog(W, H, dispatch)
     UI.register_scroll_region("err_modal_backdrop", 0, 0, W, H, 999, function() return true end)
 
     local mw = math.min(580, math.max(300, W - 40))
+    local bw = mw - 24
     local f_body = UI.fonts.sm
     love.graphics.setFont(f_body)
-    local wrap_w = math.max(120, mw - 44)
+    local wrap_w = math.max(80, bw - 24)
     local _, wrapped = f_body:getWrap(m.message, wrap_w)
     local line_h = f_body:getHeight() + 3
     local content_h = math.max(1, #wrapped) * line_h + 12
@@ -2013,7 +2040,6 @@ function UI.draw_error_dialog(W, H, dispatch)
     -- Scrollable monospace message box
     local bx = mx + 12
     local by = my + hdr_h + 8
-    local bw = mw - 24
     local bh = body_h
     UI.set_color(UI.theme.surface)
     love.graphics.rectangle("fill", bx, by, bw, bh)
@@ -2048,14 +2074,30 @@ function UI.draw_error_dialog(W, H, dispatch)
     local bh_btn = 28
     local now_t = love.timer and love.timer.getTime() or 0
     local copy_lbl = (now_t < (m.copied_until or 0)) and "Copied!" or "Copy Error"
-    if UI.button("err_modal_copy", copy_lbl, mx + 12, fy, 118, bh_btn, { align = "center", tooltip = "Copy full error text to clipboard" }) then
+    local copy_w, ret_w, dis_w = 118, 96, 104
+    local btn_gap = 8
+    if mw < 360 then
+        local inner_w = math.max(120, mw - 24)
+        btn_gap = 6
+        if m.retry_action then
+            local usable = inner_w - btn_gap * 2
+            copy_w = math.floor(usable * 0.37)
+            ret_w = math.floor(usable * 0.30)
+            dis_w = usable - copy_w - ret_w
+        else
+            local usable = inner_w - btn_gap
+            copy_w = math.min(118, math.floor(usable * 0.52))
+            dis_w = math.min(104, usable - copy_w)
+        end
+    end
+
+    if UI.button("err_modal_copy", copy_lbl, mx + 12, fy, copy_w, bh_btn, { align = "center", tooltip = "Copy full error text to clipboard" }) then
         if love.system and love.system.setClipboardText then
             pcall(love.system.setClipboardText, m.title .. "\n\n" .. m.message)
         end
         m.copied_until = now_t + 1.5
     end
 
-    local dis_w = 104
     local dis_x = mx + mw - dis_w - 12
     if UI.button("err_modal_dismiss", "Dismiss", dis_x, fy, dis_w, bh_btn, { primary = true, align = "center", tooltip = "Close dialog (Esc)" }) then
         UI.error_modal = nil
@@ -2063,8 +2105,7 @@ function UI.draw_error_dialog(W, H, dispatch)
     end
 
     if m.retry_action then
-        local ret_w = 96
-        local ret_x = dis_x - ret_w - 8
+        local ret_x = dis_x - ret_w - btn_gap
         if UI.button("err_modal_retry", "Retry", ret_x, fy, ret_w, bh_btn, { align = "center", tooltip = "Retry the failed operation" }) then
             local act, pay = m.retry_action, m.retry_payload
             UI.error_modal = nil

@@ -19,7 +19,9 @@ pub fn xdg_config_dir() -> PathBuf {
         }
     }
     if let Ok(h) = std::env::var("HOME") {
-        return PathBuf::from(h).join(".config").join("undithered");
+        if !h.trim().is_empty() {
+            return PathBuf::from(h).join(".config").join("undithered");
+        }
     }
     std::env::temp_dir().join("undithered_config")
 }
@@ -36,7 +38,9 @@ pub fn xdg_state_dir() -> PathBuf {
         }
     }
     if let Ok(h) = std::env::var("HOME") {
-        return PathBuf::from(h).join(".local").join("state").join("undithered");
+        if !h.trim().is_empty() {
+            return PathBuf::from(h).join(".local").join("state").join("undithered");
+        }
     }
     std::env::temp_dir().join("undithered_state")
 }
@@ -53,7 +57,9 @@ pub fn xdg_cache_dir() -> PathBuf {
         }
     }
     if let Ok(h) = std::env::var("HOME") {
-        return PathBuf::from(h).join(".cache").join("undithered");
+        if !h.trim().is_empty() {
+            return PathBuf::from(h).join(".cache").join("undithered");
+        }
     }
     std::env::temp_dir().join("undithered_cache")
 }
@@ -357,6 +363,9 @@ impl AppPreferences {
         if !self.animation.default_loop_seconds.is_finite() {
             return Err("animation.default_loop_seconds must be finite".into());
         }
+        if !self.layout.timeline_h_frac.is_finite() {
+            return Err("layout.timeline_h_frac must be finite".into());
+        }
         Ok(self.sanitize())
     }
 
@@ -372,10 +381,18 @@ impl AppPreferences {
             warns.push(format!("Invalid theme '{}', reset to dark", self.appearance.theme));
             self.appearance.theme = "dark".into();
         }
-        self.appearance.ui_scale = self.appearance.ui_scale.clamp(0.75, 2.0);
+        self.appearance.ui_scale = if self.appearance.ui_scale.is_finite() {
+            self.appearance.ui_scale.clamp(0.75, 2.0)
+        } else {
+            1.0
+        };
         self.editor.default_canvas_w = self.editor.default_canvas_w.clamp(64, 7680);
         self.editor.default_canvas_h = self.editor.default_canvas_h.clamp(64, 4320);
-        self.editor.default_still_seconds = self.editor.default_still_seconds.clamp(0.1, 3600.0);
+        self.editor.default_still_seconds = if self.editor.default_still_seconds.is_finite() {
+            self.editor.default_still_seconds.clamp(0.1, 3600.0)
+        } else {
+            5.0
+        };
         if let Ok(norm) = parse_and_validate_fps_rational(&self.editor.default_fps_rational) {
             self.editor.default_fps_rational = norm;
         } else {
@@ -389,7 +406,11 @@ impl AppPreferences {
             self.editor.default_sampling = "bilinear".into();
         }
         self.editor.snap_tolerance_px = self.editor.snap_tolerance_px.clamp(0, 40);
-        self.animation.default_loop_seconds = self.animation.default_loop_seconds.clamp(0.25, 300.0);
+        self.animation.default_loop_seconds = if self.animation.default_loop_seconds.is_finite() {
+            self.animation.default_loop_seconds.clamp(0.25, 300.0)
+        } else {
+            4.0
+        };
         if !matches!(self.playback.render_backend.as_str(), "auto" | "gpu" | "software") {
             self.playback.render_backend = "auto".into();
         }
@@ -408,7 +429,11 @@ impl AppPreferences {
         }
         self.layout.left_dock_w = self.layout.left_dock_w.clamp(180, 480);
         self.layout.right_dock_w = self.layout.right_dock_w.clamp(240, 560);
-        self.layout.timeline_h_frac = self.layout.timeline_h_frac.clamp(0.20, 0.70);
+        self.layout.timeline_h_frac = if self.layout.timeline_h_frac.is_finite() {
+            self.layout.timeline_h_frac.clamp(0.20, 0.70)
+        } else {
+            0.34
+        };
         if self.layout.last_workspace == "motion" {
             self.layout.last_workspace = "video".into();
         }
@@ -440,8 +465,13 @@ pub fn preferences_path_in(config_dir: &Path) -> PathBuf {
 pub fn load_preferences_from(config_dir: &Path) -> (AppPreferences, Vec<String>) {
     let path = preferences_path_in(config_dir);
     let mut warns = Vec::new();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return (AppPreferences::default(), warns);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (AppPreferences::default(), warns),
+        Err(e) => {
+            warns.push(format!("Could not read preferences file ({e}); loaded defaults safely"));
+            return (AppPreferences::default(), warns);
+        }
     };
     match serde_json::from_str::<AppPreferences>(&raw) {
         Ok(mut p) => {
@@ -457,8 +487,10 @@ pub fn load_preferences_from(config_dir: &Path) -> (AppPreferences, Vec<String>)
 
 pub fn save_preferences_atomic(config_dir: &Path, prefs: &AppPreferences) -> Result<PathBuf, String> {
     std::fs::create_dir_all(config_dir).map_err(|e| format!("create config dir: {e}"))?;
+    let mut clean = prefs.clone();
+    let _ = clean.sanitize();
     let dest = preferences_path_in(config_dir);
-    let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| format!("serialize prefs: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| format!("serialize prefs: {e}"))?;
     crate::project_io::atomic_write_verified(&dest, &bytes)?;
     Ok(dest)
 }

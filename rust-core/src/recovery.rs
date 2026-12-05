@@ -80,6 +80,19 @@ pub struct RecoverySession {
     pub index: RecoveryIndex,
 }
 
+/// Restrict recovery path segments to safe single-component identifiers (prevents path traversal).
+fn sanitize_path_segment(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') || s.contains('\0') {
+        return None;
+    }
+    Some(
+        s.chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .collect(),
+    )
+}
+
 impl RecoverySession {
     pub fn new(state_dir: &Path, project_id: &str, title: &str, original_path: &str) -> Self {
         let nanos = SystemTime::now()
@@ -87,11 +100,8 @@ impl RecoverySession {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let safe_pid = if project_id.trim().is_empty() {
-            crate::project_io::generate_project_id()
-        } else {
-            project_id.trim().to_string()
-        };
+        let safe_pid = sanitize_path_segment(project_id)
+            .unwrap_or_else(crate::project_io::generate_project_id);
         let session_id = format!("sess-{:x}-{:x}-{:x}", std::process::id(), nanos & 0xFFFF_FFFF, seq);
         let root_dir = state_dir.join("recovery").join(&safe_pid).join(&session_id);
         Self {
@@ -186,22 +196,32 @@ impl RecoverySession {
             .snapshots
             .sort_by_key(|s| (s.revision, s.generation));
 
-        // Rotate oldest snapshots while ALWAYS protecting at least 1 newest verified valid snapshot!
+        // Rotate oldest snapshots in memory, persist updated index FIRST, then delete evicted files.
         let keep = retention.max(1);
+        let mut to_delete: Vec<String> = Vec::new();
         while self.index.snapshots.len() > keep {
-            // Confirm at least one snapshot strictly newer than index 0 is valid on disk before deleting index 0
+            // Confirm at least one snapshot strictly newer than index 0 is valid on disk before evicting index 0
             let has_valid_newer = self.index.snapshots[1..]
                 .iter()
                 .rev()
-                .any(|s| load_project_staged(&self.root_dir.join(&s.filename)).is_ok());
+                .any(|s| {
+                    sanitize_path_segment(&s.filename)
+                        .map(|n| load_project_staged(&self.root_dir.join(n)).is_ok())
+                        .unwrap_or(false)
+                });
             if !has_valid_newer {
                 break;
             }
             let old = self.index.snapshots.remove(0);
-            let _ = std::fs::remove_file(self.root_dir.join(&old.filename));
+            to_delete.push(old.filename);
         }
 
         self.save_index()?;
+        for fname in to_delete {
+            if let Some(safe_name) = sanitize_path_segment(&fname) {
+                let _ = std::fs::remove_file(self.root_dir.join(safe_name));
+            }
+        }
         Ok(dest)
     }
 
@@ -238,18 +258,25 @@ pub fn scan_recoverable_sessions(state_dir: &Path) -> Vec<RecoverableSession> {
             let idx_path = s_path.join("recovery-index.json");
             if let Ok(raw) = std::fs::read_to_string(&idx_path) {
                 if let Ok(mut idx) = serde_json::from_str::<RecoveryIndex>(&raw) {
-                    if idx.clean_exit || idx.dismissed || idx.snapshots.is_empty() {
+                    if idx.clean_exit || idx.dismissed {
                         continue;
                     }
                     // Order monotonically by (revision, generation) so newest revision is always inspected first
                     idx.snapshots.sort_by_key(|s| (s.revision, s.generation));
                     let mut corrupt_skipped = 0usize;
+                    let mut recovered_from_index = false;
+                    let dir_pid = p_ent.file_name().to_string_lossy().into_owned();
+                    let dir_sid = s_ent.file_name().to_string_lossy().into_owned();
                     for snap in idx.snapshots.iter().rev() {
-                        let sp = s_path.join(&snap.filename);
+                        let Some(safe_fname) = sanitize_path_segment(&snap.filename) else {
+                            corrupt_skipped += 1;
+                            continue;
+                        };
+                        let sp = s_path.join(safe_fname);
                         if load_project_staged(&sp).is_ok() {
                             found.push(RecoverableSession {
-                                project_id: idx.project_id.clone(),
-                                session_id: idx.session_id.clone(),
+                                project_id: dir_pid.clone(),
+                                session_id: dir_sid.clone(),
                                 title: idx.title.clone(),
                                 original_path: idx.original_path.clone(),
                                 latest_snapshot_path: sp.display().to_string(),
@@ -262,12 +289,16 @@ pub fn scan_recoverable_sessions(state_dir: &Path) -> Vec<RecoverableSession> {
                                 timestamp_unix: snap.timestamp_unix,
                                 corrupt_skipped,
                             });
+                            recovered_from_index = true;
                             break;
                         } else {
                             corrupt_skipped += 1;
                         }
                     }
-                    continue;
+                    if recovered_from_index {
+                        continue;
+                    }
+                    // Fall through to orphan .dith scan if indexed snapshots were missing/corrupt
                 }
             }
 
@@ -334,16 +365,33 @@ pub fn load_recovery_snapshot(snapshot_path: &Path) -> Result<LoadedProject, Str
 }
 
 pub fn dismiss_recovery_session(state_dir: &Path, project_id: &str, session_id: &str) -> bool {
-    let s_dir = state_dir.join("recovery").join(project_id).join(session_id);
+    let (Some(safe_pid), Some(safe_sid)) = (
+        sanitize_path_segment(project_id),
+        sanitize_path_segment(session_id),
+    ) else {
+        return false;
+    };
+    let s_dir = state_dir.join("recovery").join(&safe_pid).join(&safe_sid);
+    if !s_dir.is_dir() {
+        return false;
+    }
     let idx_path = s_dir.join("recovery-index.json");
-    if let Ok(raw) = std::fs::read_to_string(&idx_path) {
-        if let Ok(mut idx) = serde_json::from_str::<RecoveryIndex>(&raw) {
-            idx.dismissed = true;
-            if let Ok(bytes) = serde_json::to_vec_pretty(&idx) {
-                let _ = atomic_write_verified(&idx_path, &bytes);
-                return true;
-            }
-        }
+    let mut idx = std::fs::read_to_string(&idx_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RecoveryIndex>(&raw).ok())
+        .unwrap_or_else(|| RecoveryIndex {
+            project_id: safe_pid,
+            session_id: safe_sid,
+            title: "Dismissed".into(),
+            original_path: String::new(),
+            clean_exit: false,
+            dismissed: true,
+            max_revision: 0,
+            snapshots: Vec::new(),
+        });
+    idx.dismissed = true;
+    if let Ok(bytes) = serde_json::to_vec_pretty(&idx) {
+        return atomic_write_verified(&idx_path, &bytes).is_ok();
     }
     false
 }
@@ -376,12 +424,19 @@ impl Default for RecentProjectEntry {
     }
 }
 
-pub fn load_recent_projects(config_dir: &Path, limit: usize) -> Vec<RecentProjectEntry> {
+fn load_recent_projects_checked(config_dir: &Path) -> Result<Vec<RecentProjectEntry>, String> {
     let path = config_dir.join("recent.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read recent.json: {e}")),
     };
-    let Ok(mut list) = serde_json::from_str::<Vec<RecentProjectEntry>>(&raw) else {
+    serde_json::from_str::<Vec<RecentProjectEntry>>(&raw)
+        .map_err(|e| format!("parse recent.json: {e}"))
+}
+
+pub fn load_recent_projects(config_dir: &Path, limit: usize) -> Vec<RecentProjectEntry> {
+    let Ok(mut list) = load_recent_projects_checked(config_dir) else {
         return Vec::new();
     };
     for e in &mut list {
@@ -413,7 +468,7 @@ pub fn record_recent_project(
     if proj_path.is_empty() {
         return Ok(());
     }
-    let mut list = load_recent_projects(config_dir, 50);
+    let mut list = load_recent_projects_checked(config_dir)?;
     let was_pinned = list
         .iter()
         .find(|e| e.path == proj_path)
@@ -441,13 +496,13 @@ pub fn record_recent_project(
 }
 
 pub fn remove_recent_project(config_dir: &Path, proj_path: &str) -> Result<(), String> {
-    let mut list = load_recent_projects(config_dir, 50);
+    let mut list = load_recent_projects_checked(config_dir)?;
     list.retain(|e| e.path != proj_path);
     save_recent_projects(config_dir, &list)
 }
 
 pub fn toggle_pin_recent_project(config_dir: &Path, proj_path: &str) -> Result<bool, String> {
-    let mut list = load_recent_projects(config_dir, 50);
+    let mut list = load_recent_projects_checked(config_dir)?;
     let mut pinned_now = false;
     for e in &mut list {
         if e.path == proj_path {
