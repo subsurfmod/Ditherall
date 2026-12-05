@@ -1,5 +1,9 @@
 #!/bin/sh
 set -e
+# Prevent Mesa's implicit VK_LAYER_MESA_device_select from hiding discrete NVIDIA/AMD GPUs on hybrid Linux machines
+if [ -z "${MESA_VK_DEVICE_SELECT:-}" ] && [ -z "${NODEVICE_SELECT:-}" ]; then
+    export NODEVICE_SELECT=1
+fi
 for lib in /app/lib/undithered/libdither_core.so /usr/lib64/undithered/libdither_core.so /usr/lib/undithered/libdither_core.so; do
     if [ -f "$lib" ]; then
         export UNDITHERED_LIB_PATH="$lib"

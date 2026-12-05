@@ -2096,13 +2096,35 @@ dispatch = function(action, payload)
     -- Preferences (PREF-01: never mutates open project!)
     elseif action == "prefs.open" then
         if state.bridge and state.bridge.get_gpu_info then
-            state.gpu_info = state.bridge:get_gpu_info()
+            local gi = state.bridge:get_gpu_info()
+            local want_gpu = not (state.prefs and state.prefs.playback and state.prefs.playback.render_backend == "software")
+            if want_gpu and gi and gi.active_backend ~= "gpu" and state.bridge.rescan_gpu then
+                gi = state.bridge:rescan_gpu()
+            end
+            state.gpu_info = gi
         end
         PrefsDialog.show(state.prefs)
+    elseif action == "prefs.rescan_gpu" then
+        if state.bridge and state.bridge.rescan_gpu then
+            state.gpu_info = state.bridge:rescan_gpu()
+            if state.gpu_info and state.gpu_info.active_backend == "gpu" then
+                notify("GPU active: " .. tostring(state.gpu_info.active_adapter) .. " (" .. tostring(state.gpu_info.active_api) .. ")")
+            else
+                notify("GPU scan: " .. tostring(state.gpu_info and state.gpu_info.diagnostics or "CPU fallback"), true)
+            end
+        end
     elseif action == "prefs.save" and payload then
+        local prev_be = state.prefs and state.prefs.playback and state.prefs.playback.render_backend
+        local prev_ad = state.prefs and state.prefs.playback and state.prefs.playback.gpu_adapter
         local res = state.bridge:set_preferences(payload)
         if res and res.ok then
             apply_prefs_live(res.prefs)
+            local new_be = res.prefs and res.prefs.playback and res.prefs.playback.render_backend
+            local new_ad = res.prefs and res.prefs.playback and res.prefs.playback.gpu_adapter
+            if prev_be ~= new_be or prev_ad ~= new_ad then
+                if state.bridge and state.bridge.clear_preview_cache then state.bridge:clear_preview_cache() end
+                state.bridge:render()
+            end
             notify("Preferences saved")
         else
             notify("Preferences save error: " .. tostring(res and res.error), true)

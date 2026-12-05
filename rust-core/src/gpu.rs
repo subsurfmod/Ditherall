@@ -11,7 +11,9 @@
 //! - Falls back transparently to CPU (`rayon`) for unsupported effects, masked layers, or when Software mode is chosen.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,14 @@ pub struct GpuAdapterInfo {
     pub device_type: String,
     pub vendor: u32,
     pub is_hardware: bool,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub driver_info: String,
+    #[serde(default)]
+    pub compute_capable: bool,
+    #[serde(default)]
+    pub init_error: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,8 +62,22 @@ pub struct GpuStatusInfo {
     pub configured_adapter: String, // "auto" or adapter name
     pub active_backend: String,     // "gpu" | "software"
     pub active_adapter: String,     // e.g. "NVIDIA GeForce RTX 3050 Laptop GPU" or "CPU (Rayon)"
-    pub active_api: String,         // "Vulkan" | "Dx12" | "CPU"
+    pub active_api: String,         // "Vulkan" | "Dx12" | "Metal" | "Gl" | "CPU"
     pub adapters: Vec<GpuAdapterInfo>,
+    #[serde(default)]
+    pub diagnostics: String,
+}
+
+/// Shared verified `wgpu` device handle reused by both main FX (`crate::gpu`) and
+/// Advanced Glitch (`crate::glitch::gpu`) so the entire app shares ONE GPU context cleanly.
+#[derive(Clone)]
+pub struct SharedGpuDevice {
+    pub device: Arc<wgpu::Device>,
+    pub queue: Arc<wgpu::Queue>,
+    pub adapter_name: String,
+    pub backend_name: String,
+    pub limits: wgpu::Limits,
+    pub generation: u64,
 }
 
 #[repr(C)]
@@ -642,8 +666,12 @@ struct GpuBuffers {
 struct GpuDeviceState {
     adapter_name: String,
     api_name: String,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    driver: String,
+    driver_info: String,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    limits: wgpu::Limits,
+    device_lost: Arc<AtomicBool>,
     bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     extra_buf: wgpu::Buffer,
@@ -665,151 +693,269 @@ struct GpuDeviceState {
     p_dither_ordered: wgpu::ComputePipeline,
 }
 
-impl GpuDeviceState {
-    fn ensure_buffers(&mut self, pixels: usize) -> bool {
-        let bytes = (pixels * 4) as u64;
-        let max_bind = self.device.limits().max_storage_buffer_binding_size as u64;
-        if bytes > max_bind {
-            return false;
+enum GlWorkerReq {
+    RunBatch {
+        src_rgba: Vec<u8>,
+        w: u32,
+        h: u32,
+        ops: Vec<GpuOp>,
+        reply: mpsc::Sender<Option<Vec<u8>>>,
+    },
+    CustomWgsl {
+        src_rgba: Vec<u8>,
+        w: u32,
+        h: u32,
+        pkg_id: String,
+        entry_point: String,
+        wgsl_source: String,
+        user_params: Vec<f32>,
+        reply: mpsc::Sender<Result<Vec<u8>, String>>,
+    },
+}
+
+struct GlWorkerClient {
+    adapter_name: String,
+    api_name: String,
+    driver: String,
+    driver_info: String,
+    tx: mpsc::Sender<GlWorkerReq>,
+}
+
+enum ActiveGpu {
+    Direct(GpuDeviceState),
+    GlWorker(GlWorkerClient),
+}
+
+impl ActiveGpu {
+    fn adapter_name(&self) -> &str {
+        match self {
+            ActiveGpu::Direct(st) => &st.adapter_name,
+            ActiveGpu::GlWorker(cl) => &cl.adapter_name,
         }
-        if let Some(ref b) = self.buffers {
-            // Reallocate down if an earlier 8K render pinned >4x current working size (>64 MB wasted VRAM)
-            if b.pixel_cap >= pixels && !(b.pixel_cap > pixels.saturating_mul(4) && b.pixel_cap > 4_000_000) {
-                return true;
+    }
+
+    fn api_name(&self) -> &str {
+        match self {
+            ActiveGpu::Direct(st) => &st.api_name,
+            ActiveGpu::GlWorker(cl) => &cl.api_name,
+        }
+    }
+
+    fn driver_summary(&self) -> String {
+        let (drv, info) = match self {
+            ActiveGpu::Direct(st) => (st.driver.as_str(), st.driver_info.as_str()),
+            ActiveGpu::GlWorker(cl) => (cl.driver.as_str(), cl.driver_info.as_str()),
+        };
+        match (drv.trim().is_empty(), info.trim().is_empty()) {
+            (false, false) if !info.contains(drv) => format!("{} ({})", drv.trim(), info.trim()),
+            (_, false) => info.trim().to_string(),
+            (false, true) => drv.trim().to_string(),
+            (true, true) => String::new(),
+        }
+    }
+}
+
+fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let name = info.name.to_ascii_lowercase();
+    let drv = info.driver.to_ascii_lowercase();
+    const SW_NEEDLES: &[&str] = &[
+        "llvmpipe",
+        "lavapipe",
+        "softpipe",
+        "swiftshader",
+        "microsoft basic render",
+        "basic render driver",
+        "mesa offscreen",
+    ];
+    SW_NEEDLES.iter().any(|k| name.contains(k) || drv.contains(k))
+}
+
+fn device_type_label(info: &wgpu::AdapterInfo) -> &'static str {
+    if is_software_adapter(info) {
+        return "Software Rasterizer";
+    }
+    match info.device_type {
+        wgpu::DeviceType::DiscreteGpu => "Discrete GPU",
+        wgpu::DeviceType::IntegratedGpu => "Integrated GPU",
+        wgpu::DeviceType::VirtualGpu => "Virtual GPU",
+        wgpu::DeviceType::Other => "Hardware GPU",
+        wgpu::DeviceType::Cpu => "Software Rasterizer",
+    }
+}
+
+fn check_compute_caps(al: &wgpu::Limits) -> Result<(), String> {
+    if al.max_storage_buffers_per_shader_stage < 4 {
+        return Err(format!(
+            "only {} storage buffers/stage (need >= 4)",
+            al.max_storage_buffers_per_shader_stage
+        ));
+    }
+    if al.max_dynamic_uniform_buffers_per_pipeline_layout < 1 {
+        return Err("no dynamic uniform buffer support".into());
+    }
+    if al.max_compute_workgroup_size_x < 16
+        || al.max_compute_workgroup_size_y < 16
+        || al.max_compute_invocations_per_workgroup < 256
+    {
+        return Err(format!(
+            "workgroup limits too small ({}x{}, inv={})",
+            al.max_compute_workgroup_size_x,
+            al.max_compute_workgroup_size_y,
+            al.max_compute_invocations_per_workgroup
+        ));
+    }
+    if al.max_storage_buffer_binding_size < 64 * 1024 || al.max_buffer_size < 64 * 1024 {
+        return Err("storage buffer binding limit too small".into());
+    }
+    Ok(())
+}
+
+fn preferred_match_score(info: &wgpu::AdapterInfo, preferred: &str) -> u8 {
+    let pref = preferred.trim();
+    if pref.is_empty() || pref.eq_ignore_ascii_case("auto") {
+        return 0;
+    }
+    if info.name.eq_ignore_ascii_case(pref) {
+        return 2;
+    }
+    if info.name.to_ascii_lowercase().contains(&pref.to_ascii_lowercase()) {
+        return 1;
+    }
+    0
+}
+
+fn adapter_rank(info: &wgpu::AdapterInfo, al: &wgpu::Limits, preferred: &str) -> (u8, u8, u8, u8, u8) {
+    let pref_score = preferred_match_score(info, preferred);
+    let hw_tier = if is_software_adapter(info) {
+        0
+    } else {
+        match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 4,
+            wgpu::DeviceType::IntegratedGpu => 3,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Other => 1,
+            wgpu::DeviceType::Cpu => 0,
+        }
+    };
+    let drv_low = info.driver.to_ascii_lowercase();
+    let name_low = info.name.to_ascii_lowercase();
+    // Prefer mature/proprietary drivers over experimental translators when both expose the same GPU,
+    // while still keeping NVK/Nouveau fully eligible as DiscreteGpu (hw_tier=4 > iGPU=3).
+    let driver_tier = if drv_low.contains("nvk")
+        || drv_low.contains("nouveau")
+        || name_low.contains("nvk")
+        || drv_low.contains("zink")
+        || drv_low.contains("dzn")
+    {
+        1
+    } else {
+        2
+    };
+    let api_tier = match info.backend {
+        wgpu::Backend::Vulkan | wgpu::Backend::Metal => 3,
+        wgpu::Backend::Dx12 => 2,
+        wgpu::Backend::Gl => 1,
+        _ => 0,
+    };
+    let storage_tier = if al.max_storage_buffers_per_shader_stage >= 6 { 1 } else { 0 };
+    (pref_score, hw_tier, driver_tier, api_tier, storage_tier)
+}
+
+fn adapter_to_info(index: usize, adapter: &wgpu::Adapter) -> GpuAdapterInfo {
+    let info = adapter.get_info();
+    let al = adapter.limits();
+    let is_hw = !is_software_adapter(&info);
+    let cap_res = check_compute_caps(&al);
+    GpuAdapterInfo {
+        index,
+        name: info.name.clone(),
+        backend: format!("{:?}", info.backend),
+        device_type: device_type_label(&info).into(),
+        vendor: info.vendor,
+        is_hardware: is_hw,
+        driver: info.driver.clone(),
+        driver_info: info.driver_info.clone(),
+        compute_capable: cap_res.is_ok(),
+        init_error: cap_res.err().unwrap_or_default(),
+    }
+}
+
+fn enumerate_primary_adapters() -> Vec<wgpu::Adapter> {
+    let primary = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
+    // ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER ensures Fedora/Linux Mesa NVK (e.g. Turing RTX 2060
+    // on Nouveau/NVK) and older Vulkan drivers with conformance_version 0.0.0.0 are NEVER silently hidden!
+    let flags = wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+    let instance = match catch_unwind(AssertUnwindSafe(|| {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: primary,
+            flags,
+            ..Default::default()
+        })
+    })) {
+        Ok(inst) => inst,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut raw = catch_unwind(AssertUnwindSafe(|| instance.enumerate_adapters(primary)))
+        .unwrap_or_default();
+
+    // Rescue path: some loaders/drivers only surface a GPU via `request_adapter(HighPerformance)`.
+    if !raw.iter().any(|a| !is_software_adapter(&a.get_info())) {
+        if let Ok(Some(ad)) = catch_unwind(AssertUnwindSafe(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+        })) {
+            let ad_info = ad.get_info();
+            let already = raw.iter().any(|r| {
+                let ri = r.get_info();
+                ri.name == ad_info.name && ri.backend == ad_info.backend && ri.vendor == ad_info.vendor
+            });
+            if !already {
+                raw.push(ad);
             }
         }
-        let mk_storage = |label: &str, extra: wgpu::BufferUsages| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes.max(64),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST | extra,
-                mapped_at_creation: false,
-            })
-        };
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("undithered_staging"),
-            size: bytes.max(64),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.buffers = Some(GpuBuffers {
-            pixel_cap: pixels,
-            buf_a: mk_storage("buf_a", wgpu::BufferUsages::empty()),
-            buf_b: mk_storage("buf_b", wgpu::BufferUsages::empty()),
-            buf_aux1: mk_storage("buf_aux1", wgpu::BufferUsages::empty()),
-            buf_aux2: mk_storage("buf_aux2", wgpu::BufferUsages::empty()),
-            staging,
-            bind_groups: HashMap::with_capacity(16),
-        });
-        true
     }
+    raw
 }
 
-struct GpuManager {
-    configured_backend: String, // "auto" | "gpu" | "software"
-    configured_adapter: String, // "auto" or adapter name
-    adapters: Vec<GpuAdapterInfo>,
-    active: Option<GpuDeviceState>,
-    initialized: bool,
-}
+fn try_init_device_from_adapter(adapter: &wgpu::Adapter) -> Result<GpuDeviceState, String> {
+    let info = adapter.get_info();
+    let al = adapter.limits();
+    check_compute_caps(&al)?;
 
-impl GpuManager {
-    fn new() -> Self {
-        Self {
-            configured_backend: "auto".into(),
-            configured_adapter: "auto".into(),
-            adapters: Vec::new(),
-            active: None,
-            initialized: false,
-        }
-    }
-
-    fn scan_adapters(&mut self) {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
-            ..Default::default()
-        });
-        let raw = instance.enumerate_adapters(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL);
-        let mut out = Vec::new();
-        for (i, ad) in raw.iter().enumerate() {
-            let info = ad.get_info();
-            let is_hw = matches!(
-                info.device_type,
-                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::VirtualGpu
-            );
-            let dt = match info.device_type {
-                wgpu::DeviceType::DiscreteGpu => "Discrete GPU",
-                wgpu::DeviceType::IntegratedGpu => "Integrated GPU",
-                wgpu::DeviceType::VirtualGpu => "Virtual GPU",
-                wgpu::DeviceType::Cpu => "Software Rasterizer",
-                _ => "Other",
-            };
-            out.push(GpuAdapterInfo {
-                index: i,
-                name: info.name,
-                backend: format!("{:?}", info.backend),
-                device_type: dt.into(),
-                vendor: info.vendor,
-                is_hardware: is_hw,
-            });
-        }
-        self.adapters = out;
-    }
-
-    fn init_device(&mut self) {
-        self.initialized = true;
-        self.active = None;
-        self.scan_adapters();
-        if self.configured_backend == "software" || self.configured_backend == "cpu" {
-            return;
-        }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
-            ..Default::default()
-        });
-        let raw = instance.enumerate_adapters(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL);
-        if raw.is_empty() {
-            return;
-        }
-
-        // Pick user-selected adapter if named, otherwise prefer Discrete GPU -> Integrated GPU (never llvmpipe in auto!)
-        let chosen = if self.configured_adapter != "auto" && !self.configured_adapter.is_empty() {
-            raw.into_iter().find(|a| {
-                let n = a.get_info().name;
-                n == self.configured_adapter || n.to_lowercase().contains(&self.configured_adapter.to_lowercase())
-            })
-        } else {
-            raw.into_iter()
-                .filter(|a| matches!(a.get_info().device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu))
-                .max_by_key(|a| match a.get_info().device_type {
-                    wgpu::DeviceType::DiscreteGpu => 3,
-                    wgpu::DeviceType::IntegratedGpu => 2,
-                    _ => 0,
-                })
-        };
-
-        let Some(adapter) = chosen else {
-            return;
-        };
-        let info = adapter.get_info();
-        let limits = wgpu::Limits {
-            max_storage_buffer_binding_size: adapter.limits().max_storage_buffer_binding_size.min(256 * 1024 * 1024),
-            max_buffer_size: adapter.limits().max_buffer_size.min(256 * 1024 * 1024),
-            ..wgpu::Limits::downlevel_defaults()
-        };
-        let req = pollster::block_on(adapter.request_device(
+    // Request the adapter's exact advertised limits — guaranteed <= adapter.limits() on EVERY GPU/driver
+    // (eliminates silent `RequestDeviceError` from downlevel_defaults() alignment/limit mismatches!).
+    let req = catch_unwind(AssertUnwindSafe(|| {
+        pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("undithered_gpu_device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: limits,
+                required_limits: al.clone(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
-        ));
-        let Ok((device, queue)) = req else {
-            return;
-        };
+        ))
+    }))
+    .map_err(|_| "request_device panicked inside driver".to_string())?;
 
+    let (device, queue) = req.map_err(|e| format!("request_device failed: {e}"))?;
+    let device_lost = Arc::new(AtomicBool::new(false));
+    {
+        let lost_flag = Arc::clone(&device_lost);
+        device.on_uncaptured_error(Box::new(move |err| {
+            lost_flag.store(true, Ordering::Relaxed);
+            eprintln!("[Undithered GPU] uncaptured device error (falling back safely): {err}");
+        }));
+    }
+
+    let build_res = catch_unwind(AssertUnwindSafe(|| -> Result<GpuDeviceState, String> {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("undithered_effects_wgsl"),
             source: wgpu::ShaderSource::Wgsl(EFFECTS_WGSL.into()),
@@ -924,11 +1070,20 @@ impl GpuManager {
         let p_sharpen_combine = mk_pipe("cs_sharpen_combine");
         let p_dither_ordered = mk_pipe("cs_dither_ordered");
 
-        self.active = Some(GpuDeviceState {
+        if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+            return Err(format!("shader/pipeline validation failed: {err}"));
+        }
+
+        let dev_limits = device.limits();
+        Ok(GpuDeviceState {
             adapter_name: info.name,
             api_name: format!("{:?}", info.backend),
-            device,
-            queue,
+            driver: info.driver,
+            driver_info: info.driver_info,
+            device: Arc::new(device),
+            queue: Arc::new(queue),
+            limits: dev_limits,
+            device_lost,
             bgl,
             uniform_buf,
             extra_buf,
@@ -947,7 +1102,365 @@ impl GpuManager {
             p_glare_streaks,
             p_sharpen_combine,
             p_dither_ordered,
+        })
+    }))
+    .map_err(|_| "pipeline creation panicked inside driver".to_string())?;
+
+    build_res
+}
+
+/// Thread-isolated OpenGL/GLES compute fallback used ONLY when Vulkan/DX12/Metal finds 0 usable
+/// hardware GPUs (e.g. Linux machine with NVIDIA OpenGL driver installed but missing Vulkan ICD).
+/// Running on a dedicated worker thread ensures EGL `make_current`/`unmake_current` NEVER touches
+/// LÖVE 2D's main-thread OpenGL context!
+fn spawn_gl_fallback_worker(
+    preferred: String,
+    index_offset: usize,
+) -> (Option<GlWorkerClient>, Vec<GpuAdapterInfo>, String) {
+    let (init_tx, init_rx) = mpsc::channel::<(
+        Option<(String, String, String, String, mpsc::Sender<GlWorkerReq>)>,
+        Vec<GpuAdapterInfo>,
+        String,
+    )>();
+
+    let spawn_res = std::thread::Builder::new()
+        .name("undithered-gl-compute".into())
+        .spawn(move || {
+            let probe = catch_unwind(AssertUnwindSafe(|| {
+                let mut all_infos: Vec<GpuAdapterInfo> = Vec::new();
+                let mut last_err = String::new();
+                // Try GLES 3.2 / 3.1 first (gives full compute shaders on NVIDIA proprietary EGL,
+                // where Automatic asks for OpenGL 3.3 without compute!), then Automatic (Mesa GL 4.6).
+                for gles_ver in [
+                    wgpu::Gles3MinorVersion::Version2,
+                    wgpu::Gles3MinorVersion::Version1,
+                    wgpu::Gles3MinorVersion::Automatic,
+                ] {
+                    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                        backends: wgpu::Backends::GL,
+                        flags: wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER,
+                        gles_minor_version: gles_ver,
+                        ..Default::default()
+                    });
+                    let mut raw = instance.enumerate_adapters(wgpu::Backends::GL);
+                    if raw.is_empty() {
+                        if let Some(ad) = pollster::block_on(instance.request_adapter(
+                            &wgpu::RequestAdapterOptions {
+                                power_preference: wgpu::PowerPreference::HighPerformance,
+                                force_fallback_adapter: false,
+                                compatible_surface: None,
+                            },
+                        )) {
+                            raw.push(ad);
+                        }
+                    }
+                    let mut infos: Vec<GpuAdapterInfo> = raw
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ad)| adapter_to_info(index_offset + i, ad))
+                        .collect();
+
+                    let mut order: Vec<usize> = (0..raw.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        let ra = adapter_rank(&raw[a].get_info(), &raw[a].limits(), &preferred);
+                        let rb = adapter_rank(&raw[b].get_info(), &raw[b].limits(), &preferred);
+                        rb.cmp(&ra)
+                    });
+
+                    for idx in order {
+                        let info = raw[idx].get_info();
+                        let explicit = preferred_match_score(&info, &preferred) > 0;
+                        if is_software_adapter(&info) && !explicit {
+                            continue;
+                        }
+                        match try_init_device_from_adapter(&raw[idx]) {
+                            Ok(st) => return (Some(st), infos, String::new()),
+                            Err(e) => {
+                                infos[idx].init_error = e.clone();
+                                last_err = format!("{} (GL): {}", info.name, e);
+                            }
+                        }
+                    }
+                    if all_infos.is_empty() {
+                        all_infos = infos;
+                    }
+                }
+                (None, all_infos, last_err)
+            }));
+
+            match probe {
+                Ok((Some(mut st), infos, _)) => {
+                    let (req_tx, req_rx) = mpsc::channel::<GlWorkerReq>();
+                    let _ = init_tx.send((
+                        Some((
+                            st.adapter_name.clone(),
+                            st.api_name.clone(),
+                            st.driver.clone(),
+                            st.driver_info.clone(),
+                            req_tx,
+                        )),
+                        infos,
+                        String::new(),
+                    ));
+                    while let Ok(req) = req_rx.recv() {
+                        match req {
+                            GlWorkerReq::RunBatch { src_rgba, w, h, ops, reply } => {
+                                let res = if st.device_lost.load(Ordering::Relaxed) {
+                                    None
+                                } else {
+                                    execute_gpu_batch_on_state(&mut st, &src_rgba, w, h, &ops)
+                                };
+                                let _ = reply.send(res);
+                            }
+                            GlWorkerReq::CustomWgsl {
+                                src_rgba, w, h, pkg_id, entry_point, wgsl_source, user_params, reply,
+                            } => {
+                                let res = execute_custom_wgsl_on_state(
+                                    &mut st, &src_rgba, w, h, &pkg_id, &entry_point, &wgsl_source, &user_params,
+                                );
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
+                }
+                Ok((None, infos, err)) => {
+                    let _ = init_tx.send((None, infos, err));
+                }
+                Err(_) => {
+                    let _ = init_tx.send((None, Vec::new(), "OpenGL/EGL compute probe panicked".into()));
+                }
+            }
         });
+
+    if spawn_res.is_err() {
+        return (None, Vec::new(), "failed to spawn GL compute fallback thread".into());
+    }
+
+    match init_rx.recv() {
+        Ok((Some((adapter_name, api_name, driver, driver_info, tx)), infos, err)) => (
+            Some(GlWorkerClient { adapter_name, api_name, driver, driver_info, tx }),
+            infos,
+            err,
+        ),
+        Ok((None, infos, err)) => (None, infos, err),
+        Err(_) => (None, Vec::new(), "GL compute worker exited during init".into()),
+    }
+}
+
+fn build_no_gpu_diagnostic(adapters: &[GpuAdapterInfo], errors: &[String]) -> String {
+    if !errors.is_empty() {
+        return format!("GPU init failed ({}). Running on multi-threaded CPU.", errors.join("; "));
+    }
+    let hw_count = adapters.iter().filter(|a| a.is_hardware).count();
+    let sw_count = adapters.iter().filter(|a| !a.is_hardware).count();
+    if hw_count == 0 {
+        #[cfg(target_os = "linux")]
+        {
+            let has_nv_proc = std::path::Path::new("/proc/driver/nvidia/version").exists();
+            let has_vk_icd = std::path::Path::new("/usr/share/vulkan/icd.d").exists()
+                || std::path::Path::new("/etc/vulkan/icd.d").exists();
+            let has_nv_icd = std::path::Path::new("/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json").exists()
+                || std::path::Path::new("/etc/vulkan/icd.d/nvidia_icd.json").exists();
+            let mesa_sel = std::env::var("MESA_VK_DEVICE_SELECT").ok().unwrap_or_default();
+            if !mesa_sel.is_empty() {
+                return format!(
+                    "No hardware Vulkan GPU visible (MESA_VK_DEVICE_SELECT='{}' may be filtering your GPU; try NODEVICE_SELECT=1).",
+                    mesa_sel
+                );
+            }
+            if has_nv_proc && !has_nv_icd {
+                return "NVIDIA driver detected, but Vulkan ICD (nvidia_icd.x86_64.json) is missing. Install vulkan-loader + xorg-x11-drv-nvidia-libs (Fedora RPM Fusion).".into();
+            }
+            if !has_vk_icd {
+                return "No Vulkan ICDs found on this system. Install vulkan-loader and your GPU Vulkan driver (mesa-vulkan-drivers / NVIDIA Vulkan).".into();
+            }
+            if sw_count > 0 {
+                return "Only software Vulkan rasterizer (llvmpipe) detected; install GPU Vulkan drivers (mesa-vulkan-drivers / NVIDIA Vulkan) or check PRIME offload.".into();
+            }
+            return "No hardware GPU detected via Vulkan or OpenGL compute (check vulkan-loader and GPU driver installation).".into();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if sw_count > 0 {
+                return "Only software rasterizer detected; update GPU graphics drivers for Vulkan/DX12/Metal compute.".into();
+            }
+            return "No hardware GPU detected via Vulkan/DX12/Metal/OpenGL.".into();
+        }
+    }
+    "Hardware GPU detected but compute initialization failed; running on CPU.".into()
+}
+
+impl GpuDeviceState {
+    fn ensure_buffers(&mut self, pixels: usize) -> bool {
+        let bytes = (pixels * 4) as u64;
+        let max_bind = self.device.limits().max_storage_buffer_binding_size as u64;
+        if bytes > max_bind {
+            return false;
+        }
+        if let Some(ref b) = self.buffers {
+            // Reallocate down if an earlier 8K render pinned >4x current working size (>64 MB wasted VRAM)
+            if b.pixel_cap >= pixels && !(b.pixel_cap > pixels.saturating_mul(4) && b.pixel_cap > 4_000_000) {
+                return true;
+            }
+        }
+        let mk_storage = |label: &str, extra: wgpu::BufferUsages| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST | extra,
+                mapped_at_creation: false,
+            })
+        };
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("undithered_staging"),
+            size: bytes.max(64),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.buffers = Some(GpuBuffers {
+            pixel_cap: pixels,
+            buf_a: mk_storage("buf_a", wgpu::BufferUsages::empty()),
+            buf_b: mk_storage("buf_b", wgpu::BufferUsages::empty()),
+            buf_aux1: mk_storage("buf_aux1", wgpu::BufferUsages::empty()),
+            buf_aux2: mk_storage("buf_aux2", wgpu::BufferUsages::empty()),
+            staging,
+            bind_groups: HashMap::with_capacity(16),
+        });
+        true
+    }
+}
+
+struct GpuManager {
+    configured_backend: String, // "auto" | "gpu" | "software"
+    configured_adapter: String, // "auto" or adapter name
+    adapters: Vec<GpuAdapterInfo>,
+    active: Option<ActiveGpu>,
+    diagnostics: String,
+    generation: u64,
+    initialized: bool,
+    recovery_attempted: bool,
+}
+
+impl GpuManager {
+    fn new() -> Self {
+        Self {
+            configured_backend: "auto".into(),
+            configured_adapter: "auto".into(),
+            adapters: Vec::new(),
+            active: None,
+            diagnostics: String::new(),
+            generation: 0,
+            initialized: false,
+            recovery_attempted: false,
+        }
+    }
+
+    fn init_device(&mut self) {
+        self.initialized = true;
+        self.active = None;
+        self.recovery_attempted = false;
+        self.generation = self.generation.wrapping_add(1);
+
+        let raw = enumerate_primary_adapters();
+        let mut infos: Vec<GpuAdapterInfo> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, ad)| adapter_to_info(i, ad))
+            .collect();
+
+        if self.configured_backend == "software" || self.configured_backend == "cpu" {
+            self.adapters = infos;
+            self.diagnostics = "Software (CPU) compute selected in Preferences.".into();
+            return;
+        }
+
+        let preferred = self.configured_adapter.clone();
+        let pref_is_named = !preferred.is_empty() && !preferred.eq_ignore_ascii_case("auto");
+
+        // Sort all adapters deterministically: preferred match -> Discrete -> Integrated -> Virtual -> Other
+        // -> mature driver -> native API -> >=6 storage buffers.
+        let mut order: Vec<usize> = (0..raw.len()).collect();
+        order.sort_by(|&a, &b| {
+            let ra = adapter_rank(&raw[a].get_info(), &raw[a].limits(), &preferred);
+            let rb = adapter_rank(&raw[b].get_info(), &raw[b].limits(), &preferred);
+            rb.cmp(&ra)
+        });
+
+        let mut init_errors: Vec<String> = Vec::new();
+        let mut chosen_note = String::new();
+        let mut pref_found = !pref_is_named;
+
+        // Try EVERY ranked candidate until one initializes cleanly!
+        // Never allow llvmpipe/software rasterizer unless explicitly selected by name.
+        for &idx in &order {
+            let info = raw[idx].get_info();
+            let is_explicit = preferred_match_score(&info, &preferred) > 0;
+            if is_explicit {
+                pref_found = true;
+            }
+            if is_software_adapter(&info) && !is_explicit {
+                continue;
+            }
+            match try_init_device_from_adapter(&raw[idx]) {
+                Ok(st) => {
+                    if pref_is_named && !is_explicit {
+                        chosen_note = format!(
+                            "Configured adapter '{}' unavailable; auto-selected {} ({}).",
+                            preferred, st.adapter_name, st.api_name
+                        );
+                    }
+                    let hw_n = infos.iter().filter(|a| a.is_hardware).count();
+                    let drv_s = if st.driver_info.trim().is_empty() {
+                        st.driver.trim().to_string()
+                    } else {
+                        st.driver_info.trim().to_string()
+                    };
+                    if chosen_note.is_empty() {
+                        chosen_note = if drv_s.is_empty() {
+                            format!("{} active ({} hardware GPU{} detected).", st.api_name, hw_n, if hw_n == 1 { "" } else { "s" })
+                        } else {
+                            format!("{} · {} ({} hardware GPU{} detected).", st.api_name, drv_s, hw_n, if hw_n == 1 { "" } else { "s" })
+                        };
+                    }
+                    self.adapters = infos;
+                    self.diagnostics = chosen_note;
+                    self.active = Some(ActiveGpu::Direct(st));
+                    return;
+                }
+                Err(err) => {
+                    infos[idx].init_error = err.clone();
+                    init_errors.push(format!("{} ({:?}): {}", info.name, info.backend, err));
+                }
+            }
+        }
+
+        // Thread-isolated OpenGL/GLES compute fallback when Vulkan/DX12/Metal found 0 working hardware GPUs!
+        let (gl_client, gl_infos, gl_err) = spawn_gl_fallback_worker(preferred.clone(), infos.len());
+        infos.extend(gl_infos);
+        if let Some(cl) = gl_client {
+            let drv_s = if cl.driver_info.trim().is_empty() {
+                cl.driver.trim().to_string()
+            } else {
+                cl.driver_info.trim().to_string()
+            };
+            self.diagnostics = if drv_s.is_empty() {
+                "Active via OpenGL/EGL compute fallback (Vulkan hardware GPU unavailable).".into()
+            } else {
+                format!("Active via OpenGL/EGL compute fallback ({drv_s}); Vulkan hardware GPU unavailable.")
+            };
+            self.adapters = infos;
+            self.active = Some(ActiveGpu::GlWorker(cl));
+            return;
+        }
+        if !gl_err.is_empty() {
+            init_errors.push(gl_err);
+        }
+        if pref_is_named && !pref_found {
+            init_errors.push(format!("saved adapter '{}' not found on this machine", preferred));
+        }
+
+        self.diagnostics = build_no_gpu_diagnostic(&infos, &init_errors);
+        self.adapters = infos;
     }
 }
 
@@ -979,6 +1492,38 @@ pub fn configure_gpu(backend: &str, adapter_name: &str) -> GpuStatusInfo {
     status_from_locked(&g)
 }
 
+/// Force a fresh re-scan of all GPU adapters & re-initialize the compute device cleanly.
+pub fn rescan_gpu() -> GpuStatusInfo {
+    let mut g = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    g.init_device();
+    status_from_locked(&g)
+}
+
+/// Clone the single active direct Vulkan/DX12/Metal `wgpu::Device` & `wgpu::Queue` for reuse
+/// by Advanced Glitch compute shaders (`crate::glitch::gpu`) so the entire app shares one GPU device.
+pub fn clone_shared_device() -> Option<SharedGpuDevice> {
+    let mut g = mgr().lock().unwrap_or_else(|e| e.into_inner());
+    if !g.initialized {
+        g.init_device();
+    }
+    if g.configured_backend == "software" || g.configured_backend == "cpu" {
+        return None;
+    }
+    match g.active {
+        Some(ActiveGpu::Direct(ref st)) if !st.device_lost.load(Ordering::Relaxed) => {
+            Some(SharedGpuDevice {
+                device: Arc::clone(&st.device),
+                queue: Arc::clone(&st.queue),
+                adapter_name: st.adapter_name.clone(),
+                backend_name: st.api_name.clone(),
+                limits: st.limits.clone(),
+                generation: g.generation,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub fn get_gpu_status() -> GpuStatusInfo {
     let mut g = mgr().lock().unwrap_or_else(|e| e.into_inner());
     if !g.initialized {
@@ -992,12 +1537,19 @@ pub fn is_gpu_active() -> bool {
     if !g.initialized {
         g.init_device();
     }
-    g.active.is_some()
+    match g.active {
+        Some(ActiveGpu::Direct(ref st)) => !st.device_lost.load(Ordering::Relaxed),
+        Some(ActiveGpu::GlWorker(_)) => true,
+        None => false,
+    }
 }
 
 fn status_from_locked(g: &GpuManager) -> GpuStatusInfo {
     let (active_backend, active_adapter, active_api) = match g.active {
-        Some(ref st) => ("gpu".to_string(), st.adapter_name.clone(), st.api_name.clone()),
+        Some(ref ag) => {
+            let _ = ag.driver_summary();
+            ("gpu".to_string(), ag.adapter_name().to_string(), ag.api_name().to_string())
+        }
         None => ("software".to_string(), "CPU (Multi-Threaded Rayon)".to_string(), "CPU".to_string()),
     };
     GpuStatusInfo {
@@ -1007,6 +1559,7 @@ fn status_from_locked(g: &GpuManager) -> GpuStatusInfo {
         active_adapter,
         active_api,
         adapters: g.adapters.clone(),
+        diagnostics: g.diagnostics.clone(),
     }
 }
 
@@ -1020,12 +1573,59 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
     if pixels < MIN_GPU_PIXELS || pixels > MAX_GPU_PIXELS || src_rgba.len() != pixels * 4 {
         return None;
     }
-    // Note: if multiple DitherOrdered ops appear with different palettes in one batch, split at caller
     let mut guard = mgr().lock().ok()?;
     if !guard.initialized {
         guard.init_device();
     }
-    let st = guard.active.as_mut()?;
+    // Auto-recover ONCE if a prior Vulkan device-lost error occurred (e.g. laptop suspend/resume)
+    if let Some(ActiveGpu::Direct(ref st)) = guard.active {
+        if st.device_lost.load(Ordering::Relaxed) {
+            if !guard.recovery_attempted {
+                guard.init_device();
+                guard.recovery_attempted = true;
+            } else {
+                guard.active = None;
+                return None;
+            }
+        }
+    }
+    match guard.active.as_mut()? {
+        ActiveGpu::Direct(st) => {
+            let out = execute_gpu_batch_on_state(st, src_rgba, w, h, ops);
+            if out.is_none() && st.device_lost.load(Ordering::Relaxed) {
+                guard.diagnostics = "GPU device lost at runtime; switched safely to CPU fallback.".into();
+            }
+            out
+        }
+        ActiveGpu::GlWorker(cl) => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if cl
+                .tx
+                .send(GlWorkerReq::RunBatch {
+                    src_rgba: src_rgba.to_vec(),
+                    w,
+                    h,
+                    ops: ops.to_vec(),
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                guard.active = None;
+                return None;
+            }
+            reply_rx.recv().ok().flatten()
+        }
+    }
+}
+
+fn execute_gpu_batch_on_state(
+    st: &mut GpuDeviceState,
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    ops: &[GpuOp],
+) -> Option<Vec<u8>> {
+    let pixels = (w as usize).checked_mul(h as usize)?;
     if !st.ensure_buffers(pixels) {
         return None;
     }
@@ -1449,6 +2049,7 @@ pub fn run_gpu_batch(src_rgba: &[u8], w: u32, h: u32, ops: &[GpuOp]) -> Option<V
     });
     st.device.poll(wgpu::Maintain::Wait);
     if rx.recv().ok()?.is_err() {
+        st.device_lost.store(true, Ordering::Relaxed);
         return None;
     }
     let data = slice.get_mapped_range();
@@ -1491,16 +2092,57 @@ pub fn execute_custom_wgsl_shader(
     if !g.initialized {
         g.init_device();
     }
-    let Some(ref mut st) = g.active else {
-        return Err("No hardware GPU adapter active for custom WGSL execution".into());
-    };
+    match g.active.as_mut() {
+        Some(ActiveGpu::Direct(st)) => execute_custom_wgsl_on_state(
+            st,
+            src_rgba,
+            w,
+            h,
+            &pkg.id,
+            pkg.entry_point.trim(),
+            &pkg.wgsl_source,
+            user_params,
+        ),
+        Some(ActiveGpu::GlWorker(cl)) => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            cl.tx
+                .send(GlWorkerReq::CustomWgsl {
+                    src_rgba: src_rgba.to_vec(),
+                    w,
+                    h,
+                    pkg_id: pkg.id,
+                    entry_point: pkg.entry_point.trim().to_string(),
+                    wgsl_source: pkg.wgsl_source,
+                    user_params: user_params.to_vec(),
+                    reply: reply_tx,
+                })
+                .map_err(|_| "GL compute worker stopped".to_string())?;
+            reply_rx
+                .recv()
+                .map_err(|_| "GL compute worker dropped reply".to_string())?
+        }
+        None => Err("No hardware GPU adapter active for custom WGSL execution".into()),
+    }
+}
+
+fn execute_custom_wgsl_on_state(
+    st: &mut GpuDeviceState,
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    pkg_id: &str,
+    entry_point: &str,
+    wgsl_source: &str,
+    user_params: &[f32],
+) -> Result<Vec<u8>, String> {
+    let pixels = (w as usize).checked_mul(h as usize).ok_or_else(|| "Image dimensions overflow".to_string())?;
     if !st.ensure_buffers(pixels) {
         return Err("Image exceeds GPU storage buffer limits".into());
     }
     st.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = st.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(&pkg.id),
-        source: wgpu::ShaderSource::Wgsl(pkg.wgsl_source.into()),
+        label: Some(pkg_id),
+        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
     });
     let pl_layout = st.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("custom_wgsl_pl"),
@@ -1508,10 +2150,10 @@ pub fn execute_custom_wgsl_shader(
         push_constant_ranges: &[],
     });
     let pipe = st.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(&pkg.id),
+        label: Some(pkg_id),
         layout: Some(&pl_layout),
         module: &module,
-        entry_point: Some(pkg.entry_point.trim()),
+        entry_point: Some(entry_point),
         compilation_options: Default::default(),
         cache: None,
     });

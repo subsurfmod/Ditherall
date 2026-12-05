@@ -103,6 +103,7 @@ ffi.cdef[[
     char* ds_set_preferences_json(DitherEngine* engine, const char* prefs_json);
     char* ds_reset_preferences_category(DitherEngine* engine, const char* cat);
     char* ds_get_gpu_info_json(DitherEngine* engine);
+    char* ds_rescan_gpu_json(DitherEngine* engine);
     char* ds_composition_command_json(DitherEngine* engine, const char* cmd_json);
     char* ds_get_motion_presets_json(uint32_t period_frames, int32_t cycles);
     char* ds_validate_loop_json(DitherEngine* engine, uint32_t period_frames, double fps);
@@ -956,6 +957,12 @@ end
 
 function Bridge:get_gpu_info()
     return take_json(C.ds_get_gpu_info_json(self.ptr)) or {}
+end
+
+function Bridge:rescan_gpu()
+    local ok, ptr = pcall(function() return C.ds_rescan_gpu_json(self.ptr) end)
+    if ok then return take_json(ptr) or {} end
+    return self:get_gpu_info()
 end
 
 function Bridge:composition_command(cmd_tbl)

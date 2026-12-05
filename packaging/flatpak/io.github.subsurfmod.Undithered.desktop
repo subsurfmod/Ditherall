@@ -11,3 +11,4 @@ Keywords=dither;dithering;halftone;crt;pixelart;shader;phosphor;video;nle;
 MimeType=image/png;image/jpeg;image/webp;image/bmp;video/mp4;video/x-matroska;video/webm;
 StartupNotify=true
 StartupWMClass=undithered
+PrefersNonDefaultGPU=true

@@ -114,6 +114,11 @@ local SPACE_OPTS = {
     { value = "composition", label = "Comp" },
 }
 
+local SIZE_UNITS_OPTS = {
+    { value = "reference_px", label = "Ref 1080p" },
+    { value = "absolute_px",  label = "Native px" },
+}
+
 local REGION_LAYOUT_OPTS = {
     { value = "horizontal",        label = "Horizontal Bands" },
     { value = "vertical",          label = "Vertical Strips" },
@@ -328,6 +333,7 @@ local function populate_module_defaults(kind)
         p.band_count = 2.0; p.center_y = 0.36; p.center_jitter = 0.15; p.min_thickness = 12.0
         p.max_thickness = 64.0; p.length_frac = 1.0; p.edge_jitter = 3.0; p.feather = 1.0
         p.coarse_hole_coverage = 0.18; p.hole_w = 40.0; p.hole_h = 8.0; p.fine_dropout = 0.12
+        p.fine_cell_size = 3.0; p.detail_scale = 1.0
         p.detached_count = 18.0; p.detached_min_len = 8.0; p.detached_max_len = 60.0
         p.detached_min_thick = 1.0; p.detached_max_thick = 5.0; p.detached_spread = 0.20
         p.vline_count = 0.0; p.vline_width = 1.5; p.vline_length = 0.60
@@ -587,30 +593,42 @@ local MODULE_SPECS = {
         { t = "str", k = "dropout_fill", l = "Dropout Fill", def = "black", opts = { { value = "black", label = "Black" }, { value = "transparent", label = "Transp" }, { value = "source", label = "Source" } }, adv = true },
     },
     signal_inject = {
-        { t = "num", k = "amount",               l = "Amount",         min = 0, max = 1,    def = 1.0 },
-        { t = "num", k = "band_count",           l = "Band Count",     min = 1, max = 24,   def = 2, int = true },
-        { t = "num", k = "center_y",             l = "Band Position",  min = 0, max = 1,    def = 0.36 },
-        { t = "num", k = "max_thickness",        l = "Max Thickness",  min = 2, max = 512,  def = 64, suffix = " px" },
-        { t = "num", k = "emission_gain",        l = "HDR Emission",   min = 0, max = 10,   def = 2.5 },
-        { t = "num", k = "coarse_hole_coverage", l = "Coarse Holes",   min = 0, max = 0.85, def = 0.18 },
-        { t = "str", k = "orientation",          l = "Orientation",    def = "horizontal", opts = { { value = "horizontal", label = "Horiz" }, { value = "vertical", label = "Vert" }, { value = "diagonal", label = "Diag" }, { value = "radial", label = "Radial" } } },
-        { t = "str", k = "waveform",             l = "Waveform",       def = "pulse", opts = { { value = "pulse", label = "Pulse" }, { value = "sine", label = "Sine" }, { value = "raster", label = "Raster" }, { value = "binary_noise", label = "Binary" }, { value = "constant", label = "Flat" }, { value = "saw", label = "Saw" } }, adv = true },
-        { t = "str", k = "distribution",         l = "Distribution",   def = "clustered", opts = { { value = "clustered", label = "Cluster" }, { value = "random", label = "Random" }, { value = "even", label = "Even" }, { value = "fixed", label = "Fixed" } }, adv = true },
-        { t = "str", k = "hole_policy",          l = "Hole Policy",    def = "reveal_source", opts = { { value = "reveal_source", label = "Source" }, { value = "reveal_lower", label = "Lower" }, { value = "black", label = "Black" }, { value = "transparent", label = "Transp" } }, adv = true },
-        { t = "str", k = "alpha_policy",         l = "Alpha Policy",   def = "generate_coverage", opts = { { value = "generate_coverage", label = "Gen Cov" }, { value = "respect_source_alpha", label = "Src Alpha" }, { value = "separate_emission", label = "Emission" } }, adv = true },
-        { t = "str", k = "blend",                l = "Inject Blend",   def = "replace", opts = { { value = "replace", label = "Replace" }, { value = "add_emission", label = "Add HDR" }, { value = "screen", label = "Screen" }, { value = "over", label = "Over" }, { value = "subtract", label = "Sub" } }, adv = true },
-        { t = "num", k = "min_thickness",        l = "Min Thickness",  min = 1, max = 256,  def = 12, suffix = " px", adv = true },
-        { t = "num", k = "center_jitter",        l = "Position Jitter", min = 0, max = 0.5, def = 0.15, adv = true },
-        { t = "num", k = "length_frac",          l = "Length",         min = 0.05, max = 1, def = 1.0, adv = true },
-        { t = "num", k = "fine_dropout",         l = "Fine Dropout",   min = 0, max = 0.85, def = 0.12, adv = true },
-        { t = "num", k = "detached_count",       l = "Detached Frags", min = 0, max = 120,  def = 18, int = true, adv = true },
-        { t = "num", k = "vline_count",          l = "Vertical Lines", min = 0, max = 32,   def = 0,  int = true, adv = true },
-        { t = "num", k = "carrier_freq",         l = "Carrier Freq",   min = 4, max = 400,  def = 90, adv = true },
-        { t = "num", k = "carrier_contrast",     l = "Carrier Contrast", min = 0, max = 1,  def = 0.25, adv = true },
-        { t = "num", k = "static_amount",        l = "Static Mix",     min = 0, max = 1,    def = 0.25, adv = true },
-        { t = "num", k = "white_core",           l = "White Core",     min = 0, max = 1,    def = 0.25, adv = true },
-        { t = "num", k = "edge_jitter",          l = "Edge Jitter",    min = 0, max = 32,   def = 3.0, suffix = " px", adv = true },
-        { t = "num", k = "source_attenuation",   l = "Src Atten",      min = 0, max = 1,    def = 0.0, adv = true },
+        { t = "num", k = "amount",               l = "Amount",           min = 0,   max = 1,    def = 1.0 },
+        { t = "num", k = "band_count",           l = "Band Count",       min = 1,   max = 64,   def = 2, int = true },
+        { t = "num", k = "min_thickness",        l = "Min Thickness",    min = 0.5, max = 256,  def = 12, suffix = " px" },
+        { t = "num", k = "max_thickness",        l = "Max Thickness",    min = 1,   max = 512,  def = 64, suffix = " px" },
+        { t = "num", k = "detail_scale",         l = "Coarseness",       min = 0.1, max = 4.0,  def = 1.0 },
+        { t = "num", k = "coarse_hole_coverage", l = "Coarse Holes",     min = 0,   max = 0.95, def = 0.18 },
+        { t = "num", k = "fine_dropout",         l = "Fine Dropout",     min = 0,   max = 0.95, def = 0.12 },
+        { t = "num", k = "emission_gain",        l = "HDR Emission",     min = 0,   max = 10,   def = 2.5 },
+        { t = "str", k = "orientation",          l = "Orientation",      def = "horizontal", opts = { { value = "horizontal", label = "Horiz" }, { value = "vertical", label = "Vert" }, { value = "diagonal", label = "Diag" }, { value = "radial", label = "Radial" } } },
+        { t = "str", k = "size_units",           l = "Size Units",       def = "reference_px", opts = SIZE_UNITS_OPTS, adv = true },
+        { t = "num", k = "hole_w",               l = "Hole Length",      min = 1,   max = 256,  def = 40.0, suffix = " px", adv = true },
+        { t = "num", k = "hole_h",               l = "Hole Thickness",   min = 1,   max = 128,  def = 8.0,  suffix = " px", adv = true },
+        { t = "num", k = "fine_cell_size",       l = "Fine Grain Size",  min = 0.5, max = 32,   def = 3.0,  suffix = " px", adv = true },
+        { t = "num", k = "edge_jitter",          l = "Edge Jitter",      min = 0,   max = 32,   def = 3.0,  suffix = " px", adv = true },
+        { t = "num", k = "center_y",             l = "Band Position",    min = 0,   max = 1,    def = 0.36, adv = true },
+        { t = "num", k = "center_jitter",        l = "Position Jitter",  min = 0,   max = 0.5,  def = 0.15, adv = true },
+        { t = "num", k = "length_frac",          l = "Length",           min = 0.05, max = 1,   def = 1.0,  adv = true },
+        { t = "str", k = "waveform",             l = "Waveform",         def = "pulse", opts = { { value = "pulse", label = "Pulse" }, { value = "sine", label = "Sine" }, { value = "raster", label = "Raster" }, { value = "binary_noise", label = "Binary" }, { value = "constant", label = "Flat" }, { value = "saw", label = "Saw" } }, adv = true },
+        { t = "str", k = "distribution",         l = "Distribution",     def = "clustered", opts = { { value = "clustered", label = "Cluster" }, { value = "random", label = "Random" }, { value = "even", label = "Even" }, { value = "fixed", label = "Fixed" } }, adv = true },
+        { t = "str", k = "hole_policy",          l = "Hole Policy",      def = "reveal_source", opts = { { value = "reveal_source", label = "Source" }, { value = "reveal_lower", label = "Lower" }, { value = "black", label = "Black" }, { value = "transparent", label = "Transp" } }, adv = true },
+        { t = "str", k = "alpha_policy",         l = "Alpha Policy",     def = "generate_coverage", opts = { { value = "generate_coverage", label = "Gen Cov" }, { value = "respect_source_alpha", label = "Src Alpha" }, { value = "separate_emission", label = "Emission" } }, adv = true },
+        { t = "str", k = "blend",                l = "Inject Blend",     def = "replace", opts = { { value = "replace", label = "Replace" }, { value = "add_emission", label = "Add HDR" }, { value = "screen", label = "Screen" }, { value = "over", label = "Over" }, { value = "subtract", label = "Sub" } }, adv = true },
+        { t = "num", k = "detached_count",       l = "Detached Frags",   min = 0,   max = 240,  def = 18, int = true, adv = true },
+        { t = "num", k = "detached_min_thick",   l = "Frag Min Thick",   min = 0.5, max = 32,   def = 1.0,  suffix = " px", adv = true },
+        { t = "num", k = "detached_max_thick",   l = "Frag Max Thick",   min = 0.5, max = 64,   def = 5.0,  suffix = " px", adv = true },
+        { t = "num", k = "detached_min_len",     l = "Frag Min Len",     min = 1,   max = 1024, def = 8.0,  suffix = " px", adv = true },
+        { t = "num", k = "detached_max_len",     l = "Frag Max Len",     min = 1,   max = 1024, def = 60.0, suffix = " px", adv = true },
+        { t = "num", k = "detached_spread",      l = "Frag Spread",      min = 0,   max = 1,    def = 0.20, adv = true },
+        { t = "num", k = "vline_count",          l = "Cross Lines",      min = 0,   max = 64,   def = 0, int = true, adv = true },
+        { t = "num", k = "vline_width",          l = "Cross Line Width", min = 0.5, max = 16,   def = 1.5,  suffix = " px", adv = true },
+        { t = "num", k = "vline_length",         l = "Cross Line Len",   min = 0.05, max = 1.5, def = 0.60, adv = true },
+        { t = "num", k = "carrier_freq",         l = "Carrier Freq",     min = 4,   max = 400,  def = 90,   adv = true },
+        { t = "num", k = "carrier_contrast",     l = "Carrier Contrast", min = 0,   max = 1,    def = 0.25, adv = true },
+        { t = "num", k = "static_amount",        l = "Static Mix",       min = 0,   max = 1,    def = 0.25, adv = true },
+        { t = "num", k = "white_core",           l = "White Core",       min = 0,   max = 1,    def = 0.25, adv = true },
+        { t = "num", k = "source_attenuation",   l = "Src Atten",        min = 0,   max = 1,    def = 0.0,  adv = true },
     },
     channel_desync = {
         { t = "str",  k = "color_domain", l = "Color Domain", def = "rgb", opts = { { value = "rgb", label = "RGB" }, { value = "ycbcr", label = "YCbCr" } } },
@@ -1383,7 +1401,7 @@ function GlitchInspector.sync_control_module(m, g)
     end
 end
 
-local function draw_spec_control(spec, m, fid, x, cy, w, anim_slider)
+local function draw_spec_control(spec, m, g, fx, fid, x, cy, w, anim_slider)
     local dirty = false
     local mid = tostring(m.id)
     local uid = "glm_" .. tostring(fid) .. "_" .. mid .. "_" .. spec.k
@@ -1397,7 +1415,24 @@ local function draw_spec_control(spec, m, fid, x, cy, w, anim_slider)
             suffix = spec.suffix,
         })
         if ch then
-            m.params[spec.k] = spec.int and math.floor(nv + 0.5) or nv
+            local val = spec.int and math.floor(nv + 0.5) or nv
+            m.params[spec.k] = val
+            -- Keep single-target group macros in sync so direct module edits never fight a macro!
+            if type(g) == "table" and type(g.macros) == "table" then
+                for _, mac in ipairs(g.macros) do
+                    if type(mac.targets) == "table" and #mac.targets == 1 then
+                        local t = mac.targets[1]
+                        if t.module_id == m.id and t.param_id == spec.k and (tonumber(t.weight) or 1.0) >= 0.99 then
+                            local lo, hi = tonumber(t.min_val) or 0.0, tonumber(t.max_val) or 1.0
+                            if math.abs(hi - lo) > 1e-6 then
+                                local norm = math.max(0.0, math.min(1.0, (val - lo) / (hi - lo)))
+                                mac.value = norm
+                                if fx and fx.params then fx.params["macro_" .. tostring(mac.id)] = norm end
+                            end
+                        end
+                    end
+                end
+            end
             dirty = true
         end
         cy = cy + hh
@@ -1487,7 +1522,7 @@ local function draw_module_body(m, g, fx, fx_ctx, x, cy, w, state, dispatch, ani
             if sp.adv then
                 adv_count = adv_count + 1
             else
-                local ny, ch = draw_spec_control(sp, m, fid, x, cy, w, anim_slider)
+                local ny, ch = draw_spec_control(sp, m, g, fx, fid, x, cy, w, anim_slider)
                 cy = ny
                 if ch then dirty = true; spec_dirty = true end
             end
@@ -1570,7 +1605,7 @@ local function draw_module_body(m, g, fx, fx_ctx, x, cy, w, state, dispatch, ani
         local adv_spec_dirty = false
         for _, sp in ipairs(specs) do
             if sp.adv and spec_visible(sp, m) then
-                local ny, ch = draw_spec_control(sp, m, fid, x, cy, w, anim_slider)
+                local ny, ch = draw_spec_control(sp, m, g, fx, fid, x, cy, w, anim_slider)
                 cy = ny
                 if ch then dirty = true; adv_spec_dirty = true end
             end
@@ -2165,6 +2200,22 @@ function GlitchInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider
                 if mvch then
                     mac.value = mv
                     fx.params["macro_" .. mac_id] = mv
+                    -- Mirror full-weight macro targets into module params so inspector stays in sync
+                    if type(mac.targets) == "table" and type(g.modules) == "table" then
+                        for _, t in ipairs(mac.targets) do
+                            if (tonumber(t.weight) or 1.0) >= 0.99 and t.module_id and t.param_id then
+                                local lo, hi = tonumber(t.min_val) or 0.0, tonumber(t.max_val) or 1.0
+                                local mapped = lo + (hi - lo) * mv
+                                for _, tm in ipairs(g.modules) do
+                                    if tm.id == t.module_id then
+                                        tm.params = tm.params or json.object({})
+                                        tm.params[t.param_id] = mapped
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
                     dirty = true
                 end
                 cy = cy + mvh

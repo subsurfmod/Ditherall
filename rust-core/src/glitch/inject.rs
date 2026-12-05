@@ -141,11 +141,11 @@ fn stepped_edge_jitter(t_pos: f32, seg_w: f32, max_jitter: f32, band_seed: u32, 
     if max_jitter <= 1e-4 {
         return 0.0;
     }
-    let sw1 = seg_w.max(3.0);
+    let sw1 = seg_w.max(2.0);
     let idx1 = (t_pos / sw1).floor() as i32;
     let j1 = signed_f32(mix_hash(&[band_seed, edge_tag, idx1 as u32, 0x454A_3131]));
 
-    let sw2 = (seg_w * 0.28).max(2.0);
+    let sw2 = (seg_w * 0.28).max(1.5);
     let idx2 = (t_pos / sw2).floor() as i32;
     let j2 = signed_f32(mix_hash(&[band_seed, edge_tag, idx2 as u32, 0x454A_3232]));
 
@@ -209,19 +209,19 @@ fn eval_band_holes(
 ) -> f32 {
     let mut d_coarse = 0.0f32;
     if coarse_cov > 1e-4 {
-        let hw = hole_w.max(2.0);
+        let hw = hole_w.max(1.0);
         let hh = hole_h.max(1.0);
         let ry = (n_rel / hh).floor() as i32;
         let row_off = unit_f32(mix_hash(&[band_seed, ry as u32, 0x484F_3031])) * hw;
         let row_scale = 0.55 + 0.90 * unit_f32(mix_hash(&[band_seed, ry as u32, 0x484F_3032]));
-        let cw = (hw * row_scale).max(2.0);
+        let cw = (hw * row_scale).max(1.0);
         let rx = ((t_rel + row_off) / cw).floor() as i32;
         let h1 = unit_f32(mix_hash(&[band_seed, ry as u32, rx as u32, 0x484F_4C45]));
         if h1 < coarse_cov {
             d_coarse = 1.0;
         } else {
             // Secondary medium-scale rectangular cutout tier for cybernetic stepping
-            let hw2 = (hw * 0.45).max(2.0);
+            let hw2 = (hw * 0.45).max(1.0);
             let hh2 = (hh * 0.65).max(1.0);
             let ry2 = (n_rel / hh2).floor() as i32;
             let off2 = unit_f32(mix_hash(&[band_seed, ry2 as u32, 0x484F_3033])) * hw2;
@@ -366,9 +366,9 @@ pub fn apply_signal_inject(
         .copied()
         .filter(|v| v.is_finite());
 
-    let min_t_ref = module.param("min_thickness", 12.0).clamp(1.0, 1080.0);
+    let min_t_ref = module.param("min_thickness", 12.0).clamp(0.5, 1080.0);
     let max_t_ref = module.param("max_thickness", 64.0).clamp(min_t_ref, 1080.0);
-    let mut min_thick_px = to_out_px(module, min_t_ref, h, ref_h).max(1.0);
+    let mut min_thick_px = to_out_px(module, min_t_ref, h, ref_h).max(0.5);
     let mut max_thick_px = to_out_px(module, max_t_ref, h, ref_h).max(min_thick_px);
 
     let wf = w as f32;
@@ -406,12 +406,14 @@ pub fn apply_signal_inject(
     let edge_jitter_px = to_out_px(module, module.param("edge_jitter", 3.0).clamp(0.0, 128.0), h, ref_h);
     let feather_px = to_out_px(module, module.param("feather", 1.0).clamp(0.0, 64.0), h, ref_h);
 
+    let detail_scale = module.param("detail_scale", 1.0).clamp(0.1, 8.0);
     let coarse_hole_cov = module.param("coarse_hole_coverage", 0.18).clamp(0.0, 1.0);
-    let hole_w_px = to_out_px(module, module.param("hole_w", 40.0).clamp(1.0, 512.0), h, ref_h).max(1.0);
-    let hole_h_px = to_out_px(module, module.param("hole_h", 8.0).clamp(1.0, 512.0), h, ref_h).max(1.0);
+    let hole_w_px = to_out_px(module, module.param("hole_w", 40.0).clamp(1.0, 512.0) * detail_scale, h, ref_h).max(1.0);
+    let hole_h_px = to_out_px(module, module.param("hole_h", 8.0).clamp(1.0, 512.0) * detail_scale, h, ref_h).max(1.0);
     let fine_dropout = module.param("fine_dropout", 0.12).clamp(0.0, 1.0);
-    let fine_cell_x = to_out_px(module, 3.0, h, ref_h).max(1.0);
-    let fine_cell_y = to_out_px(module, 2.0, h, ref_h).max(1.0);
+    let fine_cell_ref = module.param("fine_cell_size", 3.0).clamp(0.5, 64.0);
+    let fine_cell_x = to_out_px(module, fine_cell_ref * detail_scale, h, ref_h).max(1.0);
+    let fine_cell_y = to_out_px(module, fine_cell_ref * (2.0 / 3.0) * detail_scale, h, ref_h).max(1.0);
 
     let det_min_len = to_out_px(module, module.param("detached_min_len", 8.0).clamp(1.0, 1024.0), h, ref_h).max(1.0);
     let det_max_len = to_out_px(module, module.param("detached_max_len", 60.0).clamp(1.0, 1024.0), h, ref_h).max(det_min_len);
@@ -536,7 +538,7 @@ pub fn apply_signal_inject(
         };
         let pal_bias = signed_f32(h_pal) * 0.14;
         let phase_off = unit_f32(h_phase);
-        let seg_w = (hole_w_px * (0.65 + 0.70 * unit_f32(mix_hash(&[bseed, 8])))).max(4.0);
+        let seg_w = (hole_w_px * (0.65 + 0.70 * unit_f32(mix_hash(&[bseed, 8])))).max(2.0);
 
         bands.push(PrimaryBand {
             id: bi,
@@ -949,9 +951,10 @@ pub fn apply_signal_inject(
                             let carrier =
                                 (0.65 + 0.35 * wave * (0.25 + 0.75 * carrier_contrast)).clamp(0.0, 1.0);
 
-                            // Correlated electronic static inside the band
+                            // Correlated electronic static inside the band (axis-aligned fiber striations)
                             let static_n = if static_amount > 1e-4 {
-                                let row_n = signed_f32(mix_hash(&[b.seed, y, 0x5354_5231]));
+                                let line_idx = if orientation == Orientation::Vertical { x } else { y };
+                                let row_n = signed_f32(mix_hash(&[b.seed, line_idx, 0x5354_5231]));
                                 let px_n = signed_f32(mix_hash(&[b.seed, x, y, 0x5354_5032]));
                                 (row_n * 0.35 + px_n * 0.65) * static_amount * 0.38
                             } else {
@@ -1029,7 +1032,11 @@ pub fn apply_signal_inject(
         let pad = feather_px.ceil() + 1.0;
         for frag in &detached {
             let base = sample_palette_linear(&palette_lin, frag.pal_t);
-            let core_t = (white_core * 0.5 + frag.white_boost).clamp(0.0, 1.0);
+            let core_t = if white_core > 1e-4 {
+                (white_core * 0.5 + frag.white_boost * white_core.min(1.0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let col = [
                 base[0] + (1.0 - base[0]) * core_t,
                 base[1] + (1.0 - base[1]) * core_t,

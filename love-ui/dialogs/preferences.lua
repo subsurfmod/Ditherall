@@ -335,19 +335,38 @@ function PrefsDialog.draw(W, H, state, dispatch)
 
     elseif cat == "playback" then
         local ginfo = state.gpu_info or {}
-        if matches_q(q, "gpu hardware acceleration render engine software cpu vulkan adapter") then
+        if matches_q(q, "gpu hardware acceleration render engine software cpu vulkan adapter rescan") then
             local active_is_gpu = (ginfo.active_backend == "gpu")
             local badge_text = active_is_gpu
                 and ("ACTIVE: GPU  ·  " .. tostring(ginfo.active_adapter or "GPU") .. " (" .. tostring(ginfo.active_api or "Vulkan") .. ")")
                 or ("ACTIVE: SOFTWARE  ·  " .. tostring(ginfo.active_adapter or "CPU (Rayon)"))
+            local rescan_w = 88
+            local badge_w = math.max(120, pw - rescan_w - 6)
             UI.set_color(active_is_gpu and UI.theme.accent_bg or UI.theme.surface_hi)
-            love.graphics.rectangle("fill", px, py, pw, 26)
+            love.graphics.rectangle("fill", px, py, badge_w, 26)
             UI.set_color(active_is_gpu and UI.theme.accent or UI.theme.text_muted)
             love.graphics.rectangle("fill", px, py, 3, 26)
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(active_is_gpu and UI.theme.accent or UI.theme.text)
-            love.graphics.print(UI.truncate(UI.fonts.xs, badge_text, pw - 16), px + 10, py + 6)
-            py = py + 34
+            love.graphics.print(UI.truncate(UI.fonts.xs, badge_text, badge_w - 16), px + 10, py + 6)
+            if UI.button("ppb_gpu_rescan", "Rescan GPUs", px + badge_w + 6, py, rescan_w, 26, {
+                ghost = true, font = UI.fonts.xs, align = "center",
+                tooltip = "Re-probe Vulkan/DX12/Metal/OpenGL adapters on this machine",
+            }) then
+                dispatch("prefs.rescan_gpu", {})
+            end
+            py = py + 31
+
+            local diag = tostring(ginfo.diagnostics or "")
+            if diag ~= "" then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(active_is_gpu and UI.theme.text_muted or (UI.theme.warn or UI.theme.text_dim))
+                local _, dlines = UI.fonts.xs:getWrap(diag, math.max(80, pw - 4))
+                love.graphics.printf(diag, px + 2, py, math.max(80, pw - 4), "left")
+                py = py + math.max(1, #dlines) * (UI.fonts.xs:getHeight() + 2) + 6
+            else
+                py = py + 3
+            end
 
             local rv, rch, rhh = UI.switcher("ppb_backend", "Render Engine (Live Compute Acceleration)", {
                 { value = "auto",     label = "Auto (GPU)" },
@@ -366,15 +385,18 @@ function PrefsDialog.draw(W, H, state, dispatch)
                 local ad_opts = {
                     { value = "auto", label = "Auto (Prefer Dedicated GPU)" },
                 }
-                local seen_names = {}
+                local seen_keys = {}
                 if type(ginfo.adapters) == "table" then
                     for _, a in ipairs(ginfo.adapters) do
-                        if a.is_hardware and a.name and not seen_names[a.name] then
-                            seen_names[a.name] = true
+                        local key = tostring(a.name or "") .. "|" .. tostring(a.backend or "") .. "|" .. tostring(a.driver or "")
+                        if a.is_hardware and a.name and not seen_keys[key] then
+                            seen_keys[key] = true
                             local kind_tag = tostring(a.device_type or "GPU")
+                            local drv_tag = (a.driver and a.driver ~= "") and (" · " .. tostring(a.driver)) or ""
+                            local err_tag = (a.init_error and a.init_error ~= "") and " [!]" or ""
                             ad_opts[#ad_opts + 1] = {
                                 value = a.name,
-                                label = a.name .. "  [" .. kind_tag .. " · " .. tostring(a.backend or "") .. "]",
+                                label = a.name .. "  [" .. kind_tag .. " · " .. tostring(a.backend or "") .. drv_tag .. "]" .. err_tag,
                             }
                         end
                     end

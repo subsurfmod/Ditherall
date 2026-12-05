@@ -10,8 +10,9 @@ BuildRequires:  cargo
 BuildRequires:  rustc
 BuildRequires:  gcc
 Requires:       love >= 11.4
+Requires:       vulkan-loader
 Recommends:     ffmpeg
-Recommends:     vulkan-loader
+Recommends:     mesa-vulkan-drivers
 
 %global debug_package %{nil}
 

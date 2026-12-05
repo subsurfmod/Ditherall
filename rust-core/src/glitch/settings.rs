@@ -795,6 +795,8 @@ pub fn populate_module_defaults(
             p.insert("hole_w".into(), 40.0);
             p.insert("hole_h".into(), 8.0);
             p.insert("fine_dropout".into(), 0.12);
+            p.insert("fine_cell_size".into(), 3.0);
+            p.insert("detail_scale".into(), 1.0);
             p.insert("detached_count".into(), 18.0);
             p.insert("detached_min_len".into(), 8.0);
             p.insert("detached_max_len".into(), 60.0);

@@ -13,7 +13,7 @@
 //! - Mirrors `super::hash32`, `super::mix_hash`, and `super::unit_f32` bit-for-bit in WGSL (`GLT-006`).
 //! - Pools and reuses GPU buffers across frames and preset switches with zero VRAM leak (`GLT-081`).
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -108,8 +108,8 @@ struct GlitchGpuPool {
 struct GlitchGpuState {
     adapter_name: String,
     backend_name: String,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
     bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     pool: Option<GlitchGpuPool>,
@@ -122,7 +122,13 @@ struct GlitchGpuState {
     p_static: wgpu::ComputePipeline,
 }
 
-static GLITCH_GPU: OnceLock<Mutex<Option<GlitchGpuState>>> = OnceLock::new();
+#[derive(Default)]
+struct GlitchGpuCache {
+    generation: u64,
+    state: Option<GlitchGpuState>,
+}
+
+static GLITCH_GPU: OnceLock<Mutex<GlitchGpuCache>> = OnceLock::new();
 
 fn supported_module_list() -> Vec<String> {
     vec![
@@ -229,171 +235,114 @@ fn validate_builtin_glitch_wgsl() -> Result<(), String> {
     Ok(())
 }
 
-fn init_glitch_gpu_state() -> Option<GlitchGpuState> {
+fn init_glitch_gpu_state_from_shared(shared: crate::gpu::SharedGpuDevice) -> Option<GlitchGpuState> {
     if validate_builtin_glitch_wgsl().is_err() {
         return None;
     }
-    let global_status = crate::gpu::get_gpu_status();
-    let cfg_backend = global_status.configured_backend.to_ascii_lowercase();
-    if cfg_backend == "software" || cfg_backend == "cpu" {
+    if shared.limits.max_storage_buffers_per_shader_stage < 6 {
         return None;
     }
 
-    let backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL;
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
-        ..Default::default()
-    });
-    let adapters = instance.enumerate_adapters(backends);
-    if adapters.is_empty() {
-        return None;
-    }
+    let device = shared.device;
+    let queue = shared.queue;
 
-    let pref_adapter = global_status.configured_adapter.trim();
-    let chosen = if !pref_adapter.is_empty() && pref_adapter != "auto" {
-        adapters.into_iter().find(|a| {
-            let n = a.get_info().name;
-            n == pref_adapter || n.to_lowercase().contains(&pref_adapter.to_lowercase())
-        })
-    } else {
-        adapters
-            .into_iter()
-            .filter(|a| {
-                matches!(
-                    a.get_info().device_type,
-                    wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-                )
-            })
-            .max_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 3,
-                wgpu::DeviceType::IntegratedGpu => 2,
-                _ => 0,
-            })
-    }?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("undithered_glitch_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(GLITCH_WGSL.into()),
+        });
 
-    let info = chosen.get_info();
-    let adapter_limits = chosen.limits();
-    if adapter_limits.max_storage_buffers_per_shader_stage < 6 {
-        return None;
-    }
-
-    let mut limits = wgpu::Limits::downlevel_defaults();
-    limits.max_storage_buffers_per_shader_stage =
-        adapter_limits.max_storage_buffers_per_shader_stage.min(8);
-    limits.max_storage_buffer_binding_size = adapter_limits
-        .max_storage_buffer_binding_size
-        .min(512 * 1024 * 1024);
-    limits.max_buffer_size = adapter_limits.max_buffer_size.min(512 * 1024 * 1024);
-    limits.max_compute_workgroup_size_x = adapter_limits.max_compute_workgroup_size_x.min(256);
-    limits.max_compute_workgroup_size_y = adapter_limits.max_compute_workgroup_size_y.min(256);
-    limits.max_compute_invocations_per_workgroup = adapter_limits
-        .max_compute_invocations_per_workgroup
-        .min(256);
-
-    let (device, queue) = pollster::block_on(chosen.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("undithered_glitch_gpu_device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: limits,
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))
-    .ok()?;
-
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("undithered_glitch_wgsl"),
-        source: wgpu::ShaderSource::Wgsl(GLITCH_WGSL.into()),
-    });
-
-    let storage_entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("glitch_gpu_bgl"),
-        entries: &[
-            storage_entry(0, true),  // src_rgba: array<vec4<f32>>
-            storage_entry(1, false), // dst_rgba: array<vec4<f32>>
-            storage_entry(2, false), // em_buf: array<vec4<f32>> (.xyz=emission, .w=damage_mask)
-            storage_entry(3, false), // sig_buf: array<vec4<f32>> (.xyz=signal, .w=edge_dist)
-            storage_entry(4, false), // region_ids: array<u32>
-            storage_entry(5, true),  // regions: array<RegionGpu>
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(
-                        std::mem::size_of::<GlitchUniforms>() as u64,
-                    ),
-                },
-                count: None,
+        let storage_entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
             },
-        ],
-    });
+            count: None,
+        };
 
-    let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("glitch_gpu_pl"),
-        bind_group_layouts: &[&bgl],
-        push_constant_ranges: &[],
-    });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glitch_gpu_bgl"),
+            entries: &[
+                storage_entry(0, true),  // src_rgba: array<vec4<f32>>
+                storage_entry(1, false), // dst_rgba: array<vec4<f32>>
+                storage_entry(2, false), // em_buf: array<vec4<f32>> (.xyz=emission, .w=damage_mask)
+                storage_entry(3, false), // sig_buf: array<vec4<f32>> (.xyz=signal, .w=edge_dist)
+                storage_entry(4, false), // region_ids: array<u32>
+                storage_entry(5, true),  // regions: array<RegionGpu>
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<GlitchUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
+        });
 
-    let mk_pipe = |entry: &str| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&pl_layout),
-            module: &shader,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
+        let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("glitch_gpu_pl"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+
+        let mk_pipe = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl_layout),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+
+        let p_hash_golden = mk_pipe("hash_golden_main");
+        let p_fragment_gather = mk_pipe("fragment_gather_main");
+        let p_signal_inject = mk_pipe("signal_inject_main");
+        let p_channel_desync = mk_pipe("channel_desync_main");
+        let p_overload = mk_pipe("overload_main");
+        let p_source_gate = mk_pipe("source_gate_main");
+        let p_static = mk_pipe("static_main");
+
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glitch_gpu_uniforms"),
+            size: std::mem::size_of::<GlitchUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        if pollster::block_on(device.pop_error_scope()).is_some() {
+            return None;
+        }
+
+        Some(GlitchGpuState {
+            adapter_name: shared.adapter_name,
+            backend_name: shared.backend_name,
+            device,
+            queue,
+            bgl,
+            uniform_buf,
+            pool: None,
+            p_hash_golden,
+            p_fragment_gather,
+            p_signal_inject,
+            p_channel_desync,
+            p_overload,
+            p_source_gate,
+            p_static,
         })
-    };
-
-    let p_hash_golden = mk_pipe("hash_golden_main");
-    let p_fragment_gather = mk_pipe("fragment_gather_main");
-    let p_signal_inject = mk_pipe("signal_inject_main");
-    let p_channel_desync = mk_pipe("channel_desync_main");
-    let p_overload = mk_pipe("overload_main");
-    let p_source_gate = mk_pipe("source_gate_main");
-    let p_static = mk_pipe("static_main");
-
-    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("glitch_gpu_uniforms"),
-        size: std::mem::size_of::<GlitchUniforms>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    if pollster::block_on(device.pop_error_scope()).is_some() {
-        return None;
-    }
-
-    Some(GlitchGpuState {
-        adapter_name: info.name,
-        backend_name: format!("{:?}", info.backend),
-        device,
-        queue,
-        bgl,
-        uniform_buf,
-        pool: None,
-        p_hash_golden,
-        p_fragment_gather,
-        p_signal_inject,
-        p_channel_desync,
-        p_overload,
-        p_source_gate,
-        p_static,
-    })
+    }))
+    .ok()
+    .flatten()
 }
 
 impl GlitchGpuState {
@@ -536,8 +485,21 @@ impl GlitchGpuState {
     }
 }
 
-fn gpu_lock() -> &'static Mutex<Option<GlitchGpuState>> {
-    GLITCH_GPU.get_or_init(|| Mutex::new(init_glitch_gpu_state()))
+fn gpu_lock() -> &'static Mutex<GlitchGpuCache> {
+    GLITCH_GPU.get_or_init(|| Mutex::new(GlitchGpuCache::default()))
+}
+
+fn sync_glitch_gpu_cache(cache: &mut GlitchGpuCache) {
+    let Some(shared) = crate::gpu::clone_shared_device() else {
+        cache.state = None;
+        cache.generation = 0;
+        return;
+    };
+    if cache.generation != shared.generation || cache.state.is_none() {
+        let gen = shared.generation;
+        cache.state = init_glitch_gpu_state_from_shared(shared);
+        cache.generation = gen;
+    }
 }
 
 /// Query availability, adapter metadata, f32 storage support, and GPU-capable modules (`G-012`).
@@ -552,8 +514,9 @@ pub fn glitch_gpu_status() -> GlitchGpuStatus {
         };
     }
 
-    let guard = gpu_lock().lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
+    let mut guard = gpu_lock().lock().unwrap_or_else(|e| e.into_inner());
+    sync_glitch_gpu_cache(&mut guard);
+    match guard.state.as_ref() {
         Some(st) => GlitchGpuStatus {
             available: true,
             adapter_name: st.adapter_name.clone(),
@@ -585,7 +548,9 @@ pub fn gpu_hash32_golden_test(inputs: &[u32]) -> Result<Vec<u32>, String> {
     }
 
     let mut guard = gpu_lock().lock().unwrap_or_else(|e| e.into_inner());
+    sync_glitch_gpu_cache(&mut guard);
     let st = guard
+        .state
         .as_mut()
         .ok_or_else(|| "No hardware GPU adapter available for glitch compute".to_string())?;
     if !st.ensure_pool(inputs.len(), 16) {
@@ -868,8 +833,8 @@ fn build_signal_inject_items(
     let band_count = module.param("band_count", 2.0).round().clamp(1.0, 128.0) as u32;
     let center_y = module.param("center_y", 0.36).clamp(0.0, 1.0);
     let center_jitter = module.param("center_jitter", 0.15).clamp(0.0, 0.5);
-    let mut min_t = to_out_px(module, module.param("min_thickness", 12.0).max(1.0), h, ref_h).max(1.0);
-    let mut max_t = to_out_px(module, module.param("max_thickness", 64.0).max(1.0), h, ref_h).max(min_t);
+    let mut min_t = to_out_px(module, module.param("min_thickness", 12.0).max(0.5), h, ref_h).max(0.5);
+    let mut max_t = to_out_px(module, module.param("max_thickness", 64.0).max(0.5), h, ref_h).max(min_t);
     let len_frac = module.param("length_frac", 1.0).clamp(0.01, 1.5);
     let edge_jitter = to_out_px(module, module.param("edge_jitter", 3.0).max(0.0), h, ref_h);
     let drift_px = to_out_px(module, module.param("drift_px_s", 0.0), h, ref_h) * (clock_f as f32 / 30.0);
@@ -899,17 +864,17 @@ fn build_signal_inject_items(
         .param("detached_count", 18.0)
         .round()
         .clamp(0.0, 2048.0) as u32;
-    let det_min_l = scale_ref_px(module.param("detached_min_len", 8.0).max(1.0), h, ref_h).max(1.0);
+    let det_min_l = to_out_px(module, module.param("detached_min_len", 8.0).max(1.0), h, ref_h).max(1.0);
     let det_max_l =
-        scale_ref_px(module.param("detached_max_len", 60.0).max(1.0), h, ref_h).max(det_min_l);
+        to_out_px(module, module.param("detached_max_len", 60.0).max(1.0), h, ref_h).max(det_min_l);
     let det_min_t =
-        scale_ref_px(module.param("detached_min_thick", 1.0).max(0.5), h, ref_h).max(0.5);
+        to_out_px(module, module.param("detached_min_thick", 1.0).max(0.5), h, ref_h).max(0.5);
     let det_max_t =
-        scale_ref_px(module.param("detached_max_thick", 5.0).max(0.5), h, ref_h).max(det_min_t);
+        to_out_px(module, module.param("detached_max_thick", 5.0).max(0.5), h, ref_h).max(det_min_t);
     let det_spread = module.param("detached_spread", 0.20).clamp(0.0, 1.0);
 
     let vline_count = module.param("vline_count", 0.0).round().clamp(0.0, 512.0) as u32;
-    let vline_w = scale_ref_px(module.param("vline_width", 1.5).max(0.25), h, ref_h).max(0.5);
+    let vline_w = to_out_px(module, module.param("vline_width", 1.5).max(0.25), h, ref_h).max(0.5);
     let vline_len = module.param("vline_length", 0.60).clamp(0.02, 1.5);
 
     let total_cap = ((band_count + det_count + vline_count) as usize).min(MAX_GLITCH_REGIONS);
@@ -1388,7 +1353,7 @@ pub fn try_execute_module_gpu(
                 "sine" => 1u32,
                 "constant" => 2u32,
                 "raster" | "raster_stripe" => 3u32,
-                "binary" => 4u32,
+                "binary_noise" | "binary" => 4u32,
                 _ => 0u32, // pulse
             };
             let overlap = match module.str_param("overlap_mode", "over") {
@@ -1406,6 +1371,12 @@ pub fn try_execute_module_gpu(
                 | (overlap << 10);
 
             let res_scale = h.max(1) as f32 / ref_h.max(1) as f32;
+            let detail_scale = module.param("detail_scale", 1.0).clamp(0.1, 8.0);
+            let fine_cell_ref = module.param("fine_cell_size", 3.0).clamp(0.5, 64.0);
+            let hole_w_px = to_out_px(module, module.param("hole_w", 40.0).clamp(1.0, 512.0) * detail_scale, h, ref_h).max(1.0);
+            let hole_h_px = to_out_px(module, module.param("hole_h", 8.0).clamp(1.0, 512.0) * detail_scale, h, ref_h).max(1.0);
+            let fine_cell_x = to_out_px(module, fine_cell_ref * detail_scale, h, ref_h).max(1.0);
+            let fine_cell_y = to_out_px(module, fine_cell_ref * (2.0 / 3.0) * detail_scale, h, ref_h).max(1.0);
             uniforms.f0 = [
                 pal[0][0],
                 pal[0][1],
@@ -1426,13 +1397,13 @@ pub fn try_execute_module_gpu(
             ];
             uniforms.f3 = [
                 module.param("amount", 1.0).clamp(0.0, 1.0),
-                scale_ref_px(module.param("feather", 1.0).max(0.0), h, ref_h),
+                to_out_px(module, module.param("feather", 1.0).max(0.0), h, ref_h),
                 module.param("coarse_hole_coverage", 0.18).clamp(0.0, 1.0),
                 module.param("fine_dropout", 0.12).clamp(0.0, 1.0),
             ];
             uniforms.f4 = [
-                scale_ref_px(module.param("hole_w", 40.0).max(1.0), h, ref_h).max(1.0),
-                scale_ref_px(module.param("hole_h", 8.0).max(1.0), h, ref_h).max(1.0),
+                hole_w_px,
+                hole_h_px,
                 module.param("carrier_freq", 90.0).clamp(0.0, 1024.0),
                 module.param("carrier_phase", 0.0),
             ];
@@ -1441,6 +1412,12 @@ pub fn try_execute_module_gpu(
                 module.param("static_amount", 0.25).clamp(0.0, 1.0),
                 res_scale.max(0.05),
                 module.param("coverage_target", 0.0).clamp(0.0, 1.0),
+            ];
+            uniforms.f6 = [
+                fine_cell_x,
+                fine_cell_y,
+                hole_w_px.max(2.0),
+                0.0,
             ];
 
             upload_regions = Some(items);
@@ -1464,9 +1441,10 @@ pub fn try_execute_module_gpu(
         }
     }
 
-    // Lock GPU device, ensure pooled buffers, upload, dispatch, and read back exact f32 buffers
+    // Lock shared GPU device, sync if GPU config changed, upload, dispatch, and read back exact f32 buffers
     let mut guard = gpu_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(st) = guard.as_mut() else {
+    sync_glitch_gpu_cache(&mut guard);
+    let Some(st) = guard.state.as_mut() else {
         return false;
     };
 
@@ -1877,10 +1855,11 @@ fn signal_inject_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var hit_hole: bool = false;
     var any_band_envelope: bool = false;
 
-    let seg_len = max(12.0 * res_scale, 4.0);
-    let fine_cell = max(1.0, floor(res_scale + 0.5));
-    let fcx = u32(floor(f32(gid.x) / fine_cell));
-    let fcy = u32(floor(f32(gid.y) / fine_cell));
+    let fine_cell_x = max(params.f6.x, 1.0);
+    let fine_cell_y = max(params.f6.y, 1.0);
+    let seg_len = max(params.f6.z, 2.0);
+    let fcx = gid.x;
+    let fcy = gid.y;
 
     for (var i: u32 = 0u; i < item_count; i = i + 1u) {
         let it = regions[i];
@@ -1917,26 +1896,44 @@ fn signal_inject_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var local_m = raw_m * it.r_params.x;
         if (kind == 0u) {
             any_band_envelope = true;
-            // Coarse rectangular holes (§7.3)
+            var is_hole: bool = false;
+            // Staggered two-tier coarse rectangular holes matching CPU eval_band_holes (§7.3)
             if (coarse_hole_cov > 0.0001) {
-                let hx = u32(max(0, i32(floor((t_coord + half_len) / hole_w))));
-                let hy = u32(max(0, i32(floor((n_coord + half_thick + ej_amp + 1.0) / hole_h))));
-                let hr = random01(mix4(item_hash, epoch, hx, hy));
-                if (hr < coarse_hole_cov) {
-                    hit_hole = true;
-                    if (hole_policy == 0u || hole_policy == 2u || hole_policy == 3u) {
-                        local_m = 0.0;
-                    } else {
-                        // RevealLower: skip this band so lower band/source shows
-                        continue;
+                let ry = u32(max(0, i32(floor((n_coord + half_thick + ej_amp + 1.0) / hole_h))));
+                let row_off = random01(mix3(item_hash, ry, 0x484f3031u)) * hole_w;
+                let row_sc = 0.55 + 0.90 * random01(mix3(item_hash, ry, 0x484f3032u));
+                let cw = max(hole_w * row_sc, 1.0);
+                let rx = u32(max(0, i32(floor((t_coord + half_len + row_off) / cw))));
+                let h1 = random01(mix4(item_hash, epoch, rx, ry));
+                if (h1 < coarse_hole_cov) {
+                    is_hole = true;
+                } else {
+                    let hw2 = max(hole_w * 0.45, 1.0);
+                    let hh2 = max(hole_h * 0.65, 1.0);
+                    let ry2 = u32(max(0, i32(floor((n_coord + half_thick + ej_amp + 1.0) / hh2))));
+                    let off2 = random01(mix3(item_hash, ry2, 0x484f3033u)) * hw2;
+                    let rx2 = u32(max(0, i32(floor((t_coord + half_len + off2) / hw2))));
+                    let h2 = random01(mix4(item_hash, epoch ^ 0x484f4c32u, rx2, ry2));
+                    if (h2 < coarse_hole_cov * 0.30) {
+                        is_hole = true;
                     }
                 }
             }
-            // Fine dropout modulation (§7.3)
-            if (local_m > 0.0 && fine_dropout > 0.0001) {
-                let fr = random01(mix4(item_hash, 0x46445250u, fcx, fcy));
+            // Crisp fine micro-dropout using configurable (fine_cell_x, fine_cell_y) (§7.3)
+            if (!is_hole && fine_dropout > 0.0001) {
+                let fx = u32(max(0, i32(floor((t_coord + half_len) / fine_cell_x))));
+                let fy = u32(max(0, i32(floor((n_coord + half_thick + ej_amp + 1.0) / fine_cell_y))));
+                let fr = random01(mix4(item_hash, 0x46445250u, fx, fy));
                 if (fr < fine_dropout) {
-                    local_m = local_m * (1.0 - fine_dropout);
+                    is_hole = true;
+                }
+            }
+            if (is_hole) {
+                hit_hole = true;
+                if (hole_policy == 0u || hole_policy == 2u || hole_policy == 3u) {
+                    local_m = 0.0;
+                } else {
+                    continue;
                 }
             }
         }

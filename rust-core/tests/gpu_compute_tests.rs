@@ -142,3 +142,71 @@ fn qa_035_gpu_compute_parity_and_software_toggle() {
 
     ds_engine_free(eng);
 }
+
+#[test]
+fn gpu_stale_adapter_recovery_rescan_and_glitch_shared_device_sync() {
+    use dither_core::ffi::ds_rescan_gpu_json;
+    use dither_core::glitch::gpu::{glitch_gpu_status, gpu_hash32_golden_test};
+    use dither_core::gpu::rescan_gpu;
+
+    let base = rescan_gpu();
+    let hw_adapters: Vec<_> = base.adapters.iter().filter(|a| a.is_hardware).cloned().collect();
+    if hw_adapters.is_empty() {
+        assert!(!base.diagnostics.is_empty(), "Missing GPU must report clear diagnostics");
+        return;
+    }
+
+    // 1. Stale/missing saved adapter name from another machine MUST auto-recover to hardware GPU!
+    let recovered = configure_gpu("auto", "Nonexistent GeForce RTX 9999 Ti");
+    assert_eq!(
+        recovered.active_backend, "gpu",
+        "Stale configured_adapter must auto-recover to best hardware GPU, diag={}",
+        recovered.diagnostics
+    );
+    assert!(
+        recovered.diagnostics.contains("unavailable") || !recovered.diagnostics.is_empty(),
+        "Recovered status must include clear diagnostic note"
+    );
+
+    // 2. Shared single device: Advanced Glitch MUST match Main FX GPU and track live switches!
+    let auto_st = configure_gpu("auto", "auto");
+    assert_eq!(auto_st.active_backend, "gpu");
+    let gl_auto = glitch_gpu_status();
+    assert!(gl_auto.available, "Glitch GPU must be active in auto mode");
+    assert_eq!(
+        gl_auto.adapter_name, auto_st.active_adapter,
+        "Main FX and Advanced Glitch must share the exact same active GPU"
+    );
+    let hashes = gpu_hash32_golden_test(&[0, 1, 42, 0xDEAD_BEEF]).expect("hash test on shared GPU");
+    assert_eq!(hashes.len(), 4);
+
+    // If a second hardware GPU exists (e.g. iGPU + dGPU), verify BOTH engines switch together cleanly
+    if let Some(other) = hw_adapters.iter().find(|a| a.name != auto_st.active_adapter) {
+        let sw = configure_gpu("gpu", &other.name);
+        assert_eq!(sw.active_backend, "gpu");
+        assert_eq!(sw.active_adapter, other.name);
+        let gl_sw = glitch_gpu_status();
+        assert!(gl_sw.available);
+        assert_eq!(gl_sw.adapter_name, other.name, "Glitch GPU must follow live adapter switch");
+        assert!(gpu_hash32_golden_test(&[7, 13, 99]).is_ok());
+    }
+
+    // Switching to software disables BOTH main FX and Glitch GPU
+    let off = configure_gpu("software", "auto");
+    assert_eq!(off.active_backend, "software");
+    assert!(!glitch_gpu_status().available);
+
+    // Restore Auto + verify FFI rescan endpoint
+    let restored = configure_gpu("auto", "auto");
+    assert_eq!(restored.active_backend, "gpu");
+    let eng = ds_engine_new();
+    let rptr = ds_rescan_gpu_json(eng);
+    let rjson: serde_json::Value = {
+        let s = unsafe { CStr::from_ptr(rptr) }.to_string_lossy().into_owned();
+        ds_free_string(rptr);
+        serde_json::from_str(&s).unwrap()
+    };
+    assert_eq!(rjson["active_backend"], "gpu");
+    assert!(!rjson["diagnostics"].as_str().unwrap_or("").is_empty());
+    ds_engine_free(eng);
+}

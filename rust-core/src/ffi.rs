@@ -3852,6 +3852,12 @@ pub extern "C" fn ds_get_gpu_info_json(_engine: *mut DitherEngine) -> *mut c_cha
 }
 
 #[no_mangle]
+pub extern "C" fn ds_rescan_gpu_json(_engine: *mut DitherEngine) -> *mut c_char {
+    let info = crate::gpu::rescan_gpu();
+    string_to_c(serde_json::to_string(&info).unwrap_or_else(|_| "{}".into()))
+}
+
+#[no_mangle]
 pub extern "C" fn ds_composition_command_json(
     engine: *mut DitherEngine,
     cmd_ptr: *const c_char,
