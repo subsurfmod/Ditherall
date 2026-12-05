@@ -8,6 +8,7 @@
 local UI = require("lib.ui")
 local SchemaInsp = require("lib.inspector")
 local Popovers = require("widgets.popovers")
+local GlitchInspector = require("widgets.glitch_inspector")
 local json = require("lib.json")
 
 local Inspector = {}
@@ -17,10 +18,12 @@ Inspector.scroll = 0
 Inspector.source_expanded = true
 Inspector.comp_master_expanded = true
 Inspector.clip_fx_expanded = true
+Inspector.transition_expanded = true
 Inspector._layer_expanded = {}
 Inspector._scale_linked = {}
 Inspector._eval_cache = { key = nil, values = {}, base_values = {}, domain_frames = {}, mapped_source_frame = nil }
 Inspector._speed_drag = nil
+Inspector._tr_drag = nil
 
 local BLEND_MODES = {
     { value = "Normal",     label = "Normal" },
@@ -638,7 +641,8 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
     -- Dragging an already-animated channel updates/inserts a keyframe at `cur_f` so edits take immediate effect.
     local function anim_slider(uid, label, path, base_v, min_v, max_v, sx, sy, sw, opts)
         opts = opts or {}
-        local kf_st, has_drv = kf_state_for(fx, path, cur_f, eval_cache)
+        local kf_st, has_drv, ch = kf_state_for(fx, path, cur_f, eval_cache)
+        local has_keys = (ch ~= nil and ch.keys ~= nil and #ch.keys > 0)
         local ev_txt, ev_num = eval_info_for(fx, path, opts.int, eval_cache)
         local s_opts = {}
         for k, v in pairs(opts) do s_opts[k] = v end
@@ -647,18 +651,18 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
         if ev_txt then s_opts.eval_text = ev_txt end
         if type(ev_num) == "number" then s_opts.eval_value = ev_num end
 
-        local shown_v = ((kf_st == "on" or kf_st == "between") and type(ev_num) == "number") and ev_num or base_v
+        local shown_v = (has_keys and type(ev_num) == "number") and ev_num or base_v
         local nv, chg, h, kfc, drvc = UI.slider(uid, label, shown_v, min_v, max_v, sx, sy, sw, s_opts)
         if drvc then
             open_prop_driver(path, label, min_v, max_v, opts.default, { x = sx + sw - 22, y = sy, w = 22, h = 22 }, opts.suffix or opts.unit or "")
             return base_v, false, h
         elseif kfc then
-            local kf_val = (kf_st == "on" or kf_st == "between") and ((type(ev_num) == "number") and ev_num or shown_v) or base_v
+            local kf_val = (has_keys or has_drv) and ((type(ev_num) == "number") and ev_num or shown_v) or base_v
             toggle_kf_authoritative(path, kf_val)
             return base_v, false, h
         elseif chg then
             if opts.int then nv = math.floor(nv + 0.5) end
-            if kf_st == "on" or kf_st == "between" then
+            if has_keys then
                 set_kf_authoritative(path, nv)
                 return nv, false, h
             end
@@ -943,8 +947,8 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
                 id_prefix = "dsp_" .. tostring(fx.id),
                 authoritative_kf = true,
                 eval_param = function(pid, base_v)
-                    local st_kf = kf_state_for(fx, sp_path(pid), cur_f, eval_cache, sp_alt_path(pid))
-                    if st_kf == "on" or st_kf == "between" then
+                    local _, _, ch = kf_state_for(fx, sp_path(pid), cur_f, eval_cache, sp_alt_path(pid))
+                    if ch and ch.keys and #ch.keys > 0 then
                         local _, ev_num = eval_info_for(fx, sp_path(pid), false, eval_cache, sp_alt_path(pid))
                         if type(ev_num) == "number" then return ev_num end
                     end
@@ -964,8 +968,9 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
                 toggle_kf = function(pid, cur_v)
                     toggle_kf_authoritative(sp_path(pid), cur_v)
                 end,
-                on_param_edit = function(pid, nv, kstate)
-                    if kstate == "on" or kstate == "between" then
+                on_param_edit = function(pid, nv)
+                    local _, _, ch = kf_state_for(fx, sp_path(pid), cur_f, eval_cache, sp_alt_path(pid))
+                    if ch and ch.keys and #ch.keys > 0 then
                         set_kf_authoritative(sp_path(pid), nv)
                         return true
                     end
@@ -1046,10 +1051,14 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
                 if d_ch then dirty_fx = true end
             end
         end
+    elseif fx.kind == "AdvancedGlitch" then
+        local ny, g_ch = GlitchInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider, open_prop_driver)
+        cy = ny
+        if g_ch then dirty_fx = true end
     end
 
     -- Authoritative Schema-Driven Parameters for ALL Effects (reuses `lib/inspector.lua` — Basic|Advanced, show_when, ◇, f & live eval!)
-    if sc and sc.params and #sc.params > 0 and not is_spectral_dither then
+    if sc and sc.params and #sc.params > 0 and not is_spectral_dither and fx.kind ~= "AdvancedGlitch" then
         local schema_path = function(pid)
             if fx.kind == "Dither" and (pid == "spread_mul" or pid == "bias_add") then
                 return "dither." .. pid
@@ -1060,8 +1069,8 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
             algo_info = dither_algo_info,
             authoritative_kf = true,
             eval_param = function(layer, pid, def)
-                local st_kf = kf_state_for(fx, schema_path(pid), cur_f, eval_cache, pid)
-                if st_kf == "on" or st_kf == "between" then
+                local _, _, ch = kf_state_for(fx, schema_path(pid), cur_f, eval_cache, pid)
+                if ch and ch.keys and #ch.keys > 0 then
                     local _, ev_num = eval_info_for(fx, schema_path(pid), false, eval_cache, pid)
                     if type(ev_num) == "number" then return ev_num end
                 end
@@ -1086,8 +1095,9 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
             open_driver = function(_, pid, lbl, mn, mx, def, anchor, unit)
                 open_prop_driver(schema_path(pid), lbl, mn, mx, def, anchor, unit)
             end,
-            on_param_edit = function(layer, pid, nv, kstate)
-                if kstate == "on" or kstate == "between" then
+            on_param_edit = function(layer, pid, nv)
+                local _, _, ch = kf_state_for(fx, schema_path(pid), cur_f, eval_cache, pid)
+                if ch and ch.keys and #ch.keys > 0 then
                     set_kf_authoritative(schema_path(pid), nv)
                     return true
                 end
@@ -1097,6 +1107,34 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
         })
         if p_ch then dirty_fx = true end
         cy = cy + p_h
+    end
+
+    -- Explicit non-destructive Legacy GlitchSlice -> AdvancedGlitch upgrade banner (`GLT-062`)
+    if fx.kind == "GlitchSlice" then
+        UI.dotted_hline(x, cy + 2, w)
+        cy = cy + 8
+        local up_msg = "Legacy Glitch Slice stays intact unless upgraded. Convert in-place to modular Advanced Glitch (26 modules, events, macros)."
+        love.graphics.setFont(UI.fonts.xs)
+        local _, up_lines = UI.fonts.xs:getWrap(up_msg, math.max(40, w - 12))
+        local bh = #up_lines * (UI.fonts.xs:getHeight() + 2) + 38
+        UI.set_color(UI.theme.accent_bg)
+        love.graphics.rectangle("fill", x, cy, w, bh)
+        UI.solid_rect_outline(x, cy, w, bh, UI.theme.accent or UI.theme.border_solid)
+        UI.set_color(UI.theme.text)
+        love.graphics.printf(up_msg, x + 6, cy + 6, math.max(40, w - 12), "left")
+        if UI.button("fx_upg_gl_" .. tostring(fx.id), "Upgrade to Advanced Glitch", x + 6, cy + bh - 28, w - 12, 22, {
+            primary = true, font = UI.fonts.xs, align = "center",
+            tooltip = "Convert this legacy GlitchSlice into AdvancedGlitch preserving exact settings & keyframes (GLT-062)",
+        }) then
+            dispatch("fx.upgrade_glitch_slice", {
+                comp_id = comp_id,
+                clip_id = clip_id,
+                scope = owner_scope,
+                owner_id = owner_id,
+                effect_id = fx.id,
+            })
+        end
+        cy = cy + bh + 6
     end
 
     -- Contextual Interactive Multi-Stop Gradient Editor ONLY if schema declares `supports_gradient` (NEVER shown on FilmGrain!)
@@ -1222,6 +1260,14 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
             { value = "selector", label = "Spatial Selector Field" },
             { value = "source_b", label = "Switch Slot B" },
         },
+        AdvancedGlitch = {
+            { value = "mask", label = "Group Damage Mask" },
+            { value = "coverage", label = "Corruption Coverage" },
+            { value = "displacement_x", label = "Displacement X" },
+            { value = "displacement_y", label = "Displacement Y" },
+            { value = "temporal_delay", label = "Temporal Delay" },
+            { value = "emission_mask", label = "Emission Mask" },
+        },
     }
     local ftargets = FIELD_TARGETS_BY_KIND[fx.kind]
     if ftargets then
@@ -1236,8 +1282,9 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
         love.graphics.print(UI.truncate(UI.fonts.xs, "SPATIAL FIELD MAP (" .. tostring(fb_count) .. ")", math.max(0, w - bind_w - 6)), x, cy + 3)
         if UI.button("fb_add_" .. tostring(fx.id), bind_lbl, x + w - bind_w, cy, bind_w, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Route a layer or procedural generator field to modulate a parameter spatially" }) then
             local def_p = ftargets[1].value
-            local def_out_min = (def_p == "input_b" or def_p == "guide") and -1.0 or -0.5
-            local def_out_max = (def_p == "input_b" or def_p == "guide") and 1.0 or 0.5
+            local is_mask_p = (def_p == "mask" or def_p == "coverage" or def_p == "emission_mask")
+            local def_out_min = is_mask_p and 0.0 or ((def_p == "input_b" or def_p == "guide") and -1.0 or -0.5)
+            local def_out_max = is_mask_p and 1.0 or ((def_p == "input_b" or def_p == "guide") and 1.0 or 0.5)
             local def_ch = (def_p == "input_b" or def_p == "guide") and "signed_luma" or "luma"
             fx.field_bindings[#fx.field_bindings + 1] = {
                 param_id = def_p,
@@ -1248,8 +1295,8 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
                 out_min = def_out_min,
                 out_max = def_out_max,
                 invert = false,
-                strength = 0.5,
-                combine = (def_p == "input_b" or def_p == "guide") and "replace" or "add",
+                strength = is_mask_p and 1.0 or 0.5,
+                combine = (is_mask_p or def_p == "input_b" or def_p == "guide") and "replace" or "add",
                 address = "clamp",
                 enabled = true,
             }
@@ -1611,6 +1658,10 @@ local function reset_effect_to_defaults(fx, catalog)
         if algo == "SpectralPhosphor" then
             fx.dither_config.dither.spectral = SchemaInsp.default_spectral_settings()
         end
+    elseif fx.kind == "AdvancedGlitch" then
+        fx.glitch_group = GlitchInspector.make_default_group()
+        fx.params.master_mix = fx.glitch_group.master_mix
+        fx.params.seed = fx.glitch_group.seed
     end
 end
 
@@ -1852,6 +1903,221 @@ local function draw_fx_row(fx, idx, list, fx_ctx, rx, ry, rw, is_sel, uid_prefix
     end
 
     return row_h + 3, selected_now, mutated, removed
+end
+
+local TRANSITION_IN_OPTS = {
+    { value = "none",                    label = "None (Hard Cut)" },
+    { value = "cross_dissolve",          label = "Cross Dissolve",              sub = "Built-In" },
+    { value = "dip_to_color",            label = "Dip to Color",                sub = "Built-In" },
+    { value = "wipe",                    label = "Directional Wipe",            sub = "Built-In" },
+    { value = "ordered_dissolve",        label = "Ordered Bayer Dissolve",      sub = "Built-In" },
+    { value = "palette_morph",           label = "Palette Morph",               sub = "Built-In" },
+    { value = "pixel_dissolve",          label = "Pixel Dissolve",              sub = "Built-In" },
+    { value = "signal_tear",             label = "Signal Tear",                 sub = "Built-In" },
+    { value = "datamosh_bridge",         label = "Datamosh Bridge",             sub = "Built-In" },
+    { value = "halftone_wipe",           label = "Halftone Wipe",               sub = "Built-In" },
+    { value = "crt_power_cycle",         label = "CRT Power Cycle",             sub = "Built-In" },
+    { value = "digital_breakdown",       label = "Digital Breakdown",           sub = "Glitch" },
+    { value = "packet_loss",             label = "Packet Loss",                 sub = "Glitch" },
+    { value = "channel_swap",            label = "Channel Swap",                sub = "Glitch" },
+    { value = "datamosh_cut",            label = "Datamosh Cut",                sub = "Glitch" },
+    { value = "signal_reboot",           label = "Signal Reboot",               sub = "Glitch" },
+    { value = "raster_collapse",         label = "Raster Collapse",             sub = "Glitch" },
+    { value = "pixel_streaming",         label = "Pixel Streaming",             sub = "Glitch" },
+    { value = "frequency_dissolve",      label = "Frequency Dissolve",          sub = "Glitch" },
+    { value = "bit_plane_transition",    label = "Bit-Plane Transition",        sub = "Glitch" },
+    { value = "fragment_reconstruction", label = "Fragment Reconstruction",     sub = "Glitch" },
+    { value = "interface_hack",          label = "Interface Hack",              sub = "Glitch" },
+}
+
+local HANDLE_POLICY_OPTS = {
+    { value = "freeze",  label = "Freeze" },
+    { value = "shorten", label = "Shorten" },
+    { value = "fade",    label = "Fade" },
+}
+
+local CORRUPTION_BRUSH_MODES = {
+    { value = "effect",    label = "Scalar Coverage" },
+    { value = "direction", label = "Vector XY" },
+    { value = "density",   label = "Temporal Delay" },
+    { value = "erase",     label = "Erase" },
+}
+
+local function draw_clip_transition_section(c, clip_tid, locked, ix, dy, iw, dispatch)
+    local tr = (type(c.transition_in) == "table") and c.transition_in or nil
+    local hdr_lbl = tr and ("Transition In · " .. tostring(tr.kind or "cross_dissolve")) or "Transition In"
+    local exp, hh = UI.group_header("cp_tr_in_hdr", hdr_lbl, Inspector.transition_expanded, ix, dy, iw)
+    Inspector.transition_expanded = exp
+    dy = dy + hh
+    if not exp then return dy end
+
+    local drag = Inspector._tr_drag
+    if drag and drag.clip_id ~= c.id then
+        Inspector._tr_drag = nil
+        drag = nil
+    end
+    local cur = drag and drag.tr or tr
+
+    local function clone_tr(src, kind_override)
+        local k = kind_override or (src and src.kind) or "cross_dissolve"
+        return {
+            kind = k,
+            duration_frames = math.max(1, math.min(120, math.floor((src and src.duration_frames) or 15))),
+            alignment = (src and src.alignment) or "center",
+            angle_deg = (src and (src.angle_deg or src.direction_deg)) or 0.0,
+            direction_deg = (src and (src.direction_deg or src.angle_deg)) or 0.0,
+            severity = (src and src.severity ~= nil) and src.severity or 0.65,
+            cell_size = (src and src.cell_size) or 4.0,
+            softness = (src and src.softness) or 0.04,
+            seed = math.floor((src and src.seed) or 42),
+            handle_policy = (src and src.handle_policy) or "freeze",
+            color = (src and type(src.color) == "table") and { src.color[1] or 0, src.color[2] or 0, src.color[3] or 0 } or { 0, 0, 0 },
+            audio_crossfade = (not src) or (src.audio_crossfade ~= false),
+        }
+    end
+
+    local function commit_tr(t)
+        Inspector._tr_drag = nil
+        dispatch("nle.command", {
+            op = "set_transition",
+            track_id = clip_tid,
+            clip_id = c.id,
+            kind = t.kind,
+            duration_frames = t.duration_frames,
+            severity = t.severity,
+            angle_deg = t.angle_deg,
+            direction_deg = t.direction_deg,
+            seed = t.seed,
+            handle_policy = t.handle_policy,
+            transition = t,
+        })
+    end
+
+    local cur_kind = (cur and cur.kind) or "none"
+    local nk, nkch, nkh = UI.select_list("cp_tr_kind", "Transition Type", TRANSITION_IN_OPTS, cur_kind, ix, dy, iw, { disabled = locked })
+    if nkch then
+        if nk == "none" then
+            Inspector._tr_drag = nil
+            dispatch("nle.command", { op = "remove_transition", track_id = clip_tid, clip_id = c.id })
+        else
+            commit_tr(clone_tr(cur, nk))
+        end
+    end
+    dy = dy + nkh + 2
+
+    if cur and cur.kind and cur.kind ~= "none" then
+        local function slider_tr(sid, lbl, field, val, lo, hi, opts)
+            local nv, ch, sh = UI.slider(sid, lbl, val, lo, hi, ix, dy, iw, opts)
+            if ch then
+                local nxt = clone_tr(cur)
+                nxt[field] = opts.int and math.floor(nv + 0.5) or nv
+                if field == "direction_deg" then nxt.angle_deg = nxt.direction_deg end
+                if UI.active_id == sid and UI.down and not UI.released then
+                    Inspector._tr_drag = { clip_id = c.id, track_id = clip_tid, sid = sid, tr = nxt }
+                    cur = nxt
+                else
+                    commit_tr(nxt)
+                end
+            elseif Inspector._tr_drag and Inspector._tr_drag.sid == sid and (UI.released or (not UI.down and UI.active_id ~= sid)) then
+                commit_tr(Inspector._tr_drag.tr)
+            end
+            dy = dy + sh
+        end
+
+        slider_tr("cp_tr_dur", "Duration", "duration_frames", cur.duration_frames or 15, 1, 120, { int = true, default = 15, suffix = " f", disabled = locked })
+        slider_tr("cp_tr_sev", "Severity", "severity", cur.severity ~= nil and cur.severity or 0.65, 0.0, 1.0, { default = 0.65, disabled = locked })
+        slider_tr("cp_tr_dir", "Direction", "direction_deg", cur.direction_deg or cur.angle_deg or 0.0, -180.0, 180.0, { default = 0.0, suffix = "°", disabled = locked })
+        slider_tr("cp_tr_sd",  "Seed", "seed", cur.seed or 42, 0, 9999, { int = true, default = 42, disabled = locked })
+
+        local hp, hpch, hph = UI.switcher("cp_tr_hp", "Handle Policy", HANDLE_POLICY_OPTS, cur.handle_policy or "freeze", ix, dy, iw)
+        if hpch and not locked then
+            local nxt = clone_tr(cur)
+            nxt.handle_policy = hp
+            commit_tr(nxt)
+        end
+        dy = dy + hph + 2
+
+        if UI.button("cp_tr_rm", "Remove Transition", ix, dy, iw, 24, { danger = true, disabled = locked, font = UI.fonts.xs, align = "center" }) then
+            Inspector._tr_drag = nil
+            dispatch("nle.command", { op = "remove_transition", track_id = clip_tid, clip_id = c.id })
+        end
+        dy = dy + 30
+    end
+    return dy
+end
+
+local function draw_corruption_brush_section(ix, dy, iw, state, dispatch)
+    UI.dotted_hline(ix, dy + 4, iw)
+    dy = dy + 10
+    love.graphics.setFont(UI.fonts.xs)
+    UI.set_color(UI.theme.accent or UI.theme.text)
+    love.graphics.print(UI.truncate(UI.fonts.xs, "CORRUPTION MAP BRUSH", iw), ix, dy)
+    dy = dy + 17
+
+    state.labs = state.labs or {}
+    if type(state.labs.brush) ~= "table" then
+        state.labs.brush = { enabled = false, mode = "effect", radius = 32, hardness = 0.65, opacity = 0.85 }
+    end
+    local b = state.labs.brush
+
+    local function sync_brush(mode_changed)
+        local cfg = {
+            enabled = b.enabled == true,
+            mode = b.mode or "effect",
+            radius = b.radius or 32,
+            hardness = b.hardness or 0.65,
+            opacity = b.opacity or 0.85,
+        }
+        state.labs.brush = cfg
+        dispatch("labs.brush_config", cfg)
+        if mode_changed then
+            dispatch("labs.brush_set_mode", {
+                mode = cfg.mode,
+                enabled = cfg.enabled,
+                radius = cfg.radius,
+                opacity = cfg.opacity,
+            })
+        end
+    end
+
+    local en, ech, eh = UI.toggle("mk_cb_en", "Paint Corruption Map on Viewport", b.enabled == true, ix, dy, iw, {
+        tooltip = "Toggle viewport brush painting directly into the non-destructive corruption map",
+    })
+    if ech then
+        b.enabled = en
+        sync_brush(true)
+    end
+    dy = dy + eh + 2
+
+    local bm, bmch, bmh = UI.switcher("mk_cb_mode", "Channel Mode", CORRUPTION_BRUSH_MODES, b.mode or "effect", ix, dy, iw)
+    if bmch then
+        b.mode = bm
+        sync_brush(true)
+    end
+    dy = dy + bmh + 2
+
+    local rv, rch, rh = UI.slider("mk_cb_rad", "Brush Radius", b.radius or 32, 2, 256, ix, dy, iw, { int = true, default = 32, suffix = " px" })
+    if rch then b.radius = math.floor(rv + 0.5); sync_brush(false) end
+    dy = dy + rh
+
+    local ov, och, oh = UI.slider("mk_cb_op", "Brush Opacity", b.opacity ~= nil and b.opacity or 0.85, 0.0, 1.0, ix, dy, iw, { default = 0.85 })
+    if och then b.opacity = ov; sync_brush(false) end
+    dy = dy + oh + 4
+
+    local half_w = math.floor((iw - 4) * 0.5)
+    if UI.button("mk_cb_undo", "Undo Stroke", ix, dy, half_w, 24, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+        dispatch("labs.brush_undo", {})
+    end
+    if UI.button("mk_cb_clr", "Clear Strokes", ix + half_w + 4, dy, iw - half_w - 4, 24, { danger = true, font = UI.fonts.xs, align = "center" }) then
+        dispatch("labs.brush_clear", { mode = b.mode or "effect" })
+    end
+    dy = dy + 28
+
+    local cnt = (state.labs and state.labs.brush_strokes) or 0
+    love.graphics.setFont(UI.fonts.xs)
+    UI.set_color(UI.theme.text_muted)
+    love.graphics.print(UI.truncate(UI.fonts.xs, string.format("Brush: %s · %d stroke(s)", b.enabled and "ACTIVE" or "OFF", cnt), iw), ix, dy)
+    return dy + 18
 end
 
 -- Draw full contextual inspector inside `(x, y, w, h)`.
@@ -2379,6 +2645,9 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
                 end
                 dy = dy + 32
             end
+
+            -- Collapsible Transition In section (all built-in + 11 Glitch Transitions)
+            dy = draw_clip_transition_section(c, clip_tid, speed_st.locked, ix, dy + 4, iw, dispatch)
         else
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
@@ -2424,6 +2693,9 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             love.graphics.printf(msg, ix, dy + 6, iw, "left")
             dy = dy + 6 + math.max(1, #mlines) * (UI.fonts.xs:getHeight() + 2) + 8
         end
+
+        -- Inline Corruption Map Brush controls (Scalar Coverage | Vector XY | Temporal Delay | Erase)
+        dy = draw_corruption_brush_section(ix, dy, iw, state, dispatch)
 
     elseif Inspector.tab == "motion" then
         -- Quick Motion & Seamless Loop Panel (Video Workspace only — UX-25)

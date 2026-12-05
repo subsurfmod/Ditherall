@@ -81,8 +81,9 @@ Actions.MENUS = {
     },
     {
         id = "effects", label = "Effects", items = {
-            { id = "fx.add_dither",        label = "Add Dither Engine Pass",     shortcut = "" },
-            { id = "fx.add_spectral",      label = "Add Spectral Phosphor Pass", shortcut = "" },
+            { id = "fx.add_dither",          label = "Add Dither Engine Pass",               shortcut = "" },
+            { id = "fx.add_advanced_glitch", label = "Advanced Glitch & Signal Corruption",  shortcut = "" },
+            { id = "fx.add_spectral",        label = "Add Spectral Phosphor Pass",           shortcut = "" },
             { id = "fx.add_rutt_etra",     label = "Add Rutt/Etra Scanlines",    shortcut = "" },
             { id = "fx.add_crt",           label = "Add CRT Scanlines",          shortcut = "" },
             { id = "fx.add_vhs_overlay",   label = "Add VHS Camcorder Overlay",  shortcut = "" },

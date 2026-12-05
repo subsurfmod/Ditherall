@@ -663,65 +663,70 @@ pub fn fx_vhs_overlay_v2(
         Vec::new()
     };
 
-    // O(N) 2-pass separable box blur (tent kernel) for true soft CRT phosphor bloom halo
+    // O(N) 2-pass separable box blur (tent kernel) for true soft CRT phosphor bloom halo:
+    // skips empty rows and runs both horizontal and vertical passes in parallel without a full col_pref buffer.
     let glow_buf: Vec<[f32; 4]> = if osd_opacity > 1e-4 && osd_glow > 1e-4 {
         let glow_rad = ((base_unit * (1.5 + 3.8 * osd_glow)).round() as usize).clamp(2, 26);
         let box_blur_pass = |src_buf: &[[f32; 4]]| -> Vec<[f32; 4]> {
             let mut tmp = vec![[0.0f32; 4]; n];
             tmp.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
                 let row = &src_buf[y * wi..(y + 1) * wi];
-                let mut pref = vec![[0.0f32; 4]; wi + 1];
-                for x in 0..wi {
-                    let p = pref[x];
+                if !row.iter().any(|p| p[3] > 0.0) {
+                    return;
+                }
+                let mut acc = [0.0f32; 4];
+                let init_end = (glow_rad + 1).min(wi);
+                for x in 0..init_end {
                     let v = row[x];
-                    pref[x + 1] = [p[0] + v[0], p[1] + v[1], p[2] + v[2], p[3] + v[3]];
+                    acc[0] += v[0]; acc[1] += v[1]; acc[2] += v[2]; acc[3] += v[3];
                 }
                 for x in 0..wi {
                     let x0 = x.saturating_sub(glow_rad);
                     let x1 = (x + glow_rad + 1).min(wi);
                     let inv = 1.0 / ((x1 - x0) as f32);
-                    let a = pref[x0];
-                    let b = pref[x1];
-                    dst[x] = [
-                        (b[0] - a[0]) * inv,
-                        (b[1] - a[1]) * inv,
-                        (b[2] - a[2]) * inv,
-                        (b[3] - a[3]) * inv,
-                    ];
+                    dst[x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+                    if x >= glow_rad {
+                        let o = row[x - glow_rad];
+                        acc[0] -= o[0]; acc[1] -= o[1]; acc[2] -= o[2]; acc[3] -= o[3];
+                    }
+                    if x + glow_rad + 1 < wi {
+                        let add = row[x + glow_rad + 1];
+                        acc[0] += add[0]; acc[1] += add[1]; acc[2] += add[2]; acc[3] += add[3];
+                    }
                 }
             });
+            let row_active: Vec<bool> = (0..hi)
+                .into_par_iter()
+                .map(|y| tmp[y * wi..(y + 1) * wi].iter().any(|p| p[3] > 0.0))
+                .collect();
             let mut out_b = vec![[0.0f32; 4]; n];
-            // Vertical pass via column prefix sums over stripes
-            let mut col_pref = vec![[0.0f32; 4]; (hi + 1) * wi];
-            for y in 0..hi {
-                let prev = y * wi;
-                let curr = (y + 1) * wi;
-                for x in 0..wi {
-                    let p = col_pref[prev + x];
-                    let v = tmp[prev + x];
-                    col_pref[curr + x] = [p[0] + v[0], p[1] + v[1], p[2] + v[2], p[3] + v[3]];
-                }
-            }
             out_b.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
                 let y0 = y.saturating_sub(glow_rad);
                 let y1 = (y + glow_rad + 1).min(hi);
+                if !(y0..y1).any(|ry| row_active[ry]) {
+                    return;
+                }
                 let inv = 1.0 / ((y1 - y0) as f32);
-                let r0 = y0 * wi;
-                let r1 = y1 * wi;
+                for ry in y0..y1 {
+                    if !row_active[ry] { continue; }
+                    let srow = &tmp[ry * wi..(ry + 1) * wi];
+                    for x in 0..wi {
+                        let v = srow[x];
+                        dst[x][0] += v[0];
+                        dst[x][1] += v[1];
+                        dst[x][2] += v[2];
+                        dst[x][3] += v[3];
+                    }
+                }
                 for x in 0..wi {
-                    let a = col_pref[r0 + x];
-                    let b = col_pref[r1 + x];
-                    dst[x] = [
-                        (b[0] - a[0]) * inv,
-                        (b[1] - a[1]) * inv,
-                        (b[2] - a[2]) * inv,
-                        (b[3] - a[3]) * inv,
-                    ];
+                    dst[x][0] *= inv;
+                    dst[x][1] *= inv;
+                    dst[x][2] *= inv;
+                    dst[x][3] *= inv;
                 }
             });
             out_b
         };
-        // Premultiply OSD color by alpha so bloom radiates true colored light
         let premul: Vec<[f32; 4]> = osd
             .rgba
             .par_iter()

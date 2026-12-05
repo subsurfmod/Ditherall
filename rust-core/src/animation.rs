@@ -1849,6 +1849,34 @@ pub fn normalize_channel_path_for_layer(layer: &EffectLayer, path: &str) -> Stri
             return cid.to_string();
         }
     }
+    if layer.kind == EffectKind::AdvancedGlitch {
+        if no_params == "master_mix" || no_params == "seed" || no_params == "preview_ref_frame" {
+            return no_params.to_string();
+        }
+        if let Some(mid) = no_params.strip_prefix("macro.") {
+            return format!("macro.{}", mid.trim());
+        }
+        if let Some(mid) = no_params.strip_prefix("macro_") {
+            if layer
+                .glitch_group
+                .as_ref()
+                .map(|g| g.macros.iter().any(|m| m.id == mid.trim()))
+                .unwrap_or(false)
+            {
+                return format!("macro.{}", mid.trim());
+            }
+        }
+        if let Some(rest) = no_params.strip_prefix("mod.") {
+            if let Some((mod_id, param_id)) = rest.split_once('.') {
+                return format!("mod.{}.{}", mod_id.trim(), param_id.trim());
+            }
+        }
+        if let Some(rest) = no_params.strip_prefix("evt.") {
+            if let Some((track_id, field)) = rest.split_once('.') {
+                return format!("evt.{}.{}", track_id.trim(), field.trim());
+            }
+        }
+    }
     no_params.to_string()
 }
 
@@ -1918,6 +1946,7 @@ fn effect_kind_name(kind: EffectKind) -> &'static str {
         EffectKind::SpatialSwitch => "SpatialSwitch",
         EffectKind::VirtualRescan => "VirtualRescan",
         EffectKind::RecursiveSilhouettes => "RecursiveSilhouettes",
+        EffectKind::AdvancedGlitch => "AdvancedGlitch",
         EffectKind::Unknown => "Unknown",
     }
 }
@@ -2052,6 +2081,76 @@ pub fn read_layer_param_path(layer: &EffectLayer, path: &str) -> Option<f64> {
             return SpectralSettings::preset_floral_spectral()
                 .read_numeric_param(cid)
                 .map(|(v, _, _)| v);
+        }
+    }
+
+    if layer.kind == EffectKind::AdvancedGlitch {
+        if no_params == "master_mix" {
+            return Some(
+                layer
+                    .glitch_group
+                    .as_ref()
+                    .map(|g| g.master_mix as f64)
+                    .or_else(|| layer.params.get("master_mix").copied().map(|v| v as f64))
+                    .unwrap_or(1.0),
+            );
+        }
+        if no_params == "seed" {
+            return Some(
+                layer
+                    .glitch_group
+                    .as_ref()
+                    .map(|g| g.seed as f64)
+                    .or_else(|| layer.params.get("seed").copied().map(|v| v as f64))
+                    .unwrap_or(4287.0),
+            );
+        }
+        if no_params == "preview_ref_frame" {
+            return Some(
+                layer
+                    .glitch_group
+                    .as_ref()
+                    .map(|g| g.preview_ref_frame as f64)
+                    .or_else(|| layer.params.get("preview_ref_frame").copied().map(|v| v as f64))
+                    .unwrap_or(0.0),
+            );
+        }
+        if let Some(mid) = no_params
+            .strip_prefix("macro.")
+            .or_else(|| no_params.strip_prefix("macro_"))
+        {
+            if let Some(ref g) = layer.glitch_group {
+                if let Some(m) = g.macros.iter().find(|x| x.id == mid.trim()) {
+                    return Some(m.value as f64);
+                }
+            }
+            return None;
+        }
+        if let Some(rest) = no_params.strip_prefix("mod.") {
+            if let Some((mod_id, param_id)) = rest.split_once('.') {
+                if let Some(ref g) = layer.glitch_group {
+                    if let Some(m) = g.modules.iter().find(|m| m.id == mod_id.trim()) {
+                        let pid = param_id.trim();
+                        if pid == "seed_offset" {
+                            return Some(m.seed_offset as f64);
+                        }
+                        return m.params.get(pid).copied().map(|v| v as f64);
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(rest) = no_params.strip_prefix("evt.") {
+            if let Some((track_id, field)) = rest.split_once('.') {
+                if field.trim() == "peak" {
+                    if let Some(ref g) = layer.glitch_group {
+                        if let Some(tr) = g.event_tracks.iter().find(|t| t.id == track_id.trim()) {
+                            return Some(tr.default_peak as f64);
+                        }
+                    }
+                }
+            }
+            return None;
         }
     }
 
@@ -2215,6 +2314,77 @@ pub fn write_layer_param_path(layer: &mut EffectLayer, path: &str, value: f64) {
                 });
             if let Some(stored) = sp.write_numeric_param(cid, value) {
                 layer.params.insert(cid.to_string(), stored);
+            }
+            return;
+        }
+    }
+
+    // GLT-069 / GLT-071 / GLT-072: Stable-ID AdvancedGlitch parameter addressing
+    if layer.kind == EffectKind::AdvancedGlitch {
+        if no_params == "master_mix" {
+            let clamped = vf.clamp(0.0, 1.0);
+            let g = layer.glitch_group.get_or_insert_with(crate::glitch::GlitchGroup::default);
+            g.master_mix = clamped;
+            layer.params.insert("master_mix".into(), clamped);
+            return;
+        }
+        if no_params == "seed" {
+            let s = vf.round().clamp(0.0, 16_777_215.0);
+            let g = layer.glitch_group.get_or_insert_with(crate::glitch::GlitchGroup::default);
+            g.seed = s as u32;
+            layer.params.insert("seed".into(), s);
+            return;
+        }
+        if no_params == "preview_ref_frame" {
+            let f = vf.round().clamp(-10000.0, 100000.0);
+            let g = layer.glitch_group.get_or_insert_with(crate::glitch::GlitchGroup::default);
+            g.preview_ref_frame = f as i64;
+            layer.params.insert("preview_ref_frame".into(), f);
+            return;
+        }
+        if let Some(mid) = no_params
+            .strip_prefix("macro.")
+            .or_else(|| no_params.strip_prefix("macro_"))
+        {
+            let mid = mid.trim();
+            if let Some(ref mut g) = layer.glitch_group {
+                if let Some(m) = g.macros.iter_mut().find(|x| x.id == mid) {
+                    let clamped = vf.clamp(0.0, 1.0);
+                    m.value = clamped;
+                    let pk = format!("macro_{mid}");
+                    if layer.params.contains_key(&pk) {
+                        layer.params.insert(pk, clamped);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(rest) = no_params.strip_prefix("mod.") {
+            if let Some((mod_id, param_id)) = rest.split_once('.') {
+                let mod_id = mod_id.trim();
+                let pid = param_id.trim();
+                if let Some(ref mut g) = layer.glitch_group {
+                    if let Some(m) = g.modules.iter_mut().find(|m| m.id == mod_id) {
+                        if pid == "seed_offset" {
+                            m.seed_offset = vf.round().max(0.0) as u32;
+                        } else if m.params.contains_key(pid) {
+                            m.params.insert(pid.to_string(), vf);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(rest) = no_params.strip_prefix("evt.") {
+            if let Some((track_id, field)) = rest.split_once('.') {
+                if field.trim() == "peak" {
+                    let tid = track_id.trim();
+                    if let Some(ref mut g) = layer.glitch_group {
+                        if let Some(tr) = g.event_tracks.iter_mut().find(|t| t.id == tid) {
+                            tr.default_peak = vf.clamp(0.0, 10.0);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -2546,6 +2716,132 @@ pub fn validate_channel_path_for_layer(
                 let base = layer.params.get(cid).copied().map(|v| v as f64).unwrap_or(sp_val);
                 return Ok((base, Some(lo), Some(hi)));
             }
+        }
+    }
+
+    if layer.kind == EffectKind::AdvancedGlitch {
+        if no_params == "master_mix" {
+            let base = layer
+                .glitch_group
+                .as_ref()
+                .map(|g| g.master_mix as f64)
+                .or_else(|| layer.params.get("master_mix").copied().map(|v| v as f64))
+                .unwrap_or(1.0);
+            return Ok((base, Some(0.0), Some(1.0)));
+        }
+        if no_params == "seed" {
+            let base = layer
+                .glitch_group
+                .as_ref()
+                .map(|g| g.seed as f64)
+                .or_else(|| layer.params.get("seed").copied().map(|v| v as f64))
+                .unwrap_or(4287.0);
+            return Ok((base, Some(0.0), Some(16_777_215.0)));
+        }
+        if no_params == "preview_ref_frame" {
+            let base = layer
+                .glitch_group
+                .as_ref()
+                .map(|g| g.preview_ref_frame as f64)
+                .or_else(|| layer.params.get("preview_ref_frame").copied().map(|v| v as f64))
+                .unwrap_or(0.0);
+            return Ok((base, Some(-1000.0), Some(100_000.0)));
+        }
+        if let Some(mid) = no_params
+            .strip_prefix("macro.")
+            .or_else(|| no_params.strip_prefix("macro_"))
+        {
+            let mid = mid.trim();
+            if let Some(ref g) = layer.glitch_group {
+                if let Some(m) = g.macros.iter().find(|x| x.id == mid) {
+                    return Ok((m.value as f64, Some(0.0), Some(1.0)));
+                }
+            }
+            return Err(format!(
+                "Glitch macro '{}' not found on effect '{}'",
+                mid, layer.name
+            ));
+        }
+        if let Some(rest) = no_params.strip_prefix("mod.") {
+            if let Some((mod_id, param_id)) = rest.split_once('.') {
+                let mod_id = mod_id.trim();
+                let pid = param_id.trim();
+                if let Some(ref g) = layer.glitch_group {
+                    if let Some(m) = g.modules.iter().find(|m| m.id == mod_id) {
+                        if pid == "seed_offset" {
+                            return Ok((m.seed_offset as f64, Some(0.0), Some(65535.0)));
+                        }
+                        if let Some(&v) = m.params.get(pid) {
+                            let bounds: (Option<f64>, Option<f64>) = match pid {
+                                "amount"
+                                | "coverage"
+                                | "clustering"
+                                | "progress"
+                                | "visibility"
+                                | "white_core"
+                                | "collapse"
+                                | "decay"
+                                | "retention"
+                                | "variation"
+                                | "flip_prob"
+                                | "dup_prob"
+                                | "fine_dropout"
+                                | "coarse_hole_coverage"
+                                | "length_frac"
+                                | "density"
+                                | "correlation"
+                                | "anisotropy"
+                                | "channel_corr"
+                                | "source_attenuation"
+                                | "emission_mix"
+                                | "source_color_mix"
+                                | "mask_depth"
+                                | "cluster_prob"
+                                | "reveal_progress"
+                                | "temp_color_mix"
+                                | "center_x"
+                                | "center_y"
+                                | "pos_x"
+                                | "pos_y" => (Some(0.0), Some(1.0)),
+                                _ => (None, None),
+                            };
+                            return Ok((v as f64, bounds.0, bounds.1));
+                        }
+                        return Err(format!(
+                            "Glitch module '{}' has no numeric param '{}'",
+                            mod_id, pid
+                        ));
+                    }
+                }
+                return Err(format!(
+                    "Glitch module '{}' not found on effect '{}'",
+                    mod_id, layer.name
+                ));
+            }
+            return Err(format!(
+                "Invalid glitch module animation path '{}' (expected mod.<module_id>.<param_id>)",
+                path
+            ));
+        }
+        if let Some(rest) = no_params.strip_prefix("evt.") {
+            if let Some((track_id, field)) = rest.split_once('.') {
+                let tid = track_id.trim();
+                if field.trim() == "peak" {
+                    if let Some(ref g) = layer.glitch_group {
+                        if let Some(tr) = g.event_tracks.iter().find(|t| t.id == tid) {
+                            return Ok((tr.default_peak as f64, Some(0.0), Some(4.0)));
+                        }
+                    }
+                    return Err(format!(
+                        "Glitch event track '{}' not found on effect '{}'",
+                        tid, layer.name
+                    ));
+                }
+            }
+            return Err(format!(
+                "Invalid glitch event track animation path '{}' (expected evt.<track_id>.peak)",
+                path
+            ));
         }
     }
 
@@ -3902,15 +4198,22 @@ pub fn validate_seamless_loop_ex(
         if !l.enabled {
             continue;
         }
-        if matches!(
-            l.kind,
-            EffectKind::Datamosh
-                | EffectKind::VideoFeedback
-                | EffectKind::SlitScan
-                | EffectKind::RgbTimeSplit
-                | EffectKind::FrameHold
-                | EffectKind::ReactionDiffusion
-        ) {
+        let is_glitch_stateful = l.kind == EffectKind::AdvancedGlitch
+            && l.glitch_group
+                .as_ref()
+                .map(|g| g.modules.iter().any(|m| m.enabled && m.kind.is_stateful()))
+                .unwrap_or(false);
+        if is_glitch_stateful
+            || matches!(
+                l.kind,
+                EffectKind::Datamosh
+                    | EffectKind::VideoFeedback
+                    | EffectKind::SlitScan
+                    | EffectKind::RgbTimeSplit
+                    | EffectKind::FrameHold
+                    | EffectKind::ReactionDiffusion
+            )
+        {
             stateful_layers.push(format!("{} ({:?})", l.name, l.kind));
         }
         for ch in &l.animated_channels {

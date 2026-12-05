@@ -236,6 +236,7 @@ local EFFECT_SEARCH_TAGS = {
     CrtScanlines        = "crt moving scanlines television tv phosphor mask barrel curvature analog color bleed",
     ChromaticAberration = "chromatic aberration rgb split lens fringe analog color bleed prism",
     GlitchSlice         = "glitch slice tear digital corrupt databend shift",
+    AdvancedGlitch      = "glitch cyberpunk signal injection macroblock datamosh overload blackout disintegrate reveal hud corrupt fragment packet loss static desync spectral bit damage raster",
     VhsWarp             = "vhs analog color bleed tape tracking wobble static noise retro video",
     VhsOverlay          = "vhs overlay osd camcorder vcr timestamp date rec play timecode battery viewfinder retro tape",
     ScreenShake         = "screen shake camera skew shear wobble handheld earthquake impact rolling shutter motion blur tilt",
@@ -688,6 +689,7 @@ function Popovers.open_effect_picker(anchor, frozen_target, state)
         target = clone_target(frozen_target),
         query = "",
         filter = "all", -- "all" | "effects" | "dither" | "favorites"
+        fx_category = "All",
         search_input_id = "pop_fx_search",
         catalog_items = items,
         _item_count = #items,
@@ -740,7 +742,8 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
     iy = iy + 18
 
     -- Search box + optional [Clear]
-    local has_filter = (p.query ~= "" or p.filter ~= "all")
+    local fx_cat = p.fx_category or "All"
+    local has_filter = (p.query ~= "" or p.filter ~= "all" or (p.filter == "effects" and fx_cat ~= "All"))
     local clear_w = has_filter and 52 or 0
     local sb_w = iw - (clear_w > 0 and (clear_w + 4) or 0)
     UI.text_box("pop_fx_search", p.query, "Search FX, algorithms, scanlines, glow, dots…", px + pad, iy, sb_w, 26)
@@ -748,6 +751,8 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
         if UI.button("pop_fx_clear", "Clear", px + pad + sb_w + 4, iy, clear_w, 26, { ghost = true, font = f_xs, align = "center" }) then
             p.query = ""
             p.filter = "all"
+            p.fx_category = "All"
+            fx_cat = "All"
             p.scroll = 0
             p.selected_idx = 1
             p.error = nil
@@ -766,7 +771,7 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
     local matched = {}
     for _, it in ipairs(p.catalog_items) do
         local pass_filter = (p.filter == "all")
-            or (p.filter == "effects" and it.group == "effects")
+            or (p.filter == "effects" and it.group == "effects" and (fx_cat == "All" or it.category == fx_cat))
             or (p.filter == "dither" and it.group == "dither")
             or (p.filter == "favorites" and Popovers.favorites[it.key] == true)
         if pass_filter and matches_tokens(tokens, it.name, it.kind, it.algo_id, it.category, it.badge, it.description, it.tags) then
@@ -789,11 +794,45 @@ local function draw_effect_picker(p, px, py, pw, ph, state, dispatch)
     love.graphics.print(count_txt, px + pad + iw - f_xs:getWidth(count_txt), iy + 3)
     if new_f and new_f ~= p.filter then
         p.filter = new_f
+        p.fx_category = "All"
         p.scroll = 0
         p.selected_idx = 1
         p.error = nil
     end
     iy = iy + fh
+
+    -- Dynamic category filter chips on the Effects tab (including Signal & Glitch)
+    if p.filter == "effects" then
+        local cat_chips = { { value = "All", label = "All" } }
+        local seen_c = { All = true }
+        local present_c = {}
+        for _, it in ipairs(p.catalog_items) do
+            if it.group == "effects" and it.category and it.category ~= "" then
+                present_c[it.category] = true
+            end
+        end
+        for _, pref in ipairs({ "Signal & Glitch", "Signal", "Glitch", "Distort", "Analog", "Color", "Stylize", "Temporal" }) do
+            if present_c[pref] and not seen_c[pref] then
+                seen_c[pref] = true
+                cat_chips[#cat_chips + 1] = { value = pref, label = pref }
+            end
+        end
+        for _, it in ipairs(p.catalog_items) do
+            local c = (it.group == "effects") and it.category or nil
+            if c and c ~= "" and not seen_c[c] then
+                seen_c[c] = true
+                cat_chips[#cat_chips + 1] = { value = c, label = c }
+            end
+        end
+        local new_c, ch = wrap_chip_row("pop_fx_cat", cat_chips, p.fx_category or "All", px + pad, iy, iw, { h = 19, pad_x = 8 })
+        if new_c and new_c ~= (p.fx_category or "All") then
+            p.fx_category = new_c
+            p.scroll = 0
+            p.selected_idx = 1
+            p.error = nil
+        end
+        iy = iy + ch
+    end
 
     -- Inline error banner (keeps popover open if dispatch returns { ok = false })
     if p.error and p.error ~= "" then

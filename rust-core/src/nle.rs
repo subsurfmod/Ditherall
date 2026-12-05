@@ -141,6 +141,8 @@ pub enum EffectKind {
     SpatialSwitch,
     VirtualRescan,
     RecursiveSilhouettes,
+    /// Advanced Glitch & Signal Corruption engine (G-002, §§0–22)
+    AdvancedGlitch,
     /// Forward-compatible placeholder preserving unknown future effects as disabled (SAVE-05)
     #[serde(other)]
     Unknown,
@@ -214,6 +216,7 @@ impl EffectKind {
             SpatialSwitch => "Spatial Switch / Selector",
             VirtualRescan => "Virtual Rescan / Deflect",
             RecursiveSilhouettes => "Recursive Silhouettes",
+            AdvancedGlitch => "Advanced Glitch & Signal Corruption",
             Unknown => "Unsupported Effect (Disabled)",
         }
     }
@@ -225,7 +228,7 @@ fn default_renderer_version() -> u32 {
 
 /// Migrate legacy saves where Lua's old json.lua serialized empty maps `{}` as `[]`,
 /// while strictly rejecting non-empty arrays on typed map fields (QA-002 / QA-026).
-fn deserialize_map_or_empty_seq<'de, D, V>(deserializer: D) -> Result<HashMap<String, V>, D::Error>
+pub(crate) fn deserialize_map_or_empty_seq<'de, D, V>(deserializer: D) -> Result<HashMap<String, V>, D::Error>
 where
     D: serde::Deserializer<'de>,
     V: serde::Deserialize<'de>,
@@ -298,6 +301,9 @@ pub struct EffectLayer {
     /// Typed per-parameter spatial field modulation bindings (SYN-003)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_bindings: Vec<crate::signal::FieldBinding>,
+    /// Typed Advanced Glitch & Signal Corruption group (G-002)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glitch_group: Option<crate::glitch::GlitchGroup>,
     /// Original unknown effect kind string preserved across load/save cycles when `kind == EffectKind::Unknown`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_kind: Option<String>,
@@ -377,6 +383,11 @@ impl EffectLayer {
                 None
             },
             field_bindings: Vec::new(),
+            glitch_group: if kind == EffectKind::AdvancedGlitch {
+                Some(crate::glitch::GlitchGroup::default())
+            } else {
+                None
+            },
             unknown_kind: None,
         }
     }
@@ -1856,6 +1867,7 @@ fn apply_single_effect_layer_cpu(
     w: u32,
     h: u32,
     ctx: &RenderContext,
+    is_video: bool,
     eval_base: &RenderConfig,
     layer: &EffectLayer,
     op: f32,
@@ -1863,6 +1875,8 @@ fn apply_single_effect_layer_cpu(
     custom_pattern: Option<&CustomThresholdPattern>,
     history: &mut Option<&mut LayerHistoryStore>,
     field_sources: Option<&crate::signal::FieldSourceMap<'_>>,
+    audio_frame: Option<AudioAnalysisFrame>,
+    marker_times_sec: &[f64],
 ) {
     let frame_idx = ctx.frame_idx;
     let strs = &layer.string_params;
@@ -2199,6 +2213,115 @@ fn apply_single_effect_layer_cpu(
         ),
         EffectKind::VirtualRescan => crate::modular::fx_virtual_rescan(buf, w, h, eval_nums, strs),
         EffectKind::RecursiveSilhouettes => crate::modular::fx_recursive_silhouettes(buf, w, h, eval_nums),
+        EffectKind::AdvancedGlitch => {
+            let mut group = layer.glitch_group.clone().unwrap_or_default();
+            let had_group = layer.glitch_group.is_some();
+            let is_param_overridden = |k: &str| -> bool {
+                !had_group
+                    || layer.keyframes.iter().any(|kf| kf.param == k)
+                    || eval_nums.get(k) != layer.params.get(k)
+            };
+            if let Some(&mm) = eval_nums.get("master_mix") {
+                if mm.is_finite() && is_param_overridden("master_mix") {
+                    group.master_mix = mm.clamp(0.0, 1.0);
+                }
+            }
+            if let Some(&sd) = eval_nums.get("seed") {
+                if sd.is_finite() && is_param_overridden("seed") {
+                    group.seed = sd.round().max(0.0) as u32;
+                }
+            }
+            for (k, &v) in eval_nums {
+                if !v.is_finite() || !is_param_overridden(k) {
+                    continue;
+                }
+                if let Some(mid) = k.strip_prefix("macro.").or_else(|| k.strip_prefix("macro_")) {
+                    if let Some(m) = group.macros.iter_mut().find(|x| x.id == mid) {
+                        m.value = v.clamp(0.0, 1.0);
+                    }
+                } else if let Some(rest) = k.strip_prefix("mod.") {
+                    if let Some((mod_id, param_id)) = rest.split_once('.') {
+                        if let Some(m) = group.modules.iter_mut().find(|m| m.id == mod_id) {
+                            if param_id == "seed_offset" {
+                                m.seed_offset = v.round().max(0.0) as u32;
+                            } else {
+                                m.params.insert(param_id.to_string(), v);
+                            }
+                        }
+                    }
+                } else if let Some(rest) = k.strip_prefix("evt.") {
+                    if let Some((track_id, field)) = rest.split_once('.') {
+                        if field == "peak" {
+                            if let Some(tr) = group.event_tracks.iter_mut().find(|t| t.id == track_id) {
+                                tr.default_peak = v.clamp(0.0, 10.0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Wire effect-level Spatial Field Bindings (`fx.field_bindings`) into `group.group_mask`
+            if group.group_mask.is_none() {
+                if let Some(fb) = layer.field_bindings.iter().find(|b| {
+                    b.enabled
+                        && b.strength.abs() > 1e-6
+                        && matches!(
+                            b.param_id.as_str(),
+                            "mask" | "coverage" | "amount" | "emission_mask"
+                        )
+                }) {
+                    group.group_mask = Some(fb.clone());
+                }
+            }
+
+            let marker_frames: Vec<i64> = marker_times_sec
+                .iter()
+                .filter(|t| t.is_finite())
+                .map(|&t| (t * ctx.fps.max(1.0)).round() as i64)
+                .collect();
+            let audio_timeline_vec: Option<Vec<AudioAnalysisFrame>> = audio_frame.and_then(|af| {
+                let needs_audio = group
+                    .event_tracks
+                    .iter()
+                    .any(|t| t.enabled && t.mode == crate::glitch::TriggerMode::AudioTransient);
+                if !needs_audio {
+                    return None;
+                }
+                let idx = (ctx.frame_idx as usize).min(18_000);
+                let mut v = vec![AudioAnalysisFrame::default(); idx + 1];
+                v[idx] = af;
+                Some(v)
+            });
+            let needs_temporal = group
+                .modules
+                .iter()
+                .any(|m| m.enabled && (m.kind.is_stateful() || m.kind.uses_history()));
+            let lstate = if needs_temporal {
+                history.as_deref_mut().map(|h| h.get_or_create(layer.id))
+            } else {
+                None
+            };
+            let mut gctx = crate::glitch::GlitchExecContext {
+                project_frame: ctx.sequence_frame.round() as i64,
+                composition_frame: ctx.comp_local_frame.unwrap_or(ctx.sequence_frame).round() as i64,
+                clip_frame: ctx.clip_local_frame.unwrap_or(ctx.sequence_frame).round() as i64,
+                source_frame: ctx.source_frame.unwrap_or(ctx.frame_idx as f64).round() as i64,
+                fps: ctx.fps,
+                is_video,
+                is_export: false,
+                // CPU-buffer NLE compositor executes directly in L3 cache via Rayon without
+                // paying per-module PCIe f32 staging uploads/readbacks (~5x-20x faster & 0 VRAM pool).
+                // Explicit `prefer_gpu = true` callers (e.g. GPU compute pipeline / GLT-080) still run on Vulkan.
+                prefer_gpu: false,
+                marker_frames: &marker_frames,
+                audio_timeline: audio_timeline_vec.as_deref(),
+                field_sources,
+                temporal_state: lstate,
+                ..crate::glitch::GlitchExecContext::default()
+            };
+            let (out, _diag) = crate::glitch::execute_glitch_group_u8(buf, w, h, &group, &mut gctx);
+            out
+        }
         EffectKind::Unknown => buf.clone(),
     };
 
@@ -2295,6 +2418,7 @@ pub fn apply_effect_layers_v2_with_fields(
                     w,
                     h,
                     ctx,
+                    is_video,
                     &eval_base,
                     st.layer.as_ref(),
                     st.op,
@@ -2302,6 +2426,8 @@ pub fn apply_effect_layers_v2_with_fields(
                     custom_pattern,
                     history,
                     field_sources,
+                    audio_frame,
+                    marker_times_sec,
                 );
             }
         }
@@ -2411,6 +2537,7 @@ pub fn apply_effect_layers_v2_with_fields(
             w,
             h,
             ctx,
+            is_video,
             &eval_base,
             layer_cow.as_ref(),
             op,
@@ -2418,6 +2545,8 @@ pub fn apply_effect_layers_v2_with_fields(
             custom_pattern,
             &mut history,
             field_sources,
+            audio_frame,
+            marker_times_sec,
         );
     }
 

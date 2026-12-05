@@ -1,5 +1,5 @@
 Name:           undithered
-Version:        2.1.0
+Version:        3.0.0
 Release:        1%{?dist}
 Summary:        Non-destructive dithering, spectral phosphor, video NLE & loop studio
 License:        GPL-3.0-or-later
@@ -17,10 +17,11 @@ Recommends:     vulkan-loader
 
 %description
 Undithered Studio combines a parallel Rust dithering, spectral phosphor, and
-signal-processing engine (53 dithering/signal algorithms, 64 stackable effects,
-53 presets, 15 procedural generators, optical HDR Glare & Bloom v3, multi-track
-NLE, vector SVG / Risograph plate / 16-bit PNG / Radiance HDR export, and exact
-seamless loop certification) with a LÖVE 11.5 UI.
+signal-processing engine (53 dithering/signal algorithms, 65 stackable effects,
+101 presets, 15 procedural generators, Advanced Glitch & Signal Corruption with
+26+1 modules, optical HDR Glare & Bloom v3, multi-track NLE with active RAM
+preview caching, vector SVG / Risograph plate / 16-bit PNG / Radiance HDR export,
+and exact seamless loop certification) with a LÖVE 11.5 UI.
 
 %prep
 %autosetup -n Undithered-%{version}
@@ -48,6 +49,9 @@ cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 %{_datadir}/icons/hicolor/512x512/apps/undithered.png
 
 %changelog
+* Sat Dec 05 2026 Undithered Maintainers <maintainers@undithered.local> - 3.0.0-1
+- Major v3.0.0 release: Complete Advanced Glitch & Signal Corruption engine (26+1 modular effects, scene-linear HDR emission pipeline, native wgpu/Vulkan compute shaders, 11 two-source glitch transitions, Timeline Events lane, 28 glitch presets + Blackwall Breach + 19 Glitch/Dither/FX hybrids = 101 built-in presets), active bounded RAM Preview Frame Caching in Video Editor for locked-FPS high-resolution playback, 11x speedup on 5K Advanced Glitch + Rayon/LUT optimizations across top effects, and linked-artwork drag slider stability fix
+
 * Sat Dec 05 2026 Undithered Maintainers <maintainers@undithered.local> - 2.1.0-1
 - Major v2.1.0 release: VHS Camcorder Overlay with full CRT & Tape finish (scanlines, 2-pass phosphor bloom, popping lines & flecks, FF/REW twin static bars, V-Sync roll, 4:3/CRT bezel), 6-stage physical VHS Analog Warp + 14 named tape damage presets, smooth C2 Perlin handheld Screen Shake & Skew (zero default skew), bottom transport timecode/frame count + last-frame button + grabbable timeline playhead handle, interactive Brush Masks, GPU 2D FFT, OpenEXR export, Studio Labs, MIDI/OSC/NDI adapters, and offline HTML User Manual (Help -> User Manual / F1)
 

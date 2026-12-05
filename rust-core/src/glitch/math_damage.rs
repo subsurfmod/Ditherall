@@ -1,0 +1,1509 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Mathematical & Signal-Domain Damage Modules (`G-020`, `G-021`, §13, `GLT-033..036`):
+//! 1. `apply_compression` — Orthonormal 2-D DCT-II block damage (`N in {4,8,16,32}`, RGB / YCbCr
+//!    with 4:4:4, 4:2:2, 4:2:0 chroma subsampling) + Closed-loop causal DPCM predictive corruption
+//!    with deliberate predictor mismatch & row-reset boundaries.
+//! 2. `apply_bit_damage` — Explicit integer bit-plane corruption (`8`/`10`/`16`-bit wide `u32`
+//!    ops, validated shift counts, HDR clamp/scale_peak/preserve_residual, spatial & temporal
+//!    bit-plane displacement, exact zero-mask bypass with zero float-to-int roundtrip).
+//! 3. `apply_spectral_damage` — 2-D FFT frequency-domain corruption (reuses `gpu_fft` / `dsp`),
+//!    strict Hermitian conjugate symmetry & real DC/Nyquist preservation, full-frame and
+//!    normalized Hann/Rect overlap-add windowing, exact neutral roundtrip & zero-amount bypass.
+
+use std::collections::HashMap;
+
+use rayon::prelude::*;
+
+use crate::dsp::{
+    dct2_basis, dct2_block_forward, dct2_block_inverse, enforce_hermitian_symmetry, fft_1d, C64,
+};
+use crate::gpu_fft::fft_2d_gpu_or_cpu;
+
+use super::{
+    hash32, mix_hash, parse_edge, resolve_coord, unit_f32, GlitchFrame, GlitchModuleInstance,
+};
+
+// Rec.709 linear RGB <-> YCbCr exact algebraic pair (invertible to machine epsilon in f64)
+const KR: f64 = 0.2126;
+const KG: f64 = 0.7152;
+const KB: f64 = 0.0722;
+
+#[inline]
+fn rgb_to_ycbcr(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let y = KR * r + KG * g + KB * b;
+    let cb = (b - y) / (2.0 * (1.0 - KB));
+    let cr = (r - y) / (2.0 * (1.0 - KR));
+    (y, cb, cr)
+}
+
+#[inline]
+fn ycbcr_to_rgb(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
+    let r = y + 2.0 * (1.0 - KR) * cr;
+    let b = y + 2.0 * (1.0 - KB) * cb;
+    let g = (y - KR * r - KB * b) / KG;
+    (r, g, b)
+}
+
+#[inline]
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+fn build_zigzag_tables(n: usize) -> (Vec<usize>, Vec<usize>) {
+    let total = n * n;
+    let mut zigzag_to_raster = Vec::with_capacity(total);
+    for diag in 0..(2 * n - 1) {
+        let start = diag.saturating_sub(n - 1);
+        let end = diag.min(n - 1);
+        if diag % 2 == 0 {
+            for lx in start..=end {
+                let ly = diag - lx;
+                zigzag_to_raster.push(ly * n + lx);
+            }
+        } else {
+            for ly in start..=end {
+                let lx = diag - ly;
+                zigzag_to_raster.push(ly * n + lx);
+            }
+        }
+    }
+    let mut raster_to_zigzag = vec![0usize; total];
+    for (rank, &ridx) in zigzag_to_raster.iter().enumerate() {
+        raster_to_zigzag[ridx] = rank;
+    }
+    (zigzag_to_raster, raster_to_zigzag)
+}
+
+#[inline]
+fn paeth_predict(left: f64, up: f64, ul: f64) -> f64 {
+    let p = left + up - ul;
+    let dl = (p - left).abs();
+    let du = (p - up).abs();
+    let dul = (p - ul).abs();
+    if dl <= du && dl <= dul {
+        left
+    } else if du <= dul {
+        up
+    } else {
+        ul
+    }
+}
+
+#[inline]
+fn eval_dpcm_predictor(
+    pred_kind: &str,
+    cur_row: &[f64],
+    prev_row: &[f64],
+    x: usize,
+    is_reset_row: bool,
+) -> f64 {
+    let left = if x > 0 { cur_row[x - 1] } else { 0.0 };
+    if is_reset_row {
+        match pred_kind {
+            "up" => 0.0,
+            // For left & paeth on a reset row (up=0, ul=0 => p=left), left is causal prediction.
+            _ => left,
+        }
+    } else {
+        let up = prev_row[x];
+        match pred_kind {
+            "up" => up,
+            "paeth" => {
+                if x > 0 {
+                    paeth_predict(left, up, prev_row[x - 1])
+                } else {
+                    up
+                }
+            }
+            _ => left,
+        }
+    }
+}
+
+fn apply_dpcm_compression(
+    frame: &mut GlitchFrame,
+    module: &GlitchModuleInstance,
+    mod_seed: u32,
+    epoch: u32,
+    amount: f32,
+    coverage: f32,
+) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let mode = module.str_param("mode", "dpcm");
+    let enc_pred = match mode {
+        "dpcm_left" => "left",
+        "dpcm_up" => "up",
+        "dpcm_paeth" => "paeth",
+        _ => module.str_param("predictor", "left"),
+    };
+    let recon_pred = module.str_param("recon_predictor", enc_pred);
+    let res_gain = module.param("dpcm_residual_gain", 1.0).clamp(-4.0, 8.0) as f64;
+    let quant = module.param("dpcm_quant", 0.0).max(0.0) as f64;
+    let reset_rows = module.param("dpcm_reset_rows", 16.0).round().max(0.0) as usize;
+
+    let is_neutral = enc_pred == recon_pred && (res_gain - 1.0).abs() <= 1e-6 && quant <= 1e-7;
+
+    // Determine active rows according to coverage (neutral or full coverage runs everywhere;
+    // partial coverage deterministically selects row bands with guaranteed >=1 band if coverage > 0).
+    let mut row_active = vec![true; h];
+    if !is_neutral && coverage < 0.9999 {
+        let band_h = if reset_rows > 0 && reset_rows < h {
+            reset_rows
+        } else {
+            (h / 8).max(1)
+        };
+        let n_bands = h.div_ceil(band_h);
+        let mut band_order: Vec<(f32, usize)> = (0..n_bands)
+            .map(|b| {
+                (
+                    unit_f32(mix_hash(&[mod_seed, epoch, b as u32, 0x4450_434D])),
+                    b,
+                )
+            })
+            .collect();
+        band_order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let keep = ((coverage * n_bands as f32).ceil() as usize).clamp(1, n_bands);
+        let mut active_band = vec![false; n_bands];
+        for &(_, bi) in band_order.iter().take(keep) {
+            active_band[bi] = true;
+        }
+        for y in 0..h {
+            row_active[y] = active_band[y / band_h];
+        }
+    }
+
+    let orig = frame.rgba.clone();
+    let mut out_rgb = vec![[0.0f32; 3]; w * h];
+
+    for ch in 0..3usize {
+        let mut enc_prev = vec![0.0f64; w];
+        let mut enc_cur = vec![0.0f64; w];
+        let mut dec_prev = vec![0.0f64; w];
+        let mut dec_cur = vec![0.0f64; w];
+
+        for y in 0..h {
+            let is_reset = y == 0
+                || (reset_rows > 0 && y % reset_rows == 0)
+                || (y > 0 && !row_active[y - 1]);
+
+            if !row_active[y] {
+                for x in 0..w {
+                    let v = orig[y * w + x][ch] as f64;
+                    enc_cur[x] = v;
+                    dec_cur[x] = v;
+                    out_rgb[y * w + x][ch] = v as f32;
+                }
+            } else {
+                for x in 0..w {
+                    let src_v = orig[y * w + x][ch] as f64;
+                    let pe = eval_dpcm_predictor(enc_pred, &enc_cur, &enc_prev, x, is_reset);
+                    let raw_res = src_v - pe;
+                    let q_res = if quant > 1e-7 {
+                        (raw_res / quant).round() * quant
+                    } else {
+                        raw_res
+                    };
+                    let cor_res = q_res * res_gain;
+
+                    let enc_v = pe + q_res;
+                    enc_cur[x] = if is_neutral {
+                        enc_v
+                    } else {
+                        enc_v.clamp(-16.0, 64.0)
+                    };
+
+                    let pd = eval_dpcm_predictor(recon_pred, &dec_cur, &dec_prev, x, is_reset);
+                    let dec_v = pd + cor_res;
+                    let dec_safe = if is_neutral {
+                        dec_v
+                    } else {
+                        dec_v.clamp(-16.0, 64.0)
+                    };
+                    dec_cur[x] = dec_safe;
+
+                    out_rgb[y * w + x][ch] = if is_neutral {
+                        dec_safe as f32
+                    } else {
+                        dec_safe.max(0.0) as f32
+                    };
+                }
+            }
+            std::mem::swap(&mut enc_prev, &mut enc_cur);
+            std::mem::swap(&mut dec_prev, &mut dec_cur);
+        }
+    }
+
+    for y in 0..h {
+        if !row_active[y] {
+            continue;
+        }
+        let row = y * w;
+        for x in 0..w {
+            let i = row + x;
+            let o = orig[i];
+            let r = finite_or(out_rgb[i][0], o[0]);
+            let g = finite_or(out_rgb[i][1], o[1]);
+            let b = finite_or(out_rgb[i][2], o[2]);
+            frame.rgba[i] = [
+                o[0] + (r - o[0]) * amount,
+                o[1] + (g - o[1]) * amount,
+                o[2] + (b - o[2]) * amount,
+                o[3],
+            ];
+            if !is_neutral {
+                frame.damage_mask[i] = frame.damage_mask[i].max(amount);
+            }
+        }
+    }
+}
+
+/// Apply DCT block damage (`N in {4, 8, 16, 32}`, RGB / YCbCr with optional 4:2:2 / 4:2:0
+/// chroma subsampling) OR closed-loop causal DPCM predictive corruption (`G-020`, `GLT-033`, `GLT-036`).
+pub fn apply_compression(
+    frame: &mut GlitchFrame,
+    module: &GlitchModuleInstance,
+    mod_seed: u32,
+    epoch: u32,
+    _ref_h: u32,
+) {
+    let w = frame.width;
+    let h = frame.height;
+    let amount = module.param("amount", 1.0).clamp(0.0, 1.0);
+    let coverage = module.param("coverage", 0.15).clamp(0.0, 1.0);
+    if w == 0 || h == 0 || amount <= 1e-6 || coverage <= 1e-6 {
+        return;
+    }
+
+    let mode = module.str_param("mode", "dct_blocks");
+    if mode == "dpcm" || mode == "dpcm_left" || mode == "dpcm_up" || mode == "dpcm_paeth" {
+        apply_dpcm_compression(frame, module, mod_seed, epoch, amount, coverage);
+        return;
+    }
+
+    let raw_bs = module.param("block_size", 8.0).round() as usize;
+    let block_sz = match raw_bs {
+        0..=5 => 4,
+        6..=11 => 8,
+        12..=23 => 16,
+        _ => 32,
+    };
+    let dc_gain = module.param("dc_gain", 1.0).clamp(-4.0, 8.0) as f64;
+    let ac_low_gain = module.param("ac_low_gain", 1.0).clamp(0.0, 8.0) as f64;
+    let ac_mid_gain = module.param("ac_mid_gain", 1.0).clamp(0.0, 8.0) as f64;
+    let ac_high_gain = module.param("ac_high_gain", 1.0).clamp(0.0, 8.0) as f64;
+    let ac_drop_prob = module.param("ac_drop_prob", 0.30).clamp(0.0, 1.0);
+    let sign_flip_prob = module.param("sign_flip_prob", 0.0).clamp(0.0, 1.0);
+    let scramble = module.param("scramble", 0.0).clamp(0.0, 1.0);
+    let quant_step = module.param("quant_step", 0.0).max(0.0) as f64;
+    let block_swap = module.param("block_swap", 0.0).clamp(0.0, 1.0);
+    let chroma_mode = module.str_param("chroma_mode", "444");
+    let color_domain = module.str_param("color_domain", "auto");
+    let edge = parse_edge(module.str_param("edge_mode", "clamp"));
+
+    let use_ycbcr = color_domain == "ycbcr"
+        || (color_domain != "rgb" && (chroma_mode == "420" || chroma_mode == "422"));
+
+    let is_neutral = (dc_gain - 1.0).abs() <= 1e-6
+        && (ac_low_gain - 1.0).abs() <= 1e-6
+        && (ac_mid_gain - 1.0).abs() <= 1e-6
+        && (ac_high_gain - 1.0).abs() <= 1e-6
+        && ac_drop_prob <= 1e-6
+        && sign_flip_prob <= 1e-6
+        && scramble <= 1e-6
+        && quant_step <= 1e-7
+        && block_swap <= 1e-6
+        && chroma_mode == "444";
+
+    let wi = w as usize;
+    let hi = h as usize;
+    let bx_cnt = wi.div_ceil(block_sz);
+    let by_cnt = hi.div_ceil(block_sz);
+    let total_coeffs = block_sz * block_sz;
+    let basis = dct2_basis(block_sz);
+    let (zigzag_to_raster, raster_to_zigzag) = build_zigzag_tables(block_sz);
+    let orig = frame.rgba.clone();
+
+    let extract_block_planes = |bx: usize, by: usize| -> [[Vec<f64>; 1]; 3] {
+        let x0 = (bx * block_sz) as i32;
+        let y0 = (by * block_sz) as i32;
+        let mut p0 = vec![0.0f64; total_coeffs];
+        let mut p1 = vec![0.0f64; total_coeffs];
+        let mut p2 = vec![0.0f64; total_coeffs];
+        for ly in 0..block_sz {
+            let sy = resolve_coord(y0 + ly as i32, h, edge);
+            for lx in 0..block_sz {
+                let sx = resolve_coord(x0 + lx as i32, w, edge);
+                let px = match (sx, sy) {
+                    (Some(ux), Some(uy)) => orig[(uy * w + ux) as usize],
+                    _ => [0.0; 4],
+                };
+                let i = ly * block_sz + lx;
+                if use_ycbcr {
+                    let (y_v, cb, cr) = rgb_to_ycbcr(px[0] as f64, px[1] as f64, px[2] as f64);
+                    p0[i] = y_v;
+                    p1[i] = cb;
+                    p2[i] = cr;
+                } else {
+                    p0[i] = px[0] as f64;
+                    p1[i] = px[1] as f64;
+                    p2[i] = px[2] as f64;
+                }
+            }
+        }
+        // Optional chroma subsampling (4:2:2 horizontal 2x1 or 4:2:0 2x2) in YCbCr domain
+        if use_ycbcr && (chroma_mode == "422" || chroma_mode == "420") {
+            let step_y = if chroma_mode == "420" { 2 } else { 1 };
+            for plane in [&mut p1, &mut p2] {
+                let mut y = 0;
+                while y < block_sz {
+                    let y_end = (y + step_y).min(block_sz);
+                    let mut x = 0;
+                    while x < block_sz {
+                        let x_end = (x + 2).min(block_sz);
+                        let mut sum = 0.0f64;
+                        let mut cnt = 0.0f64;
+                        for yy in y..y_end {
+                            for xx in x..x_end {
+                                sum += plane[yy * block_sz + xx];
+                                cnt += 1.0;
+                            }
+                        }
+                        let avg = sum / cnt.max(1.0);
+                        for yy in y..y_end {
+                            for xx in x..x_end {
+                                plane[yy * block_sz + xx] = avg;
+                            }
+                        }
+                        x += 2;
+                    }
+                    y += step_y;
+                }
+            }
+        }
+        [[p0], [p1], [p2]]
+    };
+
+    // Process block rows in parallel into strips
+    let strips: Vec<(usize, Vec<([f32; 4], f32, u32)>)> = (0..by_cnt)
+        .into_par_iter()
+        .map(|by| {
+            let y0 = by * block_sz;
+            let bh = (hi - y0).min(block_sz);
+            let mut strip = vec![([0.0f32; 4], 0.0f32, super::INVALID_REGION_ID); bh * wi];
+            for ly in 0..bh {
+                let src_row = (y0 + ly) * wi;
+                let dst_row = ly * wi;
+                for x in 0..wi {
+                    strip[dst_row + x].0 = orig[src_row + x];
+                }
+            }
+
+            for bx in 0..bx_cnt {
+                let x0 = bx * block_sz;
+                let bw = (wi - x0).min(block_sz);
+                let rid = (by * bx_cnt + bx) as u32;
+                let selected = coverage >= 0.9999
+                    || unit_f32(mix_hash(&[mod_seed, epoch, bx as u32, by as u32, 0x4443_5442]))
+                        < coverage;
+                if !selected {
+                    continue;
+                }
+
+                // Optional block swap picks coefficients from a distinct deterministic block
+                let (sbx, sby) = if block_swap > 1e-6
+                    && (bx_cnt * by_cnt > 1)
+                    && unit_f32(mix_hash(&[mod_seed, epoch, bx as u32, by as u32, 0x5357_4150]))
+                        < block_swap
+                {
+                    let dx = (hash32(mix_hash(&[mod_seed, epoch, bx as u32, by as u32, 0x5342_5831]))
+                        % 9) as i32
+                        - 4;
+                    let dy = (hash32(mix_hash(&[mod_seed, epoch, bx as u32, by as u32, 0x5342_5932]))
+                        % 9) as i32
+                        - 4;
+                    let mut tx = (bx as i32 + dx).rem_euclid(bx_cnt as i32) as usize;
+                    let mut ty = (by as i32 + dy).rem_euclid(by_cnt as i32) as usize;
+                    if tx == bx && ty == by {
+                        if bx_cnt > 1 {
+                            tx = (bx + 1) % bx_cnt;
+                        } else {
+                            ty = (by + 1) % by_cnt;
+                        }
+                    }
+                    (tx, ty)
+                } else {
+                    (bx, by)
+                };
+
+                let planes = extract_block_planes(sbx, sby);
+                let blk_seed = mix_hash(&[mod_seed, epoch, bx as u32, by as u32, 0x4443_5443]);
+                let mut rec_planes: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+
+                for ch in 0..3usize {
+                    let mut coeffs = dct2_block_forward(&planes[ch][0], &basis, block_sz);
+                    if !is_neutral {
+                        let ac_span = (total_coeffs.saturating_sub(1)).max(1) as f32;
+                        for idx in 0..total_coeffs {
+                            let rank = raster_to_zigzag[idx];
+                            if idx == 0 {
+                                coeffs[idx] *= dc_gain;
+                            } else {
+                                let frac = rank as f32 / ac_span;
+                                let band_g = if frac <= 0.3334 {
+                                    ac_low_gain
+                                } else if frac <= 0.6667 {
+                                    ac_mid_gain
+                                } else {
+                                    ac_high_gain
+                                };
+                                coeffs[idx] *= band_g;
+
+                                if ac_drop_prob > 1e-6
+                                    && unit_f32(mix_hash(&[blk_seed, idx as u32, ch as u32, 1]))
+                                        < ac_drop_prob
+                                {
+                                    coeffs[idx] = 0.0;
+                                }
+                                if sign_flip_prob > 1e-6
+                                    && unit_f32(mix_hash(&[blk_seed, idx as u32, ch as u32, 2]))
+                                        < sign_flip_prob
+                                {
+                                    coeffs[idx] = -coeffs[idx];
+                                }
+                            }
+                            if quant_step > 1e-7 {
+                                coeffs[idx] = (coeffs[idx] / quant_step).round() * quant_step;
+                            }
+                        }
+                        if scramble > 1e-6 && total_coeffs > 2 {
+                            let ac_count = total_coeffs - 1;
+                            for k in 1..total_coeffs {
+                                if unit_f32(mix_hash(&[blk_seed, k as u32, ch as u32, 3]))
+                                    < scramble
+                                {
+                                    let j = 1
+                                        + (hash32(mix_hash(&[blk_seed, k as u32, ch as u32, 4]))
+                                            as usize
+                                            % ac_count);
+                                    coeffs.swap(zigzag_to_raster[k], zigzag_to_raster[j]);
+                                }
+                            }
+                        }
+                    }
+                    rec_planes[ch] = dct2_block_inverse(&coeffs, &basis, block_sz);
+                }
+
+                // Crop cleanly back to valid (bw, bh) inside exact image extent (w, h)
+                for ly in 0..bh {
+                    let dst_row = ly * wi;
+                    let src_row = (y0 + ly) * wi;
+                    for lx in 0..bw {
+                        let bi = ly * block_sz + lx;
+                        let (r_d, g_d, b_d) = if use_ycbcr {
+                            ycbcr_to_rgb(rec_planes[0][bi], rec_planes[1][bi], rec_planes[2][bi])
+                        } else {
+                            (rec_planes[0][bi], rec_planes[1][bi], rec_planes[2][bi])
+                        };
+                        let o = orig[src_row + x0 + lx];
+                        let rf = if is_neutral {
+                            finite_or(r_d as f32, o[0])
+                        } else {
+                            finite_or(r_d as f32, o[0]).max(0.0)
+                        };
+                        let gf = if is_neutral {
+                            finite_or(g_d as f32, o[1])
+                        } else {
+                            finite_or(g_d as f32, o[1]).max(0.0)
+                        };
+                        let bf = if is_neutral {
+                            finite_or(b_d as f32, o[2])
+                        } else {
+                            finite_or(b_d as f32, o[2]).max(0.0)
+                        };
+                        let out_px = [
+                            o[0] + (rf - o[0]) * amount,
+                            o[1] + (gf - o[1]) * amount,
+                            o[2] + (bf - o[2]) * amount,
+                            o[3],
+                        ];
+                        let dmg = if is_neutral { 0.0 } else { amount };
+                        strip[dst_row + x0 + lx] = (out_px, dmg, rid);
+                    }
+                }
+            }
+            (y0, strip)
+        })
+        .collect();
+
+    for (y0, strip) in strips {
+        let bh = strip.len() / wi;
+        for ly in 0..bh {
+            let row = (y0 + ly) * wi;
+            let srow = ly * wi;
+            for x in 0..wi {
+                let (px, dmg, rid) = strip[srow + x];
+                frame.rgba[row + x] = px;
+                if dmg > 0.0 {
+                    frame.damage_mask[row + x] = frame.damage_mask[row + x].max(dmg);
+                }
+                if rid != super::INVALID_REGION_ID {
+                    frame.region_ids[row + x] = rid;
+                }
+            }
+        }
+    }
+}
+
+/// Apply explicit integer bit-plane operation (`8`/`10`/`16`-bit wide `u32`, `GLT-034`, §13.1).
+#[inline]
+fn apply_bit_op_u32(
+    q: u32,
+    q_displaced: u32,
+    op: &str,
+    depth: u32,
+    full_mask: u32,
+    mask: u32,
+    operand: u32,
+    shift_bits: i32,
+    swap_pair: Option<(u32, u32)>,
+) -> u32 {
+    let q = q & full_mask;
+    let mask = mask & full_mask;
+    let opv = operand & full_mask;
+    let d_i = depth as i32;
+
+    match op {
+        "extract" => {
+            if mask.count_ones() == 1 {
+                let bit_idx = mask.trailing_zeros();
+                if ((q >> bit_idx) & 1) != 0 {
+                    full_mask
+                } else {
+                    0
+                }
+            } else {
+                q & mask
+            }
+        }
+        "mask" => q & mask,
+        "xor" => ((q & !mask) | ((q ^ opv) & mask)) & full_mask,
+        "and" => ((q & !mask) | ((q & opv) & mask)) & full_mask,
+        "or" => ((q & !mask) | ((q | opv) & mask)) & full_mask,
+        "invert" => (q ^ mask) & full_mask,
+        "rotate" => {
+            let s = shift_bits.rem_euclid(d_i) as u32;
+            let rot = if s == 0 {
+                q
+            } else {
+                ((q << s) | (q >> (depth - s))) & full_mask
+            };
+            ((q & !mask) | (rot & mask)) & full_mask
+        }
+        "shift" => {
+            let shifted = if shift_bits >= d_i || shift_bits <= -d_i {
+                0
+            } else if shift_bits > 0 {
+                (q << (shift_bits as u32)) & full_mask
+            } else if shift_bits < 0 {
+                (q >> ((-shift_bits) as u32)) & full_mask
+            } else {
+                q
+            };
+            ((q & !mask) | (shifted & mask)) & full_mask
+        }
+        "swap" => {
+            if let Some((a, b)) = swap_pair {
+                let pa = a.min(depth - 1);
+                let pb = b.min(depth - 1);
+                let ba = (q >> pa) & 1;
+                let bb = (q >> pb) & 1;
+                let mut res = q & !(1u32 << pa) & !(1u32 << pb);
+                res |= (ba << pb) | (bb << pa);
+                res & full_mask
+            } else {
+                // Reverse the order of all bits selected in `mask` (involution; single bit swaps with mirror bit).
+                let mut bits = [0u32; 16];
+                let mut cnt = 0usize;
+                for k in 0..depth {
+                    if ((mask >> k) & 1) != 0 {
+                        bits[cnt] = k;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 1 {
+                    let pa = bits[0];
+                    let pb = depth - 1 - pa;
+                    let ba = (q >> pa) & 1;
+                    let bb = (q >> pb) & 1;
+                    let mut res = q & !(1u32 << pa) & !(1u32 << pb);
+                    res |= (ba << pb) | (bb << pa);
+                    res & full_mask
+                } else {
+                    let mut res = q & !mask;
+                    for i in 0..cnt {
+                        let src_bit = (q >> bits[i]) & 1;
+                        let dst_pos = bits[cnt - 1 - i];
+                        res |= src_bit << dst_pos;
+                    }
+                    res & full_mask
+                }
+            }
+        }
+        "displace" => ((q & !mask) | ((q_displaced & full_mask) & mask)) & full_mask,
+        _ => ((q & !mask) | ((q ^ opv) & mask)) & full_mask,
+    }
+}
+
+/// Apply integer bit-plane corruption (`8`/`10`/`16`-bit, HDR modes, spatial/temporal plane
+/// displacement, exact zero-mask bypass without float-to-int roundtrip, `G-020`, `GLT-034`).
+pub fn apply_bit_damage(
+    frame: &mut GlitchFrame,
+    module: &GlitchModuleInstance,
+    mod_seed: u32,
+    epoch: u32,
+    clock_f: i64,
+    history: Option<&HashMap<i64, Vec<[f32; 4]>>>,
+) {
+    let w = frame.width;
+    let h = frame.height;
+    let amount = module.param("amount", 1.0).clamp(0.0, 1.0);
+    let coverage = module.param("coverage", 0.25).clamp(0.0, 1.0);
+    if w == 0 || h == 0 || amount <= 1e-6 || coverage <= 1e-6 {
+        return;
+    }
+
+    let raw_depth = module.param("bit_depth", 8.0).round() as u32;
+    let depth: u32 = match raw_depth {
+        0..=8 => 8,
+        9..=12 => 10,
+        _ => 16,
+    };
+    let full_mask: u32 = (1u32 << depth) - 1;
+    let plane_mask = (module.param("plane_mask", 15.0).round().max(0.0) as u32) & full_mask;
+    let channel_mask = (module.param("channel_mask", 7.0).round().max(0.0) as u32) & 0x7;
+
+    // Exact bypass on zero plane mask or zero channel mask — zero float-to-int roundtrip!
+    if plane_mask == 0 || channel_mask == 0 {
+        return;
+    }
+
+    let op = module.str_param("op", "xor");
+    let hdr_mode = module.str_param("hdr_mode", "preserve_residual");
+    let edge = parse_edge(module.str_param("edge_mode", "clamp"));
+    let operand = (module.param("operand", 85.0).round().max(0.0) as u32) & full_mask;
+    let shift_bits = module
+        .param("shift_bits", 0.0)
+        .round()
+        .clamp(-(depth as f32), depth as f32) as i32;
+    let displace_x = module.param("displace_x", 0.0).round() as i32;
+    let displace_y = module.param("displace_y", 0.0).round() as i32;
+    let delay_frames = module.param("delay_frames", 0.0).round().clamp(0.0, 120.0) as i64;
+    let bw = module.param("block_w", 8.0).round().clamp(1.0, 2048.0) as u32;
+    let bh = module.param("block_h", 8.0).round().clamp(1.0, 2048.0) as u32;
+
+    let swap_pair = match (module.params.get("plane_a"), module.params.get("plane_b")) {
+        (Some(&a), Some(&b)) if a.is_finite() && b.is_finite() => Some((
+            a.round().clamp(0.0, (depth - 1) as f32) as u32,
+            b.round().clamp(0.0, (depth - 1) as f32) as u32,
+        )),
+        _ => None,
+    };
+
+    let orig = frame.rgba.clone();
+    let n_px = (w as usize) * (h as usize);
+
+    // Resolve optional delayed history plane for `displace`
+    let delayed_buf: Option<&[[f32; 4]]> = if op == "displace" && delay_frames > 0 {
+        history.and_then(|hist| {
+            let target_f = clock_f - delay_frames;
+            hist.get(&target_f)
+                .filter(|b| b.len() >= n_px)
+                .map(|b| b.as_slice())
+                .or_else(|| {
+                    // Fallback to nearest available earlier frame if exact key absent
+                    hist.iter()
+                        .filter(|(&k, b)| k <= target_f && b.len() >= n_px)
+                        .max_by_key(|(&k, _)| k)
+                        .map(|(_, b)| b.as_slice())
+                })
+        })
+    } else {
+        None
+    };
+    let disp_src: &[[f32; 4]] = delayed_buf.unwrap_or(&orig);
+
+    // For `scale_peak` HDR mode, measure peak linear RGB across active channels
+    let scale_peak = if hdr_mode == "scale_peak" {
+        let mut peak = 1.0f32;
+        for px in &orig {
+            let a = px[3];
+            if a > 1e-5 {
+                for ch in 0..3 {
+                    if ((channel_mask >> ch) & 1) != 0 {
+                        let straight = px[ch] / a;
+                        if straight.is_finite() && straight > peak {
+                            peak = straight;
+                        }
+                    }
+                }
+            }
+        }
+        peak
+    } else {
+        1.0
+    };
+
+    let max_code_f = full_mask as f32;
+    let inv_max_code = 1.0 / max_code_f;
+
+    let encode_val = |v: f32| -> (u32, f32) {
+        match hdr_mode {
+            "scale_peak" => {
+                let norm = (v / scale_peak).clamp(0.0, 1.0);
+                let q = (norm * max_code_f + 0.5).clamp(0.0, max_code_f) as u32;
+                (q, 0.0)
+            }
+            "clamp_code_range" => {
+                let norm = v.clamp(0.0, 1.0);
+                let q = (norm * max_code_f + 0.5).clamp(0.0, max_code_f) as u32;
+                (q, 0.0)
+            }
+            // "preserve_residual": keep over-range HDR (> 1.0) or negative residual intact!
+            _ => {
+                let base = v.clamp(0.0, 1.0);
+                let residual = v - base;
+                let q = (base * max_code_f + 0.5).clamp(0.0, max_code_f) as u32;
+                (q, residual)
+            }
+        }
+    };
+
+    let decode_val = |q: u32, residual: f32| -> f32 {
+        let norm = (q & full_mask) as f32 * inv_max_code;
+        match hdr_mode {
+            "scale_peak" => norm * scale_peak,
+            "clamp_code_range" => norm,
+            _ => norm + residual,
+        }
+    };
+
+    let wi = w as usize;
+    let hi = h as usize;
+
+    let rows: Vec<(Vec<[f32; 4]>, Vec<f32>)> = (0..hi)
+        .into_par_iter()
+        .map(|y| {
+            let mut out_row = vec![[0.0f32; 4]; wi];
+            let mut dmg_row = vec![0.0f32; wi];
+            let by = (y as u32) / bh;
+            let row_off = y * wi;
+
+            for x in 0..wi {
+                let o = orig[row_off + x];
+                let bx = (x as u32) / bw;
+                let selected = coverage >= 0.9999
+                    || unit_f32(mix_hash(&[mod_seed, epoch, bx, by, 0x4249_5444])) < coverage;
+                // Untouched pixels or transparent pixels bypass float-to-int conversion completely!
+                if !selected || o[3] <= 1e-5 {
+                    out_row[x] = o;
+                    continue;
+                }
+
+                let a = o[3];
+                let inv_a = 1.0 / a;
+
+                // Nearest-integer displaced sample for `op == "displace"`
+                let dpx = if op == "displace" {
+                    let sx = resolve_coord(x as i32 + displace_x, w, edge);
+                    let sy = resolve_coord(y as i32 + displace_y, h, edge);
+                    match (sx, sy) {
+                        (Some(ux), Some(uy)) => disp_src[(uy as usize) * wi + ux as usize],
+                        _ => [0.0; 4],
+                    }
+                } else {
+                    o
+                };
+                let da_inv = if dpx[3] > 1e-5 { 1.0 / dpx[3] } else { 0.0 };
+
+                let mut res_px = o;
+                for ch in 0..3usize {
+                    if ((channel_mask >> ch) & 1) == 0 {
+                        // Unaffected channel preserves exact original float!
+                        continue;
+                    }
+                    let straight = o[ch] * inv_a;
+                    let (q, residual) = encode_val(straight);
+                    let q_disp = if op == "displace" {
+                        let ds = if dpx[3] > 1e-5 { dpx[ch] * da_inv } else { 0.0 };
+                        encode_val(ds).0
+                    } else {
+                        q
+                    };
+                    let q_out = apply_bit_op_u32(
+                        q, q_disp, op, depth, full_mask, plane_mask, operand, shift_bits, swap_pair,
+                    );
+                    let straight_out = decode_val(q_out, residual);
+                    let premul_out = finite_or(straight_out * a, o[ch]);
+                    res_px[ch] = o[ch] + (premul_out - o[ch]) * amount;
+                }
+                out_row[x] = res_px;
+                dmg_row[x] = amount;
+            }
+            (out_row, dmg_row)
+        })
+        .collect();
+
+    for (y, (out_row, dmg_row)) in rows.into_iter().enumerate() {
+        let row_off = y * wi;
+        frame.rgba[row_off..row_off + wi].copy_from_slice(&out_row);
+        for x in 0..wi {
+            if dmg_row[x] > 0.0 {
+                frame.damage_mask[row_off + x] = frame.damage_mask[row_off + x].max(dmg_row[x]);
+            }
+        }
+    }
+}
+
+/// Apply 2-D spectral corruption to a complex spectrum plane while maintaining exact Hermitian
+/// conjugate symmetry and real-valued DC / Nyquist bins (`G-021`, `GLT-035`).
+#[allow(clippy::too_many_arguments)]
+fn corrupt_spectrum_2d(
+    spec: &mut [C64],
+    fw: usize,
+    fh: usize,
+    mode: &str,
+    band_low: f64,
+    band_high: f64,
+    band_gain: f64,
+    sector_angle_rad: f64,
+    sector_half_rad: f64,
+    phase_scramble: f64,
+    notch_freq: f64,
+    seed: u32,
+) {
+    if mode == "neutral" {
+        enforce_hermitian_symmetry(spec, fw, fh);
+        return;
+    }
+
+    let lo = band_low.min(band_high);
+    let hi = band_low.max(band_high);
+    let notch_bw = 0.06f64;
+
+    for v in 0..fh {
+        let sv = if v <= fh / 2 {
+            v as f64
+        } else {
+            v as f64 - fh as f64
+        };
+        let fv = sv / fh.max(1) as f64;
+        let nv = (fh - v) % fh;
+
+        for u in 0..fw {
+            let su = if u <= fw / 2 {
+                u as f64
+            } else {
+                u as f64 - fw as f64
+            };
+            let fu = su / fw.max(1) as f64;
+            let nu = (fw - u) % fw;
+            let idx = v * fw + u;
+            let is_dc = u == 0 && v == 0;
+            let is_self_conj = u == nu && v == nv;
+
+            // Normalized radial frequency in [0, 1] (0 at DC, 1 at corner Nyquist)
+            let r = (fu.hypot(fv) / std::f64::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+
+            match mode {
+                "band_gain" => {
+                    if !is_dc && r >= lo && r <= hi {
+                        spec[idx] = spec[idx].scale(band_gain);
+                    }
+                }
+                "sector_gain" => {
+                    if !is_dc && r >= lo && r <= hi {
+                        let th = fv.atan2(fu);
+                        let mut da = (th - sector_angle_rad).rem_euclid(std::f64::consts::PI);
+                        if da > std::f64::consts::FRAC_PI_2 {
+                            da = std::f64::consts::PI - da;
+                        }
+                        if da <= sector_half_rad {
+                            spec[idx] = spec[idx].scale(band_gain);
+                        }
+                    }
+                }
+                "notch" => {
+                    if !is_dc {
+                        let d = (r - notch_freq).abs();
+                        if d < notch_bw {
+                            let t = d / notch_bw;
+                            let atten = t * t * (3.0 - 2.0 * t);
+                            spec[idx] = spec[idx].scale(atten * band_gain.min(1.0));
+                        }
+                    }
+                }
+                "phase_scramble" => {
+                    // Handled below using conjugate-symmetric canonical pairing
+                }
+                _ => {}
+            }
+
+            // Optional or primary conjugate-symmetric phase scrambling (skip DC & real Nyquist bins!)
+            if phase_scramble > 1e-6 && !is_dc && !is_self_conj {
+                let in_band = mode == "phase_scramble" || (r >= lo && r <= hi);
+                if in_band {
+                    let pair_idx = nv * fw + nu;
+                    let (cu, cv, sgn) = if idx <= pair_idx {
+                        (u as u32, v as u32, 1.0f64)
+                    } else {
+                        (nu as u32, nv as u32, -1.0f64)
+                    };
+                    let rnd = (unit_f32(mix_hash(&[seed, cu, cv, 0x5048_5343])) as f64 * 2.0 - 1.0)
+                        * std::f64::consts::PI;
+                    let dphi = sgn * rnd * phase_scramble;
+                    spec[idx] = spec[idx].mul(C64::new(dphi.cos(), dphi.sin()));
+                }
+            }
+        }
+    }
+
+    // Guarantee exact Hermitian symmetry F(-u,-v) = conj(F(u,v)) and real DC / Nyquist bins
+    enforce_hermitian_symmetry(spec, fw, fh);
+}
+
+/// Apply 2-D frequency-domain damage using `gpu_fft::fft_2d_gpu_or_cpu` / `dsp::fft_2d`,
+/// preserving Hermitian conjugate symmetry, exact neutral roundtrip, normalized Hann/Rect
+/// overlap-add windowing, and complete bypass when `amount <= 0` (`G-021`, `GLT-035`).
+pub fn apply_spectral_damage(
+    frame: &mut GlitchFrame,
+    module: &GlitchModuleInstance,
+    mod_seed: u32,
+    epoch: u32,
+) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let amount = module.param("amount", 1.0).clamp(0.0, 1.0);
+    let coverage = module.param("coverage", 1.0).clamp(0.0, 1.0);
+
+    // Complete FFT bypass when amount == 0 or coverage == 0 (`GLT-035`)
+    if w == 0 || h == 0 || amount <= 1e-6 || coverage <= 1e-6 {
+        return;
+    }
+
+    let mode = module.str_param("mode", "sector_gain");
+    let window = module.str_param("window", "hann");
+    let band_low = module.param("band_low", 0.10).clamp(0.0, 1.0) as f64;
+    let band_high = module.param("band_high", 0.65).clamp(0.0, 1.0) as f64;
+    let sector_angle_rad = (module.param("sector_angle_deg", 0.0) as f64).to_radians();
+    let sector_half_rad =
+        (module.param("sector_width_deg", 35.0).clamp(1.0, 180.0) as f64 * 0.5).to_radians();
+    let band_gain = module.param("band_gain", 0.25).clamp(0.0, 8.0) as f64;
+    let raw_ps = module.param("phase_scramble", 0.0).clamp(0.0, 1.0) as f64;
+    let phase_scramble = if mode == "phase_scramble" && raw_ps <= 1e-6 {
+        1.0
+    } else {
+        raw_ps
+    };
+    let raw_notch = module.param("notch_freq", 0.0).clamp(0.0, 1.0) as f64;
+    let notch_freq = if mode == "notch" && raw_notch <= 1e-6 {
+        0.25
+    } else {
+        raw_notch
+    };
+
+    let orig = frame.rgba.clone();
+    let n_px = w * h;
+    let mut rec_rgb = vec![[0.0f32; 3]; n_px];
+
+    let spec_seed = mix_hash(&[mod_seed, epoch, 0x5350_4543]);
+
+    if window == "none" {
+        // Full-frame 2-D FFT across exact image dimensions `(w, h)`
+        for ch in 0..3usize {
+            let spatial: Vec<C64> = orig.iter().map(|p| C64::new(p[ch] as f64, 0.0)).collect();
+            let (mut spec, _) = fft_2d_gpu_or_cpu(&spatial, w, h, false);
+            corrupt_spectrum_2d(
+                &mut spec,
+                w,
+                h,
+                mode,
+                band_low,
+                band_high,
+                band_gain,
+                sector_angle_rad,
+                sector_half_rad,
+                phase_scramble,
+                notch_freq,
+                mix_hash(&[spec_seed, ch as u32]),
+            );
+            let (inv, _) = fft_2d_gpu_or_cpu(&spec, w, h, true);
+            for i in 0..n_px {
+                rec_rgb[i][ch] = inv[i].re as f32;
+            }
+        }
+    } else {
+        // Windowed Overlap-Add (`hann` or `rect`) with strictly positive normalized weights
+        // so both interior and border pixels reconstruct exact identity in neutral mode!
+        let use_hann = window != "rect";
+        let tile_cap = 64usize;
+        let tw = w.min(tile_cap);
+        let th = h.min(tile_cap);
+        let step_x = if use_hann { (tw / 2).max(1) } else { tw };
+        let step_y = if use_hann { (th / 2).max(1) } else { th };
+
+        // Strictly positive half-sample-shifted sine analysis/synthesis window:
+        // win_a(i) = sin(pi*(i+0.5)/N) > 0 everywhere, win_a*win_s = sin^2 (exact COLA Hann!)
+        let win_x: Vec<f64> = (0..tw)
+            .map(|i| {
+                if use_hann {
+                    (std::f64::consts::PI * (i as f64 + 0.5) / tw as f64).sin()
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let win_y: Vec<f64> = (0..th)
+            .map(|i| {
+                if use_hann {
+                    (std::f64::consts::PI * (i as f64 + 0.5) / th as f64).sin()
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+
+        let start_x = if use_hann && tw > 1 { -(tw as i32 / 2) } else { 0 };
+        let start_y = if use_hann && th > 1 { -(th as i32 / 2) } else { 0 };
+
+        let mut xs = Vec::new();
+        let mut tx = start_x;
+        while tx < w as i32 {
+            xs.push(tx);
+            tx += step_x as i32;
+        }
+        let mut ys = Vec::new();
+        let mut ty = start_y;
+        while ty < h as i32 {
+            ys.push(ty);
+            ty += step_y as i32;
+        }
+
+        // Local 2-D FFT on small <=64x64 tiles via `dsp::fft_1d`: avoids 1,600+ tiny synchronous
+        // Vulkan GPU submissions per frame (preventing Vulkan driver command-pool bloat & latency).
+        fn fft_2d_local(data: &[C64], tw: usize, th: usize, inverse: bool) -> Vec<C64> {
+            let mut tmp = vec![C64::default(); tw * th];
+            for y in 0..th {
+                let row = fft_1d(&data[y * tw..(y + 1) * tw], inverse);
+                tmp[y * tw..(y + 1) * tw].copy_from_slice(&row);
+            }
+            let mut out = vec![C64::default(); tw * th];
+            let mut col_in = vec![C64::default(); th];
+            for x in 0..tw {
+                for y in 0..th {
+                    col_in[y] = tmp[y * tw + x];
+                }
+                let col_out = fft_1d(&col_in, inverse);
+                for y in 0..th {
+                    out[y * tw + x] = col_out[y];
+                }
+            }
+            out
+        }
+
+        let mut tile_coords: Vec<(usize, usize, i32, i32)> = Vec::with_capacity(xs.len() * ys.len());
+        for (ti_y, &ty0) in ys.iter().enumerate() {
+            for (ti_x, &tx0) in xs.iter().enumerate() {
+                tile_coords.push((ti_x, ti_y, tx0, ty0));
+            }
+        }
+
+        let tile_results: Vec<(i32, i32, Vec<[f64; 3]>)> = tile_coords
+            .par_iter()
+            .map(|&(ti_x, ti_y, tx0, ty0)| {
+                let tile_seed = mix_hash(&[spec_seed, ti_x as u32, ti_y as u32, 0x5449_4C45]);
+                let mut tile_in = vec![C64::default(); tw * th];
+                let mut tile_rgb = vec![[0.0f64; 3]; tw * th];
+
+                for ch in 0..3usize {
+                    for ly in 0..th {
+                        let sy = (ty0 + ly as i32).clamp(0, h as i32 - 1) as usize;
+                        let wy = win_y[ly];
+                        for lx in 0..tw {
+                            let sx = (tx0 + lx as i32).clamp(0, w as i32 - 1) as usize;
+                            let wa = wy * win_x[lx];
+                            tile_in[ly * tw + lx] = C64::new(orig[sy * w + sx][ch] as f64 * wa, 0.0);
+                        }
+                    }
+
+                    let mut spec = fft_2d_local(&tile_in, tw, th, false);
+                    corrupt_spectrum_2d(
+                        &mut spec,
+                        tw,
+                        th,
+                        mode,
+                        band_low,
+                        band_high,
+                        band_gain,
+                        sector_angle_rad,
+                        sector_half_rad,
+                        phase_scramble,
+                        notch_freq,
+                        mix_hash(&[tile_seed, ch as u32]),
+                    );
+                    let inv = fft_2d_local(&spec, tw, th, true);
+                    for i in 0..(tw * th) {
+                        tile_rgb[i][ch] = inv[i].re;
+                    }
+                }
+                (tx0, ty0, tile_rgb)
+            })
+            .collect();
+
+        let mut acc = vec![[0.0f64; 3]; n_px];
+        let mut wsum = vec![0.0f64; n_px];
+        for (tx0, ty0, tile_rgb) in tile_results {
+            for ly in 0..th {
+                let gy = ty0 + ly as i32;
+                if gy < 0 || gy >= h as i32 {
+                    continue;
+                }
+                let wy = win_y[ly];
+                let row_off = (gy as usize) * w;
+                for lx in 0..tw {
+                    let gx = tx0 + lx as i32;
+                    if gx < 0 || gx >= w as i32 {
+                        continue;
+                    }
+                    let ws = wy * win_x[lx];
+                    let di = row_off + gx as usize;
+                    let tr = tile_rgb[ly * tw + lx];
+                    acc[di][0] += tr[0] * ws;
+                    acc[di][1] += tr[1] * ws;
+                    acc[di][2] += tr[2] * ws;
+                    wsum[di] += ws * ws;
+                }
+            }
+        }
+
+        for i in 0..n_px {
+            let inv_w = if wsum[i] > 1e-12 { 1.0 / wsum[i] } else { 1.0 };
+            rec_rgb[i] = [
+                (acc[i][0] * inv_w) as f32,
+                (acc[i][1] * inv_w) as f32,
+                (acc[i][2] * inv_w) as f32,
+            ];
+        }
+    }
+
+    let is_neutral = mode == "neutral";
+    let bw = 16usize;
+    let bh = 16usize;
+    for y in 0..h {
+        let by = (y / bh) as u32;
+        let row = y * w;
+        for x in 0..w {
+            let i = row + x;
+            let selected = coverage >= 0.9999
+                || unit_f32(mix_hash(&[mod_seed, epoch, (x / bw) as u32, by, 0x5350_4356]))
+                    < coverage;
+            if !selected {
+                continue;
+            }
+            let o = orig[i];
+            let r = if is_neutral {
+                finite_or(rec_rgb[i][0], o[0])
+            } else {
+                finite_or(rec_rgb[i][0], o[0]).max(0.0)
+            };
+            let g = if is_neutral {
+                finite_or(rec_rgb[i][1], o[1])
+            } else {
+                finite_or(rec_rgb[i][1], o[1]).max(0.0)
+            };
+            let b = if is_neutral {
+                finite_or(rec_rgb[i][2], o[2])
+            } else {
+                finite_or(rec_rgb[i][2], o[2]).max(0.0)
+            };
+            frame.rgba[i] = [
+                o[0] + (r - o[0]) * amount,
+                o[1] + (g - o[1]) * amount,
+                o[2] + (b - o[2]) * amount,
+                o[3],
+            ];
+            if !is_neutral {
+                frame.damage_mask[i] = frame.damage_mask[i].max(amount);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glitch::settings::GlitchModuleKind;
+
+    fn make_test_frame(w: u32, h: u32) -> GlitchFrame {
+        let mut rgba = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x as f32 + 0.5) / w.max(1) as f32) * 0.8 + 0.1;
+                let g = ((y as f32 + 0.5) / h.max(1) as f32) * 0.7 + 0.15;
+                let b = (((x + y) % 7) as f32 / 7.0) * 0.6 + 0.2;
+                rgba.push([r, g, b, 1.0]);
+            }
+        }
+        GlitchFrame::with_rgba(w, h, rgba)
+    }
+
+    #[test]
+    fn glt_033_dct_neutral_identity_aligned_odd_and_tiny() {
+        for &(w, h) in &[(16u32, 16u32), (13, 17), (15, 9), (1, 1)] {
+            for &bs in &[4.0f32, 8.0, 16.0, 32.0] {
+                for &domain in &["rgb", "ycbcr"] {
+                    let orig = make_test_frame(w, h);
+                    let mut frame = orig.clone();
+                    let mut m = GlitchModuleInstance::new("dct_id", GlitchModuleKind::Compression);
+                    m.string_params.insert("mode".into(), "dct_blocks".into());
+                    m.string_params.insert("chroma_mode".into(), "444".into());
+                    m.string_params.insert("color_domain".into(), domain.into());
+                    m.params.insert("block_size".into(), bs);
+                    m.params.insert("coverage".into(), 1.0);
+                    m.params.insert("dc_gain".into(), 1.0);
+                    m.params.insert("ac_low_gain".into(), 1.0);
+                    m.params.insert("ac_mid_gain".into(), 1.0);
+                    m.params.insert("ac_high_gain".into(), 1.0);
+                    m.params.insert("ac_drop_prob".into(), 0.0);
+                    m.params.insert("sign_flip_prob".into(), 0.0);
+                    m.params.insert("scramble".into(), 0.0);
+                    m.params.insert("quant_step".into(), 0.0);
+                    m.params.insert("block_swap".into(), 0.0);
+
+                    apply_compression(&mut frame, &m, 42, 0, h);
+                    let mut max_err = 0.0f32;
+                    for (a, b) in orig.rgba.iter().zip(&frame.rgba) {
+                        for c in 0..4 {
+                            max_err = max_err.max((a[c] - b[c]).abs());
+                        }
+                    }
+                    assert!(
+                        max_err < 1e-4,
+                        "DCT neutral failed w={w} h={h} bs={bs} domain={domain}: max_err={max_err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glt_033_dct_zero_amount_and_zero_quant_bypass() {
+        let orig = make_test_frame(13, 11);
+        let mut frame = orig.clone();
+        let mut m = GlitchModuleInstance::new("dct_bp", GlitchModuleKind::Compression);
+        m.params.insert("amount".into(), 0.0);
+        m.params.insert("ac_drop_prob".into(), 0.9);
+        apply_compression(&mut frame, &m, 7, 1, 11);
+        assert_eq!(frame.rgba, orig.rgba);
+
+        // Non-neutral chroma 420 + quant + block_swap produces finite non-NaN output
+        let mut frame2 = orig.clone();
+        m.params.insert("amount".into(), 1.0);
+        m.params.insert("coverage".into(), 1.0);
+        m.params.insert("quant_step".into(), 0.15);
+        m.params.insert("block_swap".into(), 0.5);
+        m.string_params.insert("chroma_mode".into(), "420".into());
+        apply_compression(&mut frame2, &m, 7, 1, 11);
+        assert!(frame2.rgba.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn glt_036_dpcm_identity_mismatch_and_row_reset() {
+        let orig = make_test_frame(16, 16);
+        for pred in ["left", "up", "paeth"] {
+            let mut f = orig.clone();
+            let mut m = GlitchModuleInstance::new("dpcm_id", GlitchModuleKind::Compression);
+            m.string_params.insert("mode".into(), "dpcm".into());
+            m.string_params.insert("predictor".into(), pred.into());
+            m.string_params.insert("recon_predictor".into(), pred.into());
+            m.params.insert("coverage".into(), 1.0);
+            m.params.insert("dpcm_residual_gain".into(), 1.0);
+            m.params.insert("dpcm_quant".into(), 0.0);
+            m.params.insert("dpcm_reset_rows".into(), 4.0);
+            apply_compression(&mut f, &m, 11, 0, 16);
+            let max_err = orig
+                .rgba
+                .iter()
+                .zip(&f.rgba)
+                .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()))
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "DPCM neutral identity failed for {pred}: {max_err}");
+        }
+
+        // Deliberate mismatch (`left` encode vs `up` decode) diverges intentionally,
+        // while row-reset boundary `(x=0, y % reset_rows == 0)` reconstructs cleanly!
+        let mut f_mis = orig.clone();
+        let mut m = GlitchModuleInstance::new("dpcm_mis", GlitchModuleKind::Compression);
+        m.string_params.insert("mode".into(), "dpcm".into());
+        m.string_params.insert("predictor".into(), "left".into());
+        m.string_params.insert("recon_predictor".into(), "up".into());
+        m.params.insert("coverage".into(), 1.0);
+        m.params.insert("dpcm_residual_gain".into(), 1.0);
+        m.params.insert("dpcm_quant".into(), 0.0);
+        m.params.insert("dpcm_reset_rows".into(), 4.0);
+        apply_compression(&mut f_mis, &m, 11, 0, 16);
+
+        let diff_sum: f32 = orig
+            .rgba
+            .iter()
+            .zip(&f_mis.rgba)
+            .map(|(a, b)| (a[0] - b[0]).abs())
+            .sum();
+        assert!(diff_sum > 1.0, "Predictor mismatch should intentionally diverge");
+        for ry in [0usize, 4, 8, 12] {
+            let err = (f_mis.rgba[ry * 16][0] - orig.rgba[ry * 16][0]).abs();
+            assert!(err < 1e-4, "Reset row {ry} col 0 must reset cleanly, err={err}");
+        }
+    }
+
+    #[test]
+    fn glt_034_bit_damage_depths_ops_hdr_and_zero_mask_bypass() {
+        // Zero plane_mask => exact bit-for-bit bypass including HDR > 1.0 (zero float-to-int roundtrip!)
+        let mut hdr = make_test_frame(8, 8);
+        hdr.rgba[0] = [2.3456789, 1.8765432, 0.1234567, 1.0];
+        let hdr_orig = hdr.clone();
+        let mut m0 = GlitchModuleInstance::new("bit0", GlitchModuleKind::BitDamage);
+        m0.params.insert("plane_mask".into(), 0.0);
+        m0.params.insert("coverage".into(), 1.0);
+        apply_bit_damage(&mut hdr, &m0, 9, 0, 0, None);
+        assert_eq!(hdr.rgba[0], hdr_orig.rgba[0]);
+
+        // Preserve residual keeps HDR over-range > 1.0 intact
+        let mut hdr2 = hdr_orig.clone();
+        let mut m_hdr = GlitchModuleInstance::new("bit_hdr", GlitchModuleKind::BitDamage);
+        m_hdr.string_params.insert("op".into(), "xor".into());
+        m_hdr.string_params.insert("hdr_mode".into(), "preserve_residual".into());
+        m_hdr.params.insert("bit_depth".into(), 10.0);
+        m_hdr.params.insert("plane_mask".into(), 0x3FF as f32);
+        m_hdr.params.insert("operand".into(), 0x0F as f32);
+        m_hdr.params.insert("coverage".into(), 1.0);
+        apply_bit_damage(&mut hdr2, &m_hdr, 9, 0, 0, None);
+        assert!(hdr2.rgba[0][0] > 2.0, "preserve_residual must keep HDR residual > 1.0");
+
+        // All depths {8, 10, 16} & ops including extreme shifts never panic and XOR twice restores
+        for &depth in &[8.0f32, 10.0, 16.0] {
+            let full = ((1u32 << (depth as u32)) - 1) as f32;
+            let orig = make_test_frame(7, 5);
+            let mut f = orig.clone();
+            let mut mx = GlitchModuleInstance::new("bit_xor", GlitchModuleKind::BitDamage);
+            mx.string_params.insert("op".into(), "xor".into());
+            mx.string_params.insert("hdr_mode".into(), "clamp_code_range".into());
+            mx.params.insert("bit_depth".into(), depth);
+            mx.params.insert("plane_mask".into(), full);
+            mx.params.insert("operand".into(), 170.0);
+            mx.params.insert("coverage".into(), 1.0);
+            apply_bit_damage(&mut f, &mx, 1, 0, 0, None);
+            apply_bit_damage(&mut f, &mx, 1, 0, 0, None);
+            let tol = 1.0 / full + 1e-4;
+            for (a, b) in orig.rgba.iter().zip(&f.rgba) {
+                assert!((a[0] - b[0]).abs() <= tol, "XOR twice mismatch at depth={depth}");
+            }
+
+            // Exercise every op including displace with history and out-of-range shift_bits
+            let mut hist = HashMap::new();
+            hist.insert(0i64, orig.rgba.clone());
+            for op in [
+                "extract", "mask", "xor", "and", "or", "invert", "rotate", "shift", "swap",
+                "displace",
+            ] {
+                let mut ff = orig.clone();
+                mx.string_params.insert("op".into(), op.into());
+                mx.params.insert("shift_bits".into(), 32.0);
+                mx.params.insert("displace_x".into(), 2.0);
+                mx.params.insert("displace_y".into(), -1.0);
+                mx.params.insert("delay_frames".into(), 1.0);
+                apply_bit_damage(&mut ff, &mx, 2, 0, 1, Some(&hist));
+                assert!(ff.rgba.iter().all(|p| p.iter().all(|v| v.is_finite())));
+            }
+        }
+    }
+
+    #[test]
+    fn glt_035_spectral_neutral_symmetry_and_directional_isolation() {
+        // Neutral identity for window = none, hann, rect on aligned, odd, and 1x1 frames
+        for &(w, h) in &[(16u32, 16u32), (13, 17), (1, 1)] {
+            for win in ["none", "hann", "rect"] {
+                let orig = make_test_frame(w, h);
+                let mut f = orig.clone();
+                let mut m = GlitchModuleInstance::new("spec_id", GlitchModuleKind::SpectralDamage);
+                m.string_params.insert("mode".into(), "neutral".into());
+                m.string_params.insert("window".into(), win.into());
+                m.params.insert("amount".into(), 1.0);
+                m.params.insert("coverage".into(), 1.0);
+                apply_spectral_damage(&mut f, &m, 5, 0);
+                let max_err = orig
+                    .rgba
+                    .iter()
+                    .zip(&f.rgba)
+                    .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs()))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-4,
+                    "Spectral neutral failed w={w} h={h} win={win}: max_err={max_err}"
+                );
+            }
+        }
+
+        // Amount == 0 exact bypass
+        let orig = make_test_frame(16, 16);
+        let mut fb = orig.clone();
+        let mut mb = GlitchModuleInstance::new("spec_bp", GlitchModuleKind::SpectralDamage);
+        mb.string_params.insert("mode".into(), "phase_scramble".into());
+        mb.params.insert("amount".into(), 0.0);
+        apply_spectral_damage(&mut fb, &mb, 5, 0);
+        assert_eq!(fb.rgba, orig.rgba);
+
+        // Directional sinusoid isolation: horizontal wave (freq along X -> angle 0 deg) attenuated
+        // by sector_angle_deg=0, while vertical wave (freq along Y -> angle 90 deg) preserved!
+        let (w, h) = (32u32, 32u32);
+        let mut h_wave = Vec::with_capacity((w * h) as usize);
+        let mut v_wave = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let hv = 0.5 + 0.4 * (std::f32::consts::TAU * 4.0 * x as f32 / w as f32).cos();
+                let vv = 0.5 + 0.4 * (std::f32::consts::TAU * 4.0 * y as f32 / h as f32).cos();
+                h_wave.push([hv, hv, hv, 1.0]);
+                v_wave.push([vv, vv, vv, 1.0]);
+            }
+        }
+        let mut fh = GlitchFrame::with_rgba(w, h, h_wave);
+        let mut fv = GlitchFrame::with_rgba(w, h, v_wave);
+        let mut ms = GlitchModuleInstance::new("spec_sec", GlitchModuleKind::SpectralDamage);
+        ms.string_params.insert("mode".into(), "sector_gain".into());
+        ms.string_params.insert("window".into(), "none".into());
+        ms.params.insert("band_low".into(), 0.02);
+        ms.params.insert("band_high".into(), 0.95);
+        ms.params.insert("sector_angle_deg".into(), 0.0);
+        ms.params.insert("sector_width_deg".into(), 30.0);
+        ms.params.insert("band_gain".into(), 0.0);
+        ms.params.insert("coverage".into(), 1.0);
+
+        apply_spectral_damage(&mut fh, &ms, 9, 0);
+        apply_spectral_damage(&mut fv, &ms, 9, 0);
+
+        let var = |fr: &GlitchFrame| -> f32 {
+            let mean: f32 = fr.rgba.iter().map(|p| p[0]).sum::<f32>() / fr.rgba.len() as f32;
+            fr.rgba.iter().map(|p| (p[0] - mean).powi(2)).sum::<f32>() / fr.rgba.len() as f32
+        };
+        assert!(var(&fh) < 1e-4, "Horizontal sinusoid should be attenuated to DC, var={}", var(&fh));
+        assert!(var(&fv) > 0.05, "Vertical sinusoid should survive 0-deg sector cut, var={}", var(&fv));
+    }
+}

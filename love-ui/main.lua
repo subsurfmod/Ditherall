@@ -13,8 +13,9 @@ local Modals      = require("dialogs.modals")
 local PrefsDialog = require("dialogs.preferences")
 local Deliver     = require("delivery.render_dialog")
 local Library     = require("widgets.library")
-local Inspector   = require("widgets.inspector")
-local SchemaInsp  = require("lib.inspector")
+local Inspector       = require("widgets.inspector")
+local GlitchInspector = require("widgets.glitch_inspector")
+local SchemaInsp      = require("lib.inspector")
 local Popovers    = require("widgets.popovers")
 local Labs        = require("widgets.studio_labs")
 local ImageWS     = require("image.workspace")
@@ -53,8 +54,10 @@ local state = {
     preset_target_snapshot = nil, -- S04-003: frozen explicit target when entering Preset Lab
     resolve_fx_target = nil, -- bound to active_fx_target for widgets like Library
 
-    -- Playback & shuttle (`J/K/L`, Space)
+    -- Playback & shuttle (`J/K/L`, Space) + Active RAM Frame Cache
     playing           = false,
+    buffering_play    = false,
+    auto_cache        = true,
     shuttle_speed     = 1.0, -- -2, -1, 0, 1, 2
     play_accum        = 0.0,
 
@@ -522,6 +525,13 @@ local function make_default_effect(kind, algo_id)
         if a == "SpectralPhosphor" then
             fx.dither_config.dither.spectral = require("lib.inspector").default_spectral_settings()
         end
+    elseif kind == "AdvancedGlitch" then
+        local g = GlitchInspector.make_default_group()
+        fx.name = "Advanced Glitch"
+        fx.glitch_group = g
+        fx.params.master_mix = g.master_mix
+        fx.params.seed = g.seed
+        fx.field_bindings = json.array({})
     end
     return fx
 end
@@ -1267,6 +1277,7 @@ dispatch = function(action, payload)
 
     -- Legacy/Menu Effect Add Wrappers (routed cleanly through explicit target validation!)
     elseif action == "fx.add_kind" or action == "fx.add_dither" or action == "fx.add_spectral"
+        or action == "fx.add_advanced_glitch"
         or action == "fx.add_rutt_etra" or action == "fx.add_crt" or action == "fx.add_vhs_overlay"
         or action == "fx.add_screen_shake" or action == "fx.add_bloom" or action == "fx.add_grain"
         or action == "fx.add_grade" or action == "fx.add_dither_algo"
@@ -1281,6 +1292,7 @@ dispatch = function(action, payload)
         if action == "fx.add_dither_algo" then kind, algo_id = "Dither", payload
         elseif action == "fx.add_spectral" then kind, algo_id = "Dither", "SpectralPhosphor"
         elseif action == "fx.add_dither" then kind, algo_id = "Dither", "Bayer4"
+        elseif action == "fx.add_advanced_glitch" then kind = "AdvancedGlitch"
         elseif action == "fx.add_rutt_etra" then kind = "RuttEtra"
         elseif action == "fx.add_crt" then kind = "CrtScanlines"
         elseif action == "fx.add_vhs_overlay" then kind = "VhsOverlay"
@@ -1300,6 +1312,79 @@ dispatch = function(action, payload)
             kind = kind,
             algo_id = algo_id,
         })
+    elseif action == "fx.upgrade_glitch_slice" and type(payload) == "table" then
+        local res = state.bridge:glitch_command({
+            op = "upgrade_glitch_slice",
+            comp_id = payload.comp_id,
+            clip_id = payload.clip_id,
+            scope = payload.scope,
+            owner_id = payload.owner_id or 0,
+            effect_id = payload.effect_id,
+        })
+        if res and res.ok then
+            refresh_state(false)
+            if res.effect_id or payload.effect_id then
+                state.selected_fx_id = res.effect_id or payload.effect_id
+            end
+            notify(tostring(res.message or "Upgraded Glitch Slice -> Advanced Glitch"))
+        else
+            notify(tostring(res and (res.error or res.message) or "Failed to upgrade Glitch Slice"), true)
+        end
+        return res
+    elseif action == "glitch.apply_preset" and type(payload) == "table" then
+        local res = state.bridge:glitch_command({
+            op = "apply_preset",
+            comp_id = payload.comp_id,
+            clip_id = payload.clip_id,
+            scope = payload.scope,
+            owner_id = payload.owner_id or 0,
+            effect_id = payload.effect_id,
+            preset_id = payload.preset_id,
+        })
+        if res and res.ok then
+            refresh_state(false)
+            notify("Applied glitch preset: " .. tostring(payload.preset_name or res.preset_name or payload.preset_id or ""))
+        else
+            notify(tostring(res and (res.error or res.message) or "Failed to apply glitch preset"), true)
+        end
+        return res
+    elseif action == "glitch.bake_events" and type(payload) == "table" then
+        local res = state.bridge:glitch_command({
+            op = "bake_events",
+            comp_id = payload.comp_id,
+            clip_id = payload.clip_id,
+            scope = payload.scope,
+            owner_id = payload.owner_id or 0,
+            effect_id = payload.effect_id,
+            track_id = payload.track_id,
+            path = payload.path,
+            bake_to_keys = payload.bake_to_keys,
+            start_frame = payload.start_frame,
+            end_frame = payload.end_frame,
+        })
+        if res and res.ok then
+            refresh_state(false)
+            local cnt = res.event_count or res.baked_count
+            notify("Baked procedural glitch events -> Authored" .. (cnt and (" (" .. tostring(cnt) .. ")") or ""))
+        else
+            notify(tostring(res and (res.error or res.message) or "Failed to bake glitch events"), true)
+        end
+        return res
+    elseif action == "glitch.command" and type(payload) == "table" then
+        local res = state.bridge:glitch_command(payload)
+        if res and res.ok then
+            if payload.op ~= "catalog" and payload.op ~= "validate" then
+                refresh_state(false)
+            end
+            if res.message and res.message ~= "" then
+                notify(tostring(res.message))
+            elseif payload.op == "codec_experiment" and res.output_path then
+                notify("Codec Lab finished: " .. tostring(res.output_path))
+            end
+        elseif res and (res.error or res.message) then
+            notify(tostring(res.error or res.message), true)
+        end
+        return res
     elseif action == "fx.reveal_in_inspector" and type(payload) == "table" then
         Inspector.tab = "fx"
         if payload.is_source or payload.scope == "comp_layer" or payload.scope == "comp_master" then
@@ -1872,15 +1957,50 @@ dispatch = function(action, payload)
         if lbl ~= "" then refresh_state(false); notify("Redo: " .. lbl) end
 
     -- Playback & View
+    elseif action == "playback.toggle_cache" then
+        state.auto_cache = not state.auto_cache
+        state.buffering_play = false
+        if not state.auto_cache and state.bridge then
+            state.bridge:clear_preview_cache()
+            state.status = state.bridge:get_status() or state.status
+        end
+        notify(state.auto_cache and "RAM Preview Cache: ON" or "RAM Preview Cache: OFF")
     elseif action == "playback.toggle" then
-        state.playing = not state.playing
-        state.shuttle_speed = 1.0
-        if state.playing and state.status then
+        if state.buffering_play then
+            state.buffering_play = false
+            state.playing = false
+        elseif state.playing then
+            state.playing = false
+        else
+            state.shuttle_speed = 1.0
             local loop_on = (state.workspace_tab == "motion") or (state.nle and state.nle.loop_work_area == true)
-            local total = (state.workspace_tab == "motion" and (state.status.active_comp_frames or 150)) or (state.status.nle_total_frames or 150)
-            if not loop_on and (state.status.current_frame or 0) >= math.max(1, total) - 1 then
+            local total = (state.workspace_tab == "motion" and (state.status and state.status.active_comp_frames or 150)) or (state.status and state.status.nle_total_frames or 150)
+            if state.status and not loop_on and (state.status.current_frame or 0) >= math.max(1, total) - 1 then
                 state.bridge:seek_video_frame(0)
                 state.status = state.bridge:get_status() or state.status
+            end
+            -- Auto-buffer high-res Video preview before playing when real-time frame cost exceeds target FPS budget
+            local fps = (state.status and state.status.nle_fps) or 30
+            local frame_budget_ms = 1000.0 / math.max(1.0, fps)
+            local cached_n = (state.status and state.status.cached_frame_count) or 0
+            local cache_mb = (state.status and state.status.cache_bytes_mb) or 0
+            local budget_mb = (state.status and state.status.cache_budget_mb) or 320
+            local wi = (state.nle and state.nle.work_in) or 0
+            local wo = (state.nle and state.nle.work_out) or 0
+            local use_wa = (state.nle and state.nle.loop_work_area == true) and (wo > wi)
+            local span_n = use_wa and (wo - wi) or math.max(1, total)
+            local slow_hi_res = state.auto_cache
+                and state.workspace_tab == "video"
+                and (state.preview_max_width or 960) >= 960
+                and state.status and state.status.is_video
+                and ((state.status.last_render_ms or 0) > frame_budget_ms * 1.15)
+                and (cached_n < span_n)
+                and (cache_mb < budget_mb - 12.0)
+            if slow_hi_res then
+                state.buffering_play = true
+                state.playing = false
+            else
+                state.playing = true
             end
         end
     elseif action == "playback.seek" then
@@ -2105,6 +2225,21 @@ dispatch = function(action, payload)
         if sub == "brush_config" then
             state.labs.brush = payload
             state.labs.status = "Brush: " .. tostring(payload and payload.mode or "effect")
+        elseif sub == "brush_set_mode" then
+            state.labs.brush = state.labs.brush or {}
+            if type(payload) == "table" then
+                if payload.mode ~= nil then state.labs.brush.mode = payload.mode end
+                if payload.enabled ~= nil then state.labs.brush.enabled = payload.enabled == true end
+                if payload.radius ~= nil then state.labs.brush.radius = payload.radius end
+                if payload.opacity ~= nil then state.labs.brush.opacity = payload.opacity end
+            elseif type(payload) == "string" then
+                state.labs.brush.mode = payload
+            end
+            state.labs.status = "Brush mode: " .. tostring(state.labs.brush.mode or "effect")
+            local res = state.bridge:labs_command(req)
+            if res and res.ok and res.rendered then
+                state.status = state.bridge:get_status() or state.status
+            end
         else
             if sub == "osc_learn_toggle" or sub == "auto_record_toggle" then
                 if req.effect_id == nil and state.selected_fx_id then req.effect_id = state.selected_fx_id end
@@ -2199,6 +2334,29 @@ function love.update(dt)
     if state.toast_timer > 0 then
         state.toast_timer = math.max(0, state.toast_timer - dt)
         if state.toast_timer == 0 then state.toast_msg = nil end
+    end
+
+    -- Active RAM Preview Frame Cache: buffers ahead in Video mode when idle or auto-buffering for full-FPS playback
+    if state.auto_cache and state.bridge and state.workspace_tab == "video" and state.status and state.status.is_video
+        and not state.playing and UI.active_id == nil and not KTimeline.drag
+    then
+        local wi = (state.nle and state.nle.work_in) or 0
+        local wo = (state.nle and state.nle.work_out) or 0
+        local total = math.max(1, state.status.nle_total_frames or 1)
+        local use_wa = (state.nle and state.nle.loop_work_area == true) and (wo > wi)
+        local lo = use_wa and wi or 0
+        local hi = use_wa and math.min(total, wo) or total
+        local did_cache = state.bridge:cache_next_frame(lo, hi)
+        if did_cache then
+            state.status = state.bridge:get_status() or state.status
+        elseif state.buffering_play then
+            -- Range cached (or RAM cap filled): immediately launch full-FPS playback!
+            state.buffering_play = false
+            state.play_accum = 0.0
+            state.playing = true
+        end
+    elseif state.buffering_play then
+        state.buffering_play = false
     end
 
     -- Playback loop for Video & Motion workspaces
@@ -2547,6 +2705,9 @@ function love.textinput(t)
             ed.layer.string_params[ed.key] = UI.text_edit_insert(UI.focused_input_id, tostring(cur), t)
             commit_nle_live(nil)
         end
+    else
+        local gh, gmut = GlitchInspector.handle_text(t)
+        if gh and gmut then commit_nle_live(nil) end
     end
 end
 
@@ -2620,6 +2781,12 @@ function love.keypressed(key)
             UI.focused_input_id = nil
         end
         return
+    else
+        local gh, gmut = GlitchInspector.handle_key(key)
+        if gh then
+            if gmut then commit_nle_live(nil) end
+            return
+        end
     end
 
     if UI.focused_input_id == "layer_text_edit" then

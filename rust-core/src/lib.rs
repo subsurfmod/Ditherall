@@ -14,6 +14,7 @@ pub mod export_queue;
 pub mod exr_io;
 pub mod ffi;
 pub mod glare;
+pub mod glitch;
 pub mod gpu;
 pub mod gpu_fft;
 pub mod graph;

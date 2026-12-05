@@ -2,6 +2,19 @@
 local ffi = require("ffi")
 local json = require("lib.json")
 
+-- On POSIX (Linux/macOS), Love2D does not ignore SIGPIPE (unlike standalone Rust binaries).
+-- Ignoring SIGPIPE ensures broken FFmpeg export pipes (e.g. unwritable directory) return EPIPE
+-- to the Rust worker so the GUI reports a clean structured export failure instead of exit 141 (`GLT-083`).
+if ffi.os ~= "Windows" then
+    pcall(function()
+        ffi.cdef[[
+            typedef void (*ds_sighandler_t)(int);
+            ds_sighandler_t signal(int signum, ds_sighandler_t handler);
+        ]]
+        ffi.C.signal(13, ffi.cast("ds_sighandler_t", 1))
+    end)
+end
+
 ffi.cdef[[
     typedef struct DitherEngine DitherEngine;
 
@@ -115,6 +128,14 @@ ffi.cdef[[
     char* ds_signal_stats_json(DitherEngine* engine);
     char* ds_export_diagnostics_json(DitherEngine* engine);
     char* ds_studio_labs_command_json(DitherEngine* engine, const char* cmd_json);
+
+    // Advanced Glitch & Signal Corruption services (G-013 / G-026)
+    char* ds_glitch_command_json(DitherEngine* engine, const char* cmd_json);
+    int ds_render_preset_draft_at_frame(DitherEngine* engine, const char* preset_json, int use_current_image, uint32_t frame_idx, uint32_t w, uint32_t h, uint8_t* dst_ptr, size_t dst_len);
+
+    // Active RAM Preview Frame Cache (Video Editor smooth high-res playback)
+    int ds_cache_next_frame(DitherEngine* engine, uint32_t range_start, uint32_t range_end);
+    void ds_clear_preview_cache(DitherEngine* engine);
 ]]
 
 local function load_lib()
@@ -266,8 +287,59 @@ local function normalize_channel(ch)
     end
 end
 
--- Belt-and-suspenders guard: guarantee every EffectLayer's typed map fields
--- (`params`, `string_params`) carry object metatable so empty maps ALWAYS serialize as `{}` (QA-002).
+local function normalize_glitch_module(m)
+    if type(m) ~= "table" then return end
+    if type(m.params) == "table" then json.object(m.params) end
+    if type(m.string_params) == "table" then json.object(m.string_params) end
+    if type(m.palette_srgb) == "table" then json.array(m.palette_srgb) end
+    if type(m.fields) == "table" then json.array(m.fields) end
+end
+
+local function normalize_glitch_group(g)
+    if type(g) ~= "table" then return end
+    if type(g.reference_extent) == "table" then json.array(g.reference_extent) end
+    if type(g.modules) == "table" then
+        json.array(g.modules)
+        for _, m in ipairs(g.modules) do
+            normalize_glitch_module(m)
+        end
+    end
+    if type(g.event_tracks) == "table" then
+        json.array(g.event_tracks)
+        for _, tr in ipairs(g.event_tracks) do
+            if type(tr) == "table" then
+                if type(tr.events) == "table" then
+                    json.array(tr.events)
+                    for _, ev in ipairs(tr.events) do
+                        if type(ev) == "table" then
+                            if type(ev.overrides) == "table" then json.object(ev.overrides) end
+                            if type(ev.color) == "table" then json.array(ev.color) end
+                        end
+                    end
+                end
+                if type(tr.bindings) == "table" then json.array(tr.bindings) end
+            end
+        end
+    end
+    if type(g.failure_stages) == "table" then json.array(g.failure_stages) end
+    if type(g.macros) == "table" then
+        json.array(g.macros)
+        for _, mac in ipairs(g.macros) do
+            if type(mac) == "table" and type(mac.targets) == "table" then
+                json.array(mac.targets)
+            end
+        end
+    end
+end
+
+local function normalize_transition(tr)
+    if type(tr) ~= "table" then return end
+    if type(tr.color) == "table" then json.array(tr.color) end
+    if type(tr.glitch_group) == "table" then normalize_glitch_group(tr.glitch_group) end
+end
+
+-- Belt-and-suspenders guard: guarantee every EffectLayer's typed map/array fields
+-- (`params`, `string_params`, `field_bindings`, `glitch_group`) serialize with exact JSON shape (QA-002 / G-013).
 local function normalize_effect_list(list)
     if type(list) ~= "table" then return end
     for _, l in ipairs(list) do
@@ -276,11 +348,15 @@ local function normalize_effect_list(list)
             if type(l.string_params) == "table" then json.object(l.string_params) end
             if type(l.keyframes) == "table" then json.array(l.keyframes) end
             if type(l.gradient) == "table" then json.array(l.gradient) end
+            if type(l.field_bindings) == "table" then json.array(l.field_bindings) end
             if type(l.animated_channels) == "table" then
                 json.array(l.animated_channels)
                 for _, ch in ipairs(l.animated_channels) do
                     normalize_channel(ch)
                 end
+            end
+            if type(l.glitch_group) == "table" then
+                normalize_glitch_group(l.glitch_group)
             end
         end
     end
@@ -315,7 +391,12 @@ local function normalize_nle_shapes(nle)
                 normalize_effect_list(tr.effects)
                 if type(tr.clips) == "table" then
                     for _, c in ipairs(tr.clips) do
-                        if type(c) == "table" then normalize_effect_list(c.effects) end
+                        if type(c) == "table" then
+                            normalize_effect_list(c.effects)
+                            if type(c.transition_in) == "table" then
+                                normalize_transition(c.transition_in)
+                            end
+                        end
                     end
                 end
             end
@@ -330,11 +411,32 @@ end
 
 local function normalize_preset_shapes(preset)
     if type(preset) ~= "table" then return end
+    if type(preset.tags) == "table" then json.array(preset.tags) end
+    if type(preset.macros) == "table" then
+        json.array(preset.macros)
+        for _, m in ipairs(preset.macros) do
+            if type(m) == "table" and type(m.bindings) == "table" then
+                json.array(m.bindings)
+            end
+        end
+    end
     if type(preset.stages) == "table" then
+        json.array(preset.stages)
         for _, st in ipairs(preset.stages) do
             if type(st) == "table" and type(st.layer) == "table" then
-                if type(st.layer.params) == "table" then json.object(st.layer.params) end
-                if type(st.layer.string_params) == "table" then json.object(st.layer.string_params) end
+                local l = st.layer
+                if type(l.params) == "table" then json.object(l.params) end
+                if type(l.string_params) == "table" then json.object(l.string_params) end
+                if type(l.keyframes) == "table" then json.array(l.keyframes) end
+                if type(l.gradient) == "table" then json.array(l.gradient) end
+                if type(l.field_bindings) == "table" then json.array(l.field_bindings) end
+                if type(l.animated_channels) == "table" then
+                    json.array(l.animated_channels)
+                    for _, ch in ipairs(l.animated_channels) do normalize_channel(ch) end
+                end
+                if type(l.glitch_group) == "table" then
+                    normalize_glitch_group(l.glitch_group)
+                end
             end
         end
     end
@@ -372,7 +474,23 @@ function Bridge:set_config(cfg)
     return true, nil
 end
 
-function Bridge:get_nle() return take_json(C.ds_get_nle_json(self.ptr)) end
+local function alias_active_comp(nle)
+    if type(nle) ~= "table" or type(nle.image_doc) ~= "table" or type(nle.compositions) ~= "table" then
+        return nle
+    end
+    local cid = nle.image_doc.comp_id
+    if not cid or cid == "" then cid = nle.active_comp_id end
+    if not cid or cid == "" then return nle end
+    for i, c in ipairs(nle.compositions) do
+        if type(c) == "table" and c.comp_id == cid then
+            nle.compositions[i] = nle.image_doc
+            break
+        end
+    end
+    return nle
+end
+
+function Bridge:get_nle() return alias_active_comp(take_json(C.ds_get_nle_json(self.ptr))) end
 
 function Bridge:set_nle(nle)
     normalize_nle_shapes(nle)
@@ -597,6 +715,15 @@ function Bridge:redo()
 end
 
 function Bridge:nle_command(cmd_tbl)
+    if type(cmd_tbl) == "table" then
+        if type(cmd_tbl.transition) == "table" then normalize_transition(cmd_tbl.transition) end
+        if type(cmd_tbl.clip) == "table" then
+            normalize_effect_list(cmd_tbl.clip.effects)
+            if type(cmd_tbl.clip.transition_in) == "table" then
+                normalize_transition(cmd_tbl.clip.transition_in)
+            end
+        end
+    end
     local payload, enc_err = safe_encode_obj(cmd_tbl)
     if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
     local res = take_json(C.ds_nle_command_json(self.ptr, payload))
@@ -652,6 +779,34 @@ function Bridge:render_preset_draft(preset_tbl, use_current_image, w, h)
         self.ptr, payload, use_current_image and 1 or 0,
         w, h, ffi.cast("uint8_t*", data:getFFIPointer()), w * h * 4
     ) == 1
+    if not ok then release_obj(data); return nil end
+    local img = love.graphics.newImage(data)
+    release_obj(data)
+    img:setFilter("nearest", "nearest")
+    return img
+end
+
+function Bridge:render_preset_draft_at_frame(preset_tbl, use_current_image, frame_idx, w, h)
+    w = math.max(16, math.min(2048, math.floor(tonumber(w) or 480)))
+    h = math.max(16, math.min(2048, math.floor(tonumber(h) or 320)))
+    local fi = math.max(0, math.floor(tonumber(frame_idx) or 0))
+    normalize_preset_shapes(preset_tbl)
+    local payload = safe_encode(preset_tbl)
+    if not payload then return nil end
+    local data = love.image.newImageData(w, h)
+    local ok_sym, ok_res = pcall(function()
+        return C.ds_render_preset_draft_at_frame(
+            self.ptr, payload, use_current_image and 1 or 0,
+            fi, w, h, ffi.cast("uint8_t*", data:getFFIPointer()), w * h * 4
+        ) == 1
+    end)
+    local ok = ok_sym and ok_res
+    if not ok_sym then
+        ok = C.ds_render_preset_draft(
+            self.ptr, payload, use_current_image and 1 or 0,
+            w, h, ffi.cast("uint8_t*", data:getFFIPointer()), w * h * 4
+        ) == 1
+    end
     if not ok then release_obj(data); return nil end
     local img = love.graphics.newImage(data)
     release_obj(data)
@@ -990,6 +1145,59 @@ end
 
 function Bridge:get_signal_stats()
     return take_json(C.ds_signal_stats_json(self.ptr))
+end
+
+local READONLY_GLITCH_OPS = {
+    catalog = true,
+    validate = true,
+    presets = true,
+    inspect = true,
+}
+
+function Bridge:glitch_command(cmd_tbl)
+    local cmd = {}
+    if type(cmd_tbl) == "table" then
+        for k, v in pairs(cmd_tbl) do
+            cmd[k] = v
+        end
+    end
+    if cmd.comp_id ~= nil then
+        local cid = tostring(cmd.comp_id)
+        cmd.comp_id = (cid ~= "") and cid or nil
+    end
+    if cmd.clip_id ~= nil then
+        local cid_num = tonumber(cmd.clip_id)
+        cmd.clip_id = (cid_num and cid_num > 0) and math.floor(cid_num) or nil
+    end
+    if type(cmd.group) == "table" then normalize_glitch_group(cmd.group) end
+    if type(cmd.glitch_group) == "table" then normalize_glitch_group(cmd.glitch_group) end
+    if type(cmd.module) == "table" then normalize_glitch_module(cmd.module) end
+    local payload, enc_err = safe_encode_obj(cmd)
+    if not payload then
+        return { ok = false, error = "Glitch command encode error: " .. tostring(enc_err) }
+    end
+    local ok_sym, ptr = pcall(function()
+        return C.ds_glitch_command_json(self.ptr, payload)
+    end)
+    if not ok_sym then
+        return { ok = false, error = "Glitch backend symbol unavailable: " .. tostring(ptr) }
+    end
+    local res = take_json(ptr)
+    if res and res.ok and (res.rendered == true or not READONLY_GLITCH_OPS[cmd.op]) then
+        self:sync_textures()
+    end
+    return res
+end
+
+function Bridge:cache_next_frame(range_start, range_end)
+    local ok, ret = pcall(function()
+        return C.ds_cache_next_frame(self.ptr, math.max(0, math.floor(range_start or 0)), math.max(0, math.floor(range_end or 0)))
+    end)
+    return ok and (ret == 1)
+end
+
+function Bridge:clear_preview_cache()
+    pcall(function() C.ds_clear_preview_cache(self.ptr) end)
 end
 
 function Bridge:export_diagnostics()

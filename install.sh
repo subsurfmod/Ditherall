@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh
 # Optional overrides:
-#   UNDITHERED_VERSION=v2.1.0  UNDITHERED_METHOD=apt|dnf|pacman|flatpak  UNDITHERED_DRY_RUN=1
+#   UNDITHERED_VERSION=v3.0.0  UNDITHERED_METHOD=apt|dnf|pacman|flatpak  UNDITHERED_DRY_RUN=1
 
 set -eu
 
@@ -29,7 +29,7 @@ else
     TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         | head -n 1)"
-    TAG="${TAG:-v2.1.0}"
+    TAG="${TAG:-v3.0.0}"
 fi
 VER="${TAG#v}"
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"

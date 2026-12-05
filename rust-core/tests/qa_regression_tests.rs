@@ -618,11 +618,11 @@ fn qa_024_025_cli_strict_validation_and_list_effects() {
         assert!(!status.success(), "QA-024: CLI silently succeeded on invalid args: {:?}", args);
     }
 
-    // QA-025: list-effects --json returns all 64 EffectSchemas as valid JSON!
+    // QA-025: list-effects --json returns all 65 EffectSchemas as valid JSON!
     let res = Command::new(cli_bin).args(["list-effects", "--json"]).output().unwrap();
     assert!(res.status.success());
     let schemas: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
-    assert_eq!(schemas.as_array().unwrap().len(), 64);
+    assert_eq!(schemas.as_array().unwrap().len(), 65);
 
     // QA-011: CLI render-preset executes full multi-stage chain recipe cleanly!
     let rp = Command::new(cli_bin)

@@ -305,6 +305,15 @@ pub fn effect_layer_is_temporal(
                 crate::config::Algorithm::DatamoshSmear | crate::config::Algorithm::SlitScanTime
             )
         }
+        crate::nle::EffectKind::AdvancedGlitch => l
+            .glitch_group
+            .as_ref()
+            .map(|g| {
+                g.modules
+                    .iter()
+                    .any(|m| m.enabled && (m.kind.is_stateful() || m.kind.uses_history()))
+            })
+            .unwrap_or(false),
         _ => false,
     }
 }

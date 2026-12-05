@@ -1,3 +1,12 @@
+undithered (3.0.0-1) trixie; urgency=medium
+
+  * Advanced Glitch & Signal Corruption engine: 26 core modules + Codec Lab, scene-linear HDR working buffer, wgpu/Vulkan compute backend, 11 two-source glitch transitions, Timeline Events lane, and unified Glitch Inspector.
+  * 101 built-in presets: 28 glitch recipes, flagship Blackwall Breach preset, and 19 Glitch + Dither Engine + FX hybrids.
+  * Video Editor active RAM Preview Frame Cache with green timeline ruler bar, auto-buffering on slow high-res playback, and instant edit invalidation.
+  * Engine-wide performance optimizations (11x faster 5K Advanced Glitch, LUT sRGB conversions, Rayon-parallel kernels across Rutt/Etra, VHS Overlay, Chroma Delay, Flow Engraving, JPEG DCT, Wavelets, and Recursive Silhouettes) and monotonic slider drag fix on linked [COMP] clips.
+
+ -- Undithered Maintainers <maintainers@undithered.local>  Sat, 05 Dec 2026 20:00:00 +0530
+
 undithered (2.1.0-1) trixie; urgency=medium
 
   * VHS Camcorder Overlay (6 styles, custom OSD, fixed CRT scanlines, 2-pass phosphor bloom, popping lines & flecks, FF/REW twin static bars, V-Sync frame roll, and Tape/CRT bezels).

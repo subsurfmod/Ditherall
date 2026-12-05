@@ -1118,12 +1118,15 @@ pub fn fx_wavelet_processor(
         })
         .collect();
 
-    for i in 0..n {
-        out[i * 4] = (finite_guard(channels[0][i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        out[i * 4 + 1] = (finite_guard(channels[1][i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        out[i * 4 + 2] = (finite_guard(channels[2][i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        out[i * 4 + 3] = src_rgba[i * 4 + 3];
-    }
+    let ch0 = &channels[0];
+    let ch1 = &channels[1];
+    let ch2 = &channels[2];
+    out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+        px[0] = (finite_guard(ch0[i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        px[1] = (finite_guard(ch1[i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        px[2] = (finite_guard(ch2[i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        px[3] = src_rgba[i * 4 + 3];
+    });
     out
 }
 

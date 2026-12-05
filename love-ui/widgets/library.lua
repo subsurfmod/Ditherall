@@ -51,6 +51,7 @@ local EFFECT_SEARCH_TAGS = {
     CrtScanlines        = "crt moving scanlines television tv phosphor mask barrel curvature analog color bleed",
     ChromaticAberration = "chromatic aberration rgb split lens fringe analog color bleed prism",
     GlitchSlice         = "glitch slice tear digital corrupt databend shift",
+    AdvancedGlitch      = "glitch cyberpunk signal injection macroblock datamosh overload blackout disintegrate reveal hud corrupt fragment packet loss static desync spectral bit damage raster",
     VhsWarp             = "vhs analog color bleed tape tracking wobble static noise retro video",
     VhsOverlay          = "vhs overlay osd camcorder vcr timestamp date rec play timecode battery viewfinder retro tape",
     ScreenShake         = "screen shake camera skew shear wobble handheld earthquake impact rolling shutter motion blur tilt",
@@ -166,6 +167,32 @@ local function matches_tokens(tokens, ...)
     return true
 end
 
+local function build_effect_categories(schemas)
+    local out = { "All" }
+    local seen = { All = true }
+    local preferred = { "Signal & Glitch", "Signal", "Glitch", "Distort", "Analog", "Color", "Stylize", "Temporal" }
+    local present = {}
+    for _, sc in ipairs(schemas or {}) do
+        if sc.category and sc.category ~= "" then
+            present[sc.category] = true
+        end
+    end
+    for _, c in ipairs(preferred) do
+        if present[c] and not seen[c] then
+            seen[c] = true
+            out[#out + 1] = c
+        end
+    end
+    for _, sc in ipairs(schemas or {}) do
+        local c = sc.category
+        if c and c ~= "" and not seen[c] then
+            seen[c] = true
+            out[#out + 1] = c
+        end
+    end
+    return out
+end
+
 local function build_algo_categories(algos)
     local out = { "All" }
     local seen = { All = true }
@@ -206,16 +233,17 @@ local function build_items(view, state)
     local tokens = tokenize_query(view.query)
     local cat = (state and state.catalog) or {}
 
-    -- 1. Effects (31)
+    -- 1. Effects (31+)
     if view.tab == "all" or view.tab == "effects" then
         for _, sc in ipairs(cat.effect_schemas or {}) do
+            local pass_cat = (view.tab ~= "effects") or (view.category == "All") or (sc.category == view.category)
             local is_container = (sc.kind == "Dither")
             local tags = EFFECT_SEARCH_TAGS[sc.kind] or ""
             local name = is_container and "Dither Engine (Container)" or (sc.label or sc.kind)
             local stateful = (sc.supports_history == true)
                 or sc.kind == "Datamosh" or sc.kind == "SlitScan"
                 or sc.kind == "VideoFeedback" or sc.kind == "RgbTimeSplit" or sc.kind == "FrameHold"
-            if matches_tokens(tokens, name, sc.kind, sc.category, sc.description, tags, "effect fx") then
+            if pass_cat and matches_tokens(tokens, name, sc.kind, sc.category, sc.description, tags, "effect fx") then
                 items[#items + 1] = {
                     key = "fx:" .. tostring(sc.kind),
                     group = "effects",
@@ -450,19 +478,22 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
     end
     iy = ty + tab_h + 6
 
-    -- 4. Dynamic Wrapping Dither Algorithm Categories (UX-04 — NEVER drops Signal/Artistic!)
-    if view.tab == "dither" then
-        local cats = build_algo_categories((state and state.catalog and state.catalog.algorithms) or {})
+    -- 4. Dynamic Wrapping Category Chips (Effects tab incl. Signal & Glitch + Dither tab)
+    if view.tab == "effects" or view.tab == "dither" then
+        local cats = (view.tab == "effects")
+            and build_effect_categories((state and state.catalog and state.catalog.effect_schemas) or {})
+            or build_algo_categories((state and state.catalog and state.catalog.algorithms) or {})
         local cx_c = ix
         local cy_c = iy
         local ch = 20
+        local id_pref = (view.tab == "effects") and "lib_ecat_" or "lib_dcat_"
         for _, c in ipairs(cats) do
             local cw = math.min(iw, UI.fonts.xs:getWidth(c) + 12)
             if cx_c > ix and (cx_c + cw) > (ix + iw) then
                 cx_c = ix
                 cy_c = cy_c + ch + 3
             end
-            if UI.button("lib_dcat_" .. c, c, cx_c, cy_c, cw, ch, { active = view.category == c, ghost = view.category ~= c, font = UI.fonts.xs, align = "center" }) then
+            if UI.button(id_pref .. c, c, cx_c, cy_c, cw, ch, { active = view.category == c, ghost = view.category ~= c, font = UI.fonts.xs, align = "center" }) then
                 view.category = c
                 view.scroll = 0
             end
@@ -484,8 +515,9 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
     end
 
     -- 5. Result Count Banner + One-Click [Clear Filters] (UX-03)
-    local is_filtered = (view.query ~= "") or (view.tab == "dither" and view.category ~= "All") or (view.tab ~= "all")
-    local show_clear = (view.query ~= "") or (view.tab == "dither" and view.category ~= "All") or (#items == 0 and is_filtered)
+    local cat_active = ((view.tab == "dither" or view.tab == "effects") and view.category ~= "All")
+    local is_filtered = (view.query ~= "") or cat_active or (view.tab ~= "all")
+    local show_clear = (view.query ~= "") or cat_active or (#items == 0 and is_filtered)
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.text_muted)
     local btn_lbl = (iw < 215) and "Clear" or "Clear Filters"

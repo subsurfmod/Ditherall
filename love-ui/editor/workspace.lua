@@ -140,21 +140,110 @@ function VideoWS.handle_key(key)
     return false
 end
 
--- FU-01 / UX-22: Authoritative target resolution with linked composition metadata & explicit source mode notes!
+local function find_glitch_in_list(list, selected_fx_id)
+    if type(list) ~= "table" then return nil, 0 end
+    local best, count = nil, 0
+    for _, fx in ipairs(list) do
+        if type(fx) == "table" and fx.kind == "AdvancedGlitch" then
+            count = count + 1
+            if selected_fx_id ~= nil and fx.id == selected_fx_id then
+                best = fx
+            elseif not best then
+                best = fx
+            end
+        end
+    end
+    return best, count
+end
+
+local function find_glitch_in_comp_layers(layers, selected_fx_id, depth)
+    if type(layers) ~= "table" or (depth or 0) > 8 then return nil, 0 end
+    local best, total = nil, 0
+    for _, l in ipairs(layers) do
+        local fx, cnt = find_glitch_in_list(l.effects, selected_fx_id)
+        total = total + cnt
+        if fx then
+            if selected_fx_id ~= nil and fx.id == selected_fx_id then
+                best = fx
+            elseif not best then
+                best = fx
+            end
+        end
+        if l.content and l.content.type == "group" and type(l.content.children) == "table" then
+            local cfx, ccnt = find_glitch_in_comp_layers(l.content.children, selected_fx_id, (depth or 0) + 1)
+            total = total + ccnt
+            if cfx then
+                if selected_fx_id ~= nil and cfx.id == selected_fx_id then
+                    best = cfx
+                elseif not best then
+                    best = cfx
+                end
+            end
+        end
+    end
+    return best, total
+end
+
+local function collect_glitch_meta(effects, selected_fx_id, comp)
+    local best, count = find_glitch_in_list(effects, selected_fx_id)
+    if comp then
+        local lfx, lcnt = find_glitch_in_comp_layers(comp.layers, selected_fx_id, 0)
+        count = count + lcnt
+        if lfx and ((selected_fx_id ~= nil and lfx.id == selected_fx_id) or not best) then
+            best = lfx
+        end
+        local mfx, mcnt = find_glitch_in_list(comp.master_fx, selected_fx_id)
+        count = count + mcnt
+        if mfx and ((selected_fx_id ~= nil and mfx.id == selected_fx_id) or not best) then
+            best = mfx
+        end
+    end
+    local has_events = false
+    if best and best.glitch_group then
+        local gg = best.glitch_group
+        has_events = (type(gg.event_tracks) == "table" and #gg.event_tracks > 0)
+            or (type(gg.failure_stages) == "table" and #gg.failure_stages > 0)
+            or gg.timing_mode == "events"
+            or gg.timing_mode == "sequence"
+    end
+    return best, count, has_events
+end
+
+local function collect_transition_meta(clip)
+    local tr = clip and clip.transition_in or nil
+    if type(tr) ~= "table" then
+        return nil, false, nil, 0, nil
+    end
+    local kind = (type(tr.glitch_type) == "string" and tr.glitch_type ~= "" and tr.glitch_type)
+        or (type(tr.transition_type) == "string" and tr.transition_type ~= "" and tr.transition_type)
+        or (type(tr.kind) == "string" and tr.kind ~= "" and tr.kind)
+        or "cross_dissolve"
+    local dur = math.max(1, math.floor(tonumber(tr.duration_frames) or 15))
+    return tr, true, kind, dur, tr.alignment or "center"
+end
+
+-- FU-01 / UX-22 / G-025: Authoritative target resolution with linked composition, AdvancedGlitch & transition metadata!
 function VideoWS.resolve_target(state)
     local nle = state.nle
     if not nle then
         return { valid = false, warning = "Project not initialized." }
     end
+    local sel_fx_id = state and state.selected_fx_id
     local scope = KTimeline.selected_scope
     if scope == "master" then
         nle.effect_layers = nle.effect_layers or {}
+        local gfx, gcnt, gev = collect_glitch_meta(nle.effect_layers, sel_fx_id, nil)
         return {
             valid = true,
             scope = "master",
             owner_id = 0,
             breadcrumb = "Sequence > Master FX",
             effects = nle.effect_layers,
+            glitch_fx = gfx,
+            glitch_effect_id = gfx and gfx.id or nil,
+            has_glitch = (gfx ~= nil),
+            glitch_count = gcnt,
+            has_glitch_events = gev,
         }
     elseif scope == "track" then
         local tr = (nle.tracks or {})[KTimeline.selected_track_idx]
@@ -162,6 +251,7 @@ function VideoWS.resolve_target(state)
             return { valid = false, warning = "Select a video track header (V1, V2…) to edit Track FX.", offer_master = true }
         end
         tr.effects = tr.effects or {}
+        local gfx, gcnt, gev = collect_glitch_meta(tr.effects, sel_fx_id, nil)
         return {
             valid = true,
             scope = "track",
@@ -170,6 +260,11 @@ function VideoWS.resolve_target(state)
             track_idx = KTimeline.selected_track_idx - 1,
             breadcrumb = "Sequence > Track " .. (tr.name or "V1"),
             effects = tr.effects,
+            glitch_fx = gfx,
+            glitch_effect_id = gfx and gfx.id or nil,
+            has_glitch = (gfx ~= nil),
+            glitch_count = gcnt,
+            has_glitch_events = gev,
         }
     else -- "clip"
         for ti, tr in ipairs(nle.tracks or {}) do
@@ -177,9 +272,11 @@ function VideoWS.resolve_target(state)
                 if cl.id == KTimeline.selected_clip_id then
                     cl.effects = cl.effects or {}
                     local tr_name = (tr.name and tr.name ~= "") and tr.name or ("V" .. tostring(ti))
+                    local tr_in, has_tr, tr_kind, tr_dur, tr_align = collect_transition_meta(cl)
                     if cl.clip_kind == "composition" and cl.source_comp_id and cl.source_comp_id ~= "" then
                         local comp = find_composition(nle, cl.source_comp_id)
                         local linked_count = count_linked_clips(nle, cl.source_comp_id)
+                        local gfx, gcnt, gev = collect_glitch_meta(cl.effects, sel_fx_id, comp)
                         return {
                             valid = true,
                             scope = "clip",
@@ -193,9 +290,20 @@ function VideoWS.resolve_target(state)
                             source_comp_id = cl.source_comp_id,
                             linked_clip_count = linked_count,
                             is_original_or_snapshot = false,
+                            glitch_fx = gfx,
+                            glitch_effect_id = gfx and gfx.id or nil,
+                            has_glitch = (gfx ~= nil),
+                            glitch_count = gcnt,
+                            has_glitch_events = gev,
+                            transition_in = tr_in,
+                            has_transition = has_tr,
+                            transition_kind = tr_kind,
+                            transition_duration_frames = tr_dur,
+                            transition_alignment = tr_align,
                             breadcrumb = string.format("Sequence > %s > %s [linked artwork]", tr_name, cl.name or (comp and comp.name) or "Comp"),
                         }
                     else
+                        local gfx, gcnt, gev = collect_glitch_meta(cl.effects, sel_fx_id, nil)
                         return {
                             valid = true,
                             scope = "clip",
@@ -209,6 +317,16 @@ function VideoWS.resolve_target(state)
                             source_comp_id = nil,
                             linked_clip_count = 0,
                             is_original_or_snapshot = true,
+                            glitch_fx = gfx,
+                            glitch_effect_id = gfx and gfx.id or nil,
+                            has_glitch = (gfx ~= nil),
+                            glitch_count = gcnt,
+                            has_glitch_events = gev,
+                            transition_in = tr_in,
+                            has_transition = has_tr,
+                            transition_kind = tr_kind,
+                            transition_duration_frames = tr_dur,
+                            transition_alignment = tr_align,
                             source_mode_note = "Inserted as Original/Snapshot media — no linked editable composition source.",
                             breadcrumb = "Sequence > " .. tr_name .. " > " .. (cl.name or "Clip"),
                         }
@@ -870,18 +988,21 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
         end
     end
 
-    if VideoWS.show_scopes and state.bridge then
-        local sc_img = state.bridge:render_scope(VideoWS.scope_kind, 200, 100, st.rendered_revision or 0)
+    if VideoWS.show_scopes and state.bridge and w >= 136 and vh >= 84 then
+        local sw_sc = math.min(200, math.max(116, w - 20))
+        local sh_sc = math.min(100, math.max(54, vh - 30))
+        local sc_img = state.bridge:render_scope(VideoWS.scope_kind, sw_sc, sh_sc, st.rendered_revision or 0)
         if sc_img then
-            local sx_o, sy_o = x + w - 210, vy + vh - 110
+            local sx_o = math.max(x + 6, x + w - sw_sc - 10)
+            local sy_o = math.max(vy + 22, vy + vh - sh_sc - 10)
             UI.set_color(UI.theme.bg, 0.88)
-            love.graphics.rectangle("fill", sx_o - 3, sy_o - 18, 206, 120)
-            UI.solid_rect_outline(sx_o - 3, sy_o - 18, 206, 120, UI.theme.border_dotted)
+            love.graphics.rectangle("fill", sx_o - 3, sy_o - 18, sw_sc + 6, sh_sc + 20)
+            UI.solid_rect_outline(sx_o - 3, sy_o - 18, sw_sc + 6, sh_sc + 20, UI.theme.border_dotted)
             local names = { "Histogram", "Luma Wave", "RGB Parade", "Vectorscope" }
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_dim)
-            love.graphics.print(names[VideoWS.scope_kind + 1] or "Scope", sx_o, sy_o - 16)
-            if UI.button("vid_sc_n", "Next", sx_o + 158, sy_o - 17, 42, 15, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+            love.graphics.print(UI.truncate(UI.fonts.xs, names[VideoWS.scope_kind + 1] or "Scope", math.max(24, sw_sc - 46)), sx_o, sy_o - 16)
+            if UI.button("vid_sc_n", "Next", sx_o + sw_sc - 42, sy_o - 17, 42, 15, { ghost = true, font = UI.fonts.xs, align = "center" }) then
                 VideoWS.scope_kind = (VideoWS.scope_kind + 1) % 4
             end
             love.graphics.setColor(1, 1, 1, 1)
@@ -977,9 +1098,10 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
     local b_step = compact_t and 20 or 24
     local b_play = compact_t and 42 or 52
     local b_loop = compact_t and 34 or 42
-    -- 6 buttons: |<  <  Play  >  >|  Loop (5 gaps of 3-4px)
+    local b_cache = compact_t and 38 or 48
+    -- 7 buttons: |<  <  Play  >  >|  Loop  Cache (6 gaps of 3-4px)
     local bgap = compact_t and 3 or 4
-    local total_tw = b_home * 2 + b_step * 2 + b_play + b_loop + bgap * 5
+    local total_tw = b_home * 2 + b_step * 2 + b_play + b_loop + b_cache + bgap * 6
 
     -- Bottom Timecode + Frame Count readout directly beside Zoom controls
     local tc_right = zx
@@ -1018,33 +1140,55 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
         tc_right = bx_tc + fw_box + 4
     end
 
-    -- Center: Transport controls [|<] [<] [Play] [>] [>|] [Loop] strictly inside [tc_right, res_right]
-    local mid_avail = math.max(60, res_right - tc_right)
-    local cx = math.max(tc_right, math.floor(tc_right + (mid_avail - total_tw) * 0.5))
+    -- Center: Transport controls [|<] [<] [Play] [>] [>|] [Loop] strictly inside [tc_right, res_right] (zero collision at 1024x640 / 200%!)
+    local mid_avail = math.max(40, res_right - tc_right)
+    local cx = math.max(tc_right, math.floor(tc_right + math.max(0, mid_avail - total_tw) * 0.5))
     local bx = cx
-    if UI.button("pt_home", "|<", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to first frame [Home]" }) then
-        dispatch("playback.seek", 0)
+    if bx + b_home <= res_right then
+        if UI.button("pt_home", "|<", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to first frame [Home]" }) then
+            dispatch("playback.seek", 0)
+        end
+        bx = bx + b_home + bgap
     end
-    bx = bx + b_home + bgap
-    if UI.button("pt_prev", "<", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step back 1 frame [Left]" }) then
-        dispatch("playback.seek", math.max(0, cur_f - 1))
+    if bx + b_step <= res_right then
+        if UI.button("pt_prev", "<", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step back 1 frame [Left]" }) then
+            dispatch("playback.seek", math.max(0, cur_f - 1))
+        end
+        bx = bx + b_step + bgap
     end
-    bx = bx + b_step + bgap
-    if UI.button("pt_play", state.playing and "Pause" or "Play", bx, cy + 5, b_play, 22, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Play / Pause [Space]" }) then
-        dispatch("playback.toggle")
+    local eff_play_w = math.min(b_play, math.max(28, res_right - bx))
+    if eff_play_w >= 28 then
+        local play_lbl = state.buffering_play and "Buf..." or (state.playing and "Pause" or "Play")
+        if UI.button("pt_play", UI.truncate(UI.fonts.xs, play_lbl, eff_play_w - 4), bx, cy + 5, eff_play_w, 22, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Play / Pause [Space] (auto-caches slow high-res frames when Cache is ON)" }) then
+            dispatch("playback.toggle")
+        end
+        bx = bx + eff_play_w + bgap
     end
-    bx = bx + b_play + bgap
-    if UI.button("pt_next", ">", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step forward 1 frame [Right]" }) then
-        dispatch("playback.seek", math.min(last_f, cur_f + 1))
+    if bx + b_step <= res_right then
+        if UI.button("pt_next", ">", bx, cy + 5, b_step, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Step forward 1 frame [Right]" }) then
+            dispatch("playback.seek", math.min(last_f, cur_f + 1))
+        end
+        bx = bx + b_step + bgap
     end
-    bx = bx + b_step + bgap
-    if UI.button("pt_end", ">|", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to last frame [End]" }) then
-        dispatch("playback.seek", last_f)
+    if bx + b_home <= res_right then
+        if UI.button("pt_end", ">|", bx, cy + 5, b_home, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Jump to last frame [End]" }) then
+            dispatch("playback.seek", last_f)
+        end
+        bx = bx + b_home + bgap
     end
-    bx = bx + b_home + bgap
     if bx + b_loop <= res_right then
         if UI.button("pt_loop", "Loop", bx, cy + 5, b_loop, 22, { active = state.nle and state.nle.loop_work_area, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle Work Area loop playback" }) then
             if state.nle then state.nle.loop_work_area = not state.nle.loop_work_area; dispatch("nle.commit_live") end
+        end
+        bx = bx + b_loop + bgap
+    end
+    if bx + b_cache <= res_right then
+        local cn = (state.status and state.status.cached_frame_count) or 0
+        local cmb = (state.status and state.status.cache_bytes_mb) or 0
+        local clbl = state.buffering_play and ("Buf:" .. tostring(cn)) or "Cache"
+        local ctip = string.format("Active RAM Preview Cache (%s · %d frames · %.0f MB). Auto-caches high-res frames for locked-FPS playback.", state.auto_cache and "ON" or "OFF", cn, cmb)
+        if UI.button("pt_cache", UI.truncate(UI.fonts.xs, clbl, b_cache - 4), bx, cy + 5, b_cache, 22, { active = state.auto_cache, ghost = true, font = UI.fonts.xs, align = "center", tooltip = ctip }) then
+            dispatch("playback.toggle_cache")
         end
     end
 end
@@ -1052,18 +1196,21 @@ end
 function VideoWS.draw(x, y, w, h, state, dispatch)
     sync_dual_flags()
 
-    -- Responsive layout clamping guaranteed non-overlapping at 1040x660, 1280x720 @ 100%, 150% and 200% scale!
+    -- Responsive layout clamping guaranteed non-overlapping at 1440x860, 1024x640, and 150%/200% high-DPI scale (GLT-082)!
     local min_top_h = math.min(132, math.floor(h * 0.48))
     local min_tl_h = math.min(148, math.floor(h * 0.46))
     local tl_h = math.max(min_tl_h, math.min(math.max(min_tl_h, h - min_top_h), math.floor(h * VideoWS.tl_frac)))
     local top_h = math.max(60, h - tl_h)
 
-    local min_cw = math.min(180, math.floor(w * 0.34))
-    local lw = math.max(130, math.min(math.floor(w * 0.27), VideoWS.left_w))
-    local rw = math.max(170, math.min(math.floor(w * 0.34), VideoWS.right_w))
+    local compact_w = (w <= 1080)
+    local min_cw = math.min(compact_w and 200 or 240, math.floor(w * 0.36))
+    local lw_cap = math.floor(w * (compact_w and 0.24 or 0.26))
+    local rw_cap = math.floor(w * (compact_w and 0.33 or 0.34))
+    local lw = math.max(126, math.min(lw_cap, VideoWS.left_w))
+    local rw = math.max(168, math.min(rw_cap, VideoWS.right_w))
     if lw + rw + min_cw > w then
         local avail_side = math.max(0, w - min_cw)
-        lw = math.floor(avail_side * 0.43)
+        lw = math.floor(avail_side * 0.42)
         rw = avail_side - lw
     end
     local cx = x + lw
@@ -1139,28 +1286,44 @@ function VideoWS.draw(x, y, w, h, state, dispatch)
     UI.dotted_hline(x, by, w)
     UI.dotted_hline(x, by + tab_h - 1, w)
     local btx = x + 8
-    for _, bt in ipairs({
+    local ultra_bt = (w < 480)
+    local bt_defs = ultra_bt and {
+        { id = "timeline",  label = "TL" },
+        { id = "keyframes", label = "Keys" },
+        { id = "curves",    label = "Crv" },
+        { id = "drivers",   label = "Drv" },
+    } or {
         { id = "timeline",  label = "Timeline" },
         { id = "keyframes", label = "Keyframes" },
         { id = "curves",    label = "Curves" },
         { id = "drivers",   label = "Drivers & Loop" },
-    }) do
-        local btw = UI.fonts.xs:getWidth(bt.label) + 16
-        if UI.button("vbt_" .. bt.id, bt.label, btx, by + 3, btw, 20, { active = VideoWS.bottom_tab == bt.id, ghost = VideoWS.bottom_tab ~= bt.id, font = UI.fonts.xs, align = "center" }) then
-            VideoWS.bottom_tab = bt.id
+    }
+    for _, bt in ipairs(bt_defs) do
+        local btw = UI.fonts.xs:getWidth(bt.label) + (ultra_bt and 10 or 16)
+        if btx + btw <= x + w - 4 then
+            if UI.button("vbt_" .. bt.id, bt.label, btx, by + 3, btw, 20, { active = VideoWS.bottom_tab == bt.id, ghost = VideoWS.bottom_tab ~= bt.id, font = UI.fonts.xs, align = "center" }) then
+                VideoWS.bottom_tab = bt.id
+            end
+            btx = btx + btw + 4
         end
-        btx = btx + btw + 4
     end
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.text_muted)
-    local scope_note = "Target: " .. ((target and target.breadcrumb) or "No Selection")
+    local meta_tags = ""
+    if target and target.has_glitch then
+        meta_tags = meta_tags .. " · [GLITCH]"
+    end
+    if target and target.has_transition then
+        meta_tags = meta_tags .. string.format(" · [TR %df]", target.transition_duration_frames or 0)
+    end
+    local scope_note = "Target: " .. ((target and target.breadcrumb) or "No Selection") .. meta_tags
     local avail = (x + w - 8) - (btx + 12)
-    if avail > 80 then
+    if avail > 60 then
         love.graphics.print(UI.truncate(UI.fonts.xs, scope_note, avail), btx + 12, by + 6)
     end
 
     local dock_y = by + tab_h
-    local dock_h = math.max(96, tl_h - tab_h)
+    local dock_h = math.max(40, math.min(tl_h - tab_h, (y + h) - dock_y))
     if VideoWS.bottom_tab == "timeline" then
         KTimeline.draw(x, dock_y, w, dock_h, state, dispatch)
     else

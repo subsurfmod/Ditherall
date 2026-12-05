@@ -65,6 +65,81 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+/// Bounded RAM preview frame cache for smooth high-resolution Video/Motion playback.
+/// shortcut: 320 MiB cap (~38 1080p frames or ~150 960p frames) fits 7.1 GiB hosts safely;
+/// make user-configurable in Preferences when targeting >16 GiB workstations.
+const PREVIEW_CACHE_MAX_BYTES: usize = 320 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct PreviewFrameCache {
+    pub sig: u64,
+    pub entries: HashMap<u32, (Vec<u8>, u32, u32)>,
+    pub order: std::collections::VecDeque<u32>,
+    pub total_bytes: usize,
+}
+
+impl PreviewFrameCache {
+    pub fn clear(&mut self, next_sig: u64) {
+        self.sig = next_sig;
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    pub fn sync_sig(&mut self, sig: u64) {
+        if self.sig != sig {
+            self.clear(sig);
+        }
+    }
+
+    pub fn insert(&mut self, sig: u64, frame: u32, rgba: Vec<u8>, w: u32, h: u32) {
+        self.sync_sig(sig);
+        let bytes = rgba.len();
+        if bytes == 0 || bytes > PREVIEW_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some((old, _, _)) = self.entries.remove(&frame) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            self.order.retain(|&f| f != frame);
+        }
+        while self.total_bytes.saturating_add(bytes) > PREVIEW_CACHE_MAX_BYTES {
+            let Some(evict_f) = self.order.pop_front() else { break; };
+            if let Some((old, _, _)) = self.entries.remove(&evict_f) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        self.total_bytes += bytes;
+        self.entries.insert(frame, (rgba, w, h));
+        self.order.push_back(frame);
+    }
+
+    pub fn can_fit_more(&self, est_bytes: usize) -> bool {
+        est_bytes > 0 && self.total_bytes.saturating_add(est_bytes) <= PREVIEW_CACHE_MAX_BYTES
+    }
+
+    pub fn merged_ranges(&self) -> Vec<[u32; 2]> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut keys: Vec<u32> = self.entries.keys().copied().collect();
+        keys.sort_unstable();
+        let mut out = Vec::new();
+        let mut s = keys[0];
+        let mut e = keys[0];
+        for &k in &keys[1..] {
+            if k <= e.saturating_add(1) {
+                e = k;
+            } else {
+                out.push([s, e]);
+                s = k;
+                e = k;
+            }
+        }
+        out.push([s, e]);
+        out
+    }
+}
+
 pub struct DitherEngine {
     pub workspace_mode: u32, // 0 = Image, 1 = Video (Multi-Track NLE)
     pub config: RenderConfig,
@@ -100,6 +175,7 @@ pub struct DitherEngine {
     pub rendered_state_rev: u64,
     pub rendered_frame: u32,
     pub cached_nle_raw: Option<(u32, u64, Vec<u8>, u32, u32)>,
+    pub preview_cache: PreviewFrameCache,
     pub temporal_history: LayerHistoryStore,
     pub current_frame: u32,
     pub preview_max_width: u32,
@@ -198,6 +274,7 @@ impl DitherEngine {
             rendered_state_rev: 0,
             rendered_frame: u32::MAX,
             cached_nle_raw: None,
+            preview_cache: PreviewFrameCache::default(),
             temporal_history: LayerHistoryStore::default(),
             current_frame: 0,
             preview_max_width: 960,
@@ -339,6 +416,7 @@ impl DitherEngine {
         self.audio_cache.clear();
         self.nle_streams.clear();
         self.cached_nle_raw = None;
+        self.preview_cache.clear(0);
         self.cached_audio_analysis = None;
         self.temporal_history.clear();
     }
@@ -424,9 +502,41 @@ impl DitherEngine {
         }
     }
 
+    fn preview_cache_sig(&self) -> u64 {
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mix = |acc: &mut u64, v: u64| {
+            *acc ^= v.wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_add(*acc << 6).wrapping_add(*acc >> 2);
+        };
+        mix(&mut h, self.nle_state_rev);
+        mix(&mut h, self.nle_tracks_rev);
+        mix(&mut h, self.audio_tracks_rev);
+        mix(&mut h, self.preview_max_width as u64);
+        mix(&mut h, self.workspace_mode as u64);
+        mix(&mut h, if self.interactive_drag { 1 } else { 0 });
+        mix(&mut h, if self.custom_pattern.is_some() { 1 } else { 0 });
+        for b in self.custom_pattern_path.bytes() {
+            mix(&mut h, b as u64);
+        }
+        h.max(1)
+    }
+
     /// Deterministically reconstruct temporal state on non-sequential / backward seeks (`BUG-006`, `A25`).
-    /// Uses periodic checkpoints when available so backward jumps replay from the nearest checkpoint instead of frame 0.
+    /// Uses RAM preview cache hits first for locked-FPS playback, then periodic checkpoints.
     fn seek_with_temporal_reconstruction(&mut self, target_frame: u32) {
+        let sig = self.preview_cache_sig();
+        self.preview_cache.sync_sig(sig);
+        if let Some((buf, w, h)) = self.preview_cache.entries.get(&target_frame) {
+            let t0 = Instant::now();
+            self.current_frame = target_frame;
+            self.out_rgba.resize(buf.len(), 0);
+            self.out_rgba.copy_from_slice(buf);
+            self.out_w = *w;
+            self.out_h = *h;
+            self.rendered_state_rev = self.nle_state_rev;
+            self.rendered_frame = target_frame;
+            self.last_render_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            return;
+        }
         let is_seq_next = self.rendered_frame != u32::MAX && target_frame == self.rendered_frame.saturating_add(1);
         if self.has_active_temporal_fx() && !is_seq_next {
             let mut restored_frame: Option<u32> = None;
@@ -592,6 +702,10 @@ impl DitherEngine {
             self.out_rgba = final_rgba;
             self.out_w = cw;
             self.out_h = ch;
+            let sig = self.preview_cache_sig();
+            if self.nle.has_clips() && cw > 0 && ch > 0 {
+                self.preview_cache.insert(sig, self.current_frame, self.out_rgba.clone(), cw, ch);
+            }
         } else if self.nle.image_doc_enabled && self.nle.image_doc.is_some() {
             // Non-destructive Multi-Layer Image & Motion Composition (ST-05/ST-09/ST-19, P14, QA-015/016!)
             let mut img_doc = self.nle.image_doc.as_ref().unwrap().clone();
@@ -693,6 +807,10 @@ impl DitherEngine {
             self.out_rgba = final_rgba;
             self.out_w = cw;
             self.out_h = ch;
+            if is_timed && !use_proxy && cw > 0 && ch > 0 {
+                let sig = self.preview_cache_sig();
+                self.preview_cache.insert(sig, self.current_frame, self.out_rgba.clone(), cw, ch);
+            }
         } else if self.nle.image_stack_mode == ImageStackMode::ExplicitStack {
             // Explicit Image Stack: empty stack == exact identity (NO hidden automatic dithering! Doc 3 §3.2, P11!)
             let fps = self.nle.project_rate().to_f64();
@@ -1361,6 +1479,14 @@ pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_
                 != serde_json::to_value(&proj.image_doc).ok();
             let comps_changed = serde_json::to_value(&e.nle.compositions).ok()
                 != serde_json::to_value(&proj.compositions).ok();
+            let active_cid = proj
+                .active_comp_id
+                .clone()
+                .or_else(|| proj.image_doc.as_ref().map(|d| d.comp_id.clone()))
+                .unwrap_or_default();
+            let active_comp_changed = !active_cid.is_empty()
+                && serde_json::to_value(e.nle.compositions.iter().find(|c| c.comp_id == active_cid)).ok()
+                    != serde_json::to_value(proj.compositions.iter().find(|c| c.comp_id == active_cid)).ok();
             let fx_changed = image_doc_changed
                 || comps_changed
                 || serde_json::to_value(&e.nle.effect_layers).ok()
@@ -1376,8 +1502,8 @@ pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_
                 .any(|t| t.clips.iter().any(|c| c.clip_kind == crate::nle::ClipKind::Composition));
             e.nle = proj;
             // FU-09: Respect whichever side actually changed so editing a linked composition from Video
-            // NEVER gets clobbered by a stale `image_doc` copy!
-            if comps_changed && !image_doc_changed {
+            // NEVER gets clobbered by a stale `image_doc` copy (including across consecutive live drag ticks!).
+            if comps_changed && (!image_doc_changed || (e.workspace_mode == 1 && active_comp_changed)) {
                 e.sync_registry_to_active_comp();
             } else {
                 e.sync_active_comp_to_registry();
@@ -1665,6 +1791,87 @@ pub extern "C" fn ds_set_interactive_drag(engine: *mut DitherEngine, dragging: c
     }
 }
 
+/// Actively render & cache the next uncached frame in `[range_start, range_end)` without
+/// disturbing the displayed viewport frame. Returns `1` if a frame was cached, `0` if done/full.
+#[no_mangle]
+pub extern "C" fn ds_cache_next_frame(
+    engine: *mut DitherEngine,
+    range_start: u32,
+    range_end: u32,
+) -> c_int {
+    ffi_catch_int(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
+        if e.workspace_mode != 1 || !e.nle.has_clips() || e.interactive_drag {
+            return 0;
+        }
+        let total = e.nle.total_frames().max(1);
+        let lo = range_start.min(total.saturating_sub(1));
+        let hi = if range_end > lo { range_end.min(total) } else { total };
+        if hi <= lo {
+            return 0;
+        }
+        let sig = e.preview_cache_sig();
+        e.preview_cache.sync_sig(sig);
+        let est_bytes = (e.out_w as usize)
+            .saturating_mul(e.out_h as usize)
+            .saturating_mul(4)
+            .max(64 * 64 * 4);
+        if !e.preview_cache.can_fit_more(est_bytes) {
+            return 0;
+        }
+
+        // Scan forward from current playhead (wrapping inside [lo, hi)) for the next uncached frame.
+        let span = hi - lo;
+        let anchor = if e.current_frame >= lo && e.current_frame < hi {
+            e.current_frame
+        } else {
+            lo
+        };
+        let mut target_opt = None;
+        for off in 0..span {
+            let f = lo + ((anchor - lo + off) % span);
+            if !e.preview_cache.entries.contains_key(&f) {
+                target_opt = Some(f);
+                break;
+            }
+        }
+        let Some(target_f) = target_opt else { return 0; };
+
+        // Preserve visible monitor frame via O(1) swap so background caching never flickers UI
+        let saved_frame = e.current_frame;
+        let saved_rendered_frame = e.rendered_frame;
+        let saved_out = std::mem::take(&mut e.out_rgba);
+        let saved_ow = e.out_w;
+        let saved_oh = e.out_h;
+        let saved_orig = std::mem::take(&mut e.orig_matched_rgba);
+        let saved_orig_w = e.orig_w;
+        let saved_orig_h = e.orig_h;
+        let saved_ms = e.last_render_ms;
+
+        e.seek_with_temporal_reconstruction(target_f);
+
+        if saved_frame != target_f && !saved_out.is_empty() {
+            e.current_frame = saved_frame;
+            e.rendered_frame = saved_rendered_frame;
+            e.out_rgba = saved_out;
+            e.out_w = saved_ow;
+            e.out_h = saved_oh;
+            e.orig_matched_rgba = saved_orig;
+            e.orig_w = saved_orig_w;
+            e.orig_h = saved_orig_h;
+            e.last_render_ms = saved_ms;
+        }
+        1
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn ds_clear_preview_cache(engine: *mut DitherEngine) {
+    if let Some(e) = unsafe { engine.as_mut() } {
+        e.preview_cache.clear(0);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn ds_copy_output_rgba(
     engine: *mut DitherEngine,
@@ -1904,6 +2111,11 @@ struct EngineStatus {
     missing_field_bindings: Vec<crate::compositor::MissingFieldBinding>,
     src_bit_depth: u8,
     src_is_hdr: bool,
+    // Active RAM preview frame cache status (Video / Motion playback)
+    cached_frame_ranges: Vec<[u32; 2]>,
+    cached_frame_count: usize,
+    cache_bytes_mb: f32,
+    cache_budget_mb: f32,
 }
 
 #[no_mangle]
@@ -1969,6 +2181,22 @@ pub extern "C" fn ds_get_status_json(engine: *mut DitherEngine) -> *mut c_char {
         missing_field_bindings,
         src_bit_depth: e.src_bit_depth,
         src_is_hdr: e.src_is_hdr,
+        cached_frame_ranges: if e.preview_cache.sig == e.preview_cache_sig() {
+            e.preview_cache.merged_ranges()
+        } else {
+            Vec::new()
+        },
+        cached_frame_count: if e.preview_cache.sig == e.preview_cache_sig() {
+            e.preview_cache.entries.len()
+        } else {
+            0
+        },
+        cache_bytes_mb: if e.preview_cache.sig == e.preview_cache_sig() {
+            (e.preview_cache.total_bytes as f32) / (1024.0 * 1024.0)
+        } else {
+            0.0
+        },
+        cache_budget_mb: (PREVIEW_CACHE_MAX_BYTES as f32) / (1024.0 * 1024.0),
     };
     string_to_c(serde_json::to_string(&st).unwrap_or_else(|_| "{}".into()))
 }
@@ -2213,6 +2441,141 @@ pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *cons
             o.warnings = warns;
             o
         }
+        "set_transition" => {
+            let clip_id = u64_f("clip_id");
+            let track_idx_opt = val.get("track_idx").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let track_id_opt = val.get("track_id").and_then(|v| v.as_u64()).filter(|&id| id > 0);
+            let kind_res: Result<TransitionKind, _> = val
+                .get("kind")
+                .cloned()
+                .ok_or_else(|| "missing transition kind".to_string())
+                .and_then(|kv| serde_json::from_value::<TransitionKind>(kv).map_err(|e| format!("invalid transition kind: {e}")));
+            match kind_res {
+                Err(err) => EditOutcome::err(err),
+                Ok(kind) => {
+                    let handle_policy = val
+                        .get("handle_policy")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("freeze")
+                        .to_string();
+                    if !matches!(handle_policy.as_str(), "freeze" | "shorten" | "fade" | "error") {
+                        EditOutcome::err(format!("invalid handle_policy '{handle_policy}'"))
+                    } else {
+                        let glitch_group_res: Result<Option<crate::glitch::GlitchGroup>, String> = match val.get("glitch_group") {
+                            Some(gv) if !gv.is_null() => serde_json::from_value(gv.clone())
+                                .map(Some)
+                                .map_err(|e| format!("invalid glitch_group: {e}")),
+                            _ => Ok(None),
+                        };
+                        match glitch_group_res {
+                            Err(err) => EditOutcome::err(err),
+                            Ok(glitch_group) => {
+                                let duration_frames = val
+                                    .get("duration_frames")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(15)
+                                    .clamp(1, 600) as u32;
+                                let severity = val
+                                    .get("severity")
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.65)
+                                    .clamp(0.0, 2.0) as f32;
+                                let seed = val.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+                                let angle_deg = val.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                let alignment = val
+                                    .get("alignment")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("center")
+                                    .to_string();
+                                let cell_size = val.get("cell_size").and_then(|v| v.as_f64()).unwrap_or(4.0) as f32;
+                                let softness = val.get("softness").and_then(|v| v.as_f64()).unwrap_or(0.04) as f32;
+                                let audio_crossfade = val.get("audio_crossfade").and_then(|v| v.as_bool()).unwrap_or(true);
+                                let color = val
+                                    .get("color")
+                                    .and_then(|v| v.as_array())
+                                    .filter(|a| a.len() >= 3)
+                                    .map(|a| [
+                                        a[0].as_u64().unwrap_or(0).clamp(0, 255) as u8,
+                                        a[1].as_u64().unwrap_or(0).clamp(0, 255) as u8,
+                                        a[2].as_u64().unwrap_or(0).clamp(0, 255) as u8,
+                                    ])
+                                    .unwrap_or([0, 0, 0]);
+                                let tr = crate::transitions::ClipTransition {
+                                    kind,
+                                    duration_frames,
+                                    alignment,
+                                    angle_deg,
+                                    cell_size,
+                                    softness,
+                                    seed,
+                                    color,
+                                    audio_crossfade,
+                                    severity,
+                                    handle_policy,
+                                    glitch_group,
+                                };
+                                let clip_opt = if let Some(tidx) = track_idx_opt {
+                                    candidate
+                                        .tracks
+                                        .get_mut(tidx)
+                                        .and_then(|t| t.clips.iter_mut().find(|c| c.id == clip_id))
+                                } else if let Some(tid) = track_id_opt {
+                                    candidate
+                                        .tracks
+                                        .iter_mut()
+                                        .find(|t| t.id == tid)
+                                        .and_then(|t| t.clips.iter_mut().find(|c| c.id == clip_id))
+                                } else {
+                                    candidate
+                                        .tracks
+                                        .iter_mut()
+                                        .flat_map(|t| t.clips.iter_mut())
+                                        .find(|c| c.id == clip_id)
+                                };
+                                if let Some(clip) = clip_opt {
+                                    clip.transition_in = Some(tr);
+                                    EditOutcome::success(
+                                        format!("Set {} transition on clip {}", kind.label(), clip_id),
+                                        vec![clip_id],
+                                    )
+                                } else {
+                                    EditOutcome::err(format!("Clip id={} not found for set_transition", clip_id))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "remove_transition" => {
+            let clip_id = u64_f("clip_id");
+            let track_idx_opt = val.get("track_idx").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let track_id_opt = val.get("track_id").and_then(|v| v.as_u64()).filter(|&id| id > 0);
+            let clip_opt = if let Some(tidx) = track_idx_opt {
+                candidate
+                    .tracks
+                    .get_mut(tidx)
+                    .and_then(|t| t.clips.iter_mut().find(|c| c.id == clip_id))
+            } else if let Some(tid) = track_id_opt {
+                candidate
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == tid)
+                    .and_then(|t| t.clips.iter_mut().find(|c| c.id == clip_id))
+            } else {
+                candidate
+                    .tracks
+                    .iter_mut()
+                    .flat_map(|t| t.clips.iter_mut())
+                    .find(|c| c.id == clip_id)
+            };
+            if let Some(clip) = clip_opt {
+                clip.transition_in = None;
+                EditOutcome::success(format!("Removed transition on clip {}", clip_id), vec![clip_id])
+            } else {
+                EditOutcome::err(format!("Clip id={} not found for remove_transition", clip_id))
+            }
+        }
         _ => EditOutcome::err(format!("Unknown NLE command '{op}'")),
     };
 
@@ -2434,6 +2797,96 @@ pub extern "C" fn ds_render_preset_draft(
             &layers,
             e.custom_pattern.as_ref(),
             None,
+        )
+    };
+    if rendered.len() != need { return 0; }
+    unsafe {
+        std::ptr::copy_nonoverlapping(rendered.as_ptr(), dst_ptr, need);
+    }
+    1
+}
+
+/// Isolated Preset Lab renderer at an explicit `frame_idx` using a fresh temporary
+/// `LayerHistoryStore` (NEVER mutates live editor `temporal_history`! `GLT-053`),
+/// enabling deterministic Clean / Peak / Recovery contact sheets.
+#[no_mangle]
+pub extern "C" fn ds_render_preset_draft_at_frame(
+    engine: *mut DitherEngine,
+    preset_json: *const c_char,
+    use_current_image: c_int,
+    frame_idx: u32,
+    w: u32,
+    h: u32,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+) -> c_int {
+    let Some(e) = (unsafe { engine.as_ref() }) else { return 0; };
+    let Some(raw) = cstr_to_str(preset_json) else { return 0; };
+    if dst_ptr.is_null() { return 0; }
+    let Ok(preset) = serde_json::from_str::<PresetRecord>(raw) else { return 0; };
+
+    let pw = w.clamp(64, 960);
+    let ph = h.clamp(64, 960);
+    let need = (pw as usize) * (ph as usize) * 4;
+    if dst_len < need { return 0; }
+
+    let use_video_frame = use_current_image != 0
+        && e.workspace_mode == 1
+        && !e.orig_matched_rgba.is_empty()
+        && e.out_w > 0
+        && e.out_h > 0;
+
+    let src = if use_video_frame {
+        if e.out_w == pw && e.out_h == ph {
+            e.orig_matched_rgba.clone()
+        } else {
+            crate::compositor::transform_rgba_to_canvas(
+                &e.orig_matched_rgba,
+                e.out_w,
+                e.out_h,
+                pw,
+                ph,
+                &crate::compositor::Transform2D::default(),
+            )
+        }
+    } else if use_current_image != 0 && !e.src_rgba.is_empty() && e.src_w > 0 && e.src_h > 0 {
+        if e.src_w == pw && e.src_h == ph {
+            e.src_rgba.clone()
+        } else {
+            crate::compositor::transform_rgba_to_canvas(
+                &e.src_rgba,
+                e.src_w,
+                e.src_h,
+                pw,
+                ph,
+                &crate::compositor::Transform2D::default(),
+            )
+        }
+    } else {
+        generate_test_image(pw, ph)
+    };
+
+    let layers = preset.evaluate_stages_with_macros();
+    let fps_v = if e.workspace_mode == 1 {
+        e.nle.project_rate().to_f64()
+    } else {
+        30.0
+    };
+    let ctx = RenderContext::for_frame(frame_idx, fps_v, pw, ph);
+    let mut temp_history = LayerHistoryStore::default();
+    let rendered = if layers.is_empty() {
+        src
+    } else {
+        apply_effect_layers_v2(
+            &src,
+            pw,
+            ph,
+            &ctx,
+            true,
+            &RenderConfig::default(),
+            &layers,
+            e.custom_pattern.as_ref(),
+            Some(&mut temp_history),
         )
     };
     if rendered.len() != need { return 0; }
@@ -3858,15 +4311,22 @@ fn validate_loop_internal(
     let check_fx_list = |list: &[EffectLayer], st_out: &mut Vec<String>, np_out: &mut Vec<String>| {
         for l in list {
             if !l.enabled { continue; }
-            if matches!(
-                l.kind,
-                EffectKind::Datamosh
-                    | EffectKind::VideoFeedback
-                    | EffectKind::SlitScan
-                    | EffectKind::RgbTimeSplit
-                    | EffectKind::FrameHold
-                    | EffectKind::ReactionDiffusion
-            ) {
+            let is_glitch_stateful = l.kind == EffectKind::AdvancedGlitch
+                && l.glitch_group
+                    .as_ref()
+                    .map(|g| g.modules.iter().any(|m| m.enabled && m.kind.is_stateful()))
+                    .unwrap_or(false);
+            if is_glitch_stateful
+                || matches!(
+                    l.kind,
+                    EffectKind::Datamosh
+                        | EffectKind::VideoFeedback
+                        | EffectKind::SlitScan
+                        | EffectKind::RgbTimeSplit
+                        | EffectKind::FrameHold
+                        | EffectKind::ReactionDiffusion
+                )
+            {
                 st_out.push(format!("{} ({:?})", l.name, l.kind));
             }
             for ch in &l.animated_channels {
@@ -4573,6 +5033,41 @@ fn list_animatable_properties_for_effect(
             }
             for i in 0..fx.gradient.len() {
                 push_prop(&format!("gradient.{}.pos", i), &format!("Stop {} Position", i + 1), "Emission Gradient", "");
+            }
+        }
+        EffectKind::AdvancedGlitch => {
+            push_prop("master_mix", "Master Mix", "Glitch Group", "");
+            push_prop("seed", "Seed", "Glitch Group", "");
+            push_prop("preview_ref_frame", "Preview Ref Frame", "Timing", "f");
+            if let Some(ref g) = fx.glitch_group {
+                for mac in &g.macros {
+                    let p = format!("macro.{}", mac.id);
+                    push_prop(&p, &mac.label, "Glitch Macros", "");
+                }
+                for m in &g.modules {
+                    let grp = format!("Module: {}", m.name);
+                    let mut keys: Vec<&String> = m.params.keys().collect();
+                    keys.sort();
+                    for k in keys {
+                        let p = format!("mod.{}.{}", m.id, k);
+                        let lbl = format!("{} · {}", m.name, k.replace('_', " "));
+                        let unit = if k.ends_with("_px") || k == "dx" || k == "dy" {
+                            "px"
+                        } else if k.ends_with("_deg") {
+                            "°"
+                        } else if k.ends_with("_frames") {
+                            "f"
+                        } else {
+                            ""
+                        };
+                        push_prop(&p, &lbl, &grp, unit);
+                    }
+                }
+                for tr in &g.event_tracks {
+                    let p = format!("evt.{}.peak", tr.id);
+                    let lbl = format!("{} · Peak", tr.name);
+                    push_prop(&p, &lbl, "Event Tracks", "");
+                }
             }
         }
         _ => {
@@ -6452,4 +6947,397 @@ pub extern "C" fn ds_studio_labs_command_json(
             _ => string_to_c(serde_json::json!({"ok": false, "error": format!("unknown labs cmd: {cmd}")}).to_string()),
         }
     })
+}
+
+/// Authoritative Advanced Glitch & Signal Corruption FFI command dispatcher (`G-002`, `G-025..G-030`).
+/// Supports: `catalog`, `upgrade_glitch_slice`, `apply_preset`, `bake_events`,
+/// `validate_group`, `run_codec_lab`, `gpu_hash_test`.
+#[no_mangle]
+pub extern "C" fn ds_glitch_command_json(
+    engine: *mut DitherEngine,
+    cmd_json: *const c_char,
+) -> *mut c_char {
+    let Some(raw) = cstr_to_str(cmd_json) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null json\"}".into());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return string_to_c("{\"ok\":false,\"error\":\"invalid command json\"}".into());
+    };
+    let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+
+    match op {
+        "catalog" => {
+            #[derive(Serialize)]
+            struct GlitchModuleCatalogEntry {
+                id: &'static str,
+                label: &'static str,
+                domain: &'static str,
+                is_stateful: bool,
+                uses_history: bool,
+                capabilities: Vec<crate::glitch::GlitchCapability>,
+                default_params: HashMap<String, f32>,
+                default_string_params: HashMap<String, String>,
+                default_palette_srgb: Vec<String>,
+            }
+            #[derive(Serialize)]
+            struct GlitchTransitionCatalogEntry {
+                id: &'static str,
+                label: &'static str,
+            }
+            let modules: Vec<GlitchModuleCatalogEntry> = crate::glitch::GlitchModuleKind::ALL
+                .iter()
+                .map(|&kind| {
+                    let mut default_params = HashMap::new();
+                    let mut default_string_params = HashMap::new();
+                    let mut default_palette_srgb = Vec::new();
+                    crate::glitch::populate_module_defaults(
+                        kind,
+                        &mut default_params,
+                        &mut default_string_params,
+                        &mut default_palette_srgb,
+                    );
+                    GlitchModuleCatalogEntry {
+                        id: kind.id(),
+                        label: kind.label(),
+                        domain: kind.domain(),
+                        is_stateful: kind.is_stateful(),
+                        uses_history: kind.uses_history(),
+                        capabilities: kind.capabilities(),
+                        default_params,
+                        default_string_params,
+                        default_palette_srgb,
+                    }
+                })
+                .collect();
+            let presets = crate::glitch::presets::builtin_glitch_presets();
+            let transitions: Vec<GlitchTransitionCatalogEntry> = TransitionKind::ALL
+                .iter()
+                .filter_map(|&k| {
+                    k.glitch_transition_id()
+                        .map(|id| GlitchTransitionCatalogEntry { id, label: k.label() })
+                })
+                .collect();
+            let gpu = crate::glitch::gpu::glitch_gpu_status();
+            return string_to_c(
+                serde_json::json!({
+                    "ok": true,
+                    "modules": modules,
+                    "presets": presets,
+                    "transitions": transitions,
+                    "gpu": gpu,
+                })
+                .to_string(),
+            );
+        }
+        "validate_group" => {
+            if let Some(gv) = val.get("glitch_group") {
+                return match serde_json::from_value::<crate::glitch::GlitchGroup>(gv.clone()) {
+                    Ok(group) => {
+                        let rep = crate::glitch::validate_glitch_group(&group);
+                        string_to_c(serde_json::to_string(&rep).unwrap_or_else(|_| "{\"ok\":false}".into()))
+                    }
+                    Err(err) => string_to_c(
+                        serde_json::json!({
+                            "ok": false,
+                            "errors": [format!("parse glitch_group: {err}")],
+                            "warnings": []
+                        })
+                        .to_string(),
+                    ),
+                };
+            }
+            let Some(e) = (unsafe { engine.as_mut() }) else {
+                return string_to_c("{\"ok\":false,\"errors\":[\"null engine and missing glitch_group\"],\"warnings\":[]}".into());
+            };
+            let comp_id = val.get("comp_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let clip_id = val.get("clip_id").and_then(|v| v.as_u64()).filter(|&id| id > 0);
+            let owner_id = val.get("owner_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let effect_id = val.get("effect_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let raw_scope = val.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+            let scope = if !raw_scope.is_empty() {
+                raw_scope
+            } else if clip_id.is_some() {
+                "clip"
+            } else if comp_id.is_some() {
+                if owner_id > 0 { "comp_layer" } else { "comp_master" }
+            } else if e.workspace_mode == 1 {
+                "master"
+            } else {
+                "image_master"
+            };
+            let eff_owner = if owner_id > 0 { owner_id } else { clip_id.unwrap_or(0) };
+            let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id) {
+                Ok(f) => f,
+                Err(err) => {
+                    return string_to_c(
+                        serde_json::json!({"ok": false, "errors": [err], "warnings": []}).to_string(),
+                    );
+                }
+            };
+            let Some(ref group) = fx.glitch_group else {
+                return string_to_c(
+                    serde_json::json!({"ok": false, "errors": ["Effect has no glitch_group"], "warnings": []})
+                        .to_string(),
+                );
+            };
+            let rep = crate::glitch::validate_glitch_group(group);
+            return string_to_c(serde_json::to_string(&rep).unwrap_or_else(|_| "{\"ok\":false}".into()));
+        }
+        "run_codec_lab" => {
+            let source_path = val.get("source_path").and_then(|v| v.as_str()).unwrap_or("");
+            let output_path = val.get("output_path").and_then(|v| v.as_str()).unwrap_or("");
+            if source_path.is_empty() || output_path.is_empty() {
+                return string_to_c("{\"ok\":false,\"error\":\"missing source_path or output_path\"}".into());
+            }
+            let codec = val.get("codec").and_then(|v| v.as_str()).unwrap_or("mpeg4");
+            let corrupt_mode = val.get("corrupt_mode").and_then(|v| v.as_str()).unwrap_or("drop_p_frames");
+            let corrupt_rate = val.get("corrupt_rate").and_then(|v| v.as_f64()).unwrap_or(0.15) as f32;
+            let max_seconds = val.get("max_seconds").and_then(|v| v.as_f64()).unwrap_or(10.0) as f32;
+            return match crate::glitch::codec_lab::run_offline_codec_experiment(
+                std::path::Path::new(source_path),
+                std::path::Path::new(output_path),
+                codec,
+                corrupt_mode,
+                corrupt_rate,
+                max_seconds,
+            ) {
+                Ok(rep) => string_to_c(serde_json::to_string(&rep).unwrap_or_else(|_| "{\"ok\":true}".into())),
+                Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            };
+        }
+        "gpu_hash_test" => {
+            let inputs: Vec<u32> = val
+                .get("inputs")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
+                .filter(|v: &Vec<u32>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    (0..256u32)
+                        .map(|i| i.wrapping_mul(2_654_435_761) ^ 0xA5A5_1234)
+                        .collect()
+                });
+            let cpu_expected: Vec<u32> = inputs.iter().map(|&x| crate::glitch::hash32(x)).collect();
+            let gpu_st = crate::glitch::gpu::glitch_gpu_status();
+            return match crate::glitch::gpu::gpu_hash32_golden_test(&inputs) {
+                Ok(gpu_out) => {
+                    let matched = gpu_out == cpu_expected;
+                    string_to_c(
+                        serde_json::json!({
+                            "ok": matched,
+                            "matched": matched,
+                            "count": inputs.len(),
+                            "gpu": gpu_st,
+                        })
+                        .to_string(),
+                    )
+                }
+                Err(err) => string_to_c(
+                    serde_json::json!({
+                        "ok": false,
+                        "matched": false,
+                        "error": err,
+                        "gpu": gpu_st,
+                    })
+                    .to_string(),
+                ),
+            };
+        }
+        _ => {}
+    }
+
+    // Mutating operations require a valid DitherEngine
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let comp_id = val.get("comp_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let clip_id = val.get("clip_id").and_then(|v| v.as_u64()).filter(|&id| id > 0);
+    let owner_id = val.get("owner_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let effect_id = val.get("effect_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let raw_scope = val.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+    let scope = if !raw_scope.is_empty() {
+        raw_scope
+    } else if clip_id.is_some() {
+        "clip"
+    } else if comp_id.is_some() {
+        if owner_id > 0 { "comp_layer" } else { "comp_master" }
+    } else if e.workspace_mode == 1 {
+        "master"
+    } else {
+        "image_master"
+    };
+    let eff_owner = if owner_id > 0 { owner_id } else { clip_id.unwrap_or(0) };
+
+    match op {
+        "upgrade_glitch_slice" => {
+            let upgraded = {
+                let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id) {
+                    Ok(f) => f,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                };
+                match crate::glitch::upgrade_legacy_glitch_slice(fx) {
+                    Ok(u) => u,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                }
+            };
+            e.undo_history.push_before_edit("Upgrade Glitch Slice", &e.config, &e.nle);
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).unwrap();
+            *fx = upgraded;
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.temporal_history.clear();
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(
+                serde_json::json!({
+                    "ok": true,
+                    "effect_id": effect_id,
+                    "revision": e.nle_state_rev,
+                })
+                .to_string(),
+            )
+        }
+        "apply_preset" => {
+            let preset_id = val.get("preset_id").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(preset) = crate::glitch::presets::find_glitch_preset(preset_id) else {
+                return string_to_c(
+                    serde_json::json!({"ok": false, "error": format!("Unknown glitch preset '{preset_id}'")})
+                        .to_string(),
+                );
+            };
+            // Pre-validate target exists before pushing undo
+            if let Err(err) = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id) {
+                return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
+            }
+            e.undo_history.push_before_edit(
+                &format!("Apply Glitch Preset {}", preset.name),
+                &e.config,
+                &e.nle,
+            );
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).unwrap();
+            fx.kind = EffectKind::AdvancedGlitch;
+            fx.params.insert("master_mix".into(), preset.group.master_mix);
+            fx.params.insert("seed".into(), preset.group.seed as f32);
+            fx.glitch_group = Some(preset.group);
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.temporal_history.clear();
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(
+                serde_json::json!({
+                    "ok": true,
+                    "preset_id": preset.id,
+                    "effect_id": effect_id,
+                    "revision": e.nle_state_rev,
+                })
+                .to_string(),
+            )
+        }
+        "bake_events" => {
+            let track_id = val.get("track_id").and_then(|v| v.as_str()).unwrap_or("");
+            if track_id.is_empty() {
+                return string_to_c("{\"ok\":false,\"error\":\"missing track_id\"}".into());
+            }
+            let start_frame = val.get("start_frame").and_then(|v| v.as_i64()).unwrap_or(0);
+            let end_frame = val.get("end_frame").and_then(|v| v.as_i64()).unwrap_or(start_frame + 120);
+            if end_frame < start_frame || (end_frame - start_frame) > 100_000 {
+                return string_to_c(
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("Invalid bake range [{start_frame}, {end_frame}]")
+                    })
+                    .to_string(),
+                );
+            }
+            let fps = if e.workspace_mode == 1 {
+                e.nle.project_rate().to_f64()
+            } else {
+                e.active_comp_timing().1
+            };
+            let _ = ensure_audio_analysis_for_frame(e, end_frame.max(0) as u32);
+            let marker_frames: Vec<i64> = e.nle.markers.iter().map(|m| m.frame as i64).collect();
+            let audio_slice = e.cached_audio_analysis.as_ref().map(|(_, v)| v.as_slice());
+
+            let baked = {
+                let fx = match resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id) {
+                    Ok(f) => f,
+                    Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+                };
+                let Some(ref group) = fx.glitch_group else {
+                    return string_to_c("{\"ok\":false,\"error\":\"Effect has no glitch_group\"}".into());
+                };
+                let Some(track) = group.event_tracks.iter().find(|t| t.id == track_id) else {
+                    return string_to_c(
+                        serde_json::json!({"ok": false, "error": format!("Event track '{track_id}' not found")})
+                            .to_string(),
+                    );
+                };
+                let evt_ctx = crate::glitch::EventEvalContext {
+                    frame: start_frame,
+                    fps: fps.max(1.0),
+                    loop_period: group.loop_period_frames,
+                    marker_frames: &marker_frames,
+                    audio_timeline: audio_slice,
+                    motion_energy: None,
+                    transition_progress: None,
+                    recorded_triggers: &[],
+                };
+                crate::glitch::bake_track_events(track, group.seed, start_frame, end_frame, &evt_ctx)
+            };
+            let baked_count = baked.len();
+            e.undo_history.push_before_edit(
+                &format!("Bake Glitch Events {}", track_id),
+                &e.config,
+                &e.nle,
+            );
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).unwrap();
+            if let Some(ref mut group) = fx.glitch_group {
+                if let Some(track) = group.event_tracks.iter_mut().find(|t| t.id == track_id) {
+                    track.events = baked;
+                    track.mode = crate::glitch::TriggerMode::Authored;
+                }
+            }
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.temporal_history.clear();
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(
+                serde_json::json!({
+                    "ok": true,
+                    "track_id": track_id,
+                    "baked_count": baked_count,
+                    "revision": e.nle_state_rev,
+                })
+                .to_string(),
+            )
+        }
+        _ => string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown glitch command '{op}'")}).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod preview_cache_tests {
+    use super::*;
+
+    #[test]
+    fn preview_cache_insert_ranges_invalidation_and_eviction() {
+        let mut c = PreviewFrameCache::default();
+        c.insert(1, 0, vec![1u8; 64], 4, 4);
+        c.insert(1, 1, vec![2u8; 64], 4, 4);
+        c.insert(1, 2, vec![3u8; 64], 4, 4);
+        c.insert(1, 5, vec![4u8; 64], 4, 4);
+        assert_eq!(c.entries.len(), 4);
+        assert_eq!(c.total_bytes, 256);
+        assert_eq!(c.merged_ranges(), vec![[0, 2], [5, 5]]);
+
+        // Signature change automatically invalidates stale entries
+        c.insert(2, 10, vec![9u8; 64], 4, 4);
+        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.merged_ranges(), vec![[10, 10]]);
+        assert!(c.entries.contains_key(&10));
+    }
 }

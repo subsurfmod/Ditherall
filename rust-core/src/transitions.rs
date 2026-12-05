@@ -23,6 +23,18 @@ pub enum TransitionKind {
     HalftoneWipe,
     /// Classic CRT vertical/horizontal collapse + phosphor flash + power-on expand
     CrtPowerCycle,
+    /// Advanced Glitch Transitions (G-025, §15.1, GLT-041)
+    DigitalBreakdown,
+    PacketLoss,
+    ChannelSwap,
+    DatamoshCut,
+    SignalReboot,
+    RasterCollapse,
+    PixelStreaming,
+    FrequencyDissolve,
+    BitPlaneTransition,
+    FragmentReconstruction,
+    InterfaceHack,
 }
 
 impl TransitionKind {
@@ -37,6 +49,17 @@ impl TransitionKind {
         Self::DatamoshBridge,
         Self::HalftoneWipe,
         Self::CrtPowerCycle,
+        Self::DigitalBreakdown,
+        Self::PacketLoss,
+        Self::ChannelSwap,
+        Self::DatamoshCut,
+        Self::SignalReboot,
+        Self::RasterCollapse,
+        Self::PixelStreaming,
+        Self::FrequencyDissolve,
+        Self::BitPlaneTransition,
+        Self::FragmentReconstruction,
+        Self::InterfaceHack,
     ];
 
     pub fn label(self) -> &'static str {
@@ -51,8 +74,44 @@ impl TransitionKind {
             Self::DatamoshBridge => "Datamosh Bridge",
             Self::HalftoneWipe => "Halftone Wipe",
             Self::CrtPowerCycle => "CRT Power Cycle",
+            Self::DigitalBreakdown => "Digital Breakdown",
+            Self::PacketLoss => "Packet Loss",
+            Self::ChannelSwap => "Channel Swap",
+            Self::DatamoshCut => "Datamosh Cut",
+            Self::SignalReboot => "Signal Reboot",
+            Self::RasterCollapse => "Raster Collapse",
+            Self::PixelStreaming => "Pixel Streaming",
+            Self::FrequencyDissolve => "Frequency Dissolve",
+            Self::BitPlaneTransition => "Bit-Plane Transition",
+            Self::FragmentReconstruction => "Fragment Reconstruction",
+            Self::InterfaceHack => "Interface Hack",
         }
     }
+
+    pub fn glitch_transition_id(self) -> Option<&'static str> {
+        match self {
+            Self::DigitalBreakdown => Some("digital_breakdown"),
+            Self::PacketLoss => Some("packet_loss"),
+            Self::ChannelSwap => Some("channel_swap"),
+            Self::DatamoshCut => Some("datamosh_cut"),
+            Self::SignalReboot => Some("signal_reboot"),
+            Self::RasterCollapse => Some("raster_collapse"),
+            Self::PixelStreaming => Some("pixel_streaming"),
+            Self::FrequencyDissolve => Some("frequency_dissolve"),
+            Self::BitPlaneTransition => Some("bit_plane_transition"),
+            Self::FragmentReconstruction => Some("fragment_reconstruction"),
+            Self::InterfaceHack => Some("interface_hack"),
+            _ => None,
+        }
+    }
+}
+
+fn default_transition_severity() -> f32 {
+    0.65
+}
+
+fn default_transition_handle_policy() -> String {
+    "freeze".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +128,12 @@ pub struct ClipTransition {
     pub seed: u64,
     pub color: [u8; 3],
     pub audio_crossfade: bool,
+    #[serde(default = "default_transition_severity")]
+    pub severity: f32,
+    #[serde(default = "default_transition_handle_policy")]
+    pub handle_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glitch_group: Option<crate::glitch::GlitchGroup>,
 }
 
 impl Default for ClipTransition {
@@ -83,6 +148,9 @@ impl Default for ClipTransition {
             seed: 42,
             color: [0, 0, 0],
             audio_crossfade: true,
+            severity: default_transition_severity(),
+            handle_policy: default_transition_handle_policy(),
+            glitch_group: None,
         }
     }
 }
@@ -136,6 +204,27 @@ pub fn apply_transition(
     }
     if p >= 1.0 {
         return frame_b[..len].to_vec();
+    }
+
+    if let Some(glitch_type) = tr.kind.glitch_transition_id() {
+        let accent = if tr.color == [0, 0, 0] {
+            [36, 221, 235]
+        } else {
+            tr.color
+        };
+        return crate::glitch::transitions::apply_glitch_transition_u8(
+            frame_a,
+            frame_b,
+            w,
+            h,
+            p,
+            glitch_type,
+            tr.severity,
+            tr.seed as u32,
+            tr.angle_deg,
+            accent,
+            tr.glitch_group.as_ref(),
+        );
     }
 
     let mut out = vec![0u8; len];
@@ -349,6 +438,17 @@ pub fn apply_transition(
                 }
             }
         }
+        TransitionKind::DigitalBreakdown
+        | TransitionKind::PacketLoss
+        | TransitionKind::ChannelSwap
+        | TransitionKind::DatamoshCut
+        | TransitionKind::SignalReboot
+        | TransitionKind::RasterCollapse
+        | TransitionKind::PixelStreaming
+        | TransitionKind::FrequencyDissolve
+        | TransitionKind::BitPlaneTransition
+        | TransitionKind::FragmentReconstruction
+        | TransitionKind::InterfaceHack => unreachable!("handled above"),
     }
 
     out

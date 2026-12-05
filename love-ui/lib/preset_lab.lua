@@ -12,6 +12,8 @@ local PresetLab = {}
 PresetLab.state = {
     records = {},
     filter = "all", -- "all" | "builtin" | "user" | "favorites"
+    category_filter = "all", -- "all" | "signal_glitch" | "glitch_transitions" | "dither" | "look"
+    search_query = "",
     selected_id = nil,
     draft = nil,           -- deep copy of PresetRecord being edited in isolation
     draft_dirty = false,
@@ -23,6 +25,7 @@ PresetLab.state = {
     last_preview_ctx = nil,
     lib_preview_img = nil,
     lib_preview_sig = nil,
+    contact_sheet = { sig = nil, imgs = {}, frames = { 0, 2, 10 }, next_slot = 4 },
     confirm_replace_key = nil, -- ENG-T21 / UX-34: explicit two-step confirmation before Replace
     list_scroll = 0,
     list_max_scroll = 0,
@@ -34,6 +37,330 @@ PresetLab.state = {
     insp_max_scroll = 0,
     loaded = false,
 }
+
+local CATEGORY_FILTERS = {
+    { id = "all",                label = "All" },
+    { id = "signal_glitch",      label = "Signal & Glitch" },
+    { id = "glitch_transitions", label = "Glitch Transitions" },
+    { id = "dither",             label = "Dither" },
+    { id = "look",               label = "Look" },
+}
+
+local HISTORY_MOD_KINDS = {
+    time_fragments = true,
+    packet_loss = true,
+    motion_damage = true,
+    channel_desync = true,
+    block_damage = true,
+    pixel_stream = true,
+    bit_damage = true,
+}
+
+local LOOK_EFFECT_KINDS = {
+    ColorGrade = true, Bloom = true, FilmGrain = true, CrtScanlines = true,
+    VhsWarp = true, VhsOverlay = true, DuotoneMap = true, ColorLab = true,
+    ChromaticAberration = true, Vignette = true, Blur = true, Sharpen = true,
+    SobelEdge = true, ScreenShake = true,
+}
+
+local function load_glitch_inspector()
+    local ok, mod = pcall(require, "widgets.glitch_inspector")
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
+local function normalize_glitch_group_shapes(gg)
+    if type(gg) ~= "table" then return end
+    if type(gg.modules) == "table" then
+        json.array(gg.modules)
+        for _, m in ipairs(gg.modules) do
+            if type(m) == "table" then
+                if type(m.params) == "table" then json.object(m.params) end
+                if type(m.string_params) == "table" then json.object(m.string_params) end
+                if type(m.palette_srgb) == "table" then json.array(m.palette_srgb) end
+                if type(m.fields) == "table" then json.array(m.fields) end
+            end
+        end
+    end
+    if type(gg.event_tracks) == "table" then
+        json.array(gg.event_tracks)
+        for _, tr in ipairs(gg.event_tracks) do
+            if type(tr) == "table" then
+                if type(tr.events) == "table" then
+                    json.array(tr.events)
+                    for _, ev in ipairs(tr.events) do
+                        if type(ev) == "table" and type(ev.overrides) == "table" then
+                            json.object(ev.overrides)
+                        end
+                    end
+                end
+                if type(tr.bindings) == "table" then json.array(tr.bindings) end
+            end
+        end
+    end
+    if type(gg.failure_stages) == "table" then json.array(gg.failure_stages) end
+    if type(gg.macros) == "table" then
+        json.array(gg.macros)
+        for _, mac in ipairs(gg.macros) do
+            if type(mac) == "table" and type(mac.targets) == "table" then
+                json.array(mac.targets)
+            end
+        end
+    end
+end
+
+local function normalize_preset_draft(draft)
+    if type(draft) ~= "table" then return end
+    if type(draft.tags) == "table" then json.array(draft.tags) end
+    if type(draft.macros) == "table" then json.array(draft.macros) end
+    if type(draft.stages) == "table" then
+        json.array(draft.stages)
+        for _, s in ipairs(draft.stages) do
+            if type(s) == "table" and type(s.layer) == "table" then
+                local l = s.layer
+                if type(l.params) == "table" then json.object(l.params) end
+                if type(l.string_params) == "table" then json.object(l.string_params) end
+                if type(l.keyframes) == "table" then json.array(l.keyframes) end
+                if type(l.animated_channels) == "table" then json.array(l.animated_channels) end
+                if type(l.glitch_group) == "table" then
+                    normalize_glitch_group_shapes(l.glitch_group)
+                end
+            end
+        end
+    end
+end
+
+local function preset_has_glitch(rec)
+    if type(rec) ~= "table" then return false, nil end
+    for _, s in ipairs(rec.stages or {}) do
+        local l = s and s.layer
+        if l and (l.kind == "AdvancedGlitch" or type(l.glitch_group) == "table") then
+            return true, l.glitch_group
+        end
+        if l and l.kind == "GlitchSlice" then
+            return true, nil
+        end
+    end
+    return false, nil
+end
+
+local function extract_preset_meta(rec)
+    local meta = {
+        temporal = (rec and rec.requires_temporal == true),
+        history_frames = 0,
+        flash_warning = (rec and rec.flash_warning == true),
+        is_transition = (rec and rec.is_transition == true),
+        has_glitch = false,
+        has_dither = false,
+        has_look = false,
+        glitch_group = nil,
+    }
+    if type(rec) ~= "table" then return meta end
+    local tag_set = {}
+    for _, t in ipairs(rec.tags or {}) do
+        local tl = tostring(t):lower()
+        tag_set[tl] = true
+        if tl == "temporal" then meta.temporal = true end
+        if tl == "flash-warning" or tl == "flash_warning" then meta.flash_warning = true end
+        if tl == "glitch transitions" or tl == "transition" or tl == "two-source" then meta.is_transition = true end
+        if tl == "signal & glitch" or tl == "glitch" or tl == "signal" or tl == "synthesis" or tl == "dsp" then
+            meta.has_glitch = true
+        end
+        if tl == "dither" or tl == "halftone" or tl == "print" or tl == "risograph" or tl == "engraving" then
+            meta.has_dither = true
+        end
+        if tl == "glare" or tl == "optical" or tl == "analog" or tl == "look" then
+            meta.has_look = true
+        end
+        local hf = tl:match("^history:(%d+)f$")
+        if hf then
+            meta.history_frames = math.max(meta.history_frames, tonumber(hf) or 0)
+        end
+    end
+    for _, s in ipairs(rec.stages or {}) do
+        local l = s and s.layer
+        if type(l) == "table" then
+            if l.kind == "AdvancedGlitch" or type(l.glitch_group) == "table" then
+                meta.has_glitch = true
+                if not meta.glitch_group and type(l.glitch_group) == "table" then
+                    meta.glitch_group = l.glitch_group
+                end
+                local gg = l.glitch_group
+                if type(gg) == "table" then
+                    if gg.preview_flash_attenuate == true then meta.flash_warning = true end
+                    for _, m in ipairs(gg.modules or {}) do
+                        if m.kind == "transition" then meta.is_transition = true end
+                        if HISTORY_MOD_KINDS[m.kind] and meta.history_frames == 0 then
+                            meta.history_frames = 4
+                        end
+                    end
+                end
+            elseif l.kind == "GlitchSlice" then
+                meta.has_glitch = true
+            elseif l.kind == "Dither" or l.kind == "SpectralPhosphor" then
+                meta.has_dither = true
+            elseif LOOK_EFFECT_KINDS[l.kind] then
+                meta.has_look = true
+            end
+        end
+    end
+    return meta
+end
+
+local function preset_matches_category(rec, cat_id)
+    if not cat_id or cat_id == "all" then return true end
+    local m = extract_preset_meta(rec)
+    if cat_id == "glitch_transitions" then
+        return m.is_transition
+    elseif cat_id == "signal_glitch" then
+        return m.has_glitch and (not m.is_transition)
+    elseif cat_id == "dither" then
+        return m.has_dither
+    elseif cat_id == "look" then
+        return m.has_look or (not m.has_glitch and not m.has_dither and not m.is_transition)
+    end
+    return true
+end
+
+local function preset_matches_search(rec, q)
+    if not q or q == "" then return true end
+    local ql = tostring(q):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if ql == "" then return true end
+    if rec.name and tostring(rec.name):lower():find(ql, 1, true) then return true end
+    if rec.preset_id and tostring(rec.preset_id):lower():find(ql, 1, true) then return true end
+    if rec.description and tostring(rec.description):lower():find(ql, 1, true) then return true end
+    for _, t in ipairs(rec.tags or {}) do
+        if tostring(t):lower():find(ql, 1, true) then return true end
+    end
+    for _, s in ipairs(rec.stages or {}) do
+        local l = s and s.layer
+        if l then
+            if l.kind and tostring(l.kind):lower():find(ql, 1, true) then return true end
+            if l.name and tostring(l.name):lower():find(ql, 1, true) then return true end
+        end
+    end
+    return false
+end
+
+local function compute_contact_sheet_frames(rec)
+    if type(rec) == "table" and type(rec.preview_frames) == "table" and #rec.preview_frames >= 3 then
+        return {
+            math.max(0, math.floor(tonumber(rec.preview_frames[1]) or 0)),
+            math.max(0, math.floor(tonumber(rec.preview_frames[2]) or 2)),
+            math.max(0, math.floor(tonumber(rec.preview_frames[3]) or 10)),
+        }
+    end
+    local _, gg = preset_has_glitch(rec)
+    if type(gg) == "table" then
+        for _, m in ipairs(gg.modules or {}) do
+            if m.kind == "transition" then
+                return { 0, 15, 29 }
+            end
+        end
+        if type(gg.failure_stages) == "table" and #gg.failure_stages > 0 then
+            local total = 0
+            for _, stg in ipairs(gg.failure_stages) do
+                total = total + math.max(1, math.floor(tonumber(stg.duration_frames) or 4))
+            end
+            local s0 = math.max(0, math.floor(tonumber(gg.sequence_start_frame) or 0))
+            local peak = (tonumber(gg.preview_ref_frame) and tonumber(gg.preview_ref_frame) > 0)
+                and math.floor(tonumber(gg.preview_ref_frame))
+                or math.max(1, s0 + math.floor(total * 0.45))
+            local recov = math.max(peak + 1, s0 + total)
+            return { s0, peak, recov }
+        end
+        local earliest = nil
+        for _, tr in ipairs(gg.event_tracks or {}) do
+            for _, ev in ipairs(tr.events or {}) do
+                if not ev.muted then
+                    if not earliest or (ev.start_frame or 0) < (earliest.start_frame or 0) then
+                        earliest = ev
+                    end
+                end
+            end
+        end
+        if earliest then
+            local es = math.max(0, math.floor(tonumber(earliest.start_frame) or 0))
+            local ed = math.max(1, math.floor(tonumber(earliest.duration) or 6))
+            local clean_f = (es > 0) and (es - 1) or (es + ed + 2)
+            local peak_f = (tonumber(gg.preview_ref_frame) and tonumber(gg.preview_ref_frame) > 0)
+                and math.floor(tonumber(gg.preview_ref_frame))
+                or (es + math.max(0, math.floor(ed * 0.4)))
+            local recov_f = es + ed + 1
+            return { clean_f, peak_f, recov_f }
+        end
+        local pref = math.max(2, math.floor(tonumber(gg.preview_ref_frame) or 4))
+        return { 0, pref, pref + 8 }
+    end
+    return { 0, 4, 12 }
+end
+
+local function release_contact_sheet(cs)
+    if type(cs) ~= "table" or type(cs.imgs) ~= "table" then return end
+    for i = 1, 3 do
+        if cs.imgs[i] and cs.imgs[i].release then
+            pcall(cs.imgs[i].release, cs.imgs[i])
+        end
+        cs.imgs[i] = nil
+    end
+end
+
+local function draw_dependency_badges(meta, x, y, max_w, compact)
+    local pills = {}
+    if meta.temporal then
+        pills[#pills + 1] = {
+            lbl = compact and "TMP" or "Temporal",
+            bg = UI.theme.accent_bg,
+            fg = UI.theme.accent or UI.theme.text,
+            tip = "Temporal preset: relies on time evolution / sequential frames",
+        }
+    end
+    if (meta.history_frames or 0) > 0 then
+        pills[#pills + 1] = {
+            lbl = compact and ("H:" .. tostring(meta.history_frames) .. "f") or ("History " .. tostring(meta.history_frames) .. "f"),
+            bg = UI.theme.surface_hi,
+            fg = UI.theme.text_dim,
+            tip = string.format("Requires %d frames of temporal frame history", meta.history_frames),
+        }
+    end
+    if meta.flash_warning then
+        pills[#pills + 1] = {
+            lbl = compact and "FLASH!" or "Flash Warning",
+            bg = UI.theme.warn_bg or UI.theme.danger_bg,
+            fg = UI.theme.warn or UI.theme.danger,
+            tip = "Photosensitivity / flash warning — check Flash Safety before export",
+        }
+    end
+    if meta.is_transition then
+        pills[#pills + 1] = {
+            lbl = compact and "TR" or "Transition",
+            bg = UI.theme.accent_bg,
+            fg = { 0.32, 0.94, 0.98, 1.0 },
+            tip = "Two-source Glitch Transition preset",
+        }
+    end
+    if #pills == 0 then return 0 end
+    local cx = x
+    local cy = y
+    local row_h = 17
+    for _, p in ipairs(pills) do
+        local pw = UI.fonts.xs:getWidth(p.lbl) + 10
+        if (not compact) and cx > x and (cx + pw) > (x + max_w) then
+            cx = x
+            cy = cy + row_h + 2
+        end
+        if cx + pw <= x + max_w + 1 then
+            local drawn_w = UI.pill(p.lbl, cx, cy, p.bg, p.fg, UI.fonts.xs)
+            if UI.in_rect(cx, cy, drawn_w, 16) then
+                UI.set_tooltip(p.tip)
+            end
+            cx = cx + drawn_w + 4
+        elseif compact then
+            break
+        end
+    end
+    return (cy - y) + row_h + 2
+end
 
 local function deep_copy(v)
     return json.deep_copy(v)
@@ -151,6 +478,32 @@ local function make_default_stage_layer(kind, algo_id, catalog, cb)
         if a == "SpectralPhosphor" then
             fx.dither_config.dither.spectral = Inspector.default_spectral_settings()
         end
+    elseif kind == "AdvancedGlitch" then
+        local GI = load_glitch_inspector()
+        fx.name = "Signal & Glitch"
+        if GI and GI.make_default_group then
+            fx.glitch_group = GI.make_default_group()
+        else
+            fx.glitch_group = {
+                version = 1,
+                preset_id = "cybernetic_interference",
+                master_mix = 1.0,
+                seed = 4287,
+                clock = "source",
+                timing_mode = "manual",
+                reference_extent = { 1920, 1080 },
+                output_view = "combined",
+                preview_flash_attenuate = false,
+                preview_flash_cap = 1.5,
+                preview_ref_frame = 0,
+                modules = json.array({}),
+                event_tracks = json.array({}),
+                failure_stages = json.array({}),
+                macros = json.array({}),
+            }
+        end
+        fx.params.master_mix = fx.glitch_group.master_mix or 1.0
+        fx.params.seed = fx.glitch_group.seed or 4287
     end
     return fx
 end
@@ -161,7 +514,16 @@ local function compute_draft_sig(draft)
     for i, s in ipairs(draft.stages) do
         local l = s.layer or {}
         local alg = (l.dither_config and l.dither_config.dither and l.dither_config.dither.algorithm) or ""
-        parts[#parts + 1] = tostring(i) .. ":" .. tostring(l.kind) .. ":" .. tostring(alg) .. ":" .. tostring(l.enabled ~= false)
+        local gsig = ""
+        if l.kind == "AdvancedGlitch" and type(l.glitch_group) == "table" then
+            local gg = l.glitch_group
+            gsig = string.format(":g=%.2f:%d:%d:%d",
+                tonumber(gg.master_mix) or 1.0,
+                math.floor(tonumber(gg.seed) or 0),
+                math.floor(tonumber(gg.preview_ref_frame) or 0),
+                #(gg.modules or {}))
+        end
+        parts[#parts + 1] = tostring(i) .. ":" .. tostring(l.kind) .. ":" .. tostring(alg) .. ":" .. tostring(l.enabled ~= false) .. gsig
     end
     return table.concat(parts, "|")
 end
@@ -322,6 +684,22 @@ function PresetLab.handle_text(t)
         st.draft_dirty = true
         return true
     end
+    if not st.draft and UI.focused_input_id == "pl_search" then
+        st.search_query = UI.text_edit_insert("pl_search", st.search_query or "", t)
+        st.list_scroll = 0
+        return true
+    end
+    if st.draft then
+        local GI = load_glitch_inspector()
+        if GI and GI.handle_text then
+            local handled, mutated = GI.handle_text(t)
+            if mutated then
+                st.draft_dirty = true
+                st.draft_needs_render = true
+            end
+            if handled then return true end
+        end
+    end
     return false
 end
 
@@ -338,6 +716,29 @@ function PresetLab.handle_key(key)
             UI.focused_input_id = nil
         end
         return true
+    end
+    if not st.draft and UI.focused_input_id == "pl_search" then
+        local cur = st.search_query or ""
+        local nt, handled, submitted, cancelled = UI.text_edit_key("pl_search", cur, key)
+        if nt ~= cur then
+            st.search_query = nt
+            st.list_scroll = 0
+        end
+        if submitted or cancelled then
+            UI.focused_input_id = nil
+        end
+        return handled or true
+    end
+    if st.draft then
+        local GI = load_glitch_inspector()
+        if GI and GI.handle_key then
+            local handled, mutated = GI.handle_key(key)
+            if mutated then
+                st.draft_dirty = true
+                st.draft_needs_render = true
+            end
+            if handled then return true end
+        end
     end
     return false
 end
@@ -427,6 +828,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             copy.revision = 1
             copy.name = (copy.name or "Custom") .. " v2"
             copy.preset_id = "usr:" .. (copy.name:lower():gsub("[^a-z0-9]+", "_")) .. "_" .. tostring(os.time() % 10000)
+            normalize_preset_draft(copy)
             local res = engine:save_preset_v2(copy)
             if res and res.ok then
                 PresetLab.reload(engine)
@@ -442,6 +844,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             st.draft.builtin = false
             if not st.draft.name or st.draft.name == "" then st.draft.name = "My Custom Preset" end
             st.draft.revision = (st.draft.revision or 0) + 1
+            normalize_preset_draft(st.draft)
             local res = engine:save_preset_v2(st.draft)
             if res and res.ok then
                 PresetLab.reload(engine)
@@ -715,8 +1118,15 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         end
 
         if st.draft_needs_render then
+            normalize_preset_draft(st.draft)
             if st.draft_img and st.draft_img.release then pcall(st.draft_img.release, st.draft_img) end
-            st.draft_img = engine:render_preset_draft(st.draft, st.use_current_image, 480, 320)
+            local has_gl, dgg = preset_has_glitch(st.draft)
+            local draft_ref_f = (has_gl and type(dgg) == "table" and tonumber(dgg.preview_ref_frame)) or nil
+            if has_gl and draft_ref_f and engine and engine.render_preset_draft_at_frame then
+                st.draft_img = engine:render_preset_draft_at_frame(st.draft, st.use_current_image, math.max(0, math.floor(draft_ref_f)), 480, 320)
+            else
+                st.draft_img = engine:render_preset_draft(st.draft, st.use_current_image, 480, 320)
+            end
             st.draft_needs_render = false
         end
         if st.draft_img then
@@ -768,7 +1178,71 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             love.graphics.print(UI.truncate(UI.fonts.sm, "STAGE: " .. (l.name or l.kind), c3_inner_w), c3x + 10, iy); iy = iy + 22
             local op, cop, hop = UI.slider("pl_op", "stage opacity", l.opacity or 1.0, 0.0, 1.0, c3x + 10, iy, c3_inner_w, { default = 1.0 })
             if cop then l.opacity = op; st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + hop
-            if not is_sp_dither and schema then
+            if l.kind == "AdvancedGlitch" then
+                local GI = load_glitch_inspector()
+                if GI and GI.draw then
+                    local draft_state = {
+                        bridge = engine,
+                        catalog = catalog,
+                        status = {
+                            current_frame = (l.glitch_group and tonumber(l.glitch_group.preview_ref_frame)) or 0,
+                            nle_total_frames = 150,
+                            active_comp_frames = 150,
+                        },
+                        nle = { tracks = {} },
+                    }
+                    local fx_ctx = {
+                        scope = "preset_draft",
+                        owner_id = st.draft_stage_idx or 1,
+                        comp_id = nil,
+                        clip_id = nil,
+                    }
+                    local function draft_anim_slider(id, lbl, _path, val, mn, mx, sx, sy, sw, opts)
+                        return UI.slider(id, lbl, val, mn, mx, sx, sy, sw, opts)
+                    end
+                    local function draft_dispatch(act, payload)
+                        if act == "glitch.apply_preset" and type(payload) == "table" and payload.preset_id then
+                            local target_pid = "builtin:glitch_" .. tostring(payload.preset_id)
+                            for _, r in ipairs(st.records or {}) do
+                                if r.preset_id == target_pid or r.preset_id == payload.preset_id then
+                                    local r_stage = r.stages and r.stages[1]
+                                    if r_stage and r_stage.layer and type(r_stage.layer.glitch_group) == "table" then
+                                        l.glitch_group = deep_copy(r_stage.layer.glitch_group)
+                                        normalize_glitch_group_shapes(l.glitch_group)
+                                        l.name = payload.preset_name or r.name or l.name
+                                        st.draft_dirty = true
+                                        st.draft_needs_render = true
+                                        return { ok = true }
+                                    end
+                                end
+                            end
+                        elseif act == "ui.notify" or act == "ui.notify_ok" then
+                            if cb and cb.notify then cb.notify(tostring(payload or "")) end
+                        elseif act == "ui.notify_err" then
+                            if cb and cb.notify then cb.notify(tostring(payload or ""), true) end
+                        elseif act == "nle.commit_live" or act == "nle.preview_live" then
+                            st.draft_dirty = true
+                            st.draft_needs_render = true
+                        end
+                        return { ok = false }
+                    end
+                    local ny_g, g_ch = GI.draw(l, fx_ctx, c3x + 10, iy, c3_inner_w, draft_state, draft_dispatch, draft_anim_slider, function() end)
+                    iy = ny_g
+                    if g_ch then
+                        normalize_glitch_group_shapes(l.glitch_group)
+                        st.draft_dirty = true
+                        st.draft_needs_render = true
+                    end
+                elseif type(l.glitch_group) == "table" then
+                    local gg = l.glitch_group
+                    local mm, mmc, mmh = UI.slider("pl_gl_mm", "master mix", gg.master_mix or 1.0, 0.0, 1.0, c3x + 10, iy, c3_inner_w, { default = 1.0 })
+                    if mmc then gg.master_mix = mm; st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + mmh
+                    local sd, sdc, sdh = UI.slider("pl_gl_sd", "seed", gg.seed or 4287, 0, 99999, c3x + 10, iy, c3_inner_w, { int = true, default = 4287 })
+                    if sdc then gg.seed = math.floor(sd); st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + sdh
+                    local rf, rfc, rfh = UI.slider("pl_gl_rf", "preview frame", gg.preview_ref_frame or 0, 0, 120, c3x + 10, iy, c3_inner_w, { int = true, default = 0 })
+                    if rfc then gg.preview_ref_frame = math.floor(rf); st.draft_dirty = true; st.draft_needs_render = true end; iy = iy + rfh
+                end
+            elseif not is_sp_dither and schema then
                 local chg, ph = Inspector.draw_layer_params(l, schema, c3x + 10, iy, c3_inner_w, make_draft_inspector_callbacks(st, dither_ai))
                 if chg then st.draft_dirty = true; st.draft_needs_render = true end
                 iy = iy + ph
@@ -838,15 +1312,76 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
     end
 
     -- =======================================================================
-    -- MODE B: PRESET LIBRARY BROWSER
+    -- MODE B: PRESET LIBRARY BROWSER (Search + Source/Category Filters + Badges + 3-Frame Contact Sheet)
     -- =======================================================================
     local fy = body_y + 4
     local fx = gx + 14
-    for _, ftab in ipairs({ { "all", "All" }, { "builtin", "Built-in" }, { "user", "My Presets" }, { "favorites", "Favorites" } }) do
-        if UI.button("pl_f_" .. ftab[1], ftab[2], fx, fy, 88, 24, { active = st.filter == ftab[1], ghost = st.filter ~= ftab[1], align = "center", font = UI.fonts.xs }) then
+    local bar_right = gx + gw - 14
+
+    -- Row 1: Source filter chips (All | Built-in | My Presets | Favorites) + Search box (`pl_search`)
+    local src_tabs = {
+        { "all", "All" },
+        { "builtin", "Built-in" },
+        { "user", "My Presets" },
+        { "favorites", "Favorites" },
+    }
+    for _, ftab in ipairs(src_tabs) do
+        local bw_f = math.max(58, UI.fonts.xs:getWidth(ftab[2]) + 18)
+        if fx > gx + 14 and fx + bw_f > bar_right then
+            fx = gx + 14
+            fy = fy + 28
+        end
+        if UI.button("pl_f_" .. ftab[1], ftab[2], fx, fy, bw_f, 24, { active = st.filter == ftab[1], ghost = st.filter ~= ftab[1], align = "center", font = UI.fonts.xs }) then
             st.filter = ftab[1]; st.list_scroll = 0; st.confirm_replace_key = nil
         end
-        fx = fx + 94
+        fx = fx + bw_f + 5
+    end
+    local rem_search_w = bar_right - fx - 4
+    local search_x, search_y, search_w
+    if rem_search_w >= 140 then
+        search_x = fx + 4
+        search_y = fy
+        search_w = math.min(260, rem_search_w)
+    else
+        fy = fy + 28
+        search_x = gx + 14
+        search_y = fy
+        search_w = math.max(120, math.min(300, bar_right - gx - 14))
+    end
+    local _, search_clr = UI.text_box("pl_search", st.search_query or "", "Search presets, tags, effects…", search_x, search_y, search_w, 24, {
+        font = UI.fonts.xs,
+        tooltip = "Filter presets by name, tag, description, or effect kind",
+        on_change = function(v)
+            st.search_query = v
+            st.list_scroll = 0
+        end,
+    })
+    if search_clr then
+        st.search_query = ""
+        st.list_scroll = 0
+    end
+
+    -- Row 2: Category filter chips (`All | Signal & Glitch | Glitch Transitions | Dither | Look`)
+    fy = fy + 28
+    local cx_cat = gx + 14
+    for _, cat in ipairs(CATEGORY_FILTERS) do
+        local cw_c = math.max(46, UI.fonts.xs:getWidth(cat.label) + 16)
+        if cx_cat > gx + 14 and cx_cat + cw_c > bar_right then
+            cx_cat = gx + 14
+            fy = fy + 25
+        end
+        if UI.button("pl_cat_" .. cat.id, cat.label, cx_cat, fy, cw_c, 21, {
+            active = (st.category_filter == cat.id),
+            ghost = (st.category_filter ~= cat.id),
+            align = "center",
+            font = UI.fonts.xs,
+            tooltip = "Filter by category: " .. cat.label,
+        }) then
+            st.category_filter = cat.id
+            st.list_scroll = 0
+            st.confirm_replace_key = nil
+        end
+        cx_cat = cx_cat + cw_c + 5
     end
 
     local list = {}
@@ -855,18 +1390,20 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             or (st.filter == "builtin" and rec.builtin)
             or (st.filter == "user" and not rec.builtin)
             or (st.filter == "favorites" and rec.favorite)
-        if keep then list[#list + 1] = rec end
+        if keep and preset_matches_category(rec, st.category_filter) and preset_matches_search(rec, st.search_query) then
+            list[#list + 1] = rec
+        end
     end
 
-    local list_y = fy + 32
-    local list_h = body_h - 40
-    local detail_w = (gw < 560) and math.min(298, math.floor(gw * 0.42)) or 298
+    local list_y = fy + 27
+    local list_h = math.max(80, (body_y + body_h) - list_y - 4)
+    local detail_w = (gw < 560) and math.min(298, math.floor(gw * 0.42)) or 306
     local grid_w = math.max(160, gw - detail_w - 28)
     local grid_inner_w = grid_w - 10 -- reserve space for scrollbar
     local cols = (grid_inner_w < 360) and 1 or math.max(2, math.floor((grid_inner_w - 16) / 210))
     local gap = 10
     local card_w = math.floor((grid_inner_w - gap * (cols + 1)) / cols)
-    local card_h = 98
+    local card_h = 112
     local total_rows = math.ceil(#list / math.max(1, cols))
     local grid_content_h = total_rows * (card_h + gap) + 16
     st.list_max_scroll = math.max(0, grid_content_h - list_h)
@@ -879,6 +1416,11 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
 
     UI.push_clip(gx + 10, list_y, grid_w, list_h)
     local sel_rec = nil
+    if #list == 0 then
+        love.graphics.setFont(UI.fonts.sm)
+        UI.set_color(UI.theme.text_muted)
+        love.graphics.printf("No presets match the active search or category filter.", gx + 20, list_y + 18, math.max(80, grid_w - 28), "left")
+    end
     for i, rec in ipairs(list) do
         local r0 = math.floor((i - 1) / cols)
         local c0 = (i - 1) % cols
@@ -926,7 +1468,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
             local meta = string.format("%d pass%s · %s · r%d", #(rec.stages or {}), (#(rec.stages or {}) == 1 and "" or "es"), rec.builtin and "factory" or "user", rec.revision or 1)
-            love.graphics.print(UI.truncate(UI.fonts.xs, meta, math.max(24, card_w - 20)), cx + 10, cy + 30)
+            love.graphics.print(UI.truncate(UI.fonts.xs, meta, math.max(24, card_w - 20)), cx + 10, cy + 28)
             local desc_w = math.max(40, card_w - 20)
             local desc_raw = rec.description or ""
             local _, dlines = UI.fonts.xs:getWrap(desc_raw, desc_w)
@@ -934,7 +1476,10 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             if #dlines > 2 then
                 desc_draw = dlines[1] .. "\n" .. UI.truncate(UI.fonts.xs, dlines[2] .. "…", math.max(0, desc_w))
             end
-            love.graphics.printf(desc_draw, cx + 10, cy + 50, desc_w, "left")
+            love.graphics.printf(desc_draw, cx + 10, cy + 45, desc_w, "left")
+            -- Dependency badges on cards (`Temporal`, `History`, `Flash Warning`, `Transition`)
+            local pmeta = extract_preset_meta(rec)
+            draw_dependency_badges(pmeta, cx + 10, cy + card_h - 22, math.max(40, card_w - 20), true)
             UI.pop_clip()
         end
     end
@@ -942,7 +1487,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
     local nls, lsch = UI.draw_scrollbar("preset_lab_grid_sb", gx + 10, list_y, grid_w, list_h, st.list_scroll, grid_content_h)
     if lsch then st.list_scroll = nls end
 
-    -- Right Details, Live Preview & Explicit Actions Pane (Scrollable + Consistent Append / Insert After Selected / Replace!)
+    -- Right Details, Live Preview, 3-Frame Contact Sheet & Explicit Actions Pane
     local dx = gx + grid_w + 18
     UI.dotted_rect(dx, list_y, detail_w, list_h)
     UI.register_scroll_region("preset_lab_detail", dx, list_y, detail_w, list_h, 10, function(wdy)
@@ -965,20 +1510,27 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         local t_str = sel_rec.name or "Preset"
         local _, t_lines = UI.fonts.title:getWrap(t_str, inner_w)
         love.graphics.printf(t_str, dx + 12, dy, inner_w)
-        dy = dy + math.max(1, #t_lines) * UI.fonts.title:getHeight() + 6
+        dy = dy + math.max(1, #t_lines) * UI.fonts.title:getHeight() + 4
+
+        -- Dependency badges in right detail pane (`Temporal`, `History`, `Flash Warning`, `Transition`)
+        local sel_meta = extract_preset_meta(sel_rec)
+        local bdg_h = draw_dependency_badges(sel_meta, dx + 12, dy, inner_w, false)
+        if bdg_h > 0 then dy = dy + bdg_h + 4 end
 
         -- Preview source toggle (`Current Frame` vs `Test Chart`) + live cached thumbnail
         local pctx = (cb.get_preview_context and cb.get_preview_context()) or { workspace = "image", frame = 0, source_name = "", state_rev = 0 }
         local half_bw = math.floor((inner_w - 6) * 0.5)
         if UI.button("pl_lib_src_cur", "Current Frame", dx + 12, dy, half_bw, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = true; st.lib_preview_sig = nil; st.draft_needs_render = true
+            release_contact_sheet(st.contact_sheet); st.contact_sheet.sig = nil
         end
         if UI.button("pl_lib_src_tst", "Test Chart", dx + 12 + half_bw + 6, dy, inner_w - half_bw - 6, 22, { active = not st.use_current_image, ghost = st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = false; st.lib_preview_sig = nil; st.draft_needs_render = true
+            release_contact_sheet(st.contact_sheet); st.contact_sheet.sig = nil
         end
         dy = dy + 26
 
-        local prev_w, prev_h = inner_w, 124
+        local prev_w, prev_h = inner_w, 118
         local lib_sig = tostring(sel_rec.preset_id) .. "|" .. tostring(sel_rec.revision or 1) .. "|" .. tostring(st.use_current_image) .. "|" .. tostring(pctx.workspace) .. "|" .. tostring(pctx.frame or 0) .. "|" .. tostring(pctx.state_rev or 0)
         if st.lib_preview_sig ~= lib_sig and engine and engine.render_preset_draft then
             if st.lib_preview_img and st.lib_preview_img.release then pcall(st.lib_preview_img.release, st.lib_preview_img) end
@@ -995,6 +1547,73 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             love.graphics.draw(st.lib_preview_img, px, py, 0, sc, sc)
             UI.dotted_rect(dx + 12, dy, prev_w, prev_h)
             dy = dy + prev_h + 8
+        end
+
+        -- 3-Frame Preview Contact Sheet (`Clean | Peak | Recovery`) cached lazily 1 tile per frame (§17.3)!
+        local has_gl_stage = preset_has_glitch(sel_rec)
+        if has_gl_stage and engine and (engine.render_preset_draft_at_frame or engine.render_preset_draft) then
+            local cs = st.contact_sheet
+            local cs_sig = lib_sig .. "|cs3"
+            if cs.sig ~= cs_sig then
+                release_contact_sheet(cs)
+                cs.sig = cs_sig
+                cs.frames = compute_contact_sheet_frames(sel_rec)
+                cs.next_slot = 1
+            end
+            -- Lazy render AT MOST 1 tile per frame so the UI stays 60fps smooth with zero stalls!
+            if cs.next_slot and cs.next_slot >= 1 and cs.next_slot <= 3 then
+                local slot = cs.next_slot
+                local f_idx = cs.frames[slot] or 0
+                local tile_img = nil
+                if engine.render_preset_draft_at_frame then
+                    tile_img = engine:render_preset_draft_at_frame(sel_rec, st.use_current_image, f_idx, 128, 80)
+                elseif engine.render_preset_draft then
+                    local tmp = deep_copy(sel_rec)
+                    for _, s in ipairs(tmp.stages or {}) do
+                        if s.layer and type(s.layer.glitch_group) == "table" then
+                            s.layer.glitch_group.preview_ref_frame = f_idx
+                        end
+                    end
+                    normalize_preset_draft(tmp)
+                    tile_img = engine:render_preset_draft(tmp, st.use_current_image, 128, 80)
+                end
+                cs.imgs[slot] = tile_img
+                cs.next_slot = slot + 1
+            end
+
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.accent or UI.theme.text_dim)
+            love.graphics.print("CONTACT SHEET (CLEAN | PEAK | RECOVERY)", dx + 12, dy)
+            dy = dy + 15
+
+            local tile_gap = 4
+            local tile_w = math.max(44, math.floor((inner_w - tile_gap * 2) / 3))
+            local tile_h = math.max(36, math.floor(tile_w * 0.625))
+            local slot_names = { "Clean", "Peak", "Recovery" }
+            for si = 1, 3 do
+                local tx_c = dx + 12 + (si - 1) * (tile_w + tile_gap)
+                UI.set_color(UI.theme.bg)
+                love.graphics.rectangle("fill", tx_c, dy, tile_w, tile_h)
+                local timg = cs.imgs[si]
+                if timg then
+                    local iw_t, ih_t = timg:getDimensions()
+                    local sc_t = math.min(tile_w / math.max(1, iw_t), tile_h / math.max(1, ih_t))
+                    local dwt, dht = iw_t * sc_t, ih_t * sc_t
+                    love.graphics.setColor(1, 1, 1, 1)
+                    love.graphics.draw(timg, math.floor(tx_c + (tile_w - dwt) * 0.5), math.floor(dy + (tile_h - dht) * 0.5), 0, sc_t, sc_t)
+                else
+                    UI.set_color(UI.theme.text_muted)
+                    love.graphics.printf("…", tx_c, dy + math.floor(tile_h * 0.35), tile_w, "center")
+                end
+                UI.dotted_rect(tx_c, dy, tile_w, tile_h, (si == 2) and (UI.theme.accent or UI.theme.kf_active) or nil)
+                local cap = string.format("%s f%d", slot_names[si], cs.frames[si] or 0)
+                UI.set_color(si == 2 and (UI.theme.accent or UI.theme.text) or UI.theme.text_muted)
+                love.graphics.print(UI.truncate(UI.fonts.xs, cap, tile_w), tx_c, dy + tile_h + 2)
+                if UI.in_rect(tx_c, dy, tile_w, tile_h) then
+                    UI.set_tooltip(string.format("%s preview frame (f%d)", slot_names[si], cs.frames[si] or 0))
+                end
+            end
+            dy = dy + tile_h + 20
         end
 
         love.graphics.setFont(UI.fonts.xs); UI.set_color(UI.theme.text_dim)

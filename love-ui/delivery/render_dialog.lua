@@ -25,6 +25,7 @@ Deliver.lock_aspect = true
 Deliver.fit_mode = "fit"      -- "fit" | "fill" | "crop" | "stretch"
 Deliver.sampling = "smooth"   -- "smooth" | "nearest"
 Deliver.last_loop_report = nil
+Deliver.last_vid_flash_report = nil
 Deliver.last_export_msg = nil
 
 -- Scroll & Queue inspection state (UX-37, UX-38)
@@ -292,6 +293,9 @@ local function draw_preflight_summary(x, y, w, info)
         { k = "Media: ",    v = info.media,   col = info.media_err and UI.theme.danger or UI.theme.accent },
         { k = "Loop Cert: ",v = info.loop,    col = info.loop_col or UI.theme.text_dim },
     }
+    if info.flash and info.flash ~= "" then
+        rows[#rows + 1] = { k = "Flash QA: ", v = info.flash, col = info.flash_col or UI.theme.text_dim }
+    end
 
     local box_h = 24
     local measured = {}
@@ -743,6 +747,81 @@ function Deliver.draw(W, H, state, dispatch)
         local sf = valid_wa and nle.work_in or 0
         local ef = valid_wa and nle.work_out or total_f
         local est_f = math.max(1, ef - sf)
+
+        -- Full-duration Photosensitivity / Flash Safety check for Video delivery (§17.4, GLT-066)
+        if UI.button("del_vid_chk_flash", "Check Flash Safety", lx, ly, lw, 26, {
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = string.format("Analyze video export range (%d frames @ %.2f fps) for WCAG 2.3.1 / ITU-R BT.1702 luminance flashes (<= 3 flashes/s)", est_f, seq_fps),
+        }) then
+            if state.bridge and state.bridge.analyze_flash then
+                local r = state.bridge:analyze_flash(est_f)
+                if r and r.ok and r.report then
+                    local analyzed_n = tonumber(r.analyzed_frames) or est_f
+                    local total_n = tonumber(r.total_comp_frames) or total_f
+                    local full_cov = (r.full_duration == true) and (analyzed_n >= est_f)
+                    Deliver.last_vid_flash_report = {
+                        report = r.report,
+                        analyzed_frames = analyzed_n,
+                        total_comp_frames = total_n,
+                        requested_frames = est_f,
+                        full_duration = full_cov,
+                        fps = seq_fps,
+                    }
+                    Deliver.last_qa_note = tostring(r.report.note or "")
+                    if r.report.safe then
+                        dispatch("ui.notify_ok", Deliver.last_qa_note)
+                    else
+                        dispatch("ui.notify_err", Deliver.last_qa_note)
+                    end
+                elseif r and r.error then
+                    dispatch("ui.notify_err", "Flash safety check failed: " .. tostring(r.error))
+                end
+            end
+        end
+        ly = ly + 32
+
+        if Deliver.last_vid_flash_report and Deliver.last_vid_flash_report.report then
+            local vr = Deliver.last_vid_flash_report
+            local rep_f = vr.report
+            local is_safe = (rep_f.safe == true)
+            local f_xs = UI.fonts.xs
+            love.graphics.setFont(f_xs)
+            local lh_f = f_xs:getHeight() + 2
+            local status_hdr = is_safe
+                and string.format("FLASH SAFETY: PASS (%d flashes/s <= 3/s · peak ΔL=%.2f)", tonumber(rep_f.max_flashes_per_sec) or 0, tonumber(rep_f.peak_luma_delta) or 0)
+                or  string.format("FLASH SAFETY: WARNING (%d flashes/s > 3/s · peak ΔL=%.2f)", tonumber(rep_f.max_flashes_per_sec) or 0, tonumber(rep_f.peak_luma_delta) or 0)
+            local cov_note = vr.full_duration
+                and string.format("Coverage: FULL DURATION (%d/%d frames @ %.2f fps — export is NOT attenuated)", vr.analyzed_frames, vr.requested_frames, vr.fps)
+                or  string.format("Coverage: PARTIAL (%d/%d frames scanned — preview cap 600f; narrow Work Area to inspect rest)", vr.analyzed_frames, vr.requested_frames)
+            local detail_note = tostring(rep_f.note or "")
+            local tw_f = math.max(60, lw - 16)
+            local _, l1 = f_xs:getWrap(status_hdr, tw_f)
+            local _, l2 = f_xs:getWrap(cov_note, tw_f)
+            local _, l3 = f_xs:getWrap(detail_note, tw_f)
+            local box_h = 12 + (#l1 + #l2 + (#detail_note > 0 and #l3 or 0)) * lh_f + 4
+            UI.set_color(is_safe and (UI.theme.accent_bg or UI.theme.surface) or UI.theme.danger_bg)
+            love.graphics.rectangle("fill", lx, ly, lw, box_h)
+            UI.solid_rect_outline(lx, ly, lw, box_h, is_safe and (UI.theme.accent or UI.theme.border_solid) or UI.theme.danger)
+            local cy_f = ly + 5
+            UI.set_color(is_safe and (UI.theme.accent or UI.theme.text) or UI.theme.danger)
+            love.graphics.printf(status_hdr, lx + 8, cy_f, tw_f, "left")
+            cy_f = cy_f + #l1 * lh_f + 2
+            UI.set_color(vr.full_duration and UI.theme.text or UI.theme.warn)
+            love.graphics.printf(cov_note, lx + 8, cy_f, tw_f, "left")
+            cy_f = cy_f + #l2 * lh_f + 2
+            if #detail_note > 0 then
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.printf(detail_note, lx + 8, cy_f, tw_f, "left")
+            end
+            ly = ly + box_h + 6
+
+            preflight.flash = (is_safe and "PASS" or "WARNING") .. " · " .. (vr.full_duration and ("Full (" .. tostring(vr.analyzed_frames) .. "f)") or ("Partial (" .. tostring(vr.analyzed_frames) .. "/" .. tostring(vr.requested_frames) .. "f)"))
+            preflight.flash_col = is_safe and (vr.full_duration and UI.theme.accent or UI.theme.warn) or UI.theme.danger
+        else
+            preflight.flash = "Not checked yet (click Check Flash Safety above)"
+            preflight.flash_col = UI.theme.text_muted
+        end
 
         preflight.source = string.format("Video Sequence (%dx%d @ %.2f fps)", seq_src_w, seq_src_h, seq_fps)
         preflight.output = (Deliver.vid_profile == "audio_wav_only")

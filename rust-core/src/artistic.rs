@@ -207,22 +207,28 @@ fn rasterize_polylines(
     let wi = w as usize;
     let hi = h as usize;
     let mut out = vec![0u8; wi * hi * 4];
-    for i in 0..(wi * hi) {
-        out[i * 4] = bg[0];
-        out[i * 4 + 1] = bg[1];
-        out[i * 4 + 2] = bg[2];
-        out[i * 4 + 3] = alpha_src.get(i * 4 + 3).copied().unwrap_or(255);
-    }
+    out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+        px[0] = bg[0];
+        px[1] = bg[1];
+        px[2] = bg[2];
+        px[3] = alpha_src.get(i * 4 + 3).copied().unwrap_or(255);
+    });
     for pl in lines {
         let r_px = (pl.stroke_width * 0.5).max(0.5);
         let rad_i = r_px.ceil() as i32;
+        let r_max = r_px + 0.6;
+        let r_max2 = r_max * r_max;
+        let mut first_seg = true;
         for seg in pl.points.windows(2) {
             let (x0, y0) = (seg[0][0], seg[0][1]);
             let (x1, y1) = (seg[1][0], seg[1][1]);
             let dist = (x1 - x0).hypot(y1 - y0);
-            let steps = (dist * 1.5).ceil().max(1.0) as usize;
-            for s in 0..=steps {
-                let t = s as f32 / steps as f32;
+            let steps = (dist * 1.25).ceil().max(1.0) as usize;
+            let s_start = if first_seg { 0 } else { 1 };
+            first_seg = false;
+            let inv_steps = 1.0 / steps as f32;
+            for s in s_start..=steps {
+                let t = s as f32 * inv_steps;
                 let px = x0 + (x1 - x0) * t;
                 let py = y0 + (y1 - y0) * t;
                 let ix = px.round() as i32;
@@ -232,13 +238,17 @@ fn rasterize_polylines(
                     if yy < 0 || yy >= hi as i32 {
                         continue;
                     }
+                    let dy2 = (dy * dy) as f32;
                     for dx in -rad_i..=rad_i {
                         let xx = ix + dx;
                         if xx < 0 || xx >= wi as i32 {
                             continue;
                         }
-                        let d = (dx as f32).hypot(dy as f32);
-                        let cov = (r_px + 0.6 - d).clamp(0.0, 1.0);
+                        let d2 = (dx * dx) as f32 + dy2;
+                        if d2 >= r_max2 {
+                            continue;
+                        }
+                        let cov = (r_max - d2.sqrt()).clamp(0.0, 1.0);
                         if cov > 0.01 {
                             let o = (yy as usize * wi + xx as usize) * 4;
                             for c in 0..3 {

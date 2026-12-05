@@ -64,7 +64,7 @@ pub enum FieldAddress {
 }
 
 /// Typed spatial modulation binding attached to an `EffectLayer` parameter (SYN-003).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FieldBinding {
     /// Target canonical parameter id (e.g. `"spread"`, `"threshold_bias"`, `"phase_turns"`, `"gain"`, `"strength"`).
@@ -1276,7 +1276,8 @@ pub fn effect_layer_supports_f32(layer: &crate::nle::EffectLayer) -> bool {
         | crate::nle::EffectKind::Vignette
         | crate::nle::EffectKind::Wavefolder
         | crate::nle::EffectKind::SignalMixer
-        | crate::nle::EffectKind::TransferFunction => true,
+        | crate::nle::EffectKind::TransferFunction
+        | crate::nle::EffectKind::AdvancedGlitch => true,
         _ => false,
     }
 }
@@ -1410,6 +1411,61 @@ pub fn apply_effect_layer_f32(
                         };
                     }
                 });
+            }
+        }
+        crate::nle::EffectKind::AdvancedGlitch => {
+            let group = layer.glitch_group.clone().unwrap_or_default();
+            let premul = surface.alpha == AlphaPolicy::Premultiplied;
+            let gf = crate::glitch::GlitchFrame::from_flat_f32_linear(&surface.rgba_f32, w, h, premul);
+            let sec_gf = secondary.map(|s| {
+                crate::glitch::GlitchFrame::from_flat_f32_linear(
+                    &s.rgba_f32,
+                    s.width,
+                    s.height,
+                    s.alpha == AlphaPolicy::Premultiplied,
+                )
+            });
+            let mut gctx = crate::glitch::GlitchExecContext {
+                prefer_gpu: crate::gpu::is_gpu_active(),
+                secondary_b: sec_gf.as_ref(),
+                is_export: true,
+                ..crate::glitch::GlitchExecContext::default()
+            };
+            let (res, diag) = crate::glitch::execute_glitch_group_f32(&gf, &group, &mut gctx);
+            if !diag.bypassed {
+                let combined = res.to_combined_f32_linear();
+                let n = combined.len();
+                let mut flat_rgba = Vec::with_capacity(n * 4);
+                for p in &combined {
+                    let a = p[3].clamp(0.0, 1.0);
+                    if premul {
+                        flat_rgba.push(p[0]);
+                        flat_rgba.push(p[1]);
+                        flat_rgba.push(p[2]);
+                        flat_rgba.push(a);
+                    } else if a > 1e-5 {
+                        let inv_a = 1.0 / a;
+                        flat_rgba.push(p[0] * inv_a);
+                        flat_rgba.push(p[1] * inv_a);
+                        flat_rgba.push(p[2] * inv_a);
+                        flat_rgba.push(a);
+                    } else {
+                        flat_rgba.push(0.0);
+                        flat_rgba.push(0.0);
+                        flat_rgba.push(0.0);
+                        flat_rgba.push(0.0);
+                    }
+                }
+                let mut flat_em = Vec::with_capacity(res.emission.len() * 3);
+                for e in &res.emission {
+                    flat_em.push(e[0]);
+                    flat_em.push(e[1]);
+                    flat_em.push(e[2]);
+                }
+                out.precision = SurfacePrecision::F32Linear;
+                out.transfer = TransferFunctionKind::Linear;
+                out.rgba_f32 = flat_rgba;
+                out.emission_f32 = Some(flat_em);
             }
         }
         _ => {}

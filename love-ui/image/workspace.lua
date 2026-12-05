@@ -45,7 +45,13 @@ ImageWS._comp_overflow_max_scroll = 0
 ImageWS._comp_overflow_anchor = nil
 
 ImageWS.picked_color = nil -- { r, g, b, a }
-ImageWS._drag_mode = nil -- nil | "pan" | "split" | "transform" | "brush" | "crop" | "resize_l" | "resize_r"
+ImageWS.brush_parametric_mode = false -- Explicit toggle for parametric ellipse mask drag vs Corruption Map stroke brush
+ImageWS.brush_mode = "effect" -- "effect" | "direction" | "density" | "erase"
+ImageWS.brush_radius = 32
+ImageWS.brush_hardness = 0.65
+ImageWS.brush_opacity = 0.85
+ImageWS._ref_scrub_drag = nil -- { start_mx, orig_frame, last_frame }
+ImageWS._drag_mode = nil -- nil | "pan" | "split" | "transform" | "brush" | "labs_brush" | "crop" | "resize_l" | "resize_r"
 ImageWS._drag_layer_id = nil
 ImageWS._drag_mx = 0
 ImageWS._drag_my = 0
@@ -331,6 +337,8 @@ function ImageWS.cancel_drag(state, dispatch)
     elseif (mode == "brush" or mode == "crop") and drag_lyr and ImageWS._drag_orig_mask then
         drag_lyr.mask = ImageWS._drag_orig_mask
         if dispatch then dispatch("nle.preview_live") end
+    elseif mode == "labs_brush" then
+        ImageWS._labs_stroke_pts = nil
     end
     ImageWS._drag_mode = nil
     ImageWS._drag_layer_id = nil
@@ -368,6 +376,108 @@ function ImageWS.handle_key(key)
     if key == "escape" and ImageWS.comp_overflow_open then
         ImageWS.comp_overflow_open = false
         return true
+    end
+    if not UI.focused_input_id and ImageWS.tool == "brush" then
+        if key == "[" then
+            ImageWS.brush_radius = clamp((ImageWS.brush_radius or 32) - 4, 2, 256)
+            return true
+        elseif key == "]" then
+            ImageWS.brush_radius = clamp((ImageWS.brush_radius or 32) + 4, 2, 256)
+            return true
+        end
+    end
+    return false
+end
+
+-- Collect AdvancedGlitch effects on the active Image composition (for unified Corruption Map brush & Preview Frame pill)
+local function collect_comp_glitch_effects(state, target)
+    local any_fx = nil
+    local time_fxs = {}
+    local primary_time = nil
+    local sel_id = state and state.selected_fx_id
+    local seen = {}
+
+    local function consider(fx)
+        if type(fx) ~= "table" or fx.kind ~= "AdvancedGlitch" then return end
+        local key = fx.id or fx
+        if seen[key] then return end
+        seen[key] = true
+        if not any_fx or (sel_id ~= nil and fx.id == sel_id) then
+            any_fx = fx
+        end
+        local gg = fx.glitch_group
+        if type(gg) == "table" then
+            local has_time = (gg.timing_mode == "events")
+                or (gg.timing_mode == "sequence")
+                or (type(gg.event_tracks) == "table" and #gg.event_tracks > 0)
+                or (type(gg.failure_stages) == "table" and #gg.failure_stages > 0)
+            if has_time then
+                time_fxs[#time_fxs + 1] = fx
+                if not primary_time or (sel_id ~= nil and fx.id == sel_id) then
+                    primary_time = fx
+                end
+            end
+        end
+    end
+
+    if target and type(target.effects) == "table" then
+        for _, fx in ipairs(target.effects) do consider(fx) end
+    end
+    local doc = state and state.nle and state.nle.image_doc
+    if doc then
+        local function walk(layers, depth)
+            if type(layers) ~= "table" or depth > 8 then return end
+            for _, l in ipairs(layers) do
+                for _, fx in ipairs(l.effects or {}) do consider(fx) end
+                if l.content and l.content.type == "group" and type(l.content.children) == "table" then
+                    walk(l.content.children, depth + 1)
+                end
+            end
+        end
+        walk(doc.layers, 0)
+        for _, fx in ipairs(doc.master_fx or {}) do consider(fx) end
+    end
+    if state and state.nle and type(state.nle.image_effect_layers) == "table" then
+        for _, fx in ipairs(state.nle.image_effect_layers) do consider(fx) end
+    end
+    return any_fx, time_fxs, primary_time
+end
+
+local function get_brush_cfg(state)
+    local lb = state and state.labs and state.labs.brush
+    return {
+        mode     = (lb and lb.mode) or ImageWS.brush_mode or "effect",
+        radius   = (lb and lb.radius) or ImageWS.brush_radius or 32,
+        hardness = (lb and lb.hardness) or ImageWS.brush_hardness or 0.65,
+        opacity  = (lb and lb.opacity) or ImageWS.brush_opacity or 0.85,
+    }
+end
+
+local function apply_brush_cfg_change(state, dispatch, patch)
+    local cur = get_brush_cfg(state)
+    for k, v in pairs(patch) do cur[k] = v end
+    ImageWS.brush_mode = cur.mode
+    ImageWS.brush_radius = cur.radius
+    ImageWS.brush_hardness = cur.hardness
+    ImageWS.brush_opacity = cur.opacity
+    dispatch("labs.brush_config", {
+        enabled = (state and state.labs and state.labs.brush and state.labs.brush.enabled == true) or (not ImageWS.brush_parametric_mode and ImageWS.tool == "brush"),
+        mode = cur.mode,
+        radius = cur.radius,
+        hardness = cur.hardness,
+        opacity = cur.opacity,
+    })
+end
+
+local function is_stroke_brush_active(state, any_glitch_fx)
+    if state and state.labs and state.labs.brush and state.labs.brush.enabled then
+        return true
+    end
+    if ImageWS.tool == "brush" then
+        if ImageWS.brush_parametric_mode then return false end
+        if any_glitch_fx ~= nil or Inspector.tab == "mask" then
+            return true
+        end
     end
     return false
 end
@@ -1235,6 +1345,9 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
 
     local st = state.status or {}
     local target = ImageWS.resolve_target(state)
+    local any_glitch_fx, time_glitch_fxs, primary_time_fx = collect_comp_glitch_effects(state, target)
+    local stroke_brush_on = is_stroke_brush_active(state, any_glitch_fx)
+    local show_brush_hud = stroke_brush_on or (ImageWS.tool == "brush")
 
     ImageWS._vp_rect = { x = vx, y = vy, w = vw, h = vh }
 
@@ -1378,6 +1491,102 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
 
             -- Middle-mouse pan works in ANY tool
             local in_vp = UI.in_rect(vx, vy, vw, vh) and not ImageWS.comp_overflow_open
+            local in_brush_hud = false
+
+            -- Unified Corruption Map Brush HUD + Vector/Time Legend Badge (non-intrusive viewport overlay)
+            if show_brush_hud and vw >= 200 and vh >= 90 then
+                local bcfg = get_brush_cfg(state)
+                local hud_x = vx + 8
+                local hud_y = vy + ((ImageWS.compare_variant ~= "off") and 34 or 8)
+                local hud_w = math.min(vw - 16, stroke_brush_on and 356 or 262)
+                local hud_h = stroke_brush_on and 50 or 26
+                in_brush_hud = UI.in_rect(hud_x, hud_y, hud_w, hud_h)
+
+                UI.set_color(UI.theme.bg, 0.88)
+                love.graphics.rectangle("fill", hud_x, hud_y, hud_w, hud_h)
+                local hud_border = stroke_brush_on and (UI.theme.accent or UI.theme.border_solid) or UI.theme.kf_active
+                UI.solid_rect_outline(hud_x, hud_y, hud_w, hud_h, hud_border)
+
+                love.graphics.setFont(UI.fonts.xs)
+                if stroke_brush_on then
+                    local strokes_n = (state.labs and state.labs.brush_strokes) or 0
+                    local legend
+                    if bcfg.mode == "direction" then
+                        legend = string.format("VECTOR FLOW · R:%dpx · Drag direction = warp/smear (%d)", math.floor(bcfg.radius or 32), strokes_n)
+                    elseif bcfg.mode == "density" then
+                        legend = string.format("TIME / DENSITY · R:%dpx · Intensity/time map (%d)", math.floor(bcfg.radius or 32), strokes_n)
+                    elseif bcfg.mode == "erase" then
+                        legend = string.format("ERASE MAP · R:%dpx · Clear painted strokes (%d)", math.floor(bcfg.radius or 32), strokes_n)
+                    else
+                        legend = string.format("CORRUPTION MAP · R:%dpx · Paint glitch mask (%d)", math.floor(bcfg.radius or 32), strokes_n)
+                    end
+                    UI.set_color(bcfg.mode == "direction" and UI.theme.warn or (bcfg.mode == "erase" and UI.theme.danger or (UI.theme.accent or UI.theme.text)))
+                    love.graphics.print(UI.truncate(UI.fonts.xs, legend, hud_w - 12), hud_x + 6, hud_y + 4)
+
+                    local px_b = hud_x + 6
+                    local py_b = hud_y + 22
+                    local mode_chips = {
+                        { id = "effect",    lbl = "Map",   tip = "Paint non-destructive Corruption / Effect Map" },
+                        { id = "direction", lbl = "Vec",   tip = "Paint Vector Flow direction strokes" },
+                        { id = "density",   lbl = "Time",  tip = "Paint Time / Density intensity map" },
+                        { id = "erase",     lbl = "Erase", tip = "Erase painted brush mask strokes" },
+                    }
+                    for _, mc in ipairs(mode_chips) do
+                        local mw_b = UI.fonts.xs:getWidth(mc.lbl) + 12
+                        if px_b + mw_b <= hud_x + hud_w - 6 then
+                            if UI.button("vp_bmode_" .. mc.id, mc.lbl, px_b, py_b, mw_b, 20, {
+                                active = (bcfg.mode == mc.id),
+                                ghost = (bcfg.mode ~= mc.id),
+                                font = UI.fonts.xs,
+                                align = "center",
+                                tooltip = mc.tip,
+                            }) then
+                                ImageWS.brush_parametric_mode = false
+                                apply_brush_cfg_change(state, dispatch, { mode = mc.id })
+                            end
+                            px_b = px_b + mw_b + 3
+                        end
+                    end
+                    -- Explicit switch to Parametric Ellipse Mask mode
+                    local ell_w = UI.fonts.xs:getWidth("Ellipse") + 10
+                    if px_b + ell_w <= hud_x + hud_w - 6 then
+                        if UI.button("vp_bmode_ell", "Ellipse", px_b, py_b, ell_w, 20, {
+                            ghost = true, font = UI.fonts.xs, align = "center",
+                            tooltip = "Switch to Parametric Ellipse Layer Mask drag mode",
+                        }) then
+                            ImageWS.brush_parametric_mode = true
+                            if state.labs and state.labs.brush then state.labs.brush.enabled = false end
+                        end
+                        px_b = px_b + ell_w + 4
+                    end
+                    if strokes_n > 0 then
+                        if px_b + 38 <= hud_x + hud_w - 6 then
+                            if UI.button("vp_br_u", "Undo", px_b, py_b, 38, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Undo last painted corruption stroke" }) then
+                                dispatch("labs.brush_undo", {})
+                            end
+                            px_b = px_b + 41
+                        end
+                        if px_b + 36 <= hud_x + hud_w - 6 then
+                            if UI.button("vp_br_c", "Clr", px_b, py_b, 36, 20, { danger = true, font = UI.fonts.xs, align = "center", tooltip = "Clear painted corruption strokes" }) then
+                                dispatch("labs.brush_clear", { mode = bcfg.mode })
+                            end
+                        end
+                    end
+                else
+                    UI.set_color(UI.theme.kf_active)
+                    local ell_txt = "PARAMETRIC ELLIPSE MASK"
+                    local sw_w = 104
+                    love.graphics.print(UI.truncate(UI.fonts.xs, ell_txt, math.max(24, hud_w - sw_w - 14)), hud_x + 6, hud_y + 6)
+                    if UI.button("vp_bmode_stroke", "Corruption Map", hud_x + hud_w - sw_w - 4, hud_y + 3, sw_w, 20, {
+                        ghost = true, font = UI.fonts.xs, align = "center",
+                        tooltip = "Switch to non-destructive Corruption Map stroke painting",
+                    }) then
+                        ImageWS.brush_parametric_mode = false
+                        apply_brush_cfg_change(state, dispatch, { mode = bcfg.mode })
+                    end
+                end
+            end
+
             local mmb_down = love.mouse.isDown(3)
             if mmb_down and not ImageWS._mmb_panning and in_vp then
                 ImageWS._mmb_panning = true
@@ -1398,7 +1607,7 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
             end
 
             -- Native OS cursors on stage (arrow/sizeall/ibeam/sizewe/crosshair/no)
-            if in_vp and UI.active_id == nil then
+            if in_vp and not in_brush_hud and UI.active_id == nil then
                 local split_x_cur = dx + dw * ImageWS.compare_split
                 if ImageWS._drag_mode == "split" or (ImageWS.compare_variant == "split" and math.abs(UI.mx - split_x_cur) < 12) then
                     UI.set_cursor("sizewe", 5)
@@ -1408,7 +1617,7 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                     UI.set_cursor("hand", 4)
                 elseif ImageWS.tool == "text" then
                     UI.set_cursor("ibeam", 4)
-                elseif ImageWS.tool == "crop" or ImageWS.tool == "brush" or ImageWS.tool == "eyedropper" then
+                elseif stroke_brush_on or ImageWS.tool == "crop" or ImageWS.tool == "brush" or ImageWS.tool == "eyedropper" then
                     UI.set_cursor("crosshair", 4)
                 elseif ImageWS.tool == "select" and doc then
                     local hu, hl = hit_test_layers(doc, UI.mx, UI.my, dx, dy, dw, dh, iw, ih)
@@ -1421,7 +1630,7 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
             end
 
             -- Viewport pointer interactions: compare divider, pan, safe Select hit-test/drag, cursor-anchored Zoom, Brush, Eyedropper, Text, Crop!
-            if in_vp and UI.pressed and UI.active_id == nil and not mmb_down then
+            if in_vp and not in_brush_hud and UI.pressed and UI.active_id == nil and not mmb_down then
                 local split_x = dx + dw * ImageWS.compare_split
                 if ImageWS.compare_variant == "split" and math.abs(UI.mx - split_x) < 12 then
                     ImageWS._drag_mode = "split"
@@ -1456,7 +1665,7 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                         Inspector.tab = "props"
                         UI.focused_input_id = "layer_text_edit"
                     end
-                elseif state.labs and state.labs.brush and state.labs.brush.enabled and dw > 0 and dh > 0 then
+                elseif stroke_brush_on and dw > 0 and dh > 0 then
                     ImageWS._drag_mode = "labs_brush"
                     local nx = clamp((UI.mx - dx) / math.max(1, dw), 0, 1)
                     local ny = clamp((UI.my - dy) / math.max(1, dh), 0, 1)
@@ -1566,9 +1775,34 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                     if not last or math.abs(nx - last.x) * dw + math.abs(ny - last.y) * dh >= 2.0 then
                         ImageWS._labs_stroke_pts[#ImageWS._labs_stroke_pts + 1] = { x = nx, y = ny, pressure = 1.0 }
                     end
-                    UI.set_color(UI.theme.accent or { 0.4, 0.8, 1.0, 0.9 })
-                    local r_sc = ((state.labs and state.labs.brush and state.labs.brush.radius) or 32) * (ImageWS.zoom or 1.0)
-                    love.graphics.circle("line", UI.mx, UI.my, math.max(3, r_sc))
+                    local bcfg = get_brush_cfg(state)
+                    local bcol = (bcfg.mode == "direction" and UI.theme.warn)
+                        or (bcfg.mode == "erase" and UI.theme.danger)
+                        or (bcfg.mode == "density" and { 0.85, 0.48, 1.0, 0.95 })
+                        or (UI.theme.accent or { 0.25, 0.90, 0.95, 0.95 })
+                    if #ImageWS._labs_stroke_pts >= 2 then
+                        local poly = {}
+                        for _, pt in ipairs(ImageWS._labs_stroke_pts) do
+                            poly[#poly + 1] = dx + pt.x * dw
+                            poly[#poly + 1] = dy + pt.y * dh
+                        end
+                        love.graphics.setColor(0, 0, 0, 0.55)
+                        love.graphics.setLineWidth(3.0)
+                        love.graphics.line(poly)
+                        UI.set_color(bcol, 0.90)
+                        love.graphics.setLineWidth(1.5)
+                        love.graphics.line(poly)
+                        love.graphics.setLineWidth(1)
+                        -- Vector flow arrowhead when painting direction strokes
+                        if bcfg.mode == "direction" then
+                            local n = #poly
+                            local x1, y1, x2, y2 = poly[n - 3], poly[n - 2], poly[n - 1], poly[n]
+                            local ang = math.atan2(y2 - y1, x2 - x1)
+                            local al = 10
+                            love.graphics.line(x2, y2, x2 - math.cos(ang - 0.5) * al, y2 - math.sin(ang - 0.5) * al)
+                            love.graphics.line(x2, y2, x2 - math.cos(ang + 0.5) * al, y2 - math.sin(ang + 0.5) * al)
+                        end
+                    end
                 elseif ImageWS._drag_mode == "crop" and ImageWS._crop_rect then
                     ImageWS._crop_rect.x2 = UI.mx
                     ImageWS._crop_rect.y2 = UI.my
@@ -1599,12 +1833,12 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                         label = "Paint Layer Mask",
                     })
                 elseif ImageWS._drag_mode == "labs_brush" and ImageWS._labs_stroke_pts and #ImageWS._labs_stroke_pts > 0 then
-                    local b = (state.labs and state.labs.brush) or {}
+                    local b = get_brush_cfg(state)
                     dispatch("labs.brush_add_stroke", {
                         mode = b.mode or "effect",
                         radius = b.radius or 32,
-                        hardness = b.hardness or 0.6,
-                        opacity = b.opacity or 1.0,
+                        hardness = b.hardness or 0.65,
+                        opacity = b.opacity or 0.85,
                         value = 1.0,
                         points = ImageWS._labs_stroke_pts,
                     })
@@ -1642,6 +1876,29 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                 ImageWS._drag_started = false
                 ImageWS._drag_orig_mask = nil
                 ImageWS._crop_rect = nil
+            end
+
+            -- Visual Brush Cursor ring when stroke brush is active and hovering viewport
+            if stroke_brush_on and in_vp and not in_brush_hud then
+                local bcfg = get_brush_cfg(state)
+                local r_sc = math.max(4, (bcfg.radius or 32) * (ImageWS.zoom or 1.0))
+                local r_hard = math.max(2, r_sc * clamp(bcfg.hardness or 0.65, 0.05, 0.98))
+                local bcol = (bcfg.mode == "direction" and UI.theme.warn)
+                    or (bcfg.mode == "erase" and UI.theme.danger)
+                    or (bcfg.mode == "density" and { 0.85, 0.48, 1.0, 0.95 })
+                    or (UI.theme.accent or { 0.25, 0.90, 0.95, 0.95 })
+                love.graphics.setColor(0, 0, 0, 0.65)
+                love.graphics.setLineWidth(2.0)
+                love.graphics.circle("line", UI.mx, UI.my, r_sc + 0.5)
+                UI.set_color(bcol, 0.92)
+                love.graphics.setLineWidth(1.2)
+                love.graphics.circle("line", UI.mx, UI.my, r_sc)
+                UI.set_color(bcol, 0.35)
+                love.graphics.setLineWidth(1.0)
+                love.graphics.circle("line", UI.mx, UI.my, r_hard)
+                UI.set_color(bcol, 0.85)
+                love.graphics.line(UI.mx - 4, UI.my, UI.mx + 4, UI.my)
+                love.graphics.line(UI.mx, UI.my - 4, UI.mx, UI.my + 4)
             end
 
             -- Optional Live Video/Image Scopes HUD (cached by rendered_revision!)
@@ -1758,6 +2015,73 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
             end
         end
         bx = bx + scp_w + 6
+    end
+
+    -- Optional Image Reference Preview Frame pill (`f: 0 [-][+]`) when composition has AdvancedGlitch events/sequence (§4.5, §17.4 — zero wall-clock timer!)
+    if primary_time_fx and primary_time_fx.glitch_group then
+        local ref_f = math.floor(tonumber(primary_time_fx.glitch_group.preview_ref_frame) or 0)
+        local function apply_ref_frame(new_f, commit)
+            local nf = clamp(math.floor(new_f + 0.5), -10, 9999)
+            local changed = false
+            for _, gfx in ipairs(time_glitch_fxs) do
+                if gfx.glitch_group and (tonumber(gfx.glitch_group.preview_ref_frame) or 0) ~= nf then
+                    gfx.glitch_group.preview_ref_frame = nf
+                    changed = true
+                end
+            end
+            if changed then
+                dispatch(commit and "nle.commit_live" or "nle.preview_live")
+            end
+        end
+
+        local f_lbl = "f: " .. tostring(ref_f)
+        local lbl_w = math.max(38, UI.fonts.xs:getWidth(f_lbl) + 10)
+        local step_w = 18
+        local pill_total_w = lbl_w + step_w * 2 + 4
+        if bx + pill_total_w <= right_limit then
+            local hov_pf = UI.in_rect(bx, by + 5, lbl_w, 22) and (UI.active_id == nil or UI.active_id == "vp_ref_f")
+            if hov_pf then
+                UI.set_cursor("sizewe", 4)
+                UI.set_tooltip("Preview Reference Frame (drag left/right to scrub Image glitch time, manual only — no wall-clock timer)")
+                if UI.pressed then
+                    UI.active_id = "vp_ref_f"
+                    ImageWS._ref_scrub_drag = { start_mx = UI.mx, orig_frame = ref_f, last_frame = ref_f }
+                end
+            end
+            if UI.active_id == "vp_ref_f" and ImageWS._ref_scrub_drag then
+                if UI.down then
+                    local df = math.floor((UI.mx - ImageWS._ref_scrub_drag.start_mx) / 4 + 0.5)
+                    local nf = clamp(ImageWS._ref_scrub_drag.orig_frame + df, -10, 9999)
+                    if nf ~= ImageWS._ref_scrub_drag.last_frame then
+                        ImageWS._ref_scrub_drag.last_frame = nf
+                        apply_ref_frame(nf, false)
+                    end
+                    ref_f = nf
+                    f_lbl = "f: " .. tostring(ref_f)
+                else
+                    if ImageWS._ref_scrub_drag.last_frame ~= ImageWS._ref_scrub_drag.orig_frame then
+                        apply_ref_frame(ImageWS._ref_scrub_drag.last_frame, true)
+                    end
+                    ImageWS._ref_scrub_drag = nil
+                end
+            end
+
+            UI.set_color((UI.active_id == "vp_ref_f") and UI.theme.surface_active or (hov_pf and UI.theme.surface_hi or UI.theme.bg))
+            love.graphics.rectangle("fill", bx, by + 5, lbl_w, 22)
+            UI.dotted_rect(bx, by + 5, lbl_w, 22, UI.theme.accent or UI.theme.border_solid)
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.accent or UI.theme.text)
+            love.graphics.print(UI.truncate(UI.fonts.xs, f_lbl, lbl_w - 6), bx + 5, by + 9)
+
+            local step_amt = (love.keyboard.isDown("lshift") or love.keyboard.isDown("rshift")) and 5 or 1
+            if UI.button("vp_ref_dec", "-", bx + lbl_w + 2, by + 5, step_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Previous preview reference frame (Shift: -5)" }) then
+                apply_ref_frame(ref_f - step_amt, true)
+            end
+            if UI.button("vp_ref_inc", "+", bx + lbl_w + step_w + 4, by + 5, step_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Next preview reference frame (Shift: +5)" }) then
+                apply_ref_frame(ref_f + step_amt, true)
+            end
+            bx = bx + pill_total_w + 6
+        end
     end
 
     local info_avail = right_limit - bx

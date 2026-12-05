@@ -2,7 +2,7 @@
   <img src="love-ui/assets/icon.png" alt="Undithered Studio" width="180" />
 </p>
 
-<h1 align="center">Undithered Studio v2.1.0</h1>
+<h1 align="center">Undithered Studio v3.0.0</h1>
 
 <p align="center">
   <strong>GPU-accelerated Rust + LÖVE2D dithering, spectral phosphor, VHS/CRT signal synthesis, and multi-track video FX studio.</strong>
@@ -102,7 +102,7 @@
   ```bash
   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh
   ```
-- **Windows 10/11 (x64):** Download `Undithered-2.1.0-win64-Setup.exe`, `Undithered-2.1.0-win64-Portable.exe`, or `Undithered-2.1.0-win64-Portable.zip` from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest).
+- **Windows 10/11 (x64):** Download `Undithered-3.0.0-win64-Setup.exe`, `Undithered-3.0.0-win64-Portable.exe`, or `Undithered-3.0.0-win64-Portable.zip` from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest).
 - **From source:** `./run.sh` (requires Rust, LÖVE 11.5, and FFmpeg).
 
 ## User Manual

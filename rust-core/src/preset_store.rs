@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{builtin_style_presets, Algorithm, EffectsSettings, GrayscaleMode, RenderConfig};
+use crate::config::{builtin_style_presets, Algorithm, EffectsSettings, GrayscaleMode, PaletteSource, RenderConfig};
 use crate::nle::{EffectKind, EffectLayer, NleProject};
 
 pub const PRESET_FORMAT_TAG: &str = "undithered.preset";
@@ -401,6 +401,39 @@ impl PresetRecord {
                     out[idx].opacity = v.clamp(0.0, 1.0);
                 } else {
                     out[idx].params.insert(b.parameter.clone(), v);
+                    if let Some(ref mut g) = out[idx].glitch_group {
+                        if b.parameter == "master_mix" {
+                            g.master_mix = v.clamp(0.0, 1.0);
+                        } else if b.parameter == "seed" {
+                            g.seed = v.round().max(0.0) as u32;
+                        } else if let Some(mid) = b
+                            .parameter
+                            .strip_prefix("macro.")
+                            .or_else(|| b.parameter.strip_prefix("macro_"))
+                        {
+                            if let Some(gm) = g.macros.iter_mut().find(|x| x.id == mid) {
+                                gm.value = v.clamp(0.0, 1.0);
+                            }
+                        } else if let Some(rest) = b.parameter.strip_prefix("mod.") {
+                            if let Some((mod_id, param_id)) = rest.split_once('.') {
+                                if let Some(m) = g.modules.iter_mut().find(|m| m.id == mod_id) {
+                                    if param_id == "seed_offset" {
+                                        m.seed_offset = v.round().max(0.0) as u32;
+                                    } else {
+                                        m.params.insert(param_id.to_string(), v);
+                                    }
+                                }
+                            }
+                        } else if let Some(rest) = b.parameter.strip_prefix("evt.") {
+                            if let Some((track_id, field)) = rest.split_once('.') {
+                                if field == "peak" {
+                                    if let Some(tr) = g.event_tracks.iter_mut().find(|t| t.id == track_id) {
+                                        tr.default_peak = v.clamp(0.0, 10.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -775,6 +808,9 @@ pub fn builtin_preset_records() -> Vec<PresetRecord> {
     records.push(build_dsp_digital_spectral_glitch_preset());
     records.push(build_dsp_recursive_sdf_outlines_preset());
     records.extend(build_15_optical_glare_presets());
+    records.extend(crate::glitch::presets::build_glitch_preset_v2_records());
+    records.push(build_blackwall_breach_preset());
+    records.extend(build_19_glitch_dither_hybrid_presets());
     records
 }
 
@@ -1375,6 +1411,452 @@ fn build_15_optical_glare_presets() -> Vec<PresetRecord> {
     ]
 }
 
+/// Flagship Blackwall Breach Preset: vertical crimson/magenta firewall curtains, corroded dark
+/// dropouts, vertical pixel-stream/sort melting fibers, obsidian shadows, and crimson halation.
+fn build_blackwall_breach_preset() -> PresetRecord {
+    use crate::glitch::{GlitchGroup, GlitchModuleInstance, GlitchModuleKind, TimingMode};
+
+    let mut grp = GlitchGroup::default();
+    grp.preset_id = "blackwall_breach".into();
+    grp.master_mix = 0.92;
+    grp.seed = 2077;
+    grp.timing_mode = TimingMode::Manual;
+    grp.shared_glare_enabled = false;
+
+    let mut m_sort = GlitchModuleInstance::new("mod_bw_sort", GlitchModuleKind::PixelSort);
+    m_sort.name = "Blackwall Vertical Smear".into();
+    m_sort.string_params.insert("direction".into(), "vertical".into());
+    m_sort.string_params.insert("mode".into(), "smear".into());
+    m_sort.string_params.insert("sort_key".into(), "luma".into());
+    m_sort.string_params.insert("order".into(), "descending".into());
+    m_sort.params.insert("threshold_min".into(), 0.08);
+    m_sort.params.insert("threshold_max".into(), 0.72);
+    m_sort.params.insert("min_run".into(), 8.0);
+    m_sort.params.insert("max_run".into(), 160.0);
+    m_sort.params.insert("tail_decay".into(), 0.45);
+    m_sort.params.insert("amount".into(), 0.55);
+
+    let mut m_stream = GlitchModuleInstance::new("mod_bw_stream", GlitchModuleKind::PixelStream);
+    m_stream.name = "Vertical Data Threads".into();
+    m_stream.string_params.insert("direction".into(), "vertical".into());
+    m_stream.string_params.insert("variant".into(), "strip_smear".into());
+    m_stream.string_params.insert("source_select".into(), "random".into());
+    m_stream.params.insert("coverage".into(), 0.28);
+    m_stream.params.insert("collapse".into(), 0.45);
+    m_stream.params.insert("stream_width".into(), 5.0);
+    m_stream.params.insert("stream_length".into(), 0.90);
+    m_stream.params.insert("decay".into(), 0.55);
+    m_stream.params.insert("emission_boost".into(), 0.55);
+    m_stream.params.insert("amount".into(), 0.50);
+
+    let mut m_inj = GlitchModuleInstance::new("mod_bw_pillars", GlitchModuleKind::SignalInject);
+    m_inj.name = "Crimson Firewall Pillars".into();
+    m_inj.string_params.insert("orientation".into(), "vertical".into());
+    m_inj.string_params.insert("blend_mode".into(), "screen".into());
+    m_inj.string_params.insert("hole_policy".into(), "reveal_source".into());
+    m_inj.string_params.insert("waveform".into(), "pulse".into());
+    m_inj.params.insert("band_count".into(), 16.0);
+    m_inj.params.insert("min_thickness".into(), 3.0);
+    m_inj.params.insert("max_thickness".into(), 32.0);
+    m_inj.params.insert("length_frac".into(), 0.98);
+    m_inj.params.insert("edge_jitter".into(), 14.0);
+    m_inj.params.insert("coarse_hole_cov".into(), 0.42);
+    m_inj.params.insert("hole_w".into(), 28.0);
+    m_inj.params.insert("hole_h".into(), 6.0);
+    m_inj.params.insert("fine_dropout".into(), 0.26);
+    m_inj.params.insert("detached_count".into(), 28.0);
+    m_inj.params.insert("detached_spread".into(), 0.28);
+    m_inj.params.insert("vline_count".into(), 0.0);
+    m_inj.params.insert("emission_gain".into(), 2.4);
+    m_inj.params.insert("white_core".into(), 0.22);
+    m_inj.params.insert("static_amount".into(), 0.48);
+    m_inj.params.insert("source_atten".into(), 0.14);
+    m_inj.params.insert("amount".into(), 0.92);
+    m_inj.palette_srgb = vec![
+        "#6E0014".into(),
+        "#D90024".into(),
+        "#FF0E3E".into(),
+        "#FF3D7F".into(),
+    ];
+
+    let mut m_stat = GlitchModuleInstance::new("mod_bw_static", GlitchModuleKind::Static);
+    m_stat.name = "Blackwall Crimson Embers".into();
+    m_stat.string_params.insert("mode".into(), "clustered_speckle".into());
+    m_stat.params.insert("density".into(), 0.14);
+    m_stat.params.insert("amplitude".into(), 0.55);
+    m_stat.params.insert("anisotropy".into(), 0.92);
+    m_stat.params.insert("direction_deg".into(), 90.0);
+    m_stat.params.insert("use_damage_mask".into(), 0.35);
+    m_stat.params.insert("amount".into(), 0.45);
+    m_stat.palette_srgb = vec!["#FF0A2E".into(), "#FF2466".into(), "#800018".into()];
+
+    let mut m_desync = GlitchModuleInstance::new("mod_bw_desync", GlitchModuleKind::ChannelDesync);
+    m_desync.name = "Crimson Edge Split".into();
+    m_desync.params.insert("r_dx".into(), 3.0);
+    m_desync.params.insert("r_dy".into(), -4.0);
+    m_desync.params.insert("g_dx".into(), 0.0);
+    m_desync.params.insert("b_dx".into(), -2.0);
+    m_desync.params.insert("b_dy".into(), 3.0);
+    m_desync.params.insert("coverage".into(), 0.45);
+    m_desync.params.insert("amount".into(), 0.40);
+
+    grp.modules = vec![m_sort, m_stream, m_inj, m_stat, m_desync];
+
+    let mut gl_layer = EffectLayer::new(1, EffectKind::AdvancedGlitch);
+    gl_layer.name = "Blackwall Firewall".into();
+    gl_layer.params.insert("master_mix".into(), grp.master_mix);
+    gl_layer.params.insert("seed".into(), grp.seed as f32);
+    gl_layer.glitch_group = Some(grp);
+
+    let mut bloom = EffectLayer::new(2, EffectKind::Bloom);
+    bloom.name = "Blackwall Crimson Halation".into();
+    bloom.string_params.insert("glare_mode".into(), "halation".into());
+    bloom.params.insert("intensity".into(), 1.15);
+    bloom.params.insert("threshold".into(), 0.30);
+    bloom.params.insert("knee".into(), 0.20);
+    bloom.params.insert("radius".into(), 18.0);
+    bloom.params.insert("edge_sensitivity".into(), 0.55);
+    bloom.params.insert("tint_r".into(), 1.45);
+    bloom.params.insert("tint_g".into(), 0.14);
+    bloom.params.insert("tint_b".into(), 0.32);
+
+    let mut grade = EffectLayer::new(3, EffectKind::ColorGrade);
+    grade.name = "Obsidian Crimson Grade".into();
+    grade.params.insert("black_point".into(), 0.06);
+    grade.params.insert("shadows".into(), -0.35);
+    grade.params.insert("contrast".into(), 0.28);
+    grade.params.insert("saturation".into(), 0.22);
+    grade.params.insert("temperature".into(), 0.14);
+    grade.params.insert("tint".into(), 0.22);
+    grade.params.insert("highlights".into(), 0.12);
+
+    PresetRecord {
+        format: PRESET_FORMAT_TAG.to_string(),
+        schema_version: PRESET_SCHEMA_VERSION,
+        preset_id: "builtin:blackwall_breach".into(),
+        revision: 1,
+        name: "Blackwall Breach".into(),
+        description: "Towering vertical crimson/magenta firewall curtains, corroded dark dropouts, vertical pixel-stream melting fibers, obsidian shadows, and red halation.".into(),
+        author: "Undithered".into(),
+        kind: PresetKind::EffectStack,
+        builtin: true,
+        favorite: false,
+        tags: vec!["builtin".into(), "glitch".into(), "blackwall".into(), "crimson".into(), "cyber".into()],
+        requires_temporal: false,
+        origin: None,
+        stages: vec![
+            RecipeStage { local_id: "stage_1".into(), layer: gl_layer, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_2".into(), layer: bloom, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_3".into(), layer: grade, unknown_kind_raw: None, unknown_raw_json: None },
+        ],
+        macros: vec![
+            PresetMacro {
+                id: "breach_intensity".into(),
+                label: "Breach Intensity".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.92,
+                value: 0.92,
+                bindings: vec![MacroBinding {
+                    effect_local_id: "stage_1".into(),
+                    parameter: "master_mix".into(),
+                    curve: MacroCurve::Linear,
+                    out_min: 0.0,
+                    out_max: 1.0,
+                }],
+            },
+            PresetMacro {
+                id: "crimson_glow".into(),
+                label: "Crimson Halation".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 1.15 / 3.0,
+                value: 1.15 / 3.0,
+                bindings: vec![MacroBinding {
+                    effect_local_id: "stage_2".into(),
+                    parameter: "intensity".into(),
+                    curve: MacroCurve::Linear,
+                    out_min: 0.0,
+                    out_max: 3.0,
+                }],
+            },
+        ],
+    }
+}
+
+/// 19 Curated Hybrid Presets fusing Advanced Glitch & Signal Corruption with Dither Engine
+/// and analog/optical FX stacks (brings total built-in catalog to exactly 100 presets).
+fn build_19_glitch_dither_hybrid_presets() -> Vec<PresetRecord> {
+    let mk_dither = |algo: Algorithm, pal_id: &str, scale: u32, spread: f32| -> EffectLayer {
+        let mut l = EffectLayer::new(1, EffectKind::Dither);
+        l.name = format!("Dither · {algo:?}");
+        let mut cfg = RenderConfig::default();
+        cfg.dither.algorithm = algo;
+        cfg.dither.spread = spread;
+        cfg.palette.source = PaletteSource::Preset;
+        cfg.palette.preset_id = pal_id.to_string();
+        cfg.adjust.pixel_scale = scale.clamp(1, 8);
+        cfg.effects = EffectsSettings::default();
+        l.dither_config = Some(cfg);
+        l
+    };
+
+    let mk_glitch = |glitch_preset_id: &str, mix: f32, seed: u32| -> (EffectLayer, bool) {
+        let meta = crate::glitch::presets::find_glitch_preset(glitch_preset_id)
+            .unwrap_or_else(|| crate::glitch::presets::builtin_glitch_presets().remove(0));
+        let mut grp = meta.group;
+        grp.master_mix = mix.clamp(0.1, 1.0);
+        grp.seed = seed;
+        // Manual mode guarantees immediate visible corruption at Frame 0 in both Image & Video workspaces
+        grp.timing_mode = crate::glitch::TimingMode::Manual;
+        for m in &mut grp.modules {
+            m.event_binding = None;
+        }
+        let req_t = meta.requires_temporal;
+        let mut l = EffectLayer::new(2, EffectKind::AdvancedGlitch);
+        l.name = format!("Glitch · {}", meta.name);
+        l.params.insert("master_mix".into(), grp.master_mix);
+        l.params.insert("seed".into(), grp.seed as f32);
+        l.glitch_group = Some(grp);
+        (l, req_t)
+    };
+
+    let mk_fx = |kind: EffectKind, name: &str, nums: &[(&str, f32)], strs: &[(&str, &str)]| -> EffectLayer {
+        let mut l = EffectLayer::new(3, kind);
+        l.name = name.into();
+        for &(k, v) in nums {
+            l.params.insert(k.into(), v);
+        }
+        for &(k, v) in strs {
+            l.string_params.insert(k.into(), v.into());
+        }
+        l
+    };
+
+    let build = |id: &str,
+                 name: &str,
+                 desc: &str,
+                 tags: &[&str],
+                 dither_first: bool,
+                 dither_layer: EffectLayer,
+                 glitch_id: &str,
+                 glitch_mix: f32,
+                 seed: u32,
+                 extra: EffectLayer|
+     -> PresetRecord {
+        let (gl_layer, req_t) = mk_glitch(glitch_id, glitch_mix, seed);
+        let glitch_stage_id = if dither_first { "stage_2" } else { "stage_1" };
+        let ordered = if dither_first {
+            vec![dither_layer, gl_layer, extra]
+        } else {
+            vec![gl_layer, dither_layer, extra]
+        };
+        let stages = ordered
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut layer)| {
+                layer.id = (i + 1) as u64;
+                RecipeStage {
+                    local_id: format!("stage_{}", i + 1),
+                    layer,
+                    unknown_kind_raw: None,
+                    unknown_raw_json: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut tvec = vec!["builtin".into(), "hybrid".into(), "glitch".into(), "dither".into()];
+        for &t in tags {
+            tvec.push(t.into());
+        }
+        PresetRecord {
+            format: PRESET_FORMAT_TAG.to_string(),
+            schema_version: PRESET_SCHEMA_VERSION,
+            preset_id: format!("builtin:{id}"),
+            revision: 1,
+            name: name.into(),
+            description: desc.into(),
+            author: "Undithered".into(),
+            kind: PresetKind::EffectStack,
+            builtin: true,
+            favorite: false,
+            tags: tvec,
+            requires_temporal: req_t,
+            origin: None,
+            stages,
+            macros: vec![PresetMacro {
+                id: "glitch_intensity".into(),
+                label: "Glitch Intensity".into(),
+                min: 0.0,
+                max: 1.0,
+                default: glitch_mix,
+                value: glitch_mix,
+                bindings: vec![MacroBinding {
+                    effect_local_id: glitch_stage_id.into(),
+                    parameter: "master_mix".into(),
+                    curve: MacroCurve::Linear,
+                    out_min: 0.0,
+                    out_max: 1.0,
+                }],
+            }],
+        }
+    };
+
+    vec![
+        build(
+            "hybrid_cyber_bayer_terminal", "Cyber Bayer Terminal",
+            "Green phosphor Bayer 4x4 terminal interrupted by cyan cybernetic interference bands and phosphor glare.",
+            &["cyber", "terminal"], true,
+            mk_dither(Algorithm::Bayer4, "phosphor_green", 2, 0.35),
+            "cybernetic_interference", 0.85, 9101,
+            mk_fx(EffectKind::Bloom, "Phosphor Bloom", &[("intensity", 0.75), ("threshold", 0.45), ("radius", 12.0)], &[("glare_mode", "phosphor")]),
+        ),
+        build(
+            "hybrid_neural_atkinson_mac", "Neural Atkinson 1-Bit",
+            "Classic crisp 1-bit Atkinson diffusion shattered by high-energy neural overload cutouts and CRT scanlines.",
+            &["1bit", "retro"], false,
+            mk_dither(Algorithm::Atkinson, "obra_dinn_2", 2, 0.35),
+            "neural_overload", 0.80, 9102,
+            mk_fx(EffectKind::CrtScanlines, "CRT Mask", &[("scanline_intensity", 0.32), ("curvature", 0.08)], &[]),
+        ),
+        build(
+            "hybrid_gameboy_cart_tilt", "GameBoy Cartridge Tilt",
+            "Tilted GameBoy DMG cartridge pin corruption combining 8-bit bit-plane XOR glitches, Bayer 4x4, and tape warp.",
+            &["gameboy", "bitcrush"], false,
+            mk_dither(Algorithm::Bayer4, "gameboy_dmg", 3, 0.40),
+            "bitcrusher", 0.90, 9103,
+            mk_fx(EffectKind::VhsWarp, "Cartridge Sync Warp", &[("jitter", 0.35), ("chroma_bleed", 0.20)], &[]),
+        ),
+        build(
+            "hybrid_cga_cyber_breakdown", "CGA Cyber Breakdown",
+            "Cyan/magenta CGA Mode 4 Bayer 8x8 dither torn by macroblock displacement and CRT raster mask.",
+            &["cga", "cyber"], true,
+            mk_dither(Algorithm::Bayer8, "cga_m4", 2, 0.38),
+            "cybernetic_breakdown", 0.85, 9104,
+            mk_fx(EffectKind::CrtScanlines, "CGA Raster", &[("scanline_intensity", 0.38), ("curvature", 0.05)], &[]),
+        ),
+        build(
+            "hybrid_blue_noise_hologram", "Blue-Noise Hologram",
+            "Fine blue-noise cyan/amber dither layered with holographic interference bands and tight neon bloom.",
+            &["hologram", "neon"], true,
+            mk_dither(Algorithm::KritaBlueNoise64, "cyan_amber_2", 1, 0.45),
+            "holographic_interference", 0.85, 9105,
+            mk_fx(EffectKind::Bloom, "Neon Tube Glare", &[("intensity", 0.95), ("threshold", 0.50), ("radius", 12.0)], &[("glare_mode", "multiscale")]),
+        ),
+        build(
+            "hybrid_floyd_vhs_tracking", "Vaporwave VHS Tracking",
+            "Vaporwave Floyd-Steinberg diffusion degraded by VHS head-tracking tears and authentic camcorder OSD.",
+            &["vhs", "vaporwave"], true,
+            mk_dither(Algorithm::FloydSteinberg, "vaporwave", 2, 0.35),
+            "vhs_tracking_failure", 0.80, 9106,
+            mk_fx(EffectKind::VhsOverlay, "VHS Deck OSD", &[("osd_opacity", 0.72), ("scanlines", 0.25), ("tape_noise", 0.16)], &[("style", "vcr_deck")]),
+        ),
+        build(
+            "hybrid_virtual_boy_implant", "Virtual Boy Implant",
+            "Red monochrome Virtual Boy Bayer dither failing through optical implant cascades and crimson halation.",
+            &["red", "implant"], false,
+            mk_dither(Algorithm::Bayer4, "virtual_boy", 2, 0.35),
+            "optical_implant_failure", 0.75, 9107,
+            mk_fx(EffectKind::Bloom, "Crimson Halation", &[("intensity", 0.85), ("threshold", 0.45), ("radius", 16.0)], &[("glare_mode", "halation")]),
+        ),
+        build(
+            "hybrid_ascii_terminal_hack", "ASCII Terminal Intrusion",
+            "Live phosphor-green ASCII mosaic hijacked by grapheme glyph corruption and diagnostic HUD overlays.",
+            &["ascii", "hud"], true,
+            mk_dither(Algorithm::AsciiMosaic, "phosphor_green", 1, 0.35),
+            "terminal_corruption", 0.90, 9108,
+            mk_fx(EffectKind::CrtScanlines, "Terminal Scanlines", &[("scanline_intensity", 0.30)], &[]),
+        ),
+        build(
+            "hybrid_cmyk_broken_lcd", "CMYK Shattered Panel",
+            "Halftone CMYK print texture fractured by Broken LCD cracks, dead subpixels, and subtle film grain.",
+            &["print", "lcd"], true,
+            mk_dither(Algorithm::CmykHalftone, "cmyk_pure", 1, 0.35),
+            "broken_lcd", 0.85, 9109,
+            mk_fx(EffectKind::FilmGrain, "Print Grain", &[("amount", 0.22), ("size", 1.2)], &[]),
+        ),
+        build(
+            "hybrid_thermal_avalanche", "Thermal Data Avalanche",
+            "Thermal-palette Sierra error diffusion melting into vertical pixel-stream avalanches with optical bloom.",
+            &["thermal", "stream"], false,
+            mk_dither(Algorithm::Sierra, "thermal", 2, 0.35),
+            "digital_avalanche", 0.85, 9110,
+            mk_fx(EffectKind::Bloom, "Heat Bloom", &[("intensity", 0.80), ("threshold", 0.55), ("radius", 18.0)], &[("glare_mode", "multiscale")]),
+        ),
+        build(
+            "hybrid_pico8_codec_melt", "PICO-8 Codec Meltdown",
+            "Chunky PICO-8 Bayer 4x4 pixel art datamoshed through packet-loss blocks and analog chroma delay.",
+            &["pico8", "codec"], true,
+            mk_dither(Algorithm::Bayer4, "pico8", 3, 0.38),
+            "codec_meltdown", 0.85, 9111,
+            mk_fx(EffectKind::ChromaDelay, "Chroma Lag", &[("shift", 6.0), ("blur", 4.0), ("chroma_gain", 1.2)], &[]),
+        ),
+        build(
+            "hybrid_amber_spectral_tear", "Amber CRT Spectral Tear",
+            "Amber CRT horizontal-line dither ripped apart by directional 2-D FFT spectral sector tears.",
+            &["amber", "fft"], true,
+            mk_dither(Algorithm::HorizontalLines4, "amber_crt", 2, 0.40),
+            "spectral_tearing", 0.85, 9112,
+            mk_fx(EffectKind::Bloom, "Amber Phosphor", &[("intensity", 0.65), ("threshold", 0.45), ("radius", 10.0)], &[("glare_mode", "phosphor")]),
+        ),
+        build(
+            "hybrid_riso_broadcast_glitch", "Risograph Broadcast",
+            "Halftone Risograph zine print disrupted by corrupted broadcast macroblocks and ink misregistration.",
+            &["risograph", "print"], true,
+            mk_dither(Algorithm::HalftoneDot, "risograph", 2, 0.35),
+            "corrupted_broadcast", 0.78, 9113,
+            mk_fx(EffectKind::RisographPrint, "Riso Misregister", &[("misregister", 3.0), ("grain", 0.25)], &[]),
+        ),
+        build(
+            "hybrid_c64_satellite_feed", "C64 Satellite Dropout",
+            "Commodore 64 ordered dither transmitted over a degrading satellite link with packet-loss freeze blocks.",
+            &["c64", "satellite"], true,
+            mk_dither(Algorithm::Bayer8, "c64", 2, 0.38),
+            "satellite_dropout", 0.85, 9114,
+            mk_fx(EffectKind::VhsWarp, "Transponder Drift", &[("jitter", 0.28), ("chroma_bleed", 0.25)], &[]),
+        ),
+        build(
+            "hybrid_noir_data_stream", "Crimson Noir Datastream",
+            "High-contrast crimson-noir Stucki error diffusion streaking through pixel-stream collapse and vignette.",
+            &["noir", "stream"], false,
+            mk_dither(Algorithm::Stucki, "crimson_noir_3", 1, 0.35),
+            "data_stream", 0.82, 9115,
+            mk_fx(EffectKind::Vignette, "Noir Vignette", &[("strength", 0.55), ("softness", 0.60)], &[]),
+        ),
+        build(
+            "hybrid_cyanotype_memory", "Cyanotype Fragmented Memory",
+            "Architectural cyanotype blue-noise dither fractured by feathered memory blocks and tactile film grain.",
+            &["cyanotype", "memory"], true,
+            mk_dither(Algorithm::BlueNoiseTemporal, "cyanotype", 1, 0.40),
+            "fragmented_memory", 0.80, 9116,
+            mk_fx(EffectKind::FilmGrain, "Blueprint Paper Grain", &[("amount", 0.20), ("size", 1.1)], &[]),
+        ),
+        build(
+            "hybrid_rutt_etra_cyber", "Rutt/Etra Cyber Signal",
+            "Emissive Rutt/Etra height-field scanlines fused with cybernetic signal injection and magenta/lime blue noise.",
+            &["rutt_etra", "cyber"], false,
+            mk_dither(Algorithm::KritaBlueNoise64, "magenta_lime_2", 1, 0.35),
+            "cybernetic_interference", 0.78, 9117,
+            mk_fx(EffectKind::RuttEtra, "Rutt/Etra Scanlines", &[("line_spacing", 6.0), ("elevation", 0.90), ("glow", 0.45)], &[("mode", "emissive_trace")]),
+        ),
+        build(
+            "hybrid_engraved_overdrive", "Engraved Signal Overdrive",
+            "Noir-chalk banknote streamline engraving pushed through analog sync overdrive and chroma dispersion.",
+            &["engraving", "analog"], false,
+            mk_dither(Algorithm::Burkes, "sepia_ink", 1, 0.35),
+            "analog_overdrive", 0.75, 9118,
+            mk_fx(EffectKind::FlowEngraving, "Noir Banknote Lines", &[("spacing", 8.0), ("stroke_len", 24.0)], &[("style", "noir_chalk")]),
+        ),
+        build(
+            "hybrid_nes_chromatic_stutter", "NES Chromatic Stutter",
+            "Retro NES clustered-dot dither layered with RGB chromatic stutter and curved CRT glass mask.",
+            &["nes", "retro"], true,
+            mk_dither(Algorithm::ClusteredDot4, "nes", 2, 0.40),
+            "chromatic_stutter", 0.85, 9119,
+            mk_fx(EffectKind::CrtScanlines, "NES CRT Glass", &[("scanline_intensity", 0.36), ("curvature", 0.10)], &[]),
+        ),
+    ]
+}
+
 /// Default OS application data directory for user presets (`$XDG_DATA_HOME/undithered/presets` on Linux).
 pub fn default_user_preset_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
@@ -1833,6 +2315,42 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn builtin_catalog_reaches_100_presets_and_hybrids_modify_pixels() {
+        let builtins = builtin_preset_records();
+        assert_eq!(builtins.len(), 101, "expected 101 built-in presets (incl. Blackwall Breach)");
+        let mut ids = HashSet::new();
+        for p in &builtins {
+            assert!(ids.insert(p.preset_id.clone()), "duplicate preset_id: {}", p.preset_id);
+        }
+        // Verify all 19 hybrid presets + Blackwall Breach instantiate & modify a 64x48 test frame cleanly
+        let (w, h) = (64u32, 48u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                src[o] = ((x * 4) & 255) as u8;
+                src[o + 1] = ((y * 5) & 255) as u8;
+                src[o + 2] = (((x + y) * 3) & 255) as u8;
+                src[o + 3] = 255;
+            }
+        }
+        let ctx = crate::render_core::RenderContext::for_frame(2, 30.0, w, h);
+        let cfg = RenderConfig::default();
+        let new_presets: Vec<_> = builtins
+            .iter()
+            .filter(|p| p.preset_id.starts_with("builtin:hybrid_") || p.preset_id == "builtin:blackwall_breach")
+            .collect();
+        assert_eq!(new_presets.len(), 20);
+        for pr in new_presets {
+            let layers = pr.evaluate_stages_with_macros();
+            assert_eq!(layers.len(), 3, "preset {} should have 3 editable stages", pr.preset_id);
+            let out = crate::nle::apply_effect_layers_v2(&src, w, h, &ctx, false, &cfg, &layers, None, None);
+            assert_eq!(out.len(), src.len());
+            assert_ne!(out, src, "preset {} produced zero pixel change", pr.preset_id);
         }
     }
 }

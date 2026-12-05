@@ -381,6 +381,34 @@ impl ImageDocument {
                         });
                     }
                 }
+                if let Some(ref gg) = fx.glitch_group {
+                    if let Some(ref gm) = gg.group_mask {
+                        if gm.enabled && gm.source_layer_id > 0 && doc.find_layer(gm.source_layer_id).is_none() {
+                            out.push(MissingFieldBinding {
+                                owner_layer_id: owner_id,
+                                owner_layer_name: owner_name.to_string(),
+                                effect_id: fx.id,
+                                effect_name: fx.name.clone(),
+                                param_id: format!("group.{}", gm.param_id),
+                                missing_source_layer_id: gm.source_layer_id,
+                            });
+                        }
+                    }
+                    for m in &gg.modules {
+                        for b in &m.fields {
+                            if b.enabled && b.source_layer_id > 0 && doc.find_layer(b.source_layer_id).is_none() {
+                                out.push(MissingFieldBinding {
+                                    owner_layer_id: owner_id,
+                                    owner_layer_name: owner_name.to_string(),
+                                    effect_id: fx.id,
+                                    effect_name: fx.name.clone(),
+                                    param_id: format!("mod.{}.{}", m.id, b.param_id),
+                                    missing_source_layer_id: b.source_layer_id,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
         fn walk(doc: &ImageDocument, layers: &[ImageLayer], out: &mut Vec<MissingFieldBinding>) {
@@ -1583,11 +1611,25 @@ pub fn render_image_document_ex(
     }
 
     fn has_external_field_refs(effects: &[EffectLayer]) -> bool {
+        let is_ext = |b: &crate::signal::FieldBinding| {
+            b.enabled && b.strength.abs() > 1e-6 && b.source_layer_id != 0
+        };
         effects.iter().any(|fx| {
-            fx.enabled
-                && fx.field_bindings.iter().any(|b| {
-                    b.enabled && b.strength.abs() > 1e-6 && b.source_layer_id != 0
-                })
+            if !fx.enabled {
+                return false;
+            }
+            if fx.field_bindings.iter().any(is_ext) {
+                return true;
+            }
+            if let Some(ref gg) = fx.glitch_group {
+                if gg.group_mask.as_ref().is_some_and(is_ext) {
+                    return true;
+                }
+                if gg.modules.iter().any(|m| m.enabled && m.fields.iter().any(is_ext)) {
+                    return true;
+                }
+            }
+            false
         })
     }
 
@@ -1626,18 +1668,34 @@ pub fn render_image_document_ex(
             );
         }
         let mut ref_ids: Vec<u64> = Vec::new();
+        let mut push_ref = |b: &crate::signal::FieldBinding| {
+            if b.enabled
+                && b.strength.abs() > 1e-6
+                && b.source_layer_id != 0
+                && b.source_layer_id != owner_layer_id
+                && !ref_ids.contains(&b.source_layer_id)
+            {
+                ref_ids.push(b.source_layer_id);
+            }
+        };
         for fx in effects {
             if !fx.enabled {
                 continue;
             }
             for b in &fx.field_bindings {
-                if b.enabled
-                    && b.strength.abs() > 1e-6
-                    && b.source_layer_id != 0
-                    && b.source_layer_id != owner_layer_id
-                    && !ref_ids.contains(&b.source_layer_id)
-                {
-                    ref_ids.push(b.source_layer_id);
+                push_ref(b);
+            }
+            if let Some(ref gg) = fx.glitch_group {
+                if let Some(ref gm) = gg.group_mask {
+                    push_ref(gm);
+                }
+                for m in &gg.modules {
+                    if !m.enabled {
+                        continue;
+                    }
+                    for b in &m.fields {
+                        push_ref(b);
+                    }
                 }
             }
         }

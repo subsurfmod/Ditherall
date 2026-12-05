@@ -426,31 +426,49 @@ pub fn fx_recursive_silhouettes(
 
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
+    // Precompute per-copy transform + unit HSV tint once outside the pixel loop
+    struct CopyLut { inv_sc: f32, ox: f32, oy: f32, ca: f32, sa: f32, wgt_base: f32, tr: f32, tg: f32, tb: f32 }
+    let copy_luts: Vec<CopyLut> = (1..=copies)
+        .map(|k| {
+            let kf = k as f32;
+            let sc = scale_step.powi(k as i32).max(0.1);
+            let ang = (rot_step_deg * kf).to_radians();
+            let (tr, tg, tb) = hsv_to_rgb(kf * hue_step, 0.85, 1.0);
+            CopyLut {
+                inv_sc: 1.0 / sc,
+                ox: offset_x * kf,
+                oy: offset_y * kf,
+                ca: ang.cos(),
+                sa: ang.sin(),
+                wgt_base: decay.powi(k as i32) * (1.0 / 255.0),
+                tr,
+                tg,
+                tb,
+            }
+        })
+        .collect();
     let mut out = vec![0u8; n * 4];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+        let yf = y as f32;
         for x in 0..wi {
             let si = (y * wi + x) * 4;
-            let mut ar = src_rgba[si] as f32 / 255.0;
-            let mut ag = src_rgba[si + 1] as f32 / 255.0;
-            let mut ab = src_rgba[si + 2] as f32 / 255.0;
+            let mut ar = src_rgba[si] as f32 * (1.0 / 255.0);
+            let mut ag = src_rgba[si + 1] as f32 * (1.0 / 255.0);
+            let mut ab = src_rgba[si + 2] as f32 * (1.0 / 255.0);
+            let xf = x as f32;
 
-            for k in 1..=copies {
-                let kf = k as f32;
-                let sc = scale_step.powi(k as i32).max(0.1);
-                let ang = (rot_step_deg * kf).to_radians();
-                let (ca, sa) = (ang.cos(), ang.sin());
-                let dx = (x as f32 - half_w - offset_x * kf) / sc;
-                let dy = (y as f32 - half_h - offset_y * kf) / sc;
-                let sx = (half_w + dx * ca - dy * sa).round() as i32;
-                let sy = (half_h + dx * sa + dy * ca).round() as i32;
+            for c in &copy_luts {
+                let dx = (xf - half_w - c.ox) * c.inv_sc;
+                let dy = (yf - half_h - c.oy) * c.inv_sc;
+                let sx = (half_w + dx * c.ca - dy * c.sa).round() as i32;
+                let sy = (half_h + dx * c.sa + dy * c.ca).round() as i32;
                 if sx >= 0 && sy >= 0 && sx < wi as i32 && sy < hi as i32 {
                     let pi = (sy as usize * wi + sx as usize) * 4;
-                    let l = (0.2126 * src_rgba[pi] as f32 + 0.7152 * src_rgba[pi + 1] as f32 + 0.0722 * src_rgba[pi + 2] as f32) / 255.0;
-                    let wgt = decay.powi(k as i32) * (src_rgba[pi + 3] as f32 / 255.0);
-                    let (tr, tg, tb) = hsv_to_rgb(kf * hue_step, 0.85, l);
-                    ar = ar.max(tr * wgt);
-                    ag = ag.max(tg * wgt);
-                    ab = ab.max(tb * wgt);
+                    let l = (0.2126 * src_rgba[pi] as f32 + 0.7152 * src_rgba[pi + 1] as f32 + 0.0722 * src_rgba[pi + 2] as f32) * (1.0 / 255.0);
+                    let lw = l * (src_rgba[pi + 3] as f32 * c.wgt_base);
+                    ar = ar.max(c.tr * lw);
+                    ag = ag.max(c.tg * lw);
+                    ab = ab.max(c.tb * lw);
                 }
             }
             let o = x * 4;

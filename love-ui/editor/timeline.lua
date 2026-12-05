@@ -4,6 +4,7 @@
 -- Atomic Rust Command Commit on Mouse Release + Esc Cancel + Optional Audio Mixer Strip.
 -- ZERO duplicate Export button (single Export CTA lives strictly in the global top bar!).
 local UI = require("lib.ui")
+local json = require("lib.json")
 
 local KTimeline = {}
 
@@ -11,6 +12,9 @@ KTimeline.tool = "select" -- "select" | "razor" | "trim" | "roll" | "slip" | "sl
 KTimeline.snap_enabled = true
 KTimeline.link_enabled = true
 KTimeline.show_mixer = false
+KTimeline.show_events = false
+KTimeline.selected_event_id = nil
+KTimeline.selected_event_track_idx = 1
 KTimeline.px_per_frame = 1.6
 KTimeline.scroll_x = 0
 KTimeline.scroll_y = 0
@@ -23,11 +27,11 @@ KTimeline.selected_track_idx = 1
 KTimeline.selected_clip_id = nil
 KTimeline.selected_scope = "clip" -- "clip" | "track" | "master"
 
--- Overflow [Edit ▾] menu & right-click Clip/Track context menu state (UX-21, UX-24)
+-- Overflow [Edit ▾] menu & right-click Clip/Track/GlitchEvent context menu state (UX-21, UX-24, G-011, G-025)
 KTimeline.edit_menu_open = false
 KTimeline._edit_menu_anchor = nil
 KTimeline._edit_menu_items = nil
-KTimeline.context_menu = nil -- { kind="clip"|"track", x, y, track_id, track_idx, clip_id, clip, is_comp, track }
+KTimeline.context_menu = nil -- { kind="clip"|"track"|"glitch_event", ... }
 
 -- Transient ghost drag preview (NEVER mutates Rust/NLE until atomic commit on release!)
 KTimeline.drag = nil -- { mode, track_idx, track_id, clip_id, clip, orig_start, orig_in, orig_out, start_mx, preview_start, preview_in, preview_out, snap_frame, locked_warn }
@@ -39,6 +43,303 @@ local TOOLBAR_H = 32
 local RULER_H = 22
 local VTRACK_H = 38
 local ATRACK_H = 32
+local EVTRACK_H = 34
+
+local GLITCH_TRANSITIONS = {
+    { id = "digital_breakdown",       label = "Digital Breakdown" },
+    { id = "packet_loss",             label = "Packet Loss" },
+    { id = "channel_swap",            label = "Channel Swap" },
+    { id = "datamosh_cut",            label = "Datamosh Cut" },
+    { id = "signal_reboot",           label = "Signal Reboot" },
+    { id = "raster_collapse",         label = "Raster Collapse" },
+    { id = "pixel_streaming",         label = "Pixel Streaming" },
+    { id = "frequency_dissolve",      label = "Frequency Dissolve" },
+    { id = "bit_plane_transition",    label = "Bit-plane Transition" },
+    { id = "fragment_reconstruction", label = "Fragment Reconstruction" },
+    { id = "interface_hack",          label = "Interface Hack" },
+}
+
+local GLITCH_TR_LABELS = {}
+for _, gt in ipairs(GLITCH_TRANSITIONS) do
+    GLITCH_TR_LABELS[gt.id] = gt.label
+end
+
+local BUILTIN_TR_LABELS = {
+    cross_dissolve   = "Cross Dissolve",
+    dip_to_color     = "Dip to Color",
+    wipe             = "Directional Wipe",
+    ordered_dissolve = "Ordered Dissolve",
+    palette_morph    = "Palette Morph",
+    pixel_dissolve   = "Pixel Dissolve",
+    signal_tear      = "Signal Tear",
+    datamosh_bridge  = "Datamosh Bridge",
+    halftone_wipe    = "Halftone Wipe",
+    crt_power_cycle  = "CRT Power Cycle",
+}
+
+local function transition_type_id(tr)
+    if type(tr) ~= "table" then return "" end
+    if type(tr.glitch_type) == "string" and tr.glitch_type ~= "" then return tr.glitch_type end
+    if type(tr.transition_type) == "string" and tr.transition_type ~= "" then return tr.transition_type end
+    if type(tr.kind) == "string" and tr.kind ~= "" then return tr.kind end
+    return ""
+end
+
+local function transition_label(tr)
+    local tid = transition_type_id(tr)
+    if GLITCH_TR_LABELS[tid] then return GLITCH_TR_LABELS[tid] end
+    if BUILTIN_TR_LABELS[tid] then return BUILTIN_TR_LABELS[tid] end
+    if tid == "" then return "Transition" end
+    return (tid:gsub("_", " "):gsub("(%a)([%w']*)", function(a, b) return a:upper() .. b end))
+end
+
+local function find_comp_in_nle(nle, comp_id)
+    if not nle or not comp_id or comp_id == "" then return nil end
+    if type(nle.compositions) == "table" then
+        if nle.compositions[comp_id] and type(nle.compositions[comp_id]) == "table" then
+            return nle.compositions[comp_id]
+        end
+        for _, c in ipairs(nle.compositions) do
+            if c.comp_id == comp_id then return c end
+        end
+    end
+    if nle.image_doc and nle.image_doc.comp_id == comp_id then
+        return nle.image_doc
+    end
+    return nil
+end
+
+local function find_glitch_in_list(list, preferred_fx_id)
+    if type(list) ~= "table" then return nil end
+    local first_found = nil
+    for _, fx in ipairs(list) do
+        if type(fx) == "table" and fx.kind == "AdvancedGlitch" then
+            if preferred_fx_id ~= nil and fx.id == preferred_fx_id then
+                return fx
+            end
+            if not first_found then first_found = fx end
+        end
+    end
+    return first_found
+end
+
+local function find_glitch_in_comp_layers(layers, preferred_fx_id, depth)
+    if type(layers) ~= "table" or (depth or 0) > 8 then return nil, nil end
+    local fb_fx, fb_layer = nil, nil
+    for _, layer in ipairs(layers) do
+        local fx = find_glitch_in_list(layer.effects, preferred_fx_id)
+        if fx then
+            if preferred_fx_id ~= nil and fx.id == preferred_fx_id then
+                return fx, layer
+            end
+            if not fb_fx then fb_fx, fb_layer = fx, layer end
+        end
+        if layer.content and layer.content.type == "group" and type(layer.content.children) == "table" then
+            local cfx, clayer = find_glitch_in_comp_layers(layer.content.children, preferred_fx_id, (depth or 0) + 1)
+            if cfx then
+                if preferred_fx_id ~= nil and cfx.id == preferred_fx_id then
+                    return cfx, clayer
+                end
+                if not fb_fx then fb_fx, fb_layer = cfx, clayer end
+            end
+        end
+    end
+    return fb_fx, fb_layer
+end
+
+local function find_active_glitch_ctx(nle, state, allow_project_fallback)
+    if not nle then return nil end
+    local pref_id = state and state.selected_fx_id
+
+    local function check_clip(tr, cl)
+        if not cl then return nil end
+        local clip_start = cl.timeline_start or 0
+        local fx = find_glitch_in_list(cl.effects, pref_id)
+        if fx then
+            return {
+                fx = fx, scope = "clip", owner_id = cl.id, clip_id = cl.id,
+                track_id = tr and tr.id or nil, comp_id = nil,
+                clip_start = clip_start, label = (cl.name or "Clip") .. " · " .. (fx.name or "Glitch"),
+            }
+        end
+        if cl.clip_kind == "composition" and cl.source_comp_id and cl.source_comp_id ~= "" then
+            local comp = find_comp_in_nle(nle, cl.source_comp_id)
+            if comp then
+                local lfx, lyr = find_glitch_in_comp_layers(comp.layers, pref_id, 0)
+                if lfx then
+                    return {
+                        fx = lfx, scope = "image_layer", owner_id = lyr and lyr.id or 0,
+                        clip_id = cl.id, track_id = tr and tr.id or nil, comp_id = comp.comp_id,
+                        clip_start = clip_start, label = (lyr and lyr.name or "Comp") .. " · " .. (lfx.name or "Glitch"),
+                    }
+                end
+                local mfx = find_glitch_in_list(comp.master_fx, pref_id)
+                if mfx then
+                    return {
+                        fx = mfx, scope = "image_master", owner_id = 0,
+                        clip_id = cl.id, track_id = tr and tr.id or nil, comp_id = comp.comp_id,
+                        clip_start = clip_start, label = (comp.name or "Comp") .. " Master · " .. (mfx.name or "Glitch"),
+                    }
+                end
+            end
+        end
+        return nil
+    end
+
+    -- 1. Selected scope first (clip -> linked comp -> track -> master)
+    if KTimeline.selected_scope == "clip" and KTimeline.selected_clip_id then
+        for _, tr in ipairs(nle.tracks or {}) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if cl.id == KTimeline.selected_clip_id then
+                    local res = check_clip(tr, cl)
+                    if res then return res end
+                end
+            end
+        end
+    elseif KTimeline.selected_scope == "track" then
+        local tr = (nle.tracks or {})[KTimeline.selected_track_idx]
+        if tr then
+            local fx = find_glitch_in_list(tr.effects, pref_id)
+            if fx then
+                return {
+                    fx = fx, scope = "track", owner_id = tr.id, track_id = tr.id,
+                    clip_start = 0, label = (tr.name or "Track") .. " · " .. (fx.name or "Glitch"),
+                }
+            end
+        end
+    end
+
+    -- 2. Master FX
+    local mfx = find_glitch_in_list(nle.effect_layers, pref_id)
+    if mfx then
+        return {
+            fx = mfx, scope = "master", owner_id = 0,
+            clip_start = 0, label = "Master · " .. (mfx.name or "Glitch"),
+        }
+    end
+
+    -- 3. Selected clip / track even if scope is master, or project-wide fallback when Events lane is manually expanded
+    if allow_project_fallback then
+        for _, tr in ipairs(nle.tracks or {}) do
+            local tfx = find_glitch_in_list(tr.effects, pref_id)
+            if tfx then
+                return {
+                    fx = tfx, scope = "track", owner_id = tr.id, track_id = tr.id,
+                    clip_start = 0, label = (tr.name or "Track") .. " · " .. (tfx.name or "Glitch"),
+                }
+            end
+            for _, cl in ipairs(tr.clips or {}) do
+                local res = check_clip(tr, cl)
+                if res then return res end
+            end
+        end
+    end
+    return nil
+end
+
+local function ensure_glitch_group_events(fx)
+    if not fx then return nil end
+    fx.glitch_group = fx.glitch_group or {
+        version = 1,
+        preset_id = "custom_glitch",
+        master_mix = 1.0,
+        seed = 4287,
+        clock = "source",
+        timing_mode = "events",
+        reference_extent = { 1920, 1080 },
+        output_view = "combined",
+        modules = json.array({}),
+        event_tracks = json.array({}),
+        failure_stages = json.array({}),
+        macros = json.array({}),
+    }
+    local gg = fx.glitch_group
+    gg.event_tracks = gg.event_tracks or json.array({})
+    json.array(gg.event_tracks)
+    return gg
+end
+
+local function next_event_id(ev_track)
+    local used = {}
+    for _, ev in ipairs(ev_track.events or {}) do
+        if ev.id then used[ev.id] = true end
+    end
+    local idx = #(ev_track.events or {}) + 1
+    while used[string.format("evt_%02d", idx)] do
+        idx = idx + 1
+    end
+    return string.format("evt_%02d", idx), idx
+end
+
+local function add_burst_event_at(gg, ev_track_idx, local_frame)
+    if not gg then return nil end
+    gg.event_tracks = gg.event_tracks or json.array({})
+    json.array(gg.event_tracks)
+    local ti = math.max(1, ev_track_idx or 1)
+    if not gg.event_tracks[ti] then
+        ti = #gg.event_tracks + 1
+        gg.event_tracks[ti] = {
+            id = string.format("track_%02d", ti),
+            name = (ti == 1) and "Main Events" or ("Events " .. tostring(ti)),
+            mode = "authored",
+            enabled = true,
+            solo = false,
+            muted = false,
+            overlap = "max",
+            add_cap = 1.0,
+            seed = 101 + ti * 37,
+            interval_frames = 24,
+            phase_frames = 0,
+            probability = 0.35,
+            min_duration = 2,
+            max_duration = 8,
+            default_attack = 1,
+            default_release = 2,
+            default_peak = 1.0,
+            easing = "linear",
+            cluster_children = 3,
+            cluster_spread_frames = 8,
+            bpm = 120.0,
+            beats_per_trigger = 1.0,
+            threshold = 0.45,
+            hysteresis = 0.12,
+            cooldown_frames = 4,
+            events = json.array({}),
+            bindings = json.array({}),
+        }
+    end
+    local tr = gg.event_tracks[ti]
+    tr.events = tr.events or json.array({})
+    json.array(tr.events)
+    local eid, en = next_event_id(tr)
+    local start_f = math.max(0, math.floor((local_frame or 0) + 0.5))
+    local dur = math.max(2, math.floor(tonumber(tr.max_duration) or 8))
+    local att = math.min(math.max(0, math.floor(tonumber(tr.default_attack) or 1)), math.max(0, dur - 1))
+    local rel = math.min(math.max(0, math.floor(tonumber(tr.default_release) or 2)), math.max(0, dur - 1 - att))
+    local seed_val = ((tonumber(gg.seed) or 4287) * 31 + en * 1013 + start_f * 17) % 2147483647
+    if seed_val <= 0 then seed_val = en + 7 end
+    local ev = {
+        id = eid,
+        name = "Burst " .. tostring(en),
+        start_frame = start_f,
+        duration = dur,
+        attack = att,
+        release = rel,
+        peak = tonumber(tr.default_peak) or 1.0,
+        easing = tr.easing or "linear",
+        seed = seed_val,
+        muted = false,
+        color = { 36, 221, 235 },
+        overrides = json.object({}),
+    }
+    tr.events[#tr.events + 1] = ev
+    if gg.timing_mode == "manual" or not gg.timing_mode then
+        gg.timing_mode = "events"
+    end
+    KTimeline.selected_event_id = eid
+    KTimeline.selected_event_track_idx = ti
+    return ev
+end
 
 local function clamp(v, lo, hi)
     if hi < lo then return lo end
@@ -231,15 +532,27 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
 
         local pw = 232
         local row_h = 25
-        local item_count = 6 + (is_comp and 2 or 0)
-        local ph = 24 + item_count * (row_h + 2) + 36 -- extra 36px for Clip Color palette row
+        local item_count = 7 + (is_comp and 2 or 0)
+        local ph = 24 + item_count * (row_h + 2) + 38 -- extra 38px for Clip Color palette row & separator
         local px = math.floor(clamp(cm.x, 8, W - pw - 8))
         local py = math.floor(clamp(cm.y, 8, H - ph - 8))
         if cm.y + ph > H - 8 then
             py = math.floor(clamp(cm.y - ph, 8, H - ph - 8))
         end
 
-        if UI._esc_pressed or ((UI.pressed or UI.r_pressed) and not UI.in_rect(px, py, pw, ph)) then
+        -- Pre-calculate Glitch Transition submenu bounds so click-outside checks BOTH menus!
+        local sub_w = 204
+        local sub_row_h = 22
+        local sub_items_n = #GLITCH_TRANSITIONS + (live_clip.transition_in and 1 or 0)
+        local sub_h = 24 + sub_items_n * (sub_row_h + 2) + 8
+        local sub_x = px + pw + 2
+        if sub_x + sub_w > W - 8 then
+            sub_x = math.max(8, px - sub_w - 2)
+        end
+        local sub_y = math.floor(clamp(cm.tr_anchor_y or py, 8, H - sub_h - 8))
+        local in_sub = (cm.tr_sub_open == true) and UI.in_rect(sub_x, sub_y, sub_w, sub_h)
+
+        if UI._esc_pressed or ((UI.pressed or UI.r_pressed) and not UI.in_rect(px, py, pw, ph) and not in_sub) then
             KTimeline.context_menu = nil
             return
         end
@@ -297,6 +610,22 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
             dispatch("nle.command", { op = "unlink", track_id = cm.track_id, clip_id = cm.clip_id })
             KTimeline.context_menu = nil
             return
+        end
+        ry = ry + row_h + 2
+
+        -- G-025: Two-Source Glitch Transition submenu trigger
+        cm.tr_anchor_y = ry
+        local cur_tr_lbl = live_clip.transition_in and ("Glitch Transition: " .. transition_label(live_clip.transition_in) .. " ▸") or "Glitch Transition ▸"
+        if UI.in_rect(bx, ry, bw, row_h) then
+            cm.tr_sub_open = true
+        end
+        if UI.button("ktcm_tr_sub", UI.truncate(UI.fonts.xs, cur_tr_lbl, bw - 10), bx, ry, bw, row_h, {
+            active = (cm.tr_sub_open == true) or (live_clip.transition_in ~= nil),
+            ghost = not (cm.tr_sub_open == true or live_clip.transition_in ~= nil),
+            font = UI.fonts.xs,
+            tooltip = "Assign or remove a two-source Glitch Transition at this clip's incoming cut",
+        }) then
+            cm.tr_sub_open = not (cm.tr_sub_open == true)
         end
         ry = ry + row_h + 4
 
@@ -362,6 +691,158 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
         if UI.button("ktcm_del", "Delete (Leave Gap)", bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Delete clip leaving empty gap" }) then
             dispatch("nle.command", { op = "delete", track_id = cm.track_id, clip_id = cm.clip_id })
             if KTimeline.selected_clip_id == cm.clip_id then KTimeline.selected_clip_id = nil end
+            KTimeline.context_menu = nil
+            return
+        end
+
+        -- Flyout Glitch Transition Submenu (G-025)
+        if cm.tr_sub_open then
+            sub_y = math.floor(clamp(cm.tr_anchor_y or py, 8, H - sub_h - 8))
+            love.graphics.setColor(0, 0, 0, 0.50)
+            love.graphics.rectangle("fill", sub_x + 4, sub_y + 4, sub_w, sub_h)
+            UI.set_color(UI.theme.bg)
+            love.graphics.rectangle("fill", sub_x, sub_y, sub_w, sub_h)
+            UI.solid_rect_outline(sub_x, sub_y, sub_w, sub_h, UI.theme.accent or UI.theme.border_solid)
+            UI.register_scroll_region("kt_ctx_tr_sub", sub_x, sub_y, sub_w, sub_h, 185, function() return true end)
+
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.accent or UI.theme.text)
+            love.graphics.print("GLITCH TRANSITIONS (G-025)", sub_x + 7, sub_y + 5)
+            UI.dotted_hline(sub_x + 1, sub_y + 21, sub_w - 2)
+
+            local sry = sub_y + 25
+            local sbx, sbw = sub_x + 5, sub_w - 10
+            local active_tid = live_clip.transition_in and transition_type_id(live_clip.transition_in) or ""
+            local def_dur = (live_clip.transition_in and live_clip.transition_in.duration_frames) or 24
+            for _, gt in ipairs(GLITCH_TRANSITIONS) do
+                local is_cur = (active_tid == gt.id)
+                if UI.button("ktcm_gt_" .. gt.id, gt.label, sbx, sry, sbw, sub_row_h, {
+                    active = is_cur,
+                    ghost = not is_cur,
+                    font = UI.fonts.xs,
+                    tooltip = "Assign " .. gt.label .. " two-source glitch transition (" .. tostring(def_dur) .. "f)",
+                }) then
+                    dispatch("nle.command", {
+                        op = "set_transition",
+                        track_id = cm.track_id,
+                        clip_id = cm.clip_id,
+                        kind = gt.id,
+                        transition_type = gt.id,
+                        glitch_type = gt.id,
+                        duration_frames = def_dur,
+                        alignment = (live_clip.transition_in and live_clip.transition_in.alignment) or "center",
+                    })
+                    KTimeline.context_menu = nil
+                    return
+                end
+                sry = sry + sub_row_h + 2
+            end
+            if live_clip.transition_in then
+                UI.dotted_hline(sub_x + 4, sry, sub_w - 8)
+                sry = sry + 3
+                if UI.button("ktcm_gt_rm", "Remove Transition", sbx, sry, sbw, sub_row_h, {
+                    danger = true,
+                    font = UI.fonts.xs,
+                    tooltip = "Remove incoming transition from this clip",
+                }) then
+                    dispatch("nle.command", {
+                        op = "remove_transition",
+                        track_id = cm.track_id,
+                        clip_id = cm.clip_id,
+                    })
+                    KTimeline.context_menu = nil
+                    return
+                end
+            end
+        end
+    elseif cm.kind == "glitch_event" then
+        local tr = cm.ev_track
+        local ev = tr and tr.events and tr.events[cm.ev_idx]
+        if not tr or not ev then
+            KTimeline.context_menu = nil
+            return
+        end
+        local pw = 212
+        local row_h = 25
+        local ph = 24 + 5 * (row_h + 2) + 8
+        local px = math.floor(clamp(cm.x, 8, W - pw - 8))
+        local py = math.floor(clamp(cm.y, 8, H - ph - 8))
+        if cm.y + ph > H - 8 then py = math.floor(clamp(cm.y - ph, 8, H - ph - 8)) end
+
+        if UI._esc_pressed or ((UI.pressed or UI.r_pressed) and not UI.in_rect(px, py, pw, ph)) then
+            KTimeline.context_menu = nil
+            return
+        end
+
+        love.graphics.setColor(0, 0, 0, 0.50)
+        love.graphics.rectangle("fill", px + 4, py + 4, pw, ph)
+        UI.set_color(UI.theme.bg)
+        love.graphics.rectangle("fill", px, py, pw, ph)
+        UI.solid_rect_outline(px, py, pw, ph, UI.theme.accent or UI.theme.border_solid)
+        UI.register_scroll_region("kt_ctx_ev_menu", px, py, pw, ph, 180, function() return true end)
+
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        love.graphics.print(UI.truncate(UI.fonts.xs, "EVENT: " .. tostring(ev.name or ev.id or "Burst"), pw - 14), px + 7, py + 5)
+        UI.dotted_hline(px + 1, py + 21, pw - 2)
+
+        local ry = py + 25
+        local bx, bw = px + 5, pw - 10
+        local function dup_event(new_seed)
+            local copy = json.deep_copy(ev)
+            local nid = next_event_id(tr)
+            copy.id = nid
+            copy.name = (ev.name or "Burst") .. " Copy"
+            copy.start_frame = math.max(0, (ev.start_frame or 0) + math.max(1, ev.duration or 1))
+            if new_seed then
+                local s = ((tonumber(ev.seed) or 1) * 1664525 + 1013904223 + (#tr.events + 1) * 7919) % 2147483647
+                if s <= 0 or s == ev.seed then s = (tonumber(ev.seed) or 1) + 97 end
+                copy.seed = s
+            end
+            if type(copy.overrides) == "table" then json.object(copy.overrides) end
+            tr.events[#tr.events + 1] = copy
+            KTimeline.selected_event_id = nid
+            dispatch("nle.commit_live")
+            KTimeline.context_menu = nil
+        end
+
+        if UI.button("ktev_dup_same", "Duplicate (Same Seed)", bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Clone event preserving exact seed (" .. tostring(ev.seed or 1) .. ")" }) then
+            dup_event(false)
+            return
+        end
+        ry = ry + row_h + 2
+        if UI.button("ktev_dup_new", "Duplicate (New Seed)", bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Clone event with a fresh deterministic random seed" }) then
+            dup_event(true)
+            return
+        end
+        ry = ry + row_h + 2
+        if UI.button("ktev_mute", ev.muted and "Toggle Mute (Unmute)" or "Toggle Mute", bx, ry, bw, row_h, { active = ev.muted == true, ghost = not ev.muted, font = UI.fonts.xs, tooltip = "Mute or unmute this glitch event" }) then
+            ev.muted = not (ev.muted == true)
+            dispatch("nle.commit_live")
+            KTimeline.context_menu = nil
+            return
+        end
+        ry = ry + row_h + 2
+        if UI.button("ktev_bake", "Bake Procedural Events", bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Bake procedural / audio / marker triggers into editable authored events" }) then
+            local ctx = cm.fx_ctx or {}
+            dispatch("glitch.bake_events", {
+                comp_id = ctx.comp_id,
+                clip_id = ctx.clip_id,
+                scope = ctx.scope,
+                owner_id = ctx.owner_id or 0,
+                effect_id = ctx.fx and ctx.fx.id or nil,
+                track_id = tr.id,
+                start_frame = nle.work_in or 0,
+                end_frame = (nle.work_out and nle.work_out > (nle.work_in or 0)) and (nle.work_out - 1) or math.max(1, (state.status and state.status.nle_total_frames) or 150) - 1,
+            })
+            KTimeline.context_menu = nil
+            return
+        end
+        ry = ry + row_h + 2
+        if UI.button("ktev_del", "Delete Event", bx, ry, bw, row_h, { danger = true, font = UI.fonts.xs, tooltip = "Delete this glitch event from the track" }) then
+            if KTimeline.selected_event_id == ev.id then KTimeline.selected_event_id = nil end
+            table.remove(tr.events, cm.ev_idx)
+            dispatch("nle.commit_live")
             KTimeline.context_menu = nil
             return
         end
@@ -449,6 +930,10 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
     local ultra_tb = (w < 760)
     local ty = y + 4
 
+    local active_glitch = find_active_glitch_ctx(nle, state, KTimeline.show_events)
+    local has_scoped_glitch = (find_active_glitch_ctx(nle, state, false) ~= nil)
+    local show_event_lane = (KTimeline.show_events == true)
+
     local rx = x + w - 8
     local mix_w = ultra_tb and 38 or (compact_tb and 46 or 58)
     rx = rx - mix_w
@@ -462,6 +947,32 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
         KTimeline.show_mixer = not KTimeline.show_mixer
     end
     rx = rx - 4
+    -- G-011: Glitch Events toggle button beside Mixer (always visible when selected clip/comp/master has AdvancedGlitch, or manually toggled)
+    if has_scoped_glitch or KTimeline.show_events or (not ultra_tb) then
+        local evt_lbl = ultra_tb and "Evt" or "Events"
+        local evt_w = ultra_tb and 36 or (compact_tb and 50 or 58)
+        rx = rx - evt_w
+        if UI.button("kt_events", evt_lbl, rx, ty, evt_w, 24, {
+            active = KTimeline.show_events,
+            ghost = not KTimeline.show_events,
+            font = UI.fonts.xs,
+            align = "center",
+            tooltip = active_glitch
+                and ("Toggle Glitch Event Track Lane (" .. tostring(active_glitch.label or "AdvancedGlitch") .. ")")
+                or "Toggle Glitch Event Track Lane (author & drag discrete burst envelopes)",
+        }) then
+            KTimeline.show_events = not KTimeline.show_events
+            show_event_lane = KTimeline.show_events
+            if show_event_lane and not active_glitch then
+                active_glitch = find_active_glitch_ctx(nle, state, true)
+            end
+        end
+        if has_scoped_glitch and not KTimeline.show_events then
+            UI.set_color(UI.theme.accent or UI.theme.kf_active)
+            love.graphics.circle("fill", rx + evt_w - 5, ty + 5, 2.5)
+        end
+        rx = rx - 4
+    end
     local scope_defs = ultra_tb
         and { { "master", "Mst", "Master FX Scope" }, { "track", "Trk", "Track FX Scope" }, { "clip", "Clp", "Clip FX Scope" } }
         or  { { "master", "Master", "Inspect Sequence Master FX" }, { "track", "Track", "Inspect Selected Track FX" }, { "clip", "Clip", "Inspect Selected Clip FX" } }
@@ -663,9 +1174,14 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
     local ruler_y = y + TOOLBAR_H + 1
     KTimeline._lane_x = lane_x
 
-    -- Compute timeline horizontal & vertical content extents for scrollbars (UX-24)
+    -- Compute timeline horizontal & vertical content extents for scrollbars (UX-24, G-011)
     local vtracks = nle.tracks or {}
     local atracks = nle.audio_tracks or {}
+    local glitch_group = active_glitch and active_glitch.fx and active_glitch.fx.glitch_group or nil
+    local glitch_clock_offset = (glitch_group and glitch_group.clock == "clip_local" and active_glitch and active_glitch.clip_start) or 0
+    local ev_tracks = (show_event_lane and glitch_group and type(glitch_group.event_tracks) == "table") and glitch_group.event_tracks or {}
+    local ev_lane_rows = show_event_lane and math.max(1, #ev_tracks) or 0
+
     local max_frame = math.max(st.nle_total_frames or 150, cur_f + 30, (nle.work_out or 0) + 30)
     for _, tr in ipairs(vtracks) do
         for _, c in ipairs(tr.clips or {}) do
@@ -679,6 +1195,12 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             if e > max_frame then max_frame = e end
         end
     end
+    for _, etr in ipairs(ev_tracks) do
+        for _, ev in ipairs(etr.events or {}) do
+            local e = glitch_clock_offset + (ev.start_frame or 0) + math.max(1, ev.duration or 1) + 60
+            if e > max_frame then max_frame = e end
+        end
+    end
 
     local content_w = math.max(lane_w, max_frame * KTimeline.px_per_frame)
     KTimeline._max_scroll_x = math.max(0, content_w - lane_w)
@@ -688,7 +1210,7 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
     local tracks_y = ruler_y + RULER_H
     local tracks_h = math.max(48, (y + h) - tracks_y - hsb_h)
 
-    local content_h = #vtracks * VTRACK_H + #atracks * ATRACK_H + 8
+    local content_h = ev_lane_rows * EVTRACK_H + #vtracks * VTRACK_H + #atracks * ATRACK_H + 8
     KTimeline._max_scroll_y = math.max(0, content_h - tracks_h)
     KTimeline.scroll_y = clamp(KTimeline.scroll_y or 0, 0, KTimeline._max_scroll_y)
 
@@ -755,6 +1277,44 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
         end
     end
 
+    -- Active RAM Preview Cache bar along bottom edge of ruler (emerald green = cached for full-FPS playback)
+    local cranges = state.status and state.status.cached_frame_ranges
+    if cranges and #cranges > 0 then
+        love.graphics.setColor(0.18, 0.85, 0.56, 0.88)
+        for _, rg in ipairs(cranges) do
+            local cx1 = math.max(lane_x, frame_to_x(rg[1], lane_x))
+            local cx2 = math.min(lane_x + lane_w, frame_to_x(rg[2] + 1, lane_x))
+            if cx2 > cx1 then
+                love.graphics.rectangle("fill", cx1, ruler_y + RULER_H - 3, math.max(2, cx2 - cx1), 3)
+            end
+        end
+    end
+
+    -- Timeline markers vertical pin triangles on ruler (G-011 marker snapping clarity!)
+    for _, m in ipairs(nle.markers or {}) do
+        local mf = m.frame or 0
+        local mx_m = math.floor(frame_to_x(mf, lane_x))
+        if mx_m >= lane_x - 8 and mx_m <= lane_x + lane_w + 8 then
+            local mc = (type(m.color) == "table" and #m.color >= 3) and m.color or { 235, 190, 50 }
+            local mr, mg, mb = mc[1] / 255, mc[2] / 255, mc[3] / 255
+            if m.duration and m.duration > 0 then
+                local mdw = math.max(2, m.duration * KTimeline.px_per_frame)
+                love.graphics.setColor(mr, mg, mb, 0.30)
+                love.graphics.rectangle("fill", mx_m, ruler_y + 1, mdw, 4)
+            end
+            love.graphics.setColor(mr, mg, mb, 0.96)
+            love.graphics.polygon("fill",
+                mx_m - 5, ruler_y + 1,
+                mx_m + 5, ruler_y + 1,
+                mx_m,     ruler_y + 10
+            )
+            love.graphics.rectangle("fill", mx_m, ruler_y + 10, 1, RULER_H - 10)
+            if UI.in_rect(mx_m - 6, ruler_y, 12, RULER_H) and not hov_ph_head then
+                UI.set_tooltip(string.format("Marker: %s (f%d)", tostring(m.name or "Marker"), mf))
+            end
+        end
+    end
+
     -- Grabbable Playhead Head (inverted pentagon shield handle right on top of the playhead stem!)
     if ph_visible then
         local hx = ph_x + 1 -- aligned to the 2px stem center (ph_x .. ph_x+1)
@@ -797,7 +1357,7 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
         dispatch("playback.seek", x_to_frame(UI.mx, lane_x))
     end
 
-    -- 3. Video + Audio Track Lanes (Read-Only ViewModel + Ghost Drag + Right-Click Context Menu!)
+    -- 3. Glitch Event Track Lane (G-011) + Video + Audio Track Lanes
     local vsb_reserve = (KTimeline._max_scroll_y > 1) and 8 or 0
     local lane_draw_w = math.max(40, lane_w - vsb_reserve)
 
@@ -805,6 +1365,199 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
 
     local ry = tracks_y - KTimeline.scroll_y
     local changed_track_flags = false
+
+    -- 3a. Compact Glitch Event Track Lane right above the video tracks (G-011)
+    if show_event_lane then
+        local rows_to_draw = math.max(1, #ev_tracks)
+        for eti = 1, rows_to_draw do
+            local etr = ev_tracks[eti]
+            UI.set_color(UI.theme.surface_hi or UI.theme.surface)
+            love.graphics.rectangle("fill", x, ry, head_w - 1, EVTRACK_H)
+            UI.dotted_hline(x, ry + EVTRACK_H - 1, tl_w - vsb_reserve)
+
+            love.graphics.setFont(UI.fonts.xs)
+            local add_ev_w = (head_w < 140) and 38 or 52
+            local ev_hdr_lbl
+            if not active_glitch then
+                ev_hdr_lbl = "EVT: No Glitch FX"
+            elseif etr then
+                local mode_tag = (etr.mode and etr.mode ~= "authored") and (" [" .. tostring(etr.mode):sub(1, 3):upper() .. "]") or ""
+                ev_hdr_lbl = "EVT: " .. tostring(etr.name or ("Track " .. eti)) .. mode_tag
+            else
+                ev_hdr_lbl = "EVT: " .. tostring(active_glitch.fx.name or "Glitch")
+            end
+            UI.set_color(active_glitch and (UI.theme.accent or UI.theme.text) or UI.theme.text_muted)
+            love.graphics.print(UI.truncate(UI.fonts.xs, ev_hdr_lbl, math.max(18, head_w - add_ev_w - 12)), x + 6, ry + 10)
+
+            if active_glitch then
+                if UI.button("kt_add_ev_" .. eti, (head_w < 140) and "+Evt" or "+ Event", x + head_w - add_ev_w - 4, ry + 6, add_ev_w, 22, {
+                    primary = (etr == nil or #(etr.events or {}) == 0),
+                    ghost = (etr ~= nil and #(etr.events or {}) > 0),
+                    font = UI.fonts.xs,
+                    align = "center",
+                    tooltip = "Add new Glitch Burst Event at current playhead (f" .. tostring(cur_f) .. ")",
+                }) then
+                    local gg = ensure_glitch_group_events(active_glitch.fx)
+                    add_burst_event_at(gg, eti, cur_f - glitch_clock_offset)
+                    changed_track_flags = true
+                end
+            end
+
+            -- Event lane background
+            love.graphics.setColor(0.05, 0.08, 0.10, 1.0)
+            love.graphics.rectangle("fill", lane_x, ry, lane_draw_w, EVTRACK_H - 1)
+
+            UI.push_clip(lane_x, tracks_y, lane_draw_w, tracks_h)
+            if not active_glitch then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print("Select a clip/track/master with an AdvancedGlitch effect to edit burst events.", lane_x + 8, ry + 10)
+            elseif etr then
+                local ev_list = etr.events or {}
+                if #ev_list == 0 and etr.mode and etr.mode ~= "authored" then
+                    local bake_bw = 54
+                    local msg_avail = math.max(40, lane_draw_w - bake_bw - 24)
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.text_dim)
+                    love.graphics.print(
+                        UI.truncate(UI.fonts.xs, string.format("Procedural [%s] track — click Bake or + Event", tostring(etr.mode)), msg_avail),
+                        lane_x + 8, ry + 10
+                    )
+                    if UI.button("kt_ev_bake_lane_" .. eti, "Bake", lane_x + lane_draw_w - bake_bw - 6, ry + 6, bake_bw, 22, {
+                        ghost = true,
+                        font = UI.fonts.xs,
+                        align = "center",
+                        tooltip = "Bake procedural events into editable authored event blocks",
+                    }) then
+                        dispatch("glitch.bake_events", {
+                            comp_id = active_glitch.comp_id,
+                            clip_id = active_glitch.clip_id,
+                            scope = active_glitch.scope,
+                            owner_id = active_glitch.owner_id or 0,
+                            effect_id = active_glitch.fx and active_glitch.fx.id or nil,
+                            track_id = etr.id,
+                            start_frame = nle.work_in or 0,
+                            end_frame = (nle.work_out and nle.work_out > (nle.work_in or 0)) and (nle.work_out - 1) or math.max(1, (st.nle_total_frames or 150)) - 1,
+                        })
+                    end
+                end
+                for ei, ev in ipairs(ev_list) do
+                    local dg = KTimeline.drag
+                    local is_drag_ev = dg and (dg.mode == "ev_move" or dg.mode == "ev_resize") and dg.ev_track == etr and dg.ev_idx == ei
+                    local ev_local_s = is_drag_ev and dg.preview_start or (ev.start_frame or 0)
+                    local ev_dur = is_drag_ev and dg.preview_dur or math.max(1, tonumber(ev.duration) or 1)
+                    local ev_seq_s = glitch_clock_offset + ev_local_s
+                    local ex1 = frame_to_x(ev_seq_s, lane_x)
+                    local ew = math.max(10, ev_dur * KTimeline.px_per_frame)
+                    local is_sel_ev = (KTimeline.selected_event_id == ev.id)
+                    local ec = (type(ev.color) == "table" and #ev.color >= 3) and ev.color or { 36, 221, 235 }
+                    local er, eg, eb = ec[1] / 255, ec[2] / 255, ec[3] / 255
+                    local muted = (ev.muted == true) or (etr.muted == true)
+
+                    local ey = ry + 3
+                    local eh = EVTRACK_H - 7
+                    local fill_a = muted and 0.12 or (is_sel_ev and 0.42 or 0.26)
+                    love.graphics.setColor(er, eg, eb, fill_a)
+                    love.graphics.rectangle("fill", ex1, ey, ew, eh)
+
+                    -- Peak height indicator + attack/release envelope slope lines!
+                    local peak_norm = clamp((tonumber(ev.peak) or 1.0) / 1.5, 0.08, 1.0)
+                    local bot_y = ey + eh - 1
+                    local peak_y = bot_y - (eh - 3) * peak_norm
+                    local att_f = clamp(tonumber(ev.attack) or 0, 0, ev_dur)
+                    local rel_f = clamp(tonumber(ev.release) or 0, 0, math.max(0, ev_dur - att_f))
+                    local att_w = (att_f / math.max(1, ev_dur)) * ew
+                    local rel_w = (rel_f / math.max(1, ev_dur)) * ew
+                    local sus_x1 = ex1 + att_w
+                    local sus_x2 = math.max(sus_x1, ex1 + ew - rel_w)
+
+                    -- Subtle peak bar fill under envelope plateau
+                    love.graphics.setColor(er, eg, eb, muted and 0.14 or 0.22)
+                    love.graphics.rectangle("fill", sus_x1, peak_y, math.max(1, sus_x2 - sus_x1), bot_y - peak_y)
+
+                    -- Crisp attack -> peak sustain -> release slope polyline
+                    love.graphics.setColor(er, eg, eb, muted and 0.35 or 0.96)
+                    love.graphics.setLineWidth(1.5)
+                    love.graphics.line(ex1, bot_y, sus_x1, peak_y, sus_x2, peak_y, ex1 + ew, bot_y)
+                    love.graphics.setLineWidth(1)
+
+                    -- Border & right resize handle
+                    local border_c = muted and UI.theme.text_muted or (is_sel_ev and UI.theme.text or { er, eg, eb, 0.90 })
+                    if is_sel_ev then
+                        UI.solid_rect_outline(ex1, ey, ew, eh, border_c)
+                    else
+                        UI.dotted_rect(ex1, ey, ew, eh, border_c)
+                    end
+                    if ew >= 12 then
+                        love.graphics.setColor(er, eg, eb, muted and 0.35 or 0.92)
+                        love.graphics.rectangle("fill", math.floor(ex1 + ew - 3), ey + 1, 3, eh - 2)
+                    end
+
+                    -- Event block label
+                    local ev_tx = math.max(lane_x + 2, ex1 + 4)
+                    local ev_avail = (ex1 + ew) - ev_tx - 5
+                    if ev_avail > 10 then
+                        love.graphics.setFont(UI.fonts.xs)
+                        UI.set_color(muted and UI.theme.text_muted or UI.theme.text)
+                        local lbl = (muted and "[M] " or "") .. tostring(ev.name or ev.id or "Burst")
+                        love.graphics.print(UI.truncate(UI.fonts.xs, lbl, ev_avail), ev_tx, ey + 5)
+                    end
+
+                    -- Hit-test event block (move, right-edge resize, right-click context menu)
+                    local vis_ex = math.max(lane_x, ex1)
+                    local vis_ew = math.min(ex1 + ew, lane_x + lane_draw_w) - vis_ex
+                    local in_ev = (vis_ew > 0) and UI.in_rect(vis_ex, ey, vis_ew, eh)
+                    local in_ev_edge_r = in_ev and ((ex1 + ew) - UI.mx) <= 7
+
+                    if (not menu_blocking) and in_ev and UI.active_id == nil then
+                        if in_ev_edge_r then
+                            UI.set_cursor("sizewe", 5)
+                            UI.set_tooltip(string.format("%s (%df, seed=%d) — Drag right edge to resize duration without reseeding", tostring(ev.name or "Burst"), ev_dur, tonumber(ev.seed) or 1))
+                        else
+                            UI.set_cursor("hand", 4)
+                            UI.set_tooltip(string.format("%s [f%d..%d, peak=%.2f, seed=%d] — Drag to move, Right-click for options", tostring(ev.name or "Burst"), ev_local_s, ev_local_s + ev_dur, tonumber(ev.peak) or 1.0, tonumber(ev.seed) or 1))
+                        end
+                    end
+
+                    if (not menu_blocking) and in_ev and UI.r_pressed and UI.active_id == nil then
+                        KTimeline.selected_event_id = ev.id
+                        KTimeline.selected_event_track_idx = eti
+                        KTimeline.context_menu = {
+                            kind = "glitch_event",
+                            x = UI.mx,
+                            y = UI.my,
+                            ev_track = etr,
+                            ev_track_idx = eti,
+                            ev_idx = ei,
+                            ev_id = ev.id,
+                            fx = active_glitch.fx,
+                            fx_ctx = active_glitch,
+                        }
+                        KTimeline.edit_menu_open = false
+                    elseif (not menu_blocking) and in_ev and UI.pressed and UI.active_id == nil then
+                        KTimeline.selected_event_id = ev.id
+                        KTimeline.selected_event_track_idx = eti
+                        KTimeline.drag = {
+                            mode = in_ev_edge_r and "ev_resize" or "ev_move",
+                            ev_track = etr,
+                            ev_idx = ei,
+                            ev = ev,
+                            fx = active_glitch.fx,
+                            clock_offset = glitch_clock_offset,
+                            orig_start = ev.start_frame or 0,
+                            orig_dur = math.max(1, tonumber(ev.duration) or 1),
+                            start_mx = UI.mx,
+                            preview_start = ev.start_frame or 0,
+                            preview_dur = math.max(1, tonumber(ev.duration) or 1),
+                            snap_frame = nil,
+                        }
+                    end
+                end
+            end
+            UI.pop_clip()
+            ry = ry + EVTRACK_H
+        end
+    end
 
     -- Video Tracks (top down: highest track index on top, like Kdenlive/Premiere)
     local hdr_btn_w = (head_w < 140) and 19 or 24
@@ -891,6 +1644,49 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                 UI.dotted_rect(cx1, ry + 3, cw, VTRACK_H - 7)
             end
 
+            -- G-025: Crisp cyan diagonal transition wedge + badge + right-edge duration drag handle!
+            local tr_in = clip.transition_in
+            local tr_w = 0
+            local in_tr_handle = false
+            if tr_in then
+                local is_drag_tr = KTimeline.drag and KTimeline.drag.mode == "tr_resize" and KTimeline.drag.clip_id == clip.id and KTimeline.drag.track_id == tr.id
+                local tr_dur = is_drag_tr and KTimeline.drag.preview_tr_dur or math.max(1, tonumber(tr_in.duration_frames) or 15)
+                tr_w = math.max(10, math.min(cw, tr_dur * KTimeline.px_per_frame))
+                local cy_top = ry + 3
+                local cy_bot = ry + VTRACK_H - 4
+                love.graphics.setColor(0.14, 0.87, 0.92, is_drag_tr and 0.46 or 0.30)
+                love.graphics.polygon("fill", cx1, cy_top, cx1 + tr_w, cy_top, cx1, cy_bot)
+                love.graphics.setColor(0.14, 0.87, 0.92, 0.96)
+                love.graphics.setLineWidth(1.5)
+                love.graphics.line(cx1, cy_bot, cx1 + tr_w, cy_top)
+                love.graphics.setLineWidth(1)
+                -- Draggable right handle on transition wedge
+                local hx = math.floor(cx1 + tr_w - 2)
+                love.graphics.setColor(0.14, 0.87, 0.92, 0.98)
+                love.graphics.rectangle("fill", hx, cy_top, 3, cy_bot - cy_top)
+
+                local tr_lbl_txt = string.format("[TR: %s %df]", transition_label(tr_in), tr_dur)
+                local bdg_x = math.max(lane_x + 2, cx1 + 4)
+                local bdg_avail = math.max(0, (cx1 + cw) - bdg_x - 4)
+                if bdg_avail > 14 then
+                    love.graphics.setFont(UI.fonts.xs)
+                    local tr_trunc = UI.truncate(UI.fonts.xs, tr_lbl_txt, bdg_avail)
+                    local bw_tr = UI.fonts.xs:getWidth(tr_trunc) + 6
+                    love.graphics.setColor(0.05, 0.16, 0.20, 0.90)
+                    love.graphics.rectangle("fill", bdg_x, cy_top + 1, math.min(bw_tr, bdg_avail), 13)
+                    love.graphics.setColor(0.32, 0.94, 0.98, 1.0)
+                    love.graphics.print(tr_trunc, bdg_x + 3, cy_top + 1)
+                end
+
+                local h_vis_x = math.max(lane_x, cx1 + tr_w - 6)
+                local h_vis_r = math.min(lane_x + lane_draw_w, cx1 + tr_w + 6)
+                in_tr_handle = (h_vis_r > h_vis_x) and UI.in_rect(h_vis_x, cy_top, h_vis_r - h_vis_x, cy_bot - cy_top)
+                if (not menu_blocking) and in_tr_handle and UI.active_id == nil then
+                    UI.set_cursor("sizewe", 6)
+                    UI.set_tooltip(string.format("Drag to resize transition duration: %s (%df)", transition_label(tr_in), tr_dur))
+                end
+            end
+
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(clip.offline and UI.theme.danger or UI.theme.text)
             local badge = (is_comp and "[COMP] " or "") .. (clip.sync_group and "[L] " or "") .. (clip.reverse and "[REV] " or "")
@@ -900,15 +1696,37 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             local text_x = math.max(lane_x + 2, cx1 + (is_sel and 6 or 4))
             local avail_w = (cx1 + cw) - text_x - pad_r
             if avail_w > 6 then
-                love.graphics.print(UI.truncate(UI.fonts.xs, badge .. (clip.name or "Clip") .. spd_tag .. fx_tag, avail_w), text_x, ry + 11)
+                local text_y = tr_in and (ry + 18) or (ry + 11)
+                love.graphics.print(UI.truncate(UI.fonts.xs, badge .. (clip.name or "Clip") .. spd_tag .. fx_tag, avail_w), text_x, text_y)
             end
 
-            -- Hit-test clip left-click (select / razor / drag) AND right-click (context menu — UX-24!)
+            -- Hit-test transition handle, clip left-click (select / razor / drag) AND right-click (context menu — UX-24!)
             local vis_x = math.max(lane_x, cx1)
             local vis_w = math.min(cx1 + cw, lane_x + lane_draw_w) - vis_x
             local in_clip = (vis_w > 0) and UI.in_rect(vis_x, ry + 3, vis_w, VTRACK_H - 7)
 
-            if (not menu_blocking) and in_clip and UI.r_pressed and UI.active_id == nil then
+            if (not menu_blocking) and in_tr_handle and tr_in and UI.pressed and UI.active_id == nil then
+                KTimeline.selected_track_idx = ti
+                KTimeline.selected_clip_id = clip.id
+                KTimeline.selected_scope = "clip"
+                if tr.locked then
+                    KTimeline.drag = { mode = "locked_flash", clip = clip, locked_warn = "Track is locked!" }
+                else
+                    local orig_tr = math.max(1, tonumber(tr_in.duration_frames) or 15)
+                    KTimeline.drag = {
+                        mode = "tr_resize",
+                        track_idx = ti,
+                        track_id = tr.id,
+                        clip_id = clip.id,
+                        clip = clip,
+                        tr = tr_in,
+                        orig_tr_dur = orig_tr,
+                        max_tr_dur = math.max(1, dur),
+                        start_mx = UI.mx,
+                        preview_tr_dur = orig_tr,
+                    }
+                end
+            elseif (not menu_blocking) and in_clip and UI.r_pressed and UI.active_id == nil then
                 KTimeline.selected_track_idx = ti
                 KTimeline.selected_clip_id = clip.id
                 KTimeline.selected_scope = "clip"
@@ -992,8 +1810,14 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             end
         end
 
-        -- Draw Ghost Preview Box if dragging on this track (NEVER mutates live project mid-drag!)
-        if KTimeline.drag and KTimeline.drag.track_idx == ti and KTimeline.drag.mode ~= "scrub" and KTimeline.drag.mode ~= "locked_flash" then
+        -- Draw Ghost Preview Box if dragging a clip on this track (NEVER mutates live project mid-drag!)
+        if KTimeline.drag and KTimeline.drag.track_idx == ti
+            and KTimeline.drag.mode ~= "scrub"
+            and KTimeline.drag.mode ~= "locked_flash"
+            and KTimeline.drag.mode ~= "tr_resize"
+            and KTimeline.drag.mode ~= "ev_move"
+            and KTimeline.drag.mode ~= "ev_resize"
+        then
             local dg = KTimeline.drag
             local gx = frame_to_x(dg.preview_start, lane_x)
             local gw = math.max(8, dg.preview_dur * KTimeline.px_per_frame)
@@ -1068,6 +1892,16 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
         end
         UI.pop_clip()
         ry = ry + ATRACK_H
+    end
+
+    -- Subtle vertical marker lines across tracks for crisp visual alignment with ruler pin triangles
+    for _, m in ipairs(nle.markers or {}) do
+        local mx_m = math.floor(frame_to_x(m.frame or 0, lane_x))
+        if mx_m >= lane_x and mx_m <= lane_x + lane_draw_w then
+            local mc = (type(m.color) == "table" and #m.color >= 3) and m.color or { 235, 190, 50 }
+            love.graphics.setColor(mc[1] / 255, mc[2] / 255, mc[3] / 255, 0.22)
+            love.graphics.rectangle("fill", mx_m, tracks_y, 1, tracks_h)
+        end
     end
 
     -- Magnetic snap guide line during ghost drag
@@ -1180,9 +2014,35 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                     dg.preview_start = math.max(0, dg.orig_start + df)
                     dg.preview_dur = math.max(1, dg.orig_dur - df)
                 end
+            elseif dg.mode == "tr_resize" then
+                local df = math.floor((UI.mx - dg.start_mx) / math.max(0.05, KTimeline.px_per_frame) + 0.5)
+                dg.preview_tr_dur = clamp(dg.orig_tr_dur + df, 1, math.max(1, math.min(240, dg.max_tr_dur or 240)))
+            elseif dg.mode == "ev_move" then
+                local df = math.floor((UI.mx - dg.start_mx) / math.max(0.05, KTimeline.px_per_frame) + 0.5)
+                local raw_seq = math.max(0, (dg.clock_offset or 0) + dg.orig_start + df)
+                local targets = collect_snap_targets(nle, cur_f, nil)
+                if dg.ev_track and dg.ev_track.events then
+                    for oi, oev in ipairs(dg.ev_track.events) do
+                        if oi ~= dg.ev_idx then
+                            local os = (dg.clock_offset or 0) + (oev.start_frame or 0)
+                            targets[#targets + 1] = os
+                            targets[#targets + 1] = os + math.max(1, oev.duration or 1)
+                        end
+                    end
+                end
+                local snapped_seq, sf = apply_snap(raw_seq, targets, snap_tol)
+                dg.preview_start = math.max(0, snapped_seq - (dg.clock_offset or 0))
+                dg.snap_frame = sf
+            elseif dg.mode == "ev_resize" then
+                local df = math.floor((UI.mx - dg.start_mx) / math.max(0.05, KTimeline.px_per_frame) + 0.5)
+                local raw_end_seq = math.max((dg.clock_offset or 0) + dg.orig_start + 1, (dg.clock_offset or 0) + dg.orig_start + dg.orig_dur + df)
+                local targets = collect_snap_targets(nle, cur_f, nil)
+                local snapped_end, sf = apply_snap(raw_end_seq, targets, snap_tol)
+                dg.preview_dur = math.max(1, snapped_end - ((dg.clock_offset or 0) + dg.orig_start))
+                dg.snap_frame = sf
             end
         else
-            -- Commit atomically via Rust `ds_nle_command_json`!
+            -- Commit atomically via Rust `ds_nle_command_json` or `nle.commit_live`!
             if dg.mode == "move" and dg.preview_start ~= dg.orig_start then
                 dispatch("nle.command", { op = "move", track_id = dg.track_id, clip_id = dg.clip_id, new_start = dg.preview_start })
             elseif dg.mode == "roll" and dg.roll_delta ~= 0 and dg.left_clip_id and dg.right_clip_id then
@@ -1204,6 +2064,30 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                 dispatch("nle.command", { op = "slide", track_id = dg.track_id, clip_id = dg.clip_id, delta = dg.preview_start - dg.orig_start })
             elseif dg.mode == "rate" and dg.preview_dur ~= dg.orig_dur then
                 dispatch("nle.command", { op = "rate_stretch", track_id = dg.track_id, clip_id = dg.clip_id, target_duration = dg.preview_dur })
+            elseif dg.mode == "tr_resize" and dg.preview_tr_dur ~= dg.orig_tr_dur and dg.tr then
+                local tid = transition_type_id(dg.tr)
+                dispatch("nle.command", {
+                    op = "set_transition",
+                    track_id = dg.track_id,
+                    clip_id = dg.clip_id,
+                    kind = (tid ~= "" and tid) or "signal_reboot",
+                    transition_type = (tid ~= "" and tid) or "signal_reboot",
+                    glitch_type = (tid ~= "" and tid) or "signal_reboot",
+                    duration_frames = dg.preview_tr_dur,
+                    alignment = dg.tr.alignment or "center",
+                })
+            elseif dg.mode == "ev_move" and dg.ev and dg.preview_start ~= dg.orig_start then
+                dg.ev.start_frame = dg.preview_start
+                dispatch("nle.commit_live")
+            elseif dg.mode == "ev_resize" and dg.ev and dg.preview_dur ~= dg.orig_dur then
+                -- Resize duration strictly WITHOUT reseeding `dg.ev.seed`!
+                dg.ev.duration = math.max(1, dg.preview_dur)
+                local max_ar = math.max(0, dg.ev.duration - 1)
+                if (dg.ev.attack or 0) > max_ar then dg.ev.attack = max_ar end
+                if (dg.ev.release or 0) > math.max(0, max_ar - (dg.ev.attack or 0)) then
+                    dg.ev.release = math.max(0, max_ar - (dg.ev.attack or 0))
+                end
+                dispatch("nle.commit_live")
             end
             KTimeline.drag = nil
         end

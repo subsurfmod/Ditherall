@@ -399,9 +399,152 @@ local function find_effect_by_ref(state, ref)
     return nil
 end
 
+local function glitch_has_procedural_event_tracks(fx)
+    if not fx or fx.kind ~= "AdvancedGlitch" or type(fx.glitch_group) ~= "table" then
+        return false
+    end
+    for _, tr in ipairs(fx.glitch_group.event_tracks or {}) do
+        if type(tr) == "table" and tr.mode ~= nil and tr.mode ~= "authored" then
+            return true
+        end
+    end
+    return false
+end
+
+local function format_glitch_channel_label(fx, path)
+    local p = tostring(path or "")
+    if not fx or fx.kind ~= "AdvancedGlitch" or type(fx.glitch_group) ~= "table" then
+        return p
+    end
+    local gg = fx.glitch_group
+    if p == "master_mix" then return "Master Mix" end
+    if p == "sequence_time_scale" then return "Sequence Time Scale" end
+    if p:sub(1, 6) == "macro." then
+        local mid = p:sub(7)
+        for _, m in ipairs(gg.macros or {}) do
+            if m.id == mid then
+                return "Macro: " .. tostring(m.label or mid)
+            end
+        end
+        return "Macro: " .. mid
+    end
+    if p:sub(1, 4) == "mod." then
+        local mod_id, param_id = p:match("^mod%.([^%.]+)%.(.+)$")
+        if mod_id and param_id then
+            for _, m in ipairs(gg.modules or {}) do
+                if m.id == mod_id then
+                    return tostring(m.name or m.kind or mod_id) .. " · " .. param_id
+                end
+            end
+            return mod_id .. " · " .. param_id
+        end
+    end
+    return p
+end
+
+local function infer_glitch_param_bounds(param_id, val)
+    local pid = tostring(param_id or ""):lower()
+    local v = finite_or(val, 0.0)
+    local lo, hi = 0.0, 1.0
+    if pid == "master_mix" or pid == "amount" or pid == "coverage" or pid == "severity"
+        or pid == "clustering" or pid == "variation" or pid == "probability"
+        or pid:find("prob", 1, true) or pid:find("frac", 1, true) or pid:find("attenuation", 1, true)
+    then
+        lo, hi = 0.0, 1.0
+    elseif pid:find("deg", 1, true) or pid:find("angle", 1, true) or pid:find("rotation", 1, true) then
+        lo, hi = -180.0, 180.0
+    elseif pid == "dx" or pid == "dy" or pid:find("shift", 1, true) or pid:find("offset", 1, true) or pid:find("drift", 1, true) then
+        lo, hi = -128.0, 128.0
+    elseif pid:find("gain", 1, true) or pid:find("strength", 1, true) then
+        lo, hi = 0.0, 8.0
+    elseif pid:find("count", 1, true) or pid:find("thickness", 1, true) or pid:find("block_", 1, true) or pid:find("size", 1, true) or pid:find("frames", 1, true) then
+        lo, hi = 0.0, 128.0
+    else
+        lo = math.min(0.0, v - 1.0)
+        hi = math.max(1.0, v + 1.0)
+    end
+    if v < lo then lo = v end
+    if v > hi then hi = v end
+    return lo, hi
+end
+
+local function build_glitch_animatable_props(fx)
+    if not fx or fx.kind ~= "AdvancedGlitch" or type(fx.glitch_group) ~= "table" then
+        return {}
+    end
+    local gg = fx.glitch_group
+    local out = {}
+    local mm = finite_or(gg.master_mix, 1.0)
+    out[#out + 1] = {
+        path = "master_mix",
+        label = "Master Mix",
+        group = "Glitch Group",
+        unit = "",
+        min = 0.0,
+        max = 1.0,
+        base = mm,
+        evaluated = mm,
+    }
+    if gg.timing_mode == "sequence" or (type(gg.failure_stages) == "table" and #gg.failure_stages > 0) then
+        local sts = finite_or(gg.sequence_time_scale, 1.0)
+        out[#out + 1] = {
+            path = "sequence_time_scale",
+            label = "Sequence Time Scale",
+            group = "Glitch Group",
+            unit = "x",
+            min = 0.05,
+            max = 8.0,
+            base = sts,
+            evaluated = sts,
+        }
+    end
+    for _, mac in ipairs(gg.macros or {}) do
+        if type(mac) == "table" and type(mac.id) == "string" and mac.id ~= "" then
+            local mv = finite_or(mac.value ~= nil and mac.value or mac.default_value, 0.5)
+            out[#out + 1] = {
+                path = "macro." .. mac.id,
+                label = "Macro: " .. tostring(mac.label or mac.id),
+                group = "Glitch Macros",
+                unit = "",
+                min = 0.0,
+                max = 1.0,
+                base = mv,
+                evaluated = mv,
+            }
+        end
+    end
+    for _, m in ipairs(gg.modules or {}) do
+        if type(m) == "table" and type(m.id) == "string" and m.id ~= "" and type(m.params) == "table" then
+            local keys = {}
+            for k, v in pairs(m.params) do
+                if type(k) == "string" and type(v) == "number" and is_finite(v) then
+                    keys[#keys + 1] = k
+                end
+            end
+            table.sort(keys)
+            local mname = tostring(m.name or m.kind or m.id)
+            for _, pid in ipairs(keys) do
+                local pv = m.params[pid]
+                local lo, hi = infer_glitch_param_bounds(pid, pv)
+                out[#out + 1] = {
+                    path = "mod." .. m.id .. "." .. pid,
+                    label = mname .. " · " .. pid,
+                    group = mname,
+                    unit = "",
+                    min = lo,
+                    max = hi,
+                    base = pv,
+                    evaluated = pv,
+                }
+            end
+        end
+    end
+    return out
+end
+
 -- FU-02 / FU-T08: Collect ALL eligible effects for the current Video target
 -- (linked Source Artwork layer effects + Composition Master FX + Clip FX + Track/Master FX)
--- returning items of `{ comp_id, clip_id, scope, owner_id, effect_id, owner_label, effect_name, is_source, fx }`.
+-- returning items of `{ comp_id, clip_id, scope, owner_id, effect_id, owner_label, effect_name, effect_kind, is_glitch, is_source, fx }`.
 local function collect_eligible_effects(target, state)
     local out = {}
     local seen = {}
@@ -410,6 +553,13 @@ local function collect_eligible_effects(target, state)
         local k = fx_ref_key(item)
         if seen[k] then return end
         seen[k] = true
+        if item.fx then
+            item.effect_kind = item.effect_kind or item.fx.kind
+            item.is_glitch = (item.fx.kind == "AdvancedGlitch")
+            if not item.effect_name or item.effect_name == "" then
+                item.effect_name = (item.fx.kind == "AdvancedGlitch") and "Advanced Glitch" or (item.fx.kind or "Effect")
+            end
+        end
         out[#out + 1] = item
     end
 
@@ -550,6 +700,8 @@ local function make_popover_effect_list(eligible_effects)
             effect_id   = ef.effect_id,
             owner_label = ef.owner_label or "",
             effect_name = ef.effect_name or "Effect",
+            effect_kind = ef.effect_kind,
+            is_glitch   = ef.is_glitch == true,
             is_source   = ef.is_source == true,
         }
     end
@@ -730,6 +882,30 @@ end
 local function read_base_fallback(fx, path, fallback)
     if not fx or not path then return fallback or 0.0 end
     if path == "opacity" then return fx.opacity or 1.0 end
+    if fx.kind == "AdvancedGlitch" and type(fx.glitch_group) == "table" then
+        local gg = fx.glitch_group
+        if path == "master_mix" then
+            return finite_or(gg.master_mix, 1.0)
+        elseif path == "sequence_time_scale" then
+            return finite_or(gg.sequence_time_scale, 1.0)
+        elseif path:sub(1, 6) == "macro." then
+            local mid = path:sub(7)
+            for _, mac in ipairs(gg.macros or {}) do
+                if mac.id == mid then
+                    return finite_or(mac.value ~= nil and mac.value or mac.default_value, fallback or 0.5)
+                end
+            end
+        elseif path:sub(1, 4) == "mod." then
+            local mod_id, param_id = path:match("^mod%.([^%.]+)%.(.+)$")
+            if mod_id and param_id then
+                for _, m in ipairs(gg.modules or {}) do
+                    if m.id == mod_id and type(m.params) == "table" and m.params[param_id] ~= nil then
+                        return finite_or(m.params[param_id], fallback or 0.0)
+                    end
+                end
+            end
+        end
+    end
     if path:sub(1, 7) == "dither." and fx.dither_config then
         local dc = fx.dither_config
         local rest = path:sub(8):gsub("^dither%.", "")
@@ -755,49 +931,38 @@ end
 local function collect_target_channels(target, state, eligible_effects, restrict_ref)
     local out = {}
     local list = eligible_effects or collect_eligible_effects(target, state)
+    local function push_fx_channels(ref_info, fx)
+        if not fx then return end
+        local tag = scope_badge(ref_info)
+        local owner = (ref_info.owner_label and ref_info.owner_label ~= "")
+            and (ref_info.owner_label .. " > ") or ""
+        local fx_lbl = fx.name or (fx.kind == "AdvancedGlitch" and "Advanced Glitch") or fx.kind or "Effect"
+        for _, ch in ipairs(fx.animated_channels or {}) do
+            local prop_lbl = format_glitch_channel_label(fx, ch.path)
+            out[#out + 1] = {
+                comp_id     = ref_info.comp_id,
+                clip_id     = ref_info.clip_id,
+                scope       = ref_info.scope,
+                owner_id    = ref_info.owner_id or 0,
+                owner_label = ref_info.owner_label or "",
+                is_source   = ref_info.is_source == true,
+                is_glitch   = (fx.kind == "AdvancedGlitch"),
+                effect_kind = fx.kind,
+                badge       = tag,
+                fx          = fx,
+                ch          = ch,
+                label       = owner .. fx_lbl .. " · " .. prop_lbl,
+            }
+        end
+    end
     if restrict_ref then
         local rfx = find_effect_by_ref(state, restrict_ref)
-        if rfx then
-            local tag = scope_badge(restrict_ref)
-            local owner = (restrict_ref.owner_label and restrict_ref.owner_label ~= "")
-                and (restrict_ref.owner_label .. " > ") or ""
-            for _, ch in ipairs(rfx.animated_channels or {}) do
-                out[#out + 1] = {
-                    comp_id     = restrict_ref.comp_id,
-                    clip_id     = restrict_ref.clip_id,
-                    scope       = restrict_ref.scope,
-                    owner_id    = restrict_ref.owner_id or 0,
-                    owner_label = restrict_ref.owner_label or "",
-                    is_source   = restrict_ref.is_source == true,
-                    badge       = tag,
-                    fx          = rfx,
-                    ch          = ch,
-                    label       = owner .. (rfx.name or rfx.kind or "Effect") .. " · " .. tostring(ch.path),
-                }
-            end
-        end
+        push_fx_channels(restrict_ref, rfx)
         return out
     end
     for _, ef in ipairs(list) do
         local fx = ef.fx or find_effect_by_ref(state, ef)
-        if fx then
-            local tag = scope_badge(ef)
-            local owner = (ef.owner_label and ef.owner_label ~= "") and (ef.owner_label .. " > ") or ""
-            for _, ch in ipairs(fx.animated_channels or {}) do
-                out[#out + 1] = {
-                    comp_id     = ef.comp_id,
-                    clip_id     = ef.clip_id,
-                    scope       = ef.scope,
-                    owner_id    = ef.owner_id or 0,
-                    owner_label = ef.owner_label or "",
-                    is_source   = ef.is_source == true,
-                    badge       = tag,
-                    fx          = fx,
-                    ch          = ch,
-                    label       = owner .. (fx.name or fx.kind or "Effect") .. " · " .. tostring(ch.path),
-                }
-            end
-        end
+        push_fx_channels(ef, fx)
     end
     return out
 end
@@ -1338,12 +1503,29 @@ local function build_keyframes_rows(target, state, eligible_effects, cur_f)
     if not MotionWS.only_animated then
         local active_ref = MotionWS.active_fx_ref
         if active_ref then
-            local props = fetch_animatable_props_cached(
+            local rust_props = fetch_animatable_props_cached(
                 state, active_ref.comp_id, active_ref.clip_id,
                 active_ref.scope, active_ref.owner_id or 0, active_ref.effect_id, cur_f
-            )
+            ) or {}
             local afx = find_effect_by_ref(state, active_ref)
-            if props and #props > 0 and afx then
+            -- Merge AdvancedGlitch group/macro/module properties (`master_mix`, `macro.<id>`, `mod.<module_id>.<param_id>`)
+            local props = {}
+            local seen_p = {}
+            for _, pr in ipairs(rust_props) do
+                if pr and pr.path and not seen_p[pr.path] then
+                    seen_p[pr.path] = true
+                    props[#props + 1] = pr
+                end
+            end
+            if afx and afx.kind == "AdvancedGlitch" then
+                for _, gpr in ipairs(build_glitch_animatable_props(afx)) do
+                    if not seen_p[gpr.path] then
+                        seen_p[gpr.path] = true
+                        props[#props + 1] = gpr
+                    end
+                end
+            end
+            if #props > 0 and afx then
                 local unan = {}
                 for _, pr in ipairs(props) do
                     local pk = string.format("%s|%s|%s|%s|%s",
@@ -1690,7 +1872,9 @@ local function infer_wrap_period(curve_res, ch, path)
         return math.pi * 2.0
     elseif p:find("phase_turns", 1, true) then
         return 1.0
-    elseif p:find("hue_shift", 1, true) or p:find("hue_rot_deg", 1, true) or p:find("angle_deg", 1, true) then
+    elseif p:find("hue_shift", 1, true) or p:find("hue_rot_deg", 1, true) or p:find("angle_deg", 1, true)
+        or p:find("rotation_deg", 1, true) or p:find("direction_deg", 1, true)
+    then
         return 360.0
     end
     return nil
@@ -2357,7 +2541,7 @@ local function draw_driver_editor_section(lx, ly, col_w, sel, fx, ch, cur_pt, wo
         ly = ly + eh + 4
     end
 
-    -- Channel actions row (Enable, Bake, Copy, Paste, Clear — wraps cleanly!)
+    -- Channel actions row (Enable, Bake, Copy, Paste, Clear + Bake Events -> Keys for AdvancedGlitch procedural tracks!)
     local ch_actions = {
         { id = "en",    label = (not ch or ch.enabled ~= false) and "Ch: ON" or "Ch: OFF", active = (ch ~= nil and ch.enabled ~= false) },
         { id = "bake",  label = "Bake" },
@@ -2365,6 +2549,9 @@ local function draw_driver_editor_section(lx, ly, col_w, sel, fx, ch, cur_pt, wo
         { id = "paste", label = "Paste", active = (MotionWS._clipboard_ch ~= nil) },
         { id = "clear", label = "Clear", danger = true },
     }
+    if glitch_has_procedural_event_tracks(fx) then
+        ch_actions[#ch_actions + 1] = { id = "bake_glitch_events", label = "Bake Events -> Keys", primary = true }
+    end
     local ca, ca_h = wrap_chip_row("pdrv_act", ch_actions, nil, lx, ly, col_w - 4, { h = 20, pad_x = 10 })
     ly = ly + ca_h
     if ca == "en" and ch then
@@ -2378,6 +2565,17 @@ local function draw_driver_editor_section(lx, ly, col_w, sel, fx, ch, cur_pt, wo
             effect_id = sel.effect_id, path = sel.path,
             start_frame = work_in, end_frame = work_in + period_f - 1,
         })
+    elseif ca == "bake_glitch_events" then
+        dispatch("glitch.bake_events", {
+            comp_id = sel.comp_id, clip_id = sel.clip_id,
+            scope = sel.scope, owner_id = sel.owner_id or 0,
+            effect_id = sel.effect_id, path = sel.path,
+            start_frame = work_in, end_frame = work_in + period_f - 1,
+            bake_to_keys = true,
+        })
+        MotionWS._eval_cache_rev = nil
+        MotionWS._curve_cache_rev = nil
+        MotionWS._props_cache_rev = nil
     elseif ca == "copy" and ch then
         MotionWS._clipboard_ch = make_or_clone_channel(sel, ch)
     elseif ca == "paste" and MotionWS._clipboard_ch then
@@ -3443,7 +3641,30 @@ local function draw_drivers_view(x, y, w, h, target, state, dispatch, eligible_e
             if UI.button("pdrv_empty_add", "+ Add Property…", lx, ly, add_w, 22, { primary = true, font = f, align = "center" }) then
                 Popovers.open_add_anim_prop({ x = lx, y = ly, w = add_w, h = 22 }, make_popover_effect_list(eligible_effects), state)
             end
-            ly = ly + 28
+            local active_afx = MotionWS.active_fx_ref and find_effect_by_ref(state, MotionWS.active_fx_ref) or nil
+            if active_afx and glitch_has_procedural_event_tracks(active_afx) then
+                local bake_w = math.min(170, math.max(120, col_w - add_w - 14))
+                local bx_b = (lx + add_w + 6 + bake_w <= lx + col_w - 4) and (lx + add_w + 6) or lx
+                local by_b = (bx_b == lx) and (ly + 26) or ly
+                if UI.button("pdrv_empty_bake_ev", "Bake Events -> Keys", bx_b, by_b, bake_w, 22, { font = f, align = "center", tooltip = "Bake procedural AdvancedGlitch event tracks into editable keyframes" }) then
+                    dispatch("glitch.bake_events", {
+                        comp_id = MotionWS.active_fx_ref.comp_id,
+                        clip_id = MotionWS.active_fx_ref.clip_id,
+                        scope = MotionWS.active_fx_ref.scope,
+                        owner_id = MotionWS.active_fx_ref.owner_id or 0,
+                        effect_id = MotionWS.active_fx_ref.effect_id,
+                        start_frame = work_in,
+                        end_frame = work_in + period_f - 1,
+                        bake_to_keys = true,
+                    })
+                    MotionWS._eval_cache_rev = nil
+                    MotionWS._curve_cache_rev = nil
+                    MotionWS._props_cache_rev = nil
+                end
+                ly = by_b + 28
+            else
+                ly = ly + 28
+            end
 
             local restrict_ref = MotionWS.active_fx_ref
             local existing = collect_target_channels(target, state, eligible_effects, restrict_ref)
@@ -3467,6 +3688,29 @@ local function draw_drivers_view(x, y, w, h, target, state, dispatch, eligible_e
                         })
                     end
                     ly = ly + 24
+                end
+            elseif active_afx and active_afx.kind == "AdvancedGlitch" then
+                local gprops = build_glitch_animatable_props(active_afx)
+                if #gprops > 0 then
+                    UI.set_color(UI.theme.accent or UI.theme.text)
+                    love.graphics.print(UI.truncate(f, "GLITCH PROPERTIES (click to animate/drive):", col_w - 6), lx, ly)
+                    ly = ly + 17
+                    local max_show = math.min(#gprops, 12)
+                    for i = 1, max_show do
+                        local pr = gprops[i]
+                        local lbl = string.format("%s  (%s)", pr.label, pr.path)
+                        if UI.button("pdrv_gpick_" .. i, UI.truncate(f, lbl, col_w - 18), lx, ly, col_w - 8, 21, { ghost = true, font = f, align = "left" }) then
+                            dispatch("motion.select_property", {
+                                comp_id = restrict_ref.comp_id, clip_id = restrict_ref.clip_id,
+                                scope = restrict_ref.scope, owner_id = restrict_ref.owner_id or 0,
+                                owner_label = restrict_ref.owner_label, is_source = restrict_ref.is_source,
+                                effect_id = restrict_ref.effect_id, effect_name = restrict_ref.effect_name,
+                                path = pr.path, label = pr.label, min = pr.min, max = pr.max, default = pr.base, base = pr.base,
+                                keep_tab = true,
+                            })
+                        end
+                        ly = ly + 23
+                    end
                 end
             end
             return ly

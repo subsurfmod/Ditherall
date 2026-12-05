@@ -243,6 +243,20 @@ fn validate_effect_stack(
                 fx.name, raw_k
             ));
         }
+        if fx.kind == EffectKind::AdvancedGlitch {
+            if let Some(ref grp) = fx.glitch_group {
+                let rep = crate::glitch::validate_glitch_group(grp);
+                warns.extend(rep.warnings);
+                if !rep.ok {
+                    return Err(format!(
+                        "Effect '{}' (id {}) in {stack_label} has invalid glitch_group: {}",
+                        fx.name,
+                        fx.id,
+                        rep.errors.join("; ")
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -868,8 +882,34 @@ pub fn parse_project_str_staged(
     }
 
     let (mut proj, migrated_from, src_fmt) = if format_str == DITH_FORMAT_ID && schema_ver >= 3 {
-        // Pre-preserve any unknown future effect kind strings as disabled placeholders (SAVE-05)
+        // Pre-preserve any unknown future effect kind strings and unknown GlitchModuleKind entries as disabled placeholders (SAVE-05 / GLT-063)
         let mut val_mut = val;
+        fn tag_unknown_glitch_group(v: &mut serde_json::Value) {
+            let Some(gmap) = v.as_object_mut() else {
+                return;
+            };
+            let Some(mods) = gmap.get_mut("modules").and_then(|m| m.as_array_mut()) else {
+                return;
+            };
+            for mval in mods.iter_mut() {
+                let Some(mmap) = mval.as_object_mut() else {
+                    continue;
+                };
+                let Some(kind_str) = mmap.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()) else {
+                    continue;
+                };
+                if crate::glitch::GlitchModuleKind::from_id(&kind_str) == crate::glitch::GlitchModuleKind::Unknown {
+                    if !mmap.contains_key("unknown_raw_json") {
+                        let raw_snapshot = serde_json::Value::Object(mmap.clone());
+                        mmap.insert("unknown_raw_json".into(), raw_snapshot);
+                    }
+                    if !mmap.contains_key("unknown_kind_raw") && kind_str != "unknown" {
+                        mmap.insert("unknown_kind_raw".into(), serde_json::Value::String(kind_str));
+                    }
+                    mmap.insert("enabled".into(), serde_json::Value::Bool(false));
+                }
+            }
+        }
         fn tag_unknown_effects(v: &mut serde_json::Value) {
             match v {
                 serde_json::Value::Object(map) => {
@@ -886,7 +926,11 @@ pub fn parse_project_str_staged(
                     }
                     for (k, child) in map.iter_mut() {
                         // Preserve opaque user metadata in `extra` untouched across save cycles
-                        if k == "extra" {
+                        if k == "extra" || k == "unknown_raw_json" {
+                            continue;
+                        }
+                        if k == "glitch_group" {
+                            tag_unknown_glitch_group(child);
                             continue;
                         }
                         tag_unknown_effects(child);

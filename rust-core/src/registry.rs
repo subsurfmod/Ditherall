@@ -2470,5 +2470,42 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("hue_step", "Chromatic Shift", "Color", 0.12, -0.5, 0.5, "turns", false, "Per-copy HSV rainbow silhouette separation"),
             ],
         },
+        // 63. Advanced Glitch & Signal Corruption (G-002, §§0-22)
+        EffectSchema {
+            kind: "AdvancedGlitch".into(),
+            label: "Advanced Glitch & Signal Corruption".into(),
+            category: "Signal & Glitch".into(),
+            renderer_version: 2,
+            supports_mask: true,
+            supports_gradient: false,
+            supports_history: true,
+            has_basic_toggle: false,
+            params: vec![
+                p_float("master_mix", "Master Mix", "Glitch Group", 1.0, 0.0, 1.0, "", false, "Group-level wet/dry blend (0 = exact bypass)"),
+                p_int("seed", "Seed", "Glitch Group", 4287, 0, 16777215, "", false, "Deterministic group PRNG seed"),
+                p_choice("clock", "Event Clock", "Timing", "source", &[
+                    ("source", "Source Frame"),
+                    ("clip_local", "Clip Local"),
+                    ("composition", "Composition"),
+                    ("project", "Project Timeline"),
+                ], false, "Clock domain driving glitch events and failure sequences"),
+                p_choice("timing_mode", "Timing Mode", "Timing", "manual", &[
+                    ("manual", "Manual"),
+                    ("events", "Event Tracks"),
+                    ("sequence", "Failure Sequence"),
+                ], false, "Manual continuous, event-burst gated, or staged failure sequence"),
+                p_choice("output_view", "Output View", "Diagnostics", "combined", &[
+                    ("combined", "Combined Image"),
+                    ("damage_mask", "Damage Mask"),
+                    ("signal", "Synthetic Signal"),
+                    ("emission", "HDR Emission"),
+                    ("regions", "Region IDs"),
+                    ("flow_debug", "Optical Flow Debug"),
+                    ("block_state", "Block State"),
+                ], false, "Live diagnostic visualization view"),
+                p_bool("preview_flash_attenuate", "Preview Flash Guard", "Safety", false, false, "Attenuate preview peak flashes without modifying exports"),
+                p_int("preview_ref_frame", "Preview Ref Frame", "Timing", 0, -1000, 100000, "f", false, "Still-image reference frame for previewing event/sequence presets"),
+            ],
+        },
     ]
 }

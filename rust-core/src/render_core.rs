@@ -457,8 +457,8 @@ pub fn separable_gaussian_rgb(src: &[[f32; 3]], w: u32, h: u32, sigma: f32) -> V
     if sigma < 0.2 || w == 0 || h == 0 || src.len() != (w as usize) * (h as usize) {
         return src.to_vec();
     }
-    // For larger sigmas (> 4 px), downsample 2x, blur with sigma/2, and bilinearly upsample (fast pyramid!)
-    if sigma > 4.0 && w >= 16 && h >= 16 {
+    // For larger sigmas (> 2.5 px), downsample 2x, blur with sigma/2, and bilinearly upsample (fast pyramid!)
+    if sigma > 2.5 && w >= 16 && h >= 16 {
         let hw = (w / 2).max(1);
         let hh = (h / 2).max(1);
         let mut small = vec![[0.0f32; 3]; (hw as usize) * (hh as usize)];
@@ -514,18 +514,47 @@ pub fn separable_gaussian_rgb(src: &[[f32; 3]], w: u32, h: u32, sigma: f32) -> V
     let mut tmp = vec![[0.0f32; 3]; src.len()];
     let mut out = vec![[0.0f32; 3]; src.len()];
 
+    let ru = r as usize;
     tmp.par_chunks_exact_mut(wi)
         .enumerate()
         .for_each(|(y, dst_row)| {
             let srow = &src[y * wi..(y + 1) * wi];
-            for x in 0..wi {
-                let mut a0 = srow[x][0] * k[0];
-                let mut a1 = srow[x][1] * k[0];
-                let mut a2 = srow[x][2] * k[0];
-                for d in 1..=r {
-                    let xl = (x as i32 - d).clamp(0, wi as i32 - 1) as usize;
-                    let xr = (x as i32 + d).clamp(0, wi as i32 - 1) as usize;
-                    let wgt = k[d as usize];
+            let k0 = k[0];
+            let mid_end = wi.saturating_sub(ru);
+            for x in 0..ru.min(wi) {
+                let mut a0 = srow[x][0] * k0;
+                let mut a1 = srow[x][1] * k0;
+                let mut a2 = srow[x][2] * k0;
+                for d in 1..=ru {
+                    let xl = x.saturating_sub(d);
+                    let xr = (x + d).min(wi - 1);
+                    let wgt = k[d];
+                    a0 += (srow[xl][0] + srow[xr][0]) * wgt;
+                    a1 += (srow[xl][1] + srow[xr][1]) * wgt;
+                    a2 += (srow[xl][2] + srow[xr][2]) * wgt;
+                }
+                dst_row[x] = [a0, a1, a2];
+            }
+            for x in ru..mid_end {
+                let mut a0 = srow[x][0] * k0;
+                let mut a1 = srow[x][1] * k0;
+                let mut a2 = srow[x][2] * k0;
+                for d in 1..=ru {
+                    let wgt = k[d];
+                    a0 += (srow[x - d][0] + srow[x + d][0]) * wgt;
+                    a1 += (srow[x - d][1] + srow[x + d][1]) * wgt;
+                    a2 += (srow[x - d][2] + srow[x + d][2]) * wgt;
+                }
+                dst_row[x] = [a0, a1, a2];
+            }
+            for x in mid_end.max(ru.min(wi))..wi {
+                let mut a0 = srow[x][0] * k0;
+                let mut a1 = srow[x][1] * k0;
+                let mut a2 = srow[x][2] * k0;
+                for d in 1..=ru {
+                    let xl = x.saturating_sub(d);
+                    let xr = (x + d).min(wi - 1);
+                    let wgt = k[d];
                     a0 += (srow[xl][0] + srow[xr][0]) * wgt;
                     a1 += (srow[xl][1] + srow[xr][1]) * wgt;
                     a2 += (srow[xl][2] + srow[xr][2]) * wgt;

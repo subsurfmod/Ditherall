@@ -360,7 +360,7 @@ local function apply_desired_cursor()
 end
 
 function UI.draw_tooltip(W, H)
-    if not UI.show_tips or not UI.tooltip or UI.tooltip == "" then
+    if not UI.show_tips or UI.active_id ~= nil or not UI.tooltip or UI.tooltip == "" then
         UI._tip_last = nil
         return
     end

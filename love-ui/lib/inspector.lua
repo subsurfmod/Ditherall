@@ -841,7 +841,7 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 if drvc and open_drv_fn then
                     open_drv_fn(layer, p.id, p.label, p.min, p.max, def, { x = x + w - 22, y = cy, w = 22, h = 22 }, format_unit_suffix(p.unit))
                 elseif kfc then
-                    local kf_val = (kstate == "on" or kstate == "between") and ((type(ev_num) == "number") and ev_num or shown) or shown
+                    local kf_val = (kstate == "key" or kstate == "track") and ((type(ev_num) == "number") and ev_num or shown) or shown
                     toggle_kf_fn(layer, p.id, kf_val)
                     if not callbacks.authoritative_kf then
                         changed = true
@@ -1019,7 +1019,7 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
                 if drvc and open_drv_fn then
                     open_drv_fn(p.id, p.label, p.min, p.max, def, { x = x + w - 22, y = cy, w = 22, h = 22 }, format_unit_suffix(p.unit))
                 elseif kfc then
-                    local kf_val = (kstate == "on" or kstate == "between") and ((type(ev_num) == "number") and ev_num or cur_v) or cur_v
+                    local kf_val = (kstate == "key" or kstate == "track") and ((type(ev_num) == "number") and ev_num or cur_v) or cur_v
                     toggle_kf_fn(p.id, kf_val)
                     if not callbacks.authoritative_kf then
                         changed = true

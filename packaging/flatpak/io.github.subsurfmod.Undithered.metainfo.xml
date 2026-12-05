@@ -86,6 +86,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="3.0.0" date="2026-12-05">
+      <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v3.0.0</url>
+      <description>
+        <p>Undithered Studio v3.0.0 introduces the full Advanced Glitch &amp; Signal Corruption engine (26 core modules + Codec Lab, scene-linear HDR pipeline, wgpu/Vulkan compute shaders, 11 two-source glitch transitions, and Timeline Events lane), expands the catalog to 101 built-in presets including Blackwall Breach and 19 Glitch + Dither Engine hybrids, adds active Video Editor RAM Preview Frame Caching for smooth high-resolution playback, and delivers major engine-wide CPU/memory optimizations.</p>
+      </description>
+    </release>
     <release version="2.1.0" date="2026-12-05">
       <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v2.1.0</url>
       <description>

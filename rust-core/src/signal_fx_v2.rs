@@ -235,13 +235,17 @@ pub fn fx_rutt_etra_v2(
     };
 
     // Draw an anti-aliased segment (x0,y0,z0) -> (x1,y1,z1) with depth/horizon occlusion
+    let r_in = (half_t - 0.55).max(0.0);
+    let r_out = half_t + 0.65;
+    let r_out2 = r_out * r_out;
+    let r_ceil = (half_t + 1.0).ceil() as i32;
     let mut draw_seg = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, col: [f32; 3]| {
         let dx = x1 - x0;
         let dy = y1 - y0;
         let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
-        let r_ceil = (half_t + 1.0).ceil() as i32;
-        for s in 0..=steps {
-            let t = s as f32 / steps as f32;
+        let inv_steps = 1.0 / steps as f32;
+        for s in 1..=steps {
+            let t = s as f32 * inv_steps;
             let px = x0 + dx * t;
             let py = y0 + dy * t;
             let pz = z0 + (z1 - z0) * t;
@@ -250,13 +254,20 @@ pub fn fx_rutt_etra_v2(
             let iy0 = (py.floor() as i32 - r_ceil).max(0);
             let iy1 = (py.ceil() as i32 + r_ceil).min(hi as i32 - 1);
             for iy in iy0..=iy1 {
+                let ddy = iy as f32 - py;
+                let ddy2 = ddy * ddy;
+                let row_off = iy as usize * wi;
                 for ix in ix0..=ix1 {
-                    let dist = (ix as f32 - px).hypot(iy as f32 - py);
-                    let cov = 1.0 - smoothstep((half_t - 0.55).max(0.0), half_t + 0.65, dist);
+                    let ddx = ix as f32 - px;
+                    let d2 = ddx * ddx + ddy2;
+                    if d2 >= r_out2 {
+                        continue;
+                    }
+                    let cov = 1.0 - smoothstep(r_in, r_out, d2.sqrt());
                     if cov <= 1e-3 {
                         continue;
                     }
-                    let idx = iy as usize * wi + ix as usize;
+                    let idx = row_off + ix as usize;
                     if !additive && occlusion == "zbuffer" && pz > zbuf[idx] + 0.002 {
                         continue;
                     }
@@ -269,9 +280,10 @@ pub fn fx_rutt_etra_v2(
                         out_rgb[idx][2] = (out_rgb[idx][2] + col[2] * cov).min(1.0);
                         out_a[idx] = (out_a[idx] + cov).min(1.0);
                     } else {
-                        out_rgb[idx][0] = out_rgb[idx][0] * (1.0 - cov) + col[0] * cov;
-                        out_rgb[idx][1] = out_rgb[idx][1] * (1.0 - cov) + col[1] * cov;
-                        out_rgb[idx][2] = out_rgb[idx][2] * (1.0 - cov) + col[2] * cov;
+                        let inv_c = 1.0 - cov;
+                        out_rgb[idx][0] = out_rgb[idx][0] * inv_c + col[0] * cov;
+                        out_rgb[idx][1] = out_rgb[idx][1] * inv_c + col[1] * cov;
+                        out_rgb[idx][2] = out_rgb[idx][2] * inv_c + col[2] * cov;
                         out_a[idx] = out_a[idx].max(cov);
                     }
                 }
@@ -400,13 +412,15 @@ pub fn fx_rutt_etra_v2(
     }
 
     let mut out = vec![0u8; n * 4];
-    for i in 0..n {
-        let o = i * 4;
-        out[o] = (out_rgb[i][0].clamp(0.0, 1.0) * 255.0).round() as u8;
-        out[o + 1] = (out_rgb[i][1].clamp(0.0, 1.0) * 255.0).round() as u8;
-        out[o + 2] = (out_rgb[i][2].clamp(0.0, 1.0) * 255.0).round() as u8;
-        out[o + 3] = (out_a[i].clamp(0.0, 1.0) * 255.0).round() as u8;
-    }
+    out.par_chunks_exact_mut(4)
+        .zip(out_rgb.par_iter())
+        .zip(out_a.par_iter())
+        .for_each(|((px, rgb), &a)| {
+            px[0] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            px[3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        });
 
     if glow > 0.02 {
         let cfg = GlowSettings {
@@ -498,14 +512,33 @@ fn blur_1d_h(src: &[f32], w: usize, h: usize, radius: f32) -> Vec<f32> {
     }
     for v in &mut k { *v /= sum; }
     let mut out = vec![0.0f32; w * h];
+    let ru = r as usize;
     out.par_chunks_exact_mut(w).enumerate().for_each(|(y, dst)| {
         let row = &src[y * w..(y + 1) * w];
-        for x in 0..w {
-            let mut acc = row[x] * k[0];
-            for d in 1..=r {
-                let xl = (x as i32 - d).clamp(0, w as i32 - 1) as usize;
-                let xr = (x as i32 + d).clamp(0, w as i32 - 1) as usize;
-                acc += (row[xl] + row[xr]) * k[d as usize];
+        let k0 = k[0];
+        let mid_end = w.saturating_sub(ru);
+        for x in 0..ru.min(w) {
+            let mut acc = row[x] * k0;
+            for d in 1..=ru {
+                let xl = x.saturating_sub(d);
+                let xr = (x + d).min(w - 1);
+                acc += (row[xl] + row[xr]) * k[d];
+            }
+            dst[x] = acc;
+        }
+        for x in ru..mid_end {
+            let mut acc = row[x] * k0;
+            for d in 1..=ru {
+                acc += (row[x - d] + row[x + d]) * k[d];
+            }
+            dst[x] = acc;
+        }
+        for x in mid_end.max(ru.min(w))..w {
+            let mut acc = row[x] * k0;
+            for d in 1..=ru {
+                let xl = x.saturating_sub(d);
+                let xr = (x + d).min(w - 1);
+                acc += (row[xl] + row[xr]) * k[d];
             }
             dst[x] = acc;
         }
@@ -606,16 +639,21 @@ pub fn fx_chroma_delay_v2(
     let mut cb_p = vec![0.0f32; n];
     let mut cr_p = vec![0.0f32; n];
 
-    for i in 0..n {
-        let o = i * 4;
-        let r = src[o] as f32 / 255.0;
-        let g = src[o + 1] as f32 / 255.0;
-        let b = src[o + 2] as f32 / 255.0;
-        let yv = kr * r + kg * g + kb * b;
-        y_p[i] = yv;
-        cb_p[i] = 0.5 * (b - yv) / (1.0 - kb);
-        cr_p[i] = 0.5 * (r - yv) / (1.0 - kr);
-    }
+    let inv_cb = 0.5 / (1.0 - kb);
+    let inv_cr = 0.5 / (1.0 - kr);
+    y_p.par_iter_mut()
+        .zip(cb_p.par_iter_mut())
+        .zip(cr_p.par_iter_mut())
+        .zip(src.par_chunks_exact(4))
+        .for_each(|(((yd, cbd), crd), px)| {
+            let r = px[0] as f32 * (1.0 / 255.0);
+            let g = px[1] as f32 * (1.0 / 255.0);
+            let b = px[2] as f32 * (1.0 / 255.0);
+            let yv = kr * r + kg * g + kb * b;
+            *yd = yv;
+            *cbd = (b - yv) * inv_cb;
+            *crd = (r - yv) * inv_cr;
+        });
 
     // Real spatial chroma subsampling
     let (sx, sy) = match sub {
@@ -1510,15 +1548,18 @@ pub fn fx_jpeg_dct_v2(
     let mut y_p = vec![0.0f32; n];
     let mut cb_p = vec![0.0f32; n];
     let mut cr_p = vec![0.0f32; n];
-    for i in 0..n {
-        let o = i * 4;
-        let r = src[o] as f32;
-        let g = src[o + 1] as f32;
-        let b = src[o + 2] as f32;
-        y_p[i] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
-        cb_p[i] = -0.168736 * r - 0.331264 * g + 0.5 * b;
-        cr_p[i] = 0.5 * r - 0.418688 * g - 0.081312 * b;
-    }
+    y_p.par_iter_mut()
+        .zip(cb_p.par_iter_mut())
+        .zip(cr_p.par_iter_mut())
+        .zip(src.par_chunks_exact(4))
+        .for_each(|(((yd, cbd), crd), px)| {
+            let r = px[0] as f32;
+            let g = px[1] as f32;
+            let b = px[2] as f32;
+            *yd = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+            *cbd = -0.168736 * r - 0.331264 * g + 0.5 * b;
+            *crd = 0.5 * r - 0.418688 * g - 0.081312 * b;
+        });
 
     // Real spatial chroma subsampling BEFORE block DCT (Audit §7.6!)
     let (sx, sy) = match sub {
@@ -1549,8 +1590,9 @@ pub fn fx_jpeg_dct_v2(
                 if rh == 0 {
                     return (y_start, strip);
                 }
+                let mut blk_buf = [0.0f32; 256];
+                let blk = &mut blk_buf[..bsz * bsz];
                 for bx in 0..bx_cnt {
-                    let mut blk = vec![0.0f32; bsz * bsz];
                     for ly in 0..bsz {
                         let sy_i = ((by * bsz + ly) as isize - oy as isize).clamp(0, hi as isize - 1) as usize;
                         for lx in 0..bsz {
@@ -1559,7 +1601,7 @@ pub fn fx_jpeg_dct_v2(
                         }
                     }
                     let drop = drop_prob > 1e-4 && krita_noise_2d(bx as i32, by as i32, seed) < drop_prob;
-                    dct_quant_idct_nxn(&mut blk, bsz, &cmat, q_scale, hf_cutoff, ringing, drop);
+                    dct_quant_idct_nxn(blk, bsz, &cmat, q_scale, hf_cutoff, ringing, drop);
                     for ly in 0..bsz {
                         let py = (by * bsz + ly) as isize - oy as isize;
                         if py < y_start as isize || py >= y_end as isize { continue; }
