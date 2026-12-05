@@ -9,38 +9,90 @@
 </p>
 
 <p align="center">
-  <a href="docs/user-manual.html"><strong>Full HTML User Manual</strong></a> ·
-  <a href="https://github.com/subsurfmod/Undithered/releases/latest"><strong>Download Releases</strong></a>
+  <a href="https://github.com/subsurfmod/Undithered/releases/latest"><strong>Download Releases</strong></a> ·
+  <a href="docs/user-manual.html"><strong>User Manual (HTML)</strong></a>
 </p>
 
 ---
 
 ## Showcase
 
-![Spectral Phosphor Synthesis](docs/showcase/spectral_phosphor_knight.gif)
-*Animated Spectral Phosphor wave-carrier synthesis and bloom rendered as a seamless loop.*
+<p align="center">
+  <img src="docs/showcase/spectral_phosphor_knight.gif" alt="Spectral Phosphor Synthesis" width="720" />
+  <br />
+  <em>Animated Spectral Phosphor wave-carrier synthesis and bloom rendered as a seamless loop.</em>
+</p>
 
-![Monochrome CRT Loop](docs/showcase/monochrome_crt_loop.gif)
-*Curved monochrome CRT phosphor beam emulation with rolling scanlines and halation.*
+<p align="center">
+  <img src="docs/showcase/monochrome_crt_loop.gif" alt="Monochrome CRT Loop" width="720" />
+  <br />
+  <em>Curved monochrome CRT phosphor beam emulation with rolling scanlines and halation.</em>
+</p>
 
-![VHS CCTV Overlay & Handheld Shake](docs/showcase/vhs_cctv_corridor.gif)
-*Customizable VHS Camcorder / Security CCTV overlay with live ticking timecode, physical tape static, and smooth handheld shake.*
+<p align="center">
+  <img src="docs/showcase/vhs_cctv_corridor.gif" alt="VHS CCTV Overlay &amp; Handheld Shake" width="380" />
+  <br />
+  <em>Customizable VHS Camcorder / Security CCTV overlay with live ticking timecode, physical tape static, and smooth handheld shake.</em>
+</p>
 
-| CRT Split Comparison | Duotone Dither Split | Crimson Dither Close-Up |
-|---|---|---|
-| ![CRT Compare](docs/showcase/crt_compare.png)<br>*Live Before/After split comparing original footage against CRT scanlines & halation.* | ![Cyberpunk Dither Split](docs/showcase/cyberpunk_dither_split.png)<br>*Real-time Before/After split comparing raw footage with crimson duotone dithering.* | ![Crimson Dither Close-Up](docs/showcase/crimson_dither_closeup.png)<br>*High-contrast crimson halftone/dither detail with crisp edge preservation.* |
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/showcase/crt_compare.png" alt="CRT Split Comparison" width="100%" />
+      <br />
+      <em>Live Before/After split comparing original footage against CRT scanlines &amp; halation.</em>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/showcase/cyberpunk_dither_split.png" alt="Duotone Dither Split" width="100%" />
+      <br />
+      <em>Real-time Before/After split comparing raw footage with crimson duotone dithering.</em>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/showcase/crimson_dither_closeup.png" alt="Crimson Dither Close-Up" width="100%" />
+      <br />
+      <em>High-contrast crimson halftone/dither detail with crisp edge preservation.</em>
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Workspace
 
-| Image Workspace | Video Editorial Workspace |
-|---|---|
-| ![Image Workspace](docs/showcase/ui_image_workspace.png)<br>*Non-destructive layer stack, composable FX inspector, masks, and live viewport.* | ![Video Workspace](docs/showcase/ui_video_workspace.png)<br>*Multi-track NLE timeline, grabbable playhead, keyframes, drivers, and live VHS/shake FX.* |
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/showcase/ui_image_workspace.png" alt="Image Workspace" width="100%" />
+      <br />
+      <strong>Image Workspace</strong> — <em>Non-destructive layer stack, composable FX inspector, masks, and live viewport.</em>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/showcase/ui_video_workspace.png" alt="Video Editorial Workspace" width="100%" />
+      <br />
+      <strong>Video Workspace</strong> — <em>Multi-track NLE timeline, grabbable playhead, keyframes, drivers, and live VHS/shake FX.</em>
+    </td>
+  </tr>
+</table>
 
-| Preset Library | Home & Templates | Themes & Preferences |
-|---|---|---|
-| ![Preset Library](docs/showcase/ui_preset_library.png)<br>*53 unpacked multi-stage FX recipes with instant previews.* | ![Home Workspace](docs/showcase/ui_home_welcome.png)<br>*Crash recovery, recent `.dith` projects, and starter templates.* | ![Preferences & Themes](docs/showcase/ui_preferences_themes.png)<br>*Dark/Light themes, UI scaling, and Vulkan/DX12 GPU controls.* |
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/showcase/ui_preset_library.png" alt="Preset Library" width="100%" />
+      <br />
+      <strong>Preset Library</strong> — <em>53 unpacked multi-stage FX recipes with instant previews.</em>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/showcase/ui_home_welcome.png" alt="Home &amp; Templates" width="100%" />
+      <br />
+      <strong>Home &amp; Templates</strong> — <em>Crash recovery, recent <code>.dith</code> projects, and starter templates.</em>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/showcase/ui_preferences_themes.png" alt="Themes &amp; Preferences" width="100%" />
+      <br />
+      <strong>Preferences &amp; Themes</strong> — <em>Dark/Light themes, UI scaling, and Vulkan/DX12 GPU controls.</em>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -53,9 +105,9 @@
 - **Windows 10/11 (x64):** Download `Undithered-2.1.0-win64-Setup.exe`, `Undithered-2.1.0-win64-Portable.exe`, or `Undithered-2.1.0-win64-Portable.zip` from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest).
 - **From source:** `./run.sh` (requires Rust, LÖVE 11.5, and FFmpeg).
 
-## Documentation
+## User Manual
 
-For the full reference covering all 64 FX layers, 53 dithering/signal algorithms, 53 presets, VHS/CRT & camera shake parameters, animation drivers, CLI usage, and shortcuts, open **[docs/user-manual.html](docs/user-manual.html)** (or press **`F1`** / **Help → User Manual** inside the app).
+Open **[docs/user-manual.html](docs/user-manual.html)** (or press **`F1`** / **Help → User Manual** inside the app) for the full searchable reference covering all 64 FX layers, 53 dithering/signal algorithms, 53 presets, VHS/CRT & camera shake controls, animation drivers, CLI usage, and shortcuts.
 
 ## License
 
