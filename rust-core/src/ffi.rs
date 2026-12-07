@@ -70,15 +70,37 @@ use std::time::Instant;
 /// make user-configurable in Preferences when targeting >16 GiB workstations.
 const PREVIEW_CACHE_MAX_BYTES: usize = 320 * 1024 * 1024;
 
-#[derive(Default)]
 pub struct PreviewFrameCache {
     pub sig: u64,
     pub entries: HashMap<u32, (Vec<u8>, u32, u32)>,
     pub order: std::collections::VecDeque<u32>,
     pub total_bytes: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for PreviewFrameCache {
+    fn default() -> Self {
+        Self {
+            sig: 0,
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_bytes: 0,
+            max_bytes: PREVIEW_CACHE_MAX_BYTES,
+        }
+    }
 }
 
 impl PreviewFrameCache {
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(32 * 1024 * 1024);
+        while self.total_bytes > self.max_bytes {
+            let Some(evict_f) = self.order.pop_front() else { break; };
+            if let Some((old, _, _)) = self.entries.remove(&evict_f) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+    }
+
     pub fn clear(&mut self, next_sig: u64) {
         self.sig = next_sig;
         self.entries.clear();
@@ -95,14 +117,14 @@ impl PreviewFrameCache {
     pub fn insert(&mut self, sig: u64, frame: u32, rgba: Vec<u8>, w: u32, h: u32) {
         self.sync_sig(sig);
         let bytes = rgba.len();
-        if bytes == 0 || bytes > PREVIEW_CACHE_MAX_BYTES {
+        if bytes == 0 || bytes > self.max_bytes {
             return;
         }
         if let Some((old, _, _)) = self.entries.remove(&frame) {
             self.total_bytes = self.total_bytes.saturating_sub(old.len());
             self.order.retain(|&f| f != frame);
         }
-        while self.total_bytes.saturating_add(bytes) > PREVIEW_CACHE_MAX_BYTES {
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
             let Some(evict_f) = self.order.pop_front() else { break; };
             if let Some((old, _, _)) = self.entries.remove(&evict_f) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.len());
@@ -114,7 +136,7 @@ impl PreviewFrameCache {
     }
 
     pub fn can_fit_more(&self, est_bytes: usize) -> bool {
-        est_bytes > 0 && self.total_bytes.saturating_add(est_bytes) <= PREVIEW_CACHE_MAX_BYTES
+        est_bytes > 0 && self.total_bytes.saturating_add(est_bytes) <= self.max_bytes
     }
 
     pub fn merged_ranges(&self) -> Vec<[u32; 2]> {
@@ -175,8 +197,15 @@ pub struct DitherEngine {
     pub rendered_state_rev: u64,
     pub rendered_frame: u32,
     pub cached_nle_raw: Option<(u32, u64, Vec<u8>, u32, u32)>,
+    /// Lower-track composite prefix cache `(frame, eff_max_w, split_track, prefix_hash, rgba, w, h)`
+    /// so editing Adjustment / overlay / Text layers on V2+ skips re-decoding & re-compositing lower tracks!
+    pub cached_track_prefix: Option<(u32, u32, usize, u64, Vec<u8>, u32, u32)>,
+    pub last_edited_track_idx: Option<usize>,
+    pub primary_video_frame_key: Option<(String, u32)>,
     pub preview_cache: PreviewFrameCache,
     pub temporal_history: LayerHistoryStore,
+    /// Actual frame index `temporal_history` was last stepped to (preserved across background cache swaps!).
+    pub temporal_head_frame: u32,
     pub current_frame: u32,
     pub preview_max_width: u32,
     pub custom_pattern: Option<CustomThresholdPattern>,
@@ -274,8 +303,12 @@ impl DitherEngine {
             rendered_state_rev: 0,
             rendered_frame: u32::MAX,
             cached_nle_raw: None,
+            cached_track_prefix: None,
+            last_edited_track_idx: None,
+            primary_video_frame_key: None,
             preview_cache: PreviewFrameCache::default(),
             temporal_history: LayerHistoryStore::default(),
+            temporal_head_frame: u32::MAX,
             current_frame: 0,
             preview_max_width: 960,
             custom_pattern: None,
@@ -307,8 +340,23 @@ impl DitherEngine {
             live_controllers: crate::live_io::LiveControllerHub::new(),
             shared_monitor: None,
         };
+        engine.apply_runtime_prefs();
         engine.render_now();
         engine
+    }
+
+    fn apply_runtime_prefs(&mut self) {
+        crate::gpu::configure_gpu(&self.prefs.gpu.render_backend, &self.prefs.gpu.gpu_adapter);
+        self.export_queue.set_hardware_encoder(&self.prefs.export.hardware_encoder);
+        self.preview_cache
+            .set_max_bytes((self.prefs.cache.ram_cache_mb as usize) * 1024 * 1024);
+        self.undo_history.set_max_depth(self.prefs.general.undo_max_steps);
+        crate::video::set_custom_tool_paths(&self.prefs.tools.ffmpeg_path, &self.prefs.tools.ffprobe_path);
+        let max_audio_bytes = (self.prefs.audio.cache_max_mb as usize) * 1024 * 1024;
+        let cur_audio_bytes: usize = self.audio_cache.values().map(|b| b.samples.len() * 4).sum();
+        if cur_audio_bytes > max_audio_bytes {
+            self.audio_cache.clear();
+        }
     }
 
     /// Keep active `image_doc` synchronized into `nle.compositions` so Video `ClipKind::Composition`
@@ -368,6 +416,103 @@ impl DitherEngine {
         }
     }
 
+    /// When Image Editor displays a `PrimaryMedia`-backed composition linked to a Video/GIF timeline clip,
+    /// decode that clip's current frame at native resolution into `self.src_rgba` so Image Editor edits
+    /// the exact live video/GIF frame with full two-way FX parity.
+    fn sync_primary_media_for_active_comp(
+        &mut self,
+        clip_id: Option<u64>,
+        timeline_frame: Option<u32>,
+    ) {
+        fn uses_primary(layers: &[ImageLayer]) -> bool {
+            layers.iter().any(|l| match &l.content {
+                ImageLayerContent::PrimaryMedia => true,
+                ImageLayerContent::Group { children } => uses_primary(children),
+                _ => false,
+            })
+        }
+        let Some(ref doc) = self.nle.image_doc else { return; };
+        if !uses_primary(&doc.layers) {
+            return;
+        }
+        let cid = doc.comp_id.clone();
+        let matched_clip = clip_id
+            .filter(|&id| id > 0)
+            .and_then(|id| {
+                self.nle
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| {
+                        c.id == id
+                            && !c.is_image
+                            && !c.path.is_empty()
+                            && c.source_comp_id.as_deref() == Some(cid.as_str())
+                    })
+                    .cloned()
+            })
+            .or_else(|| {
+                self.nle
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .find(|c| {
+                        !c.is_image
+                            && !c.path.is_empty()
+                            && c.source_comp_id.as_deref() == Some(cid.as_str())
+                    })
+                    .cloned()
+            });
+        let Some(cl) = matched_clip else { return; };
+        let tf = timeline_frame.unwrap_or(self.current_frame);
+        let proj_rate = self.nle.project_rate();
+        let proj_fps = proj_rate.to_f64().max(1.0);
+        let clip_dur = cl.timeline_duration_at(proj_rate).max(1);
+        let rel_f = tf.saturating_sub(cl.timeline_start).min(clip_dur.saturating_sub(1));
+        let src_f = if let Some(ff) = cl.freeze_frame {
+            ff
+        } else {
+            let rate_ratio = if cl.source_fps.is_finite() && cl.source_fps > 0.1 {
+                cl.source_fps / proj_fps
+            } else {
+                1.0
+            };
+            let scaled = ((rel_f as f64) * (cl.speed.clamp(0.1, 16.0) as f64) * rate_ratio).round() as u32;
+            let raw_f = if cl.reverse {
+                cl.out_frame.saturating_sub(1).saturating_sub(scaled)
+            } else {
+                cl.in_frame.saturating_add(scaled)
+            };
+            raw_f.clamp(cl.in_frame, cl.out_frame.saturating_sub(1).max(cl.in_frame))
+        };
+
+        if self.primary_video_frame_key.as_ref() == Some(&(cl.path.clone(), src_f))
+            && !self.src_rgba.is_empty()
+        {
+            return;
+        }
+        let info_opt = if let Some(cached) = self.nle_video_cache.get(&cl.path) {
+            Some(cached.clone())
+        } else if let Ok(probed) = probe_video(&cl.path) {
+            self.nle_video_cache.insert(cl.path.clone(), probed.clone());
+            Some(probed)
+        } else {
+            None
+        };
+        if let Some(info) = info_opt {
+            if let Ok((rgba, w, h)) = decode_video_frame(&info, src_f, 0) {
+                self.clear_high_bitdepth_source();
+                self.src_rgba = rgba;
+                self.src_w = w;
+                self.src_h = h;
+                self.source_path = cl.path.clone();
+                self.preview_src_cache = None;
+                self.orig_matched_key = (0, 0, 0);
+                self.primary_video_frame_key = Some((cl.path, src_f));
+            }
+        }
+    }
+
     fn clear_high_bitdepth_source(&mut self) {
         self.src_f32_rgba = None;
         self.src_is_hdr = false;
@@ -416,6 +561,8 @@ impl DitherEngine {
         self.audio_cache.clear();
         self.nle_streams.clear();
         self.cached_nle_raw = None;
+        self.cached_track_prefix = None;
+        self.primary_video_frame_key = None;
         self.preview_cache.clear(0);
         self.cached_audio_analysis = None;
         self.temporal_history.clear();
@@ -523,6 +670,10 @@ impl DitherEngine {
     /// Deterministically reconstruct temporal state on non-sequential / backward seeks (`BUG-006`, `A25`).
     /// Uses RAM preview cache hits first for locked-FPS playback, then periodic checkpoints.
     fn seek_with_temporal_reconstruction(&mut self, target_frame: u32) {
+        self.seek_with_temporal_reconstruction_ex(target_frame, 16);
+    }
+
+    fn seek_with_temporal_reconstruction_ex(&mut self, target_frame: u32, max_preroll_frames: u32) {
         let sig = self.preview_cache_sig();
         self.preview_cache.sync_sig(sig);
         if let Some((buf, w, h)) = self.preview_cache.entries.get(&target_frame) {
@@ -537,38 +688,58 @@ impl DitherEngine {
             self.last_render_ms = t0.elapsed().as_secs_f32() * 1000.0;
             return;
         }
-        let is_seq_next = self.rendered_frame != u32::MAX && target_frame == self.rendered_frame.saturating_add(1);
-        if self.has_active_temporal_fx() && !is_seq_next {
-            let mut restored_frame: Option<u32> = None;
-            if !self.temporal_history.layers.is_empty() && self.out_w > 0 && self.out_h > 0 {
-                let mut all_ok = true;
-                let mut common_f: Option<u32> = None;
-                for st in self.temporal_history.layers.values_mut() {
-                    if let Some(cf) = st.restore_nearest_checkpoint(target_frame, self.out_w, self.out_h) {
-                        common_f = Some(common_f.map(|a| a.min(cf)).unwrap_or(cf));
-                    } else {
-                        all_ok = false;
-                        break;
+        let has_temporal = self.has_active_temporal_fx();
+        let is_seq_next = !self.temporal_history.layers.is_empty()
+            && self.temporal_head_frame != u32::MAX
+            && target_frame == self.temporal_head_frame.saturating_add(1);
+        if has_temporal && !is_seq_next {
+            if max_preroll_frames == 0 {
+                // Background RAM cache: never run a blocking multi-frame preroll loop on the UI thread!
+                if target_frame == 0 {
+                    self.temporal_history.clear();
+                    self.temporal_head_frame = u32::MAX;
+                }
+            } else {
+                let mut restored_frame: Option<u32> = None;
+                if !self.temporal_history.layers.is_empty() && self.out_w > 0 && self.out_h > 0 {
+                    let mut all_ok = true;
+                    let mut common_f: Option<u32> = None;
+                    for st in self.temporal_history.layers.values_mut() {
+                        if let Some(cf) = st.restore_nearest_checkpoint(target_frame, self.out_w, self.out_h) {
+                            common_f = Some(common_f.map(|a| a.min(cf)).unwrap_or(cf));
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        restored_frame = common_f;
                     }
                 }
-                if all_ok {
-                    restored_frame = common_f;
+                let start_f = if let Some(cf) = restored_frame {
+                    cf.saturating_add(1)
+                } else {
+                    self.temporal_history.clear();
+                    self.temporal_head_frame = u32::MAX;
+                    target_frame.saturating_sub(max_preroll_frames)
+                };
+                // Configurable wall-clock budget so interactive seeks can NEVER stall the UI for seconds!
+                let preroll_cap_ms = self.prefs.cache.temporal_preroll_ms.clamp(50, 2000) as u128;
+                let preroll_t0 = Instant::now();
+                let mut pf = start_f;
+                while pf < target_frame {
+                    if preroll_t0.elapsed().as_millis() >= preroll_cap_ms {
+                        break;
+                    }
+                    self.current_frame = pf;
+                    self.render_now();
+                    pf += 1;
                 }
-            }
-            let start_f = if let Some(cf) = restored_frame {
-                cf.saturating_add(1)
-            } else {
-                self.temporal_history.clear();
-                target_frame.saturating_sub(48)
-            };
-            for pf in start_f..target_frame {
-                self.current_frame = pf;
-                self.render_now();
             }
         }
         self.current_frame = target_frame;
         self.render_now();
-        if self.has_active_temporal_fx() && target_frame % 15 == 0 {
+        if has_temporal && target_frame % 15 == 0 {
             for st in self.temporal_history.layers.values_mut() {
                 st.save_checkpoint(target_frame, 6);
             }
@@ -635,26 +806,108 @@ impl DitherEngine {
                 None
             };
 
-            let has_clip_or_track_fx = self.nle.tracks.iter().any(|t| {
-                !t.effects.is_empty()
-                    || t.clips.iter().any(|c| {
-                        !c.effects.is_empty()
-                            || c.transition_in.is_some()
-                            || c.clip_kind == crate::nle::ClipKind::Composition
-                    })
+            // Fast interactive drag proxy on high-res video (>960px), auto-refined to full-res on release!
+            let eff_max_w = if self.interactive_drag
+                && (self.preview_max_width == 0 || self.preview_max_width > 960)
+                && self.nle.width > 960
+            {
+                self.last_render_proxy = true;
+                960
+            } else {
+                self.preview_max_width
+            };
+
+            let has_temporal_tracks = self.nle.tracks.iter().any(|t| {
+                t.effects.iter().any(|l| crate::signal_fx::effect_layer_is_temporal(l, &self.config))
+                    || t.clips.iter().any(|c| c.has_temporal_fx(&self.config))
             });
+
+            // Cache raw full composite across Master FX edits (ds_set_nle_json invalidates `cached_nle_raw`
+            // whenever tracks or linked compositions change, so it's safe even with linked source_comp_id!)
+            let can_use_full_raw_cache = !has_temporal_tracks && !self.interactive_drag;
 
             let (raw, cw, ch) = match self.cached_nle_raw {
                 Some((cf, rev, ref buf, w, h))
-                    if !has_clip_or_track_fx && cf == self.current_frame && rev == self.nle_tracks_rev =>
+                    if can_use_full_raw_cache && cf == self.current_frame && rev == self.nle_tracks_rev =>
                 {
                     (buf.clone(), w, h)
                 }
                 _ => {
-                    let (buf, w, h) = composite_nle_frame_full(
+                    // Lower-track prefix cache: prefer splitting right below the track currently being edited
+                    // (e.g., editing V3 Text skips BOTH V1 video AND V2 Adjustment Layer!), falling back to
+                    // the first Adjustment Layer track or top overlay track.
+                    let split_idx: Option<usize> = if !has_temporal_tracks && self.nle.tracks.len() >= 2 {
+                        self.last_edited_track_idx
+                            .filter(|&i| i >= 1 && i < self.nle.tracks.len())
+                            .or_else(|| {
+                                self.nle
+                                    .tracks
+                                    .iter()
+                                    .enumerate()
+                                    .skip(1)
+                                    .find(|(_, t)| t.clips.iter().any(|c| c.clip_kind == crate::nle::ClipKind::Adjustment))
+                                    .map(|(i, _)| i)
+                            })
+                            .or(Some(self.nle.tracks.len() - 1))
+                    } else {
+                        None
+                    };
+
+                    let prefix_hash: Option<u64> = split_idx.map(|si| {
+                        let mut h: u64 = 0xcbf29ce484222325;
+                        let mix_bytes = |acc: &mut u64, bytes: &[u8]| {
+                            for &b in bytes {
+                                *acc ^= b as u64;
+                                *acc = acc.wrapping_mul(0x100000001b3);
+                            }
+                        };
+                        mix_bytes(&mut h, &self.nle.width.to_le_bytes());
+                        mix_bytes(&mut h, &self.nle.height.to_le_bytes());
+                        mix_bytes(&mut h, &self.nle.fps.to_bits().to_le_bytes());
+                        mix_bytes(&mut h, &self.nle.project_seed.to_le_bytes());
+                        mix_bytes(&mut h, &eff_max_w.to_le_bytes());
+                        if let Ok(tb) = serde_json::to_vec(&self.nle.tracks[..si]) {
+                            mix_bytes(&mut h, &tb);
+                        }
+                        if !self.nle.procedural_drivers.is_empty() {
+                            if let Ok(db) = serde_json::to_vec(&self.nle.procedural_drivers) {
+                                mix_bytes(&mut h, &db);
+                            }
+                        }
+                        for tr in &self.nle.tracks[..si] {
+                            for cl in &tr.clips {
+                                if let Some(ref cid) = cl.source_comp_id {
+                                    if let Some(comp) = self
+                                        .nle
+                                        .compositions
+                                        .iter()
+                                        .find(|c| &c.comp_id == cid)
+                                        .or_else(|| self.nle.image_doc.as_ref().filter(|d| &d.comp_id == cid))
+                                    {
+                                        if let Ok(cb) = serde_json::to_vec(comp) {
+                                            mix_bytes(&mut h, &cb);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        h
+                    });
+
+                    let (start_track, init_canvas, capture_at) = match (split_idx, prefix_hash, &self.cached_track_prefix) {
+                        (Some(si), Some(ph), Some((cf, cmw, csi, cph, cbuf, _, _)))
+                            if *cf == self.current_frame && *cmw == eff_max_w && *csi == si && *cph == ph =>
+                        {
+                            (si, Some(cbuf.clone()), None)
+                        }
+                        (Some(si), Some(_), _) => (0, None, Some(si)),
+                        _ => (0, None, None),
+                    };
+
+                    let (buf, w, h, captured) = crate::nle::composite_nle_frame_with_prefix(
                         &self.nle,
                         self.current_frame,
-                        self.preview_max_width,
+                        eff_max_w,
                         &self.config,
                         self.custom_pattern.as_ref(),
                         &mut self.nle_video_cache,
@@ -662,8 +915,14 @@ impl DitherEngine {
                         &mut self.nle_streams,
                         Some(&mut self.temporal_history),
                         audio_frame_opt,
+                        start_track,
+                        init_canvas,
+                        capture_at,
                     );
-                    if !has_clip_or_track_fx {
+                    if let (Some(si), Some(ph), Some(pfx_buf)) = (split_idx, prefix_hash, captured) {
+                        self.cached_track_prefix = Some((self.current_frame, eff_max_w, si, ph, pfx_buf, w, h));
+                    }
+                    if can_use_full_raw_cache {
                         self.cached_nle_raw = Some((self.current_frame, self.nle_tracks_rev, buf.clone(), w, h));
                     }
                     (buf, w, h)
@@ -679,22 +938,30 @@ impl DitherEngine {
                 work_in,
                 work_period,
             );
-            let final_rgba = apply_effect_layers_v2_driven(
-                &raw,
-                cw,
-                ch,
-                &ctx,
-                true,
-                &self.config,
-                &self.nle.effect_layers,
-                self.custom_pattern.as_ref(),
-                Some(&mut self.temporal_history),
-                &self.nle.procedural_drivers,
-                self.nle.project_seed,
-                audio_frame_opt,
-                &marker_times,
-            );
-            self.orig_matched_rgba = raw;
+            let final_rgba = if self.nle.effect_layers.is_empty() {
+                if !self.interactive_drag {
+                    self.orig_matched_rgba = raw.clone();
+                }
+                raw
+            } else {
+                let out = apply_effect_layers_v2_driven(
+                    &raw,
+                    cw,
+                    ch,
+                    &ctx,
+                    true,
+                    &self.config,
+                    &self.nle.effect_layers,
+                    self.custom_pattern.as_ref(),
+                    Some(&mut self.temporal_history),
+                    &self.nle.procedural_drivers,
+                    self.nle.project_seed,
+                    audio_frame_opt,
+                    &marker_times,
+                );
+                self.orig_matched_rgba = raw;
+                out
+            };
             self.orig_w = cw;
             self.orig_h = ch;
             self.orig_matched_key = (0, 0, 0);
@@ -702,8 +969,8 @@ impl DitherEngine {
             self.out_rgba = final_rgba;
             self.out_w = cw;
             self.out_h = ch;
-            let sig = self.preview_cache_sig();
-            if self.nle.has_clips() && cw > 0 && ch > 0 {
+            if !self.interactive_drag && self.nle.has_clips() && cw > 0 && ch > 0 {
+                let sig = self.preview_cache_sig();
                 self.preview_cache.insert(sig, self.current_frame, self.out_rgba.clone(), cw, ch);
             }
         } else if self.nle.image_doc_enabled && self.nle.image_doc.is_some() {
@@ -917,6 +1184,7 @@ impl DitherEngine {
         }
         self.rendered_state_rev = self.nle_state_rev;
         self.rendered_frame = self.current_frame;
+        self.temporal_head_frame = self.current_frame;
         self.temporal_history.enforce_budget();
         self.enforce_cache_budgets();
         self.last_render_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -979,7 +1247,16 @@ pub extern "C" fn ds_engine_free(engine: *mut DitherEngine) {
 #[no_mangle]
 pub extern "C" fn ds_set_workspace_mode(engine: *mut DitherEngine, mode: u32) -> c_int {
     let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
-    e.workspace_mode = if mode != 0 { 1 } else { 0 };
+    let new_mode = if mode != 0 { 1 } else { 0 };
+    e.workspace_mode = new_mode;
+    if new_mode == 0 {
+        e.sync_registry_to_active_comp();
+        e.sync_primary_media_for_active_comp(None, Some(e.current_frame));
+    } else {
+        e.sync_active_comp_to_registry();
+        e.cached_nle_raw = None;
+        e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+    }
     e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
     e.render_now();
     1
@@ -1186,6 +1463,7 @@ fn ds_load_image_inner(engine: *mut DitherEngine, path: *const c_char) -> c_int 
             e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
             e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
             e.cached_nle_raw = None;
+            e.primary_video_frame_key = None;
             e.temporal_history.clear();
             e.last_error.clear();
             e.render_now();
@@ -1245,11 +1523,15 @@ pub extern "C" fn ds_load_video(
                         &mut e.nle_video_cache,
                         &mut e.nle_image_cache,
                     );
+                    if p.to_ascii_lowercase().ends_with(".gif") {
+                        e.nle.loop_work_area = true;
+                    }
                 }
                 e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
                 e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
                 e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
                 e.cached_nle_raw = None;
+                e.primary_video_frame_key = None;
                 e.cached_audio_analysis = None;
                 e.temporal_history.clear();
                 e.last_error.clear();
@@ -1472,9 +1754,30 @@ pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_
                 || e.nle.height != proj.height
                 || (e.nle.fps - proj.fps).abs() > 1e-4
                 || e.nle.fps_rational != proj.fps_rational;
-            let tracks_changed = canvas_changed
-                || serde_json::to_value(&e.nle.tracks).ok()
-                    != serde_json::to_value(&proj.tracks).ok();
+            let first_diff_track: Option<usize> = if canvas_changed {
+                None
+            } else {
+                let common = e.nle.tracks.len().min(proj.tracks.len());
+                let mut diff = None;
+                for ti in 0..common {
+                    if serde_json::to_value(&e.nle.tracks[ti]).ok()
+                        != serde_json::to_value(&proj.tracks[ti]).ok()
+                    {
+                        diff = Some(ti);
+                        break;
+                    }
+                }
+                if diff.is_none() && e.nle.tracks.len() != proj.tracks.len() {
+                    diff = Some(common);
+                }
+                diff
+            };
+            let tracks_changed = canvas_changed || first_diff_track.is_some();
+            if first_diff_track.is_some() {
+                e.last_edited_track_idx = first_diff_track;
+            } else if canvas_changed {
+                e.last_edited_track_idx = None;
+            }
             let image_doc_changed = serde_json::to_value(&e.nle.image_doc).ok()
                 != serde_json::to_value(&proj.image_doc).ok();
             let comps_changed = serde_json::to_value(&e.nle.compositions).ok()
@@ -1496,14 +1799,15 @@ pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_
             let audio_changed = canvas_changed
                 || serde_json::to_value(&e.nle.audio_tracks).ok()
                     != serde_json::to_value(&proj.audio_tracks).ok();
-            let has_comp_clips = proj
-                .tracks
-                .iter()
-                .any(|t| t.clips.iter().any(|c| c.clip_kind == crate::nle::ClipKind::Composition));
+            let has_comp_clips = proj.tracks.iter().any(|t| {
+                t.clips
+                    .iter()
+                    .any(|c| c.clip_kind == crate::nle::ClipKind::Composition || c.source_comp_id.is_some())
+            });
             e.nle = proj;
-            // FU-09: Respect whichever side actually changed so editing a linked composition from Video
-            // NEVER gets clobbered by a stale `image_doc` copy (including across consecutive live drag ticks!).
-            if comps_changed && (!image_doc_changed || (e.workspace_mode == 1 && active_comp_changed)) {
+            // FU-09: Respect whichever workspace actually edited so Video edits to a linked composition
+            // NEVER get clobbered by a stale `image_doc` copy and Image edits sync cleanly back to Video!
+            if comps_changed && (!image_doc_changed || (e.workspace_mode == 1 && (active_comp_changed || comps_changed))) {
                 e.sync_registry_to_active_comp();
             } else {
                 e.sync_active_comp_to_registry();
@@ -1516,6 +1820,7 @@ pub extern "C" fn ds_set_nle_json(engine: *mut DitherEngine, json_str: *const c_
             }
             if tracks_changed || fx_changed {
                 e.temporal_history.clear();
+                e.temporal_head_frame = u32::MAX;
             }
             if audio_changed {
                 e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
@@ -1820,9 +2125,17 @@ pub extern "C" fn ds_cache_next_frame(
             return 0;
         }
 
-        // Scan forward from current playhead (wrapping inside [lo, hi)) for the next uncached frame.
+        // Scan forward for the next uncached frame. When temporal FX are active, step sequentially
+        // from `temporal_head_frame + 1` so background caching stays strictly O(1) (1 render/tick, zero preroll!).
         let span = hi - lo;
-        let anchor = if e.current_frame >= lo && e.current_frame < hi {
+        let has_temporal = e.has_active_temporal_fx();
+        let anchor = if has_temporal
+            && e.temporal_head_frame != u32::MAX
+            && e.temporal_head_frame.saturating_add(1) >= lo
+            && e.temporal_head_frame.saturating_add(1) < hi
+        {
+            e.temporal_head_frame.saturating_add(1)
+        } else if e.current_frame >= lo && e.current_frame < hi {
             e.current_frame
         } else {
             lo
@@ -1838,6 +2151,7 @@ pub extern "C" fn ds_cache_next_frame(
         let Some(target_f) = target_opt else { return 0; };
 
         // Preserve visible monitor frame via O(1) swap so background caching never flickers UI
+        // (intentionally preserves `temporal_head_frame` so sequential caching stays O(1)!).
         let saved_frame = e.current_frame;
         let saved_rendered_frame = e.rendered_frame;
         let saved_out = std::mem::take(&mut e.out_rgba);
@@ -1848,7 +2162,7 @@ pub extern "C" fn ds_cache_next_frame(
         let saved_orig_h = e.orig_h;
         let saved_ms = e.last_render_ms;
 
-        e.seek_with_temporal_reconstruction(target_f);
+        e.seek_with_temporal_reconstruction_ex(target_f, 0);
 
         if saved_frame != target_f && !saved_out.is_empty() {
             e.current_frame = saved_frame;
@@ -2311,6 +2625,7 @@ pub extern "C" fn ds_get_catalog_json() -> *mut c_char {
         effect_schemas: Vec<EffectSchema>,
         transitions: Vec<TransitionInfo>,
         export_profiles: Vec<ExportProfileSpec>,
+        fonts: Vec<crate::compositor::FontInfo>,
     }
     let cat = Catalog {
         schema_version: CATALOG_SCHEMA_VERSION,
@@ -2323,6 +2638,7 @@ pub extern "C" fn ds_get_catalog_json() -> *mut c_char {
             .map(|&id| TransitionInfo { id, label: id.label() })
             .collect(),
         export_profiles: builtin_export_profiles(),
+        fonts: crate::compositor::list_available_fonts(),
     };
     string_to_c(serde_json::to_string(&cat).unwrap_or_else(|_| "{}".into()))
 }
@@ -2371,6 +2687,86 @@ pub extern "C" fn ds_redo(engine: *mut DitherEngine) -> *mut c_char {
     string_to_c("".into())
 }
 
+fn find_clip_in_tracks_ref(tracks: &[crate::nle::VideoTrack], clip_id: u64) -> Option<&crate::nle::VideoClip> {
+    for tr in tracks {
+        for cl in &tr.clips {
+            if cl.id == clip_id {
+                return Some(cl);
+            }
+            if !cl.nested_tracks.is_empty() {
+                if let Some(hit) = find_clip_in_tracks_ref(&cl.nested_tracks, clip_id) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_clip_in_tracks_mut(tracks: &mut [crate::nle::VideoTrack], clip_id: u64) -> Option<&mut crate::nle::VideoClip> {
+    for tr in tracks {
+        for cl in &mut tr.clips {
+            if cl.id == clip_id {
+                return Some(cl);
+            }
+            if !cl.nested_tracks.is_empty() {
+                if let Some(hit) = find_clip_in_tracks_mut(&mut cl.nested_tracks, clip_id) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_track_in_tracks_mut(tracks: &mut [crate::nle::VideoTrack], track_id: u64) -> Option<&mut crate::nle::VideoTrack> {
+    for tr in tracks {
+        if tr.id == track_id {
+            return Some(tr);
+        }
+        for cl in &mut tr.clips {
+            if !cl.nested_tracks.is_empty() {
+                if let Some(hit) = find_track_in_tracks_mut(&mut cl.nested_tracks, track_id) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Find the owning Pre-Comp clip ID whose immediate `nested_tracks` contains `track_id` or `clip_id`.
+fn find_precomp_owner_id(tracks: &[crate::nle::VideoTrack], track_id: u64, clip_id: u64) -> Option<u64> {
+    for tr in tracks {
+        for cl in &tr.clips {
+            if !cl.nested_tracks.is_empty() {
+                let direct_hit = (track_id > 0 && cl.nested_tracks.iter().any(|nt| nt.id == track_id))
+                    || (clip_id > 0 && cl.nested_tracks.iter().any(|nt| nt.clips.iter().any(|nc| nc.id == clip_id)));
+                if direct_hit {
+                    return Some(cl.id);
+                }
+                if let Some(deeper) = find_precomp_owner_id(&cl.nested_tracks, track_id, clip_id) {
+                    return Some(deeper);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn tracks_max_end_frame(tracks: &[crate::nle::VideoTrack], proj_rate: crate::timecode::Rate) -> u32 {
+    let mut max_end = 0u32;
+    for tr in tracks {
+        for cl in &tr.clips {
+            let e = cl.timeline_start.saturating_add(cl.timeline_duration_at(proj_rate));
+            if e > max_end {
+                max_end = e;
+            }
+        }
+    }
+    max_end
+}
+
 #[no_mangle]
 pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *const c_char) -> *mut c_char {
     let Some(e) = (unsafe { engine.as_mut() }) else {
@@ -2390,7 +2786,62 @@ pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *cons
     // QA-021: Execute command transactionally on a candidate clone so failed commands NEVER
     // mutate `e.nle`, advance `revision`, wipe `redo_stack`, or dirty `undo_stack`!
     let mut candidate = e.nle.clone();
+
+    // Transparent Pre-Comp routing: if `precomp_clip_id` is provided OR `track_id`/`clip_id` belongs to a
+    // Pre-Comp's `nested_tracks`, swap `candidate.tracks` with that Pre-Comp's tracks so EVERY NLE command works identically inside Pre-Comps!
+    let explicit_pc_id = val.get("precomp_clip_id").and_then(|v| v.as_u64()).filter(|&id| id > 0);
+    let req_tid = u64_f("track_id");
+    let req_cid = u64_f("clip_id");
+    let in_top_tracks = (req_tid > 0 && candidate.tracks.iter().any(|t| t.id == req_tid))
+        || (req_cid > 0 && candidate.tracks.iter().any(|t| t.clips.iter().any(|c| c.id == req_cid)));
+    let target_precomp_id = explicit_pc_id.or_else(|| {
+        if !in_top_tracks && (req_tid > 0 || req_cid > 0) {
+            find_precomp_owner_id(&candidate.tracks, req_tid, req_cid)
+        } else {
+            None
+        }
+    });
+
+    let mut saved_outer_tracks: Option<(u64, Vec<crate::nle::VideoTrack>)> = None;
+    if let Some(pc_id) = target_precomp_id {
+        if let Some(pc) = find_clip_in_tracks_mut(&mut candidate.tracks, pc_id) {
+            let nested = std::mem::take(&mut pc.nested_tracks);
+            let outer = std::mem::replace(&mut candidate.tracks, nested);
+            saved_outer_tracks = Some((pc_id, outer));
+        }
+    }
+
     let mut outcome = match op {
+        "add_track" => {
+            let idx = candidate.tracks.len() + 1;
+            let tid = candidate.alloc_id();
+            candidate.tracks.push(crate::nle::VideoTrack {
+                id: tid,
+                name: format!("V{idx}"),
+                ..crate::nle::VideoTrack::default()
+            });
+            EditOutcome::success(format!("Added track V{idx}"), vec![tid])
+        }
+        "add_media_path" => {
+            let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let tid = u64_f("track_id");
+            let track_idx = if tid > 0 {
+                candidate.tracks.iter().position(|t| t.id == tid).unwrap_or(0)
+            } else {
+                val.get("track_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+            };
+            let start_f = u32_f("frame");
+            match candidate.add_clip_from_path(
+                track_idx,
+                path,
+                start_f,
+                &mut e.nle_video_cache,
+                &mut e.nle_image_cache,
+            ) {
+                Ok(new_id) => EditOutcome::success(format!("Added clip id={new_id}"), vec![new_id]),
+                Err(err) => EditOutcome::err(err),
+            }
+        }
         "split" => split_video_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("frame")),
         "delete" => delete_clip_lift(&mut candidate, u64_f("track_id"), u64_f("clip_id")),
         "ripple_delete" => ripple_delete_clip(&mut candidate, u64_f("track_id"), u64_f("clip_id")),
@@ -2425,13 +2876,91 @@ pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *cons
         "freeze" => freeze_clip_at(&mut candidate, u64_f("track_id"), u64_f("clip_id"), u32_f("frame")),
         "insert" => {
             match serde_json::from_value::<crate::nle::VideoClip>(val.get("clip").cloned().unwrap_or_default()) {
-                Ok(clip) => insert_clip(&mut candidate, u64_f("track_id"), clip, u32_f("frame")),
+                Ok(mut clip) => {
+                    if clip.clip_kind == crate::nle::ClipKind::Media
+                        && clip.source_comp_id.is_none()
+                        && !clip.path.is_empty()
+                    {
+                        candidate.ensure_clip_composition(&mut clip);
+                    }
+                    let outcome = insert_clip(&mut candidate, u64_f("track_id"), clip, u32_f("frame"));
+                    if outcome.ok && saved_outer_tracks.is_none() {
+                        if let Some(&new_cid) = outcome.created_ids.first() {
+                            if let Some(found) = candidate
+                                .tracks
+                                .iter_mut()
+                                .flat_map(|t| t.clips.iter_mut())
+                                .find(|c| c.id == new_cid)
+                                .cloned()
+                            {
+                                let mut c_clone = found;
+                                if candidate
+                                    .attach_linked_audio_for_clip(
+                                        &mut c_clone,
+                                        e.prefs.editor.link_audio_on_import,
+                                        &mut e.nle_video_cache,
+                                    )
+                                    .is_some()
+                                {
+                                    if let Some(c_mut) = candidate
+                                        .tracks
+                                        .iter_mut()
+                                        .flat_map(|t| t.clips.iter_mut())
+                                        .find(|c| c.id == new_cid)
+                                    {
+                                        c_mut.sync_group = c_clone.sync_group;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    outcome
+                }
                 Err(err) => EditOutcome::err(format!("invalid clip: {err}")),
             }
         }
         "overwrite" => {
             match serde_json::from_value::<crate::nle::VideoClip>(val.get("clip").cloned().unwrap_or_default()) {
-                Ok(clip) => overwrite_clip(&mut candidate, u64_f("track_id"), clip, u32_f("frame")),
+                Ok(mut clip) => {
+                    if clip.clip_kind == crate::nle::ClipKind::Media
+                        && clip.source_comp_id.is_none()
+                        && !clip.path.is_empty()
+                    {
+                        candidate.ensure_clip_composition(&mut clip);
+                    }
+                    let outcome = overwrite_clip(&mut candidate, u64_f("track_id"), clip, u32_f("frame"));
+                    if outcome.ok && saved_outer_tracks.is_none() {
+                        if let Some(&new_cid) = outcome.created_ids.first() {
+                            if let Some(found) = candidate
+                                .tracks
+                                .iter_mut()
+                                .flat_map(|t| t.clips.iter_mut())
+                                .find(|c| c.id == new_cid)
+                                .cloned()
+                            {
+                                let mut c_clone = found;
+                                if candidate
+                                    .attach_linked_audio_for_clip(
+                                        &mut c_clone,
+                                        e.prefs.editor.link_audio_on_import,
+                                        &mut e.nle_video_cache,
+                                    )
+                                    .is_some()
+                                {
+                                    if let Some(c_mut) = candidate
+                                        .tracks
+                                        .iter_mut()
+                                        .flat_map(|t| t.clips.iter_mut())
+                                        .find(|c| c.id == new_cid)
+                                    {
+                                        c_mut.sync_group = c_clone.sync_group;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    outcome
+                }
                 Err(err) => EditOutcome::err(format!("invalid clip: {err}")),
             }
         }
@@ -2579,9 +3108,31 @@ pub extern "C" fn ds_nle_command_json(engine: *mut DitherEngine, cmd_json: *cons
         _ => EditOutcome::err(format!("Unknown NLE command '{op}'")),
     };
 
+    if let Some((pc_id, outer_tracks)) = saved_outer_tracks {
+        let proj_rate = candidate.project_rate();
+        let nested_max_end = tracks_max_end_frame(&candidate.tracks, proj_rate);
+        let edited_nested = std::mem::replace(&mut candidate.tracks, outer_tracks);
+        if let Some(pc) = find_clip_in_tracks_mut(&mut candidate.tracks, pc_id) {
+            pc.nested_tracks = edited_nested;
+            if nested_max_end > 0 {
+                let min_out = pc.in_frame.saturating_add(nested_max_end);
+                if min_out > pc.out_frame {
+                    pc.out_frame = min_out;
+                }
+                if min_out > pc.source_frames {
+                    pc.source_frames = min_out;
+                }
+            }
+        }
+    }
+
     if outcome.ok {
         e.undo_history.push_before_edit(op, &e.config, &e.nle);
         e.nle = candidate;
+        if e.nle.has_clips() {
+            e.has_user_media = true;
+            e.is_video = true;
+        }
         e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
         e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
         e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
@@ -2976,9 +3527,12 @@ struct EnqueueExportReq {
     keep_audio: bool,
     #[serde(default = "default_crf_ffi")]
     crf: u32,
-    /// "sequence" | "composition" | "loop" (ST-11 unified Deliver queue)
+    /// "sequence" | "composition" | "loop" | "precomp" (ST-11 unified Deliver queue)
     #[serde(default)]
     source_mode: String,
+    /// Optional target Pre-Comp clip ID for isolated Pre-Comp rendering (ignores all outer tracks & Master FX)
+    #[serde(default)]
+    precomp_clip_id: Option<u64>,
     /// "fit" | "fill" | "crop" | "stretch"
     #[serde(default)]
     fit_mode: String,
@@ -2999,11 +3553,41 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
     let Ok(req) = serde_json::from_str::<EnqueueExportReq>(raw) else { return 0; };
     e.sync_active_comp_to_registry();
 
-    let use_comp_snapshot = req.source_mode == "composition"
-        || req.source_mode == "loop"
-        || (!e.nle.has_clips() && e.nle.image_doc.is_some());
+    let use_precomp_snapshot = req.source_mode == "precomp" || req.precomp_clip_id.is_some();
+    let use_comp_snapshot = !use_precomp_snapshot
+        && (req.source_mode == "composition"
+            || req.source_mode == "loop"
+            || (!e.nle.has_clips() && e.nle.image_doc.is_some()));
 
-    let (snapshot_nle, def_w, def_h, def_fps, def_end) = if use_comp_snapshot {
+    let (snapshot_nle, def_w, def_h, def_fps, def_end, auto_precomp_label) = if use_precomp_snapshot {
+        let Some(pc_id) = req.precomp_clip_id.filter(|&id| id > 0) else {
+            return 0;
+        };
+        let Some(pc) = find_clip_in_tracks_ref(&e.nle.tracks, pc_id).cloned() else {
+            return 0;
+        };
+        // Strictly isolated Pre-Comp snapshot: ONLY nested tracks/clips/FX inside `pc` —
+        // zero outer tracks, zero outer Adjustment layers, zero outer Master FX, zero outer audio!
+        let mut temp = e.nle.clone();
+        temp.tracks = pc.nested_tracks.clone();
+        temp.effect_layers.clear();
+        temp.audio_tracks.clear();
+        temp.work_in = None;
+        temp.work_out = None;
+        temp.loop_work_area = false;
+        let pc_dur = tracks_max_end_frame(&temp.tracks, temp.project_rate())
+            .max(pc.out_frame.saturating_sub(pc.in_frame))
+            .max(1);
+        let cw = e.nle.width.max(16);
+        let ch = e.nle.height.max(16);
+        let cfps = e.nle.fps.max(1.0);
+        let pc_name = if pc.name.trim().is_empty() {
+            format!("Pre-Comp #{}", pc.id)
+        } else {
+            pc.name.clone()
+        };
+        (temp, cw, ch, cfps, pc_dur, Some(pc_name))
+    } else if use_comp_snapshot {
         let mut temp = e.nle.clone();
         let comp_id = temp
             .active_comp_id
@@ -3029,7 +3613,7 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
         temp.add_video_track();
         temp.effect_layers.clear();
         let _ = temp.add_composition_clip(0, &comp_id, 0, cdur, "editable", &e.source_path, None);
-        (temp, cw, ch, cfps, cdur)
+        (temp, cw, ch, cfps, cdur, None)
     } else {
         (
             e.nle.clone(),
@@ -3037,6 +3621,7 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
             e.nle.height,
             e.nle.fps,
             e.nle.total_frames().max(1),
+            None,
         )
     };
 
@@ -3048,7 +3633,7 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
     } else {
         def_end
     };
-    let lbl = req.label.unwrap_or_else(|| {
+    let lbl = req.label.or(auto_precomp_label).unwrap_or_else(|| {
         std::path::Path::new(&req.output_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -3076,8 +3661,17 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
     );
     e.export_queue.set_job_source_mode(
         jid,
-        if req.source_mode == "loop" { "loop" } else { "sequence" },
+        if use_precomp_snapshot {
+            "precomp"
+        } else if req.source_mode == "loop" {
+            "loop"
+        } else {
+            "sequence"
+        },
     );
+    if use_precomp_snapshot {
+        e.export_queue.set_job_precomp_clip_id(jid, req.precomp_clip_id);
+    }
     jid
 }
 
@@ -3154,6 +3748,48 @@ pub extern "C" fn ds_new_project_from_template(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
+    // Cleanly close current project back to fresh empty Welcome/Home state (discarding unsaved state after user confirmation)
+    if req.template == "close" {
+        e.recovery.mark_clean_exit();
+        let mut nle = NleProject::default();
+        nle.project_id = generate_project_id();
+        nle.image_stack_mode = ImageStackMode::ExplicitStack;
+        let (bw, bh) = (1280u32, 720u32);
+        e.clear_high_bitdepth_source();
+        e.src_rgba = blank_canvas_rgba(bw, bh, [18, 20, 26, 255]);
+        e.src_w = bw;
+        e.src_h = bh;
+        e.source_path.clear();
+        e.nle = nle;
+        e.config = RenderConfig::default();
+        e.workspace_mode = 0;
+        e.is_video = false;
+        e.video_info = None;
+        e.preview_stream = None;
+        e.clear_session_media_caches();
+        e.undo_history = UndoHistory::default();
+        e.current_frame = 0;
+        e.project_path.clear();
+        e.missing_media.clear();
+        e.has_user_media = false;
+        e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+        e.saved_state_rev = e.nle_state_rev;
+        e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+        e.audio_tracks_rev = e.audio_tracks_rev.wrapping_add(1);
+        e.recovery = RecoverySession::new(&e.state_dir, &e.nle.project_id, &e.nle.title, "");
+        e.last_error.clear();
+        e.render_now();
+        return string_to_c(
+            serde_json::json!({
+                "ok": true,
+                "project_id": e.nle.project_id,
+                "title": e.nle.title,
+                "workspace": "home",
+            })
+            .to_string(),
+        );
+    }
+
     let (dw, dh, dfn, dfd, ddur, target_ws, tpl_title) = match req.template.as_str() {
         "retro_pixel" => (1080, 1080, 30, 1, 150, "image", "Retro Pixel Art"),
         "riso_poster" => (1200, 1600, 30, 1, 150, "image", "Risograph Poster"),
@@ -3206,7 +3842,7 @@ pub extern "C" fn ds_new_project_from_template(
 
     // Prepare starter buffer (sample only if requested or generative template, otherwise clean canvas)
     e.clear_high_bitdepth_source();
-    let bg_color = if req.transparent_bg { [0, 0, 0, 0] } else { [18, 20, 26, 255] };
+    let bg_color = if req.transparent_bg { [0, 0, 0, 0] } else { [0, 0, 0, 255] };
     if req.load_sample {
         e.src_rgba = generate_test_image(w.min(1280), h.min(1280));
         e.src_w = w.min(1280);
@@ -3278,6 +3914,7 @@ pub extern "C" fn ds_new_project_from_template(
                 name: "Title".into(),
                 content: ImageLayerContent::Text {
                     text: "UNDITHERED".into(),
+                    font_family: String::new(),
                     color: [220, 48, 72, 255],
                     size_px: 88.0,
                     align: "center".into(),
@@ -3334,6 +3971,7 @@ pub extern "C" fn ds_new_project_from_template(
                 name: "Title Card".into(),
                 content: ImageLayerContent::Text {
                     text: "SIGNAL ONLINE".into(),
+                    font_family: String::new(),
                     color: [160, 255, 226, 255],
                     size_px: 72.0,
                     align: "center".into(),
@@ -3572,6 +4210,9 @@ fn install_loaded_project(
         );
     }
     e.last_error.clear();
+    if e.workspace_mode == 0 {
+        e.sync_primary_media_for_active_comp(None, Some(e.current_frame));
+    }
     e.render_now();
 
     serde_json::json!({
@@ -3817,9 +4458,8 @@ pub extern "C" fn ds_set_preferences_json(
             match save_preferences_atomic(&e.config_dir, &prefs) {
                 Ok(_) => {
                     // PREF-01: Updating app preferences MUST NEVER dirty or mutate open project!
-                    crate::gpu::configure_gpu(&prefs.playback.render_backend, &prefs.playback.gpu_adapter);
-                    e.export_queue.set_hardware_encoder(&prefs.export.hardware_encoder);
                     e.prefs = prefs.clone();
+                    e.apply_runtime_prefs();
                     string_to_c(serde_json::json!({"ok": true, "prefs": prefs}).to_string())
                 }
                 Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
@@ -3839,10 +4479,349 @@ pub extern "C" fn ds_reset_preferences_category(
     };
     let cat = cstr_to_str(cat_ptr).unwrap_or("all");
     e.prefs.reset_category(cat);
-    crate::gpu::configure_gpu(&e.prefs.playback.render_backend, &e.prefs.playback.gpu_adapter);
-    e.export_queue.set_hardware_encoder(&e.prefs.export.hardware_encoder);
+    e.apply_runtime_prefs();
     let _ = save_preferences_atomic(&e.config_dir, &e.prefs);
     string_to_c(serde_json::json!({"ok": true, "prefs": e.prefs}).to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn ds_export_preferences_to(
+    engine: *mut DitherEngine,
+    path_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(dest) = cstr_to_str(path_ptr).filter(|s| !s.trim().is_empty()) else {
+        return string_to_c("{\"ok\":false,\"error\":\"empty destination path\"}".into());
+    };
+    match serde_json::to_vec_pretty(&e.prefs) {
+        Ok(bytes) => match crate::project_io::atomic_write_verified(std::path::Path::new(dest), &bytes) {
+            Ok(_) => string_to_c(serde_json::json!({"ok": true, "path": dest}).to_string()),
+            Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+        },
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": format!("{err}")}).to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ds_import_preferences_from(
+    engine: *mut DitherEngine,
+    path_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false,\"error\":\"null engine\"}".into());
+    };
+    let Some(src) = cstr_to_str(path_ptr).filter(|s| !s.trim().is_empty()) else {
+        return string_to_c("{\"ok\":false,\"error\":\"empty source path\"}".into());
+    };
+    let raw = match std::fs::read_to_string(src) {
+        Ok(r) => r,
+        Err(err) => return string_to_c(serde_json::json!({"ok": false, "error": format!("{err}")}).to_string()),
+    };
+    match serde_json::from_str::<AppPreferences>(&raw) {
+        Ok(mut prefs) => {
+            if let Err(err) = prefs.validate_and_normalize() {
+                return string_to_c(serde_json::json!({"ok": false, "error": err}).to_string());
+            }
+            e.prefs = prefs.clone();
+            e.apply_runtime_prefs();
+            let _ = save_preferences_atomic(&e.config_dir, &e.prefs);
+            string_to_c(serde_json::json!({"ok": true, "prefs": e.prefs}).to_string())
+        }
+        Err(err) => string_to_c(serde_json::json!({"ok": false, "error": format!("parse prefs: {err}")}).to_string()),
+    }
+}
+
+/// Real-time stereo float32 audio mixer for live timeline playback & scrubbing (SDL2 audio callback/queue).
+/// Mixes `e.nle.effective_audio_tracks()` at `sample_rate`, applies master monitoring gain, dim,
+/// channel routing (`stereo`/`mono`/`swap_lr`/`left_only`/`right_only`), and optional `-0.3 dBFS` safety limiter.
+#[no_mangle]
+pub extern "C" fn ds_mix_audio_samples(
+    engine: *mut DitherEngine,
+    start_sample: i64,
+    num_samples: u32,
+    sample_rate: u32,
+    out_f32: *mut f32,
+    out_peak_l: *mut f32,
+    out_peak_r: *mut f32,
+) -> c_int {
+    let Some(e) = (unsafe { engine.as_mut() }) else { return 0; };
+    if out_f32.is_null() || num_samples == 0 {
+        return 0;
+    }
+    let n = (num_samples as usize).min(96_000);
+    let sr = sample_rate.clamp(8_000, 192_000) as i64;
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(out_f32, n * 2) };
+    out_slice.fill(0.0);
+
+    let eff_tracks = e.nle.effective_audio_tracks();
+    let has_clips = eff_tracks.iter().any(|t| !t.clips.is_empty());
+    if !has_clips {
+        unsafe {
+            if !out_peak_l.is_null() { *out_peak_l = 0.0; }
+            if !out_peak_r.is_null() { *out_peak_r = 0.0; }
+        }
+        return n as c_int;
+    }
+
+    // Lazily decode any needed clip audio within the user's `audio.cache_max_mb` budget
+    let max_audio_bytes = (e.prefs.audio.cache_max_mb as usize).clamp(32, 2048) * 1024 * 1024;
+    let mut cur_bytes: usize = e.audio_cache.values().map(|b| b.samples.len() * 4).sum();
+    for atr in &eff_tracks {
+        for ac in &atr.clips {
+            if !ac.path.is_empty() && !e.audio_cache.contains_key(&ac.path) {
+                if let Ok(buf) = decode_audio_pcm_48k(&ac.path) {
+                    let bsize = buf.samples.len() * 4;
+                    if cur_bytes.saturating_add(bsize) > max_audio_bytes && !e.audio_cache.is_empty() {
+                        e.audio_cache.clear();
+                        cur_bytes = 0;
+                    }
+                    cur_bytes = cur_bytes.saturating_add(bsize);
+                    e.audio_cache.insert(ac.path.clone(), buf);
+                }
+            }
+        }
+    }
+
+    let rate = e.nle.project_rate();
+    // Mix in native 48 kHz and linearly resample if user selected 44.1 kHz or 96 kHz
+    let (mixed_48k, sr_ratio) = if sr == PROJECT_SAMPLE_RATE {
+        let (buf, _) = mix_audio_block(&eff_tracks, rate, start_sample, n, PROJECT_SAMPLE_RATE, &e.audio_cache);
+        (buf, 1.0f64)
+    } else {
+        let ratio = PROJECT_SAMPLE_RATE as f64 / sr as f64;
+        let s48 = ((start_sample as f64) * ratio).floor() as i64;
+        let n48 = (((n as f64) * ratio).ceil() as usize).saturating_add(2);
+        let (buf, _) = mix_audio_block(&eff_tracks, rate, s48, n48, PROJECT_SAMPLE_RATE, &e.audio_cache);
+        (buf, ratio)
+    };
+
+    let vol_db = e.prefs.audio.master_volume_db + if e.prefs.audio.dim_enabled { e.prefs.audio.dim_db } else { 0.0 };
+    let gain = if vol_db <= -59.5 { 0.0 } else { 10.0f32.powf(vol_db / 20.0) };
+    let chan_mode = e.prefs.audio.channel_mode.as_str();
+    let limiter = e.prefs.audio.safety_limiter;
+    let lim_ceil = 10.0f32.powf(-0.3 / 20.0); // -0.3 dBFS brickwall ceiling
+
+    let mut peak_l = 0.0f32;
+    let mut peak_r = 0.0f32;
+    let n48_frames = mixed_48k.len() / 2;
+
+    for i in 0..n {
+        let (mut l, mut r) = if sr == PROJECT_SAMPLE_RATE {
+            (
+                mixed_48k.get(i * 2).copied().unwrap_or(0.0),
+                mixed_48k.get(i * 2 + 1).copied().unwrap_or(0.0),
+            )
+        } else {
+            let pos = (i as f64) * sr_ratio;
+            let idx = (pos.floor() as usize).min(n48_frames.saturating_sub(1));
+            let idx2 = (idx + 1).min(n48_frames.saturating_sub(1));
+            let frac = (pos - pos.floor()) as f32;
+            let l0 = mixed_48k.get(idx * 2).copied().unwrap_or(0.0);
+            let r0 = mixed_48k.get(idx * 2 + 1).copied().unwrap_or(0.0);
+            let l1 = mixed_48k.get(idx2 * 2).copied().unwrap_or(l0);
+            let r1 = mixed_48k.get(idx2 * 2 + 1).copied().unwrap_or(r0);
+            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        };
+
+        l *= gain;
+        r *= gain;
+        match chan_mode {
+            "mono" => {
+                let m = (l + r) * 0.5;
+                l = m;
+                r = m;
+            }
+            "swap_lr" => std::mem::swap(&mut l, &mut r),
+            "left_only" => r = l,
+            "right_only" => l = r,
+            _ => {}
+        }
+        if limiter {
+            // Smooth soft-knee brickwall at -0.3 dBFS
+            if l.abs() > lim_ceil {
+                l = l.signum() * lim_ceil;
+            }
+            if r.abs() > lim_ceil {
+                r = r.signum() * lim_ceil;
+            }
+        }
+        if !l.is_finite() { l = 0.0; }
+        if !r.is_finite() { r = 0.0; }
+        peak_l = peak_l.max(l.abs());
+        peak_r = peak_r.max(r.abs());
+        out_slice[i * 2] = l;
+        out_slice[i * 2 + 1] = r;
+    }
+
+    unsafe {
+        if !out_peak_l.is_null() { *out_peak_l = peak_l; }
+        if !out_peak_r.is_null() { *out_peak_r = peak_r; }
+    }
+    n as c_int
+}
+
+/// Generate a crisp `-18 dBFS` stereo L -> R -> Center test chime (`0.80 s`) for verifying audio routing.
+#[no_mangle]
+pub extern "C" fn ds_generate_test_tone(
+    sample_rate: u32,
+    out_f32: *mut f32,
+    num_samples: u32,
+) -> c_int {
+    if out_f32.is_null() || num_samples == 0 {
+        return 0;
+    }
+    let sr = sample_rate.clamp(8_000, 192_000) as f32;
+    let n = (num_samples as usize).min(192_000);
+    let out = unsafe { std::slice::from_raw_parts_mut(out_f32, n * 2) };
+    let amp = 0.126f32; // -18 dBFS
+    let seg = (n / 3).max(1);
+    let fade = ((sr * 0.015) as usize).max(1).min(seg / 2);
+
+    for i in 0..n {
+        let t = i as f32 / sr;
+        let (freq, gl, gr, local_i, local_len) = if i < seg {
+            (440.0f32, 1.0f32, 0.0f32, i, seg)
+        } else if i < seg * 2 {
+            (554.37f32, 0.0f32, 1.0f32, i - seg, seg)
+        } else {
+            (659.25f32, 0.85f32, 0.85f32, i - seg * 2, n - seg * 2)
+        };
+        let env = if local_i < fade {
+            local_i as f32 / fade as f32
+        } else if local_i + fade > local_len {
+            (local_len.saturating_sub(local_i)) as f32 / fade as f32
+        } else {
+            1.0
+        };
+        let s = (std::f32::consts::TAU * freq * t).sin() * amp * env;
+        out[i * 2] = s * gl;
+        out[i * 2 + 1] = s * gr;
+    }
+    n as c_int
+}
+
+fn dir_size_and_files(dir: &std::path::Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let (b, f) = dir_size_and_files(&p);
+                bytes = bytes.saturating_add(b);
+                files = files.saturating_add(f);
+            } else if let Ok(md) = ent.metadata() {
+                bytes = bytes.saturating_add(md.len());
+                files += 1;
+            }
+        }
+    }
+    (bytes, files)
+}
+
+#[no_mangle]
+pub extern "C" fn ds_get_cache_stats_json(engine: *mut DitherEngine) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_ref() }) else {
+        return string_to_c("{}".into());
+    };
+    let disk_dir = if e.prefs.cache.disk_cache_dir.trim().is_empty() {
+        crate::preferences::xdg_cache_dir()
+    } else {
+        std::path::PathBuf::from(&e.prefs.cache.disk_cache_dir)
+    };
+    let rec_dir = if e.prefs.recovery.custom_recovery_dir.trim().is_empty() {
+        e.state_dir.join("recovery")
+    } else {
+        std::path::PathBuf::from(&e.prefs.recovery.custom_recovery_dir)
+    };
+    let (disk_bytes, disk_files) = dir_size_and_files(&disk_dir);
+    let (rec_bytes, rec_files) = dir_size_and_files(&rec_dir);
+    let audio_bytes: usize = e.audio_cache.values().map(|b| b.samples.len() * 4).sum();
+    let (ffmpeg_ver, ffmpeg_encs) = crate::video::probe_ffmpeg_info();
+    let j = serde_json::json!({
+        "ram_cache_bytes": e.preview_cache.total_bytes,
+        "ram_cache_max_bytes": e.preview_cache.max_bytes,
+        "ram_cache_frames": e.preview_cache.entries.len(),
+        "audio_cache_bytes": audio_bytes,
+        "audio_cache_clips": e.audio_cache.len(),
+        "disk_cache_dir": disk_dir.to_string_lossy(),
+        "disk_cache_bytes": disk_bytes,
+        "disk_cache_files": disk_files,
+        "recovery_dir": rec_dir.to_string_lossy(),
+        "recovery_bytes": rec_bytes,
+        "recovery_files": rec_files,
+        "config_dir": e.config_dir.to_string_lossy(),
+        "ffmpeg_version": ffmpeg_ver,
+        "ffmpeg_encoders": ffmpeg_encs,
+    });
+    string_to_c(j.to_string())
+}
+
+#[no_mangle]
+pub extern "C" fn ds_purge_caches(
+    engine: *mut DitherEngine,
+    which_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(e) = (unsafe { engine.as_mut() }) else {
+        return string_to_c("{\"ok\":false}".into());
+    };
+    let which = cstr_to_str(which_ptr).unwrap_or("ram");
+    let mut freed_bytes: u64 = 0;
+    if which == "ram" || which == "all" {
+        freed_bytes += e.preview_cache.total_bytes as u64;
+        e.preview_cache.clear(0);
+        e.cached_nle_raw = None;
+        e.cached_track_prefix = None;
+        e.preview_src_cache = None;
+    }
+    if which == "audio" || which == "all" {
+        let ab: usize = e.audio_cache.values().map(|b| b.samples.len() * 4).sum();
+        freed_bytes += ab as u64;
+        e.audio_cache.clear();
+    }
+    if which == "disk" || which == "all" {
+        let disk_dir = if e.prefs.cache.disk_cache_dir.trim().is_empty() {
+            crate::preferences::xdg_cache_dir()
+        } else {
+            std::path::PathBuf::from(&e.prefs.cache.disk_cache_dir)
+        };
+        let (db, _) = dir_size_and_files(&disk_dir);
+        if disk_dir.exists() {
+            if let Ok(rd) = std::fs::read_dir(&disk_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            freed_bytes += db;
+        }
+    }
+    if which == "recovery" {
+        let rec_dir = if e.prefs.recovery.custom_recovery_dir.trim().is_empty() {
+            e.state_dir.join("recovery")
+        } else {
+            std::path::PathBuf::from(&e.prefs.recovery.custom_recovery_dir)
+        };
+        let (rb, _) = dir_size_and_files(&rec_dir);
+        if rec_dir.exists() {
+            if let Ok(rd) = std::fs::read_dir(&rec_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+            freed_bytes += rb;
+        }
+    }
+    string_to_c(serde_json::json!({"ok": true, "which": which, "freed_bytes": freed_bytes}).to_string())
 }
 
 #[no_mangle]
@@ -3888,15 +4867,89 @@ pub extern "C" fn ds_composition_command_json(
         }
         "select_comp" => {
             let cid = str_f("comp_id");
+            let clip_id_opt = val.get("clip_id").and_then(|v| v.as_u64()).filter(|&id| id > 0);
+            let frame_opt = val.get("frame").and_then(|v| v.as_u64()).map(|v| v as u32);
             if let Some(found) = e.nle.compositions.iter().find(|c| c.comp_id == cid).cloned() {
                 e.nle.image_doc = Some(found);
                 e.nle.image_doc_enabled = true;
                 e.nle.active_comp_id = Some(cid.to_string());
+                e.sync_primary_media_for_active_comp(clip_id_opt, frame_opt);
                 e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
                 e.render_now();
                 string_to_c(serde_json::json!({"ok": true, "comp_id": cid}).to_string())
             } else {
                 string_to_c(serde_json::json!({"ok": false, "error": format!("Composition '{cid}' not found")}).to_string())
+            }
+        }
+        "link_clip_to_comp" => {
+            let clip_id = u64_f("clip_id");
+            let frame_opt = val.get("frame").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let mut candidate = e.nle.clone();
+            let mut found_loc: Option<(usize, usize)> = None;
+            for (ti, tr) in candidate.tracks.iter().enumerate() {
+                if let Some(ci) = tr.clips.iter().position(|c| c.id == clip_id) {
+                    found_loc = Some((ti, ci));
+                    break;
+                }
+            }
+            if let Some((ti, ci)) = found_loc {
+                let mut clip_copy = candidate.tracks[ti].clips[ci].clone();
+                let migrated_fx = std::mem::take(&mut clip_copy.effects);
+                if let Some(cid) = candidate.ensure_clip_composition(&mut clip_copy) {
+                    if !migrated_fx.is_empty() {
+                        if let Some(comp) = candidate.compositions.iter_mut().find(|c| c.comp_id == cid) {
+                            if let Some(first_layer) = comp.layers.first_mut() {
+                                first_layer.effects.extend(migrated_fx);
+                            } else {
+                                comp.master_fx.extend(migrated_fx);
+                            }
+                        }
+                    }
+                    candidate.tracks[ti].clips[ci] = clip_copy;
+                    if let Some(comp_doc) = candidate.compositions.iter().find(|c| c.comp_id == cid).cloned() {
+                        candidate.image_doc = Some(comp_doc);
+                        candidate.image_doc_enabled = true;
+                        candidate.active_comp_id = Some(cid.clone());
+                    }
+                    e.undo_history.push_before_edit("Link Clip to Image Editor", &e.config, &e.nle);
+                    e.nle = candidate;
+                    e.sync_primary_media_for_active_comp(Some(clip_id), frame_opt);
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                    e.cached_nle_raw = None;
+                    e.render_now();
+                    string_to_c(serde_json::json!({"ok": true, "comp_id": cid, "clip_id": clip_id}).to_string())
+                } else {
+                    string_to_c(serde_json::json!({"ok": false, "error": "Clip has no linkable media path"}).to_string())
+                }
+            } else {
+                string_to_c(serde_json::json!({"ok": false, "error": format!("Clip {} not found", clip_id)}).to_string())
+            }
+        }
+        "resize_stage" => {
+            let req_w = u32_f("width");
+            let req_h = u32_f("height");
+            let keep_media = val.get("keep_media_size").and_then(|v| v.as_bool()).unwrap_or(true);
+            let cid_opt = val.get("comp_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            if req_w < 64 || req_h < 64 {
+                string_to_c(serde_json::json!({"ok": false, "error": "Stage width and height must be at least 64 px"}).to_string())
+            } else {
+                let mut candidate = e.nle.clone();
+                let (nw, nh) = candidate.resize_stage(req_w, req_h, keep_media, cid_opt);
+                e.undo_history.push_before_edit("Resize Stage", &e.config, &e.nle);
+                e.nle = candidate;
+                e.nle_streams.clear();
+                e.cached_nle_raw = None;
+                e.preview_src_cache = None;
+                e.orig_matched_key = (0, 0, 0);
+                e.temporal_history.clear();
+                if e.workspace_mode == 0 {
+                    e.sync_primary_media_for_active_comp(None, Some(e.current_frame));
+                }
+                e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                e.render_now();
+                string_to_c(serde_json::json!({"ok": true, "width": nw, "height": nh, "keep_media_size": keep_media}).to_string())
             }
         }
         "add_to_sequence" => {
@@ -4062,7 +5115,7 @@ pub extern "C" fn ds_composition_command_json(
                     }
                 }
                 "track" => {
-                    if let Some(tr) = candidate.tracks.iter_mut().find(|t| t.id == owner_id) {
+                    if let Some(tr) = find_track_in_tracks_mut(&mut candidate.tracks, owner_id) {
                         let before = tr.effects.len();
                         tr.effects.retain(|fx| fx.id != effect_id);
                         tr.effects.len() < before
@@ -4071,16 +5124,13 @@ pub extern "C" fn ds_composition_command_json(
                     }
                 }
                 "clip" => {
-                    let mut hit = false;
-                    for tr in &mut candidate.tracks {
-                        if let Some(cl) = tr.clips.iter_mut().find(|c| c.id == owner_id) {
-                            let before = cl.effects.len();
-                            cl.effects.retain(|fx| fx.id != effect_id);
-                            hit = cl.effects.len() < before;
-                            break;
-                        }
+                    if let Some(cl) = find_clip_in_tracks_mut(&mut candidate.tracks, owner_id) {
+                        let before = cl.effects.len();
+                        cl.effects.retain(|fx| fx.id != effect_id);
+                        cl.effects.len() < before
+                    } else {
+                        false
                     }
-                    hit
                 }
                 _ => false,
             };
@@ -4135,6 +5185,7 @@ pub extern "C" fn ds_composition_command_json(
                         let req_sz = u32_f("size_px");
                         ("Text Layer".into(), ImageLayerContent::Text {
                             text: t.into(),
+                            font_family: str_f("font_family").to_string(),
                             color: [245, 245, 250, 255],
                             size_px: if req_sz > 0 { req_sz as f32 } else { auto_sz },
                             align: "center".into(),
@@ -4499,7 +5550,7 @@ fn validate_loop_internal(
             for cl in &tr.clips {
                 if cl.opacity <= 0.0 { continue; }
                 check_fx_list(&cl.effects, &mut stateful_layers, &mut nonperiodic);
-                if cl.clip_kind == crate::nle::ClipKind::Composition {
+                if cl.clip_kind == crate::nle::ClipKind::Composition || cl.source_comp_id.is_some() {
                     if let Some(ref cid) = cl.source_comp_id {
                         if let Some(doc) = e.nle.compositions.iter().find(|c| &c.comp_id == cid) {
                             for il in &doc.layers {
@@ -4792,20 +5843,13 @@ fn resolve_effect_mut_in_comp<'a>(
             .iter_mut()
             .find(|fx| fx.id == effect_id)
             .ok_or_else(|| format!("Effect id={} not found in scope='image_legacy'", effect_id)),
-        "clip" | "video_clip" => nle
-            .tracks
-            .iter_mut()
-            .flat_map(|t| t.clips.iter_mut())
-            .find(|c| c.id == owner_id)
+        "clip" | "video_clip" => find_clip_in_tracks_mut(&mut nle.tracks, owner_id)
             .ok_or_else(|| format!("Animation target scope='{}' owner_id={} not found", scope, owner_id))?
             .effects
             .iter_mut()
             .find(|fx| fx.id == effect_id)
             .ok_or_else(|| format!("Effect id={} not found in scope='{}' owner_id={}", effect_id, scope, owner_id)),
-        "track" | "video_track" => nle
-            .tracks
-            .iter_mut()
-            .find(|t| t.id == owner_id)
+        "track" | "video_track" => find_track_in_tracks_mut(&mut nle.tracks, owner_id)
             .ok_or_else(|| format!("Animation target scope='{}' owner_id={} not found", scope, owner_id))?
             .effects
             .iter_mut()
@@ -4877,9 +5921,9 @@ fn resolve_domain_frames_for_target(
     };
     match scope {
         "clip" | "video_clip" => {
-            if let Some(cl) = nle.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == owner_id) {
+            if let Some(cl) = find_clip_in_tracks_ref(&nle.tracks, owner_id) {
                 let (rel, src) = map_clip(cl);
-                let comp = if cl.clip_kind == crate::nle::ClipKind::Composition { Some(src) } else { None };
+                let comp = if cl.clip_kind == crate::nle::ClipKind::Composition || cl.source_comp_id.is_some() { Some(src) } else { None };
                 return (seq_frame, Some(rel), Some(src), comp, work_in, work_period);
             }
             (seq_frame, Some(seq_frame), Some(seq_frame), None, work_in, work_period)
@@ -4887,7 +5931,7 @@ fn resolve_domain_frames_for_target(
         "image_layer" | "image_master" | "comp_layer" | "comp_master" => {
             // FU-09 / §14.4 / FU-T19: Prefer explicit `clip_id` when inspecting a linked composition through a Video clip!
             if let Some(cid_u64) = clip_id.filter(|&id| id > 0) {
-                if let Some(cl) = nle.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == cid_u64) {
+                if let Some(cl) = find_clip_in_tracks_ref(&nle.tracks, cid_u64) {
                     let (rel, comp_f) = map_clip(cl);
                     return (seq_frame, Some(rel), Some(comp_f), Some(comp_f), work_in, work_period);
                 }
@@ -4904,7 +5948,8 @@ fn resolve_domain_frames_for_target(
             });
             if let Some(cid) = comp_id_opt {
                 if let Some(cl) = nle.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| {
-                    c.clip_kind == crate::nle::ClipKind::Composition && c.source_comp_id.as_deref() == Some(cid)
+                    (c.clip_kind == crate::nle::ClipKind::Composition || c.source_comp_id.is_some())
+                        && c.source_comp_id.as_deref() == Some(cid)
                 }) {
                     let (rel, comp_f) = map_clip(cl);
                     return (seq_frame, Some(rel), Some(comp_f), Some(comp_f), work_in, work_period);
@@ -7220,11 +8265,16 @@ pub extern "C" fn ds_glitch_command_json(
                 &e.config,
                 &e.nle,
             );
+            let continuous = val.get("continuous").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut grp = preset.group;
+            if continuous {
+                crate::glitch::make_group_continuous(&mut grp);
+            }
             let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).unwrap();
             fx.kind = EffectKind::AdvancedGlitch;
-            fx.params.insert("master_mix".into(), preset.group.master_mix);
-            fx.params.insert("seed".into(), preset.group.seed as f32);
-            fx.glitch_group = Some(preset.group);
+            fx.params.insert("master_mix".into(), grp.master_mix);
+            fx.params.insert("seed".into(), grp.seed as f32);
+            fx.glitch_group = Some(grp);
             e.sync_comp_bidirectional(comp_id);
             e.cached_nle_raw = None;
             e.temporal_history.clear();

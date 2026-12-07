@@ -1,5 +1,5 @@
 Name:           undithered
-Version:        3.0.0
+Version:        3.1.0
 Release:        1%{?dist}
 Summary:        Non-destructive dithering, spectral phosphor, video NLE & loop studio
 License:        GPL-3.0-or-later
@@ -50,6 +50,9 @@ cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 %{_datadir}/icons/hicolor/512x512/apps/undithered.png
 
 %changelog
+* Tue Dec 08 2026 Undithered Maintainers <maintainers@undithered.local> - 3.1.0-1
+- Minor v3.1.0 release: Live real-time SDL2 audio playback with hot-swappable PipeWire/PulseAudio/ALSA/JACK output devices & test chime, automatic linked audio track creation on import/add, full 15-category Application Preferences suite with interactive key rebinding & cache controls, full isolated Pre-Comp sub-timeline editing + single/batch Pre-Comp rendering with full export controls, After Effects everyday NLE editing parity (Null Objects, Parenting, Motion Blur, Track Mattes, Clip Masks, On-Canvas Transform Gizmo, Marquee Multi-Select, Markers, Copy/Paste FX, Easy Ease), CRT TV Turn-Off effect, continuous default glitch timing, and selected-track targeting fixes
+
 * Sat Dec 05 2026 Undithered Maintainers <maintainers@undithered.local> - 3.0.0-1
 - Major v3.0.0 release: Complete Advanced Glitch & Signal Corruption engine (26+1 modular effects, scene-linear HDR emission pipeline, native wgpu/Vulkan compute shaders, 11 two-source glitch transitions, Timeline Events lane, 28 glitch presets + Blackwall Breach + 19 Glitch/Dither/FX hybrids = 101 built-in presets), active bounded RAM Preview Frame Caching in Video Editor for locked-FPS high-resolution playback, 11x speedup on 5K Advanced Glitch + Rayon/LUT optimizations across top effects, and linked-artwork drag slider stability fix
 

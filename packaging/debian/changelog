@@ -1,3 +1,12 @@
+undithered (3.1.0-1) trixie; urgency=medium
+
+  * Live real-time SDL2 audio playback with hot-swappable PipeWire/PulseAudio/ALSA/JACK output device switching, stereo test tone, timeline audio scrubbing, A/V sync offset, and automatic linked audio track creation on all import/add paths.
+  * Full 15-category Application Preferences suite with interactive keyboard shortcut rebinding, dynamic RAM/Audio/Disk cache controls & purge, custom FFmpeg paths, viewer safe/crop guides, accent/clip label colors, and JSON export/import.
+  * Isolated Pre-Comp sub-timeline editing & single/batch Pre-Comp rendering with full export controls (ignoring all outer tracks, Adjustment layers, and Sequence Master FX).
+  * After Effects NLE editing parity (Null Objects, Parenting, Motion Blur, Track Mattes, Clip Masks, On-Canvas Transform Gizmo, Marquee Multi-Select, Alt+Drag Clone, Copy/Paste FX, Timeline Markers, F9 Easy Ease), CRT TV Turn-Off effect, continuous default glitch timing, fast Adjustment/Text playback caching, and selected-track targeting fixes.
+
+ -- Undithered Maintainers <maintainers@undithered.local>  Tue, 08 Dec 2026 00:28:00 +0530
+
 undithered (3.0.0-1) trixie; urgency=medium
 
   * Advanced Glitch & Signal Corruption engine: 26 core modules + Codec Lab, scene-linear HDR working buffer, wgpu/Vulkan compute backend, 11 two-source glitch transitions, Timeline Events lane, and unified Glitch Inspector.

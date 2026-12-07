@@ -36,6 +36,10 @@ const MAX_GPU_PIXELS: usize = 3840 * 2160;
 const MIN_GPU_PIXELS: usize = 64;
 /// Maximum WGSL source bytes accepted by `validate_glitch_wgsl` (`GLT-044`).
 const MAX_WGSL_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of GPU compute passes batched into one VRAM upload/submission/readback cycle.
+const MAX_BATCH_PASSES: usize = 32;
+/// Maximum total concatenated regions across a single GPU batch.
+const MAX_BATCH_REGIONS: usize = MAX_GLITCH_REGIONS * 4;
 /// Required entry points inside `GLITCH_WGSL`.
 const REQUIRED_ENTRY_POINTS: &[&str] = &[
     "hash_golden_main",
@@ -45,6 +49,8 @@ const REQUIRED_ENTRY_POINTS: &[&str] = &[
     "overload_main",
     "source_gate_main",
     "static_main",
+    "pixel_stream_main",
+    "disintegrate_main",
 ];
 
 /// Public status summary for the Advanced Glitch GPU backend (`G-012`, `GLT-080`).
@@ -88,7 +94,7 @@ impl Default for GlitchUniforms {
     }
 }
 
-/// Pooled GPU storage/staging buffers and cached bind group (`GLT-081`: zero reallocation per frame).
+/// Pooled GPU storage/staging buffers and cached ping-pong bind groups (`GLT-081`: zero reallocation per frame).
 struct GlitchGpuPool {
     pixel_cap: usize,
     region_cap: usize,
@@ -102,7 +108,10 @@ struct GlitchGpuPool {
     staging_em: wgpu::Buffer,
     staging_sig: wgpu::Buffer,
     staging_u32: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    /// Pass direction `src_rgba -> dst_rgba` (even pass index in a batch).
+    bg_a_to_b: wgpu::BindGroup,
+    /// Pass direction `dst_rgba -> src_rgba` (odd pass index in a batch; zero intermediate RGBA copy!).
+    bg_b_to_a: wgpu::BindGroup,
 }
 
 struct GlitchGpuState {
@@ -112,6 +121,7 @@ struct GlitchGpuState {
     queue: Arc<wgpu::Queue>,
     bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
+    uniform_stride: u64,
     pool: Option<GlitchGpuPool>,
     p_hash_golden: wgpu::ComputePipeline,
     p_fragment_gather: wgpu::ComputePipeline,
@@ -120,6 +130,8 @@ struct GlitchGpuState {
     p_overload: wgpu::ComputePipeline,
     p_source_gate: wgpu::ComputePipeline,
     p_static: wgpu::ComputePipeline,
+    p_pixel_stream: wgpu::ComputePipeline,
+    p_disintegrate: wgpu::ComputePipeline,
 }
 
 #[derive(Default)]
@@ -138,6 +150,8 @@ fn supported_module_list() -> Vec<String> {
         "overload".into(),
         "source_gate".into(),
         "static".into(),
+        "pixel_stream".into(),
+        "disintegrate".into(),
     ]
 }
 
@@ -278,7 +292,7 @@ fn init_glitch_gpu_state_from_shared(shared: crate::gpu::SharedGpuDevice) -> Opt
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: wgpu::BufferSize::new(
                             std::mem::size_of::<GlitchUniforms>() as u64,
                         ),
@@ -312,10 +326,16 @@ fn init_glitch_gpu_state_from_shared(shared: crate::gpu::SharedGpuDevice) -> Opt
         let p_overload = mk_pipe("overload_main");
         let p_source_gate = mk_pipe("source_gate_main");
         let p_static = mk_pipe("static_main");
+        let p_pixel_stream = mk_pipe("pixel_stream_main");
+        let p_disintegrate = mk_pipe("disintegrate_main");
 
+        // Respect device's dynamic uniform offset alignment universally (Vulkan, DX12, Metal)
+        let u_size = std::mem::size_of::<GlitchUniforms>() as u64;
+        let min_align = (shared.limits.min_uniform_buffer_offset_alignment as u64).max(256);
+        let uniform_stride = u_size.div_ceil(min_align) * min_align;
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glitch_gpu_uniforms"),
-            size: std::mem::size_of::<GlitchUniforms>() as u64,
+            label: Some("glitch_gpu_uniforms_ring"),
+            size: uniform_stride * (MAX_BATCH_PASSES as u64),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -331,6 +351,7 @@ fn init_glitch_gpu_state_from_shared(shared: crate::gpu::SharedGpuDevice) -> Opt
             queue,
             bgl,
             uniform_buf,
+            uniform_stride,
             pool: None,
             p_hash_golden,
             p_fragment_gather,
@@ -339,6 +360,8 @@ fn init_glitch_gpu_state_from_shared(shared: crate::gpu::SharedGpuDevice) -> Opt
             p_overload,
             p_source_gate,
             p_static,
+            p_pixel_stream,
+            p_disintegrate,
         })
     }))
     .ok()
@@ -349,12 +372,13 @@ impl GlitchGpuState {
     /// Ensure pooled buffers can fit `pixels` and `region_count` without reallocating on repeat frames (`GLT-081`).
     fn ensure_pool(&mut self, pixels: usize, region_count: usize) -> bool {
         let req_px = pixels.max(64);
-        let req_reg = region_count.clamp(16, MAX_GLITCH_REGIONS.max(64));
+        let req_reg = region_count.clamp(16, MAX_BATCH_REGIONS.max(64));
         let vec4_bytes = (req_px as u64).saturating_mul(16);
         let reg_bytes = (req_reg as u64).saturating_mul(std::mem::size_of::<RegionGpu>() as u64);
 
-        let max_bind = self.device.limits().max_storage_buffer_binding_size as u64;
-        if vec4_bytes > max_bind || reg_bytes > max_bind {
+        let limits = self.device.limits();
+        let max_ok = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        if vec4_bytes > max_ok || reg_bytes > max_ok {
             return false;
         }
 
@@ -379,7 +403,7 @@ impl GlitchGpuState {
         let new_u32_bytes = (new_px as u64).saturating_mul(4);
         let new_reg_bytes =
             (new_reg as u64).saturating_mul(std::mem::size_of::<RegionGpu>() as u64);
-        if new_vec4_bytes > max_bind || new_reg_bytes > max_bind {
+        if new_vec4_bytes > max_ok || new_reg_bytes > max_ok {
             return false;
         }
 
@@ -414,40 +438,52 @@ impl GlitchGpuState {
         let staging_sig = mk_staging("glitch_staging_sig", new_vec4_bytes);
         let staging_u32 = mk_staging("glitch_staging_u32", new_u32_bytes);
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glitch_gpu_bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: src_rgba.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: dst_rgba.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: em_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: sig_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: region_ids.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: regions.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let u_binding_size =
+            wgpu::BufferSize::new(std::mem::size_of::<GlitchUniforms>() as u64);
+
+        let mk_bg = |label: &str, read_buf: &wgpu::Buffer, write_buf: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: read_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: write_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: em_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: sig_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: region_ids.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: regions.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.uniform_buf,
+                            offset: 0,
+                            size: u_binding_size,
+                        }),
+                    },
+                ],
+            })
+        };
+
+        let bg_a_to_b = mk_bg("glitch_gpu_bg_a_to_b", &src_rgba, &dst_rgba);
+        let bg_b_to_a = mk_bg("glitch_gpu_bg_b_to_a", &dst_rgba, &src_rgba);
 
         self.pool = Some(GlitchGpuPool {
             pixel_cap: new_px,
@@ -462,7 +498,8 @@ impl GlitchGpuState {
             staging_em,
             staging_sig,
             staging_u32,
-            bind_group,
+            bg_a_to_b,
+            bg_b_to_a,
         });
         true
     }
@@ -580,7 +617,7 @@ pub fn gpu_hash32_golden_test(inputs: &[u32]) -> Result<Vec<u32>, String> {
             timestamp_writes: None,
         });
         cpass.set_pipeline(&st.p_hash_golden);
-        cpass.set_bind_group(0, &pool.bind_group, &[]);
+        cpass.set_bind_group(0, &pool.bg_a_to_b, &[0]);
         cpass.dispatch_workgroups(((inputs.len() as u32) + 63) / 64, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&pool.region_ids, 0, &pool.staging_u32, 0, byte_len);
@@ -1014,6 +1051,1170 @@ fn build_signal_inject_items(
     items
 }
 
+/// Result of executing a contiguous batch of GPU-eligible glitch modules in a single VRAM roundtrip.
+pub(crate) struct GpuBatchOutcome {
+    pub executed: usize,
+    pub elapsed_ms: Vec<f64>,
+}
+
+/// Build deterministic strip descriptors for `pixel_stream_main` (`vertical` or `horizontal`, `manual` or `random`).
+fn build_pixel_stream_gpu_items(
+    w: u32,
+    h: u32,
+    module: &GlitchModuleInstance,
+    mod_seed: u32,
+    epoch: u32,
+    ref_h: u32,
+    is_horiz: bool,
+) -> Option<(u32, Vec<RegionGpu>)> {
+    let is_abs_px = matches!(
+        module.str_param("size_units", "reference_px"),
+        "absolute_px" | "px"
+    );
+    let to_px = |v: f32| -> f32 {
+        if is_abs_px {
+            v
+        } else {
+            scale_ref_px(v, h, ref_h)
+        }
+    };
+    let coverage = module.param("coverage", 0.30).clamp(0.0, 1.0);
+    let collapse = module.param("collapse", 0.50).clamp(0.0, 1.0);
+    let source_select = module.str_param("source_select", "manual");
+    let source_pos = module.param("source_pos", 0.5).clamp(0.0, 1.0);
+    let source_variation = module.param("source_variation", 0.0).clamp(0.0, 1.0);
+    let stream_w_px = to_px(module.param("stream_width", 8.0).clamp(1.0, 512.0)).max(1.0);
+    let stream_length = module.param("stream_length", 0.80).clamp(0.01, 2.0);
+    let jitter_px = to_px(module.param("address_jitter", 1.0).clamp(0.0, 128.0)) * collapse;
+    let full_extent_override = coverage >= 0.999 && stream_length >= 0.799;
+
+    let (perp_len, along_len) = if is_horiz { (h, w) } else { (w, h) };
+    let sw = (stream_w_px.round() as u32).clamp(1, perp_len.max(1));
+    let n_strips = perp_len.div_ceil(sw).max(1);
+    if n_strips as usize > MAX_GLITCH_REGIONS {
+        return None;
+    }
+
+    let max_along = along_len.saturating_sub(1) as f32;
+    let cluster_center = unit_f32(mix_hash(&[mod_seed, epoch, 0x5354_434C]));
+    let mut items = Vec::with_capacity(n_strips as usize);
+
+    for si in 0..n_strips {
+        let p0 = si * sw;
+        let p1 = (p0 + sw).min(perp_len);
+        let s_seed = mix_hash(&[mod_seed, epoch, si, 0x5354_5250]);
+        let selected = if coverage >= 0.999 {
+            true
+        } else {
+            let norm_p = (p0 as f32 + (p1 - p0) as f32 * 0.5) / perp_len.max(1) as f32;
+            let dist = (norm_p - cluster_center).abs();
+            let sc =
+                unit_f32(mix_hash(&[s_seed, 1])) * 0.65 + (dist * 1.4).clamp(0.0, 1.0) * 0.35;
+            sc < coverage
+        };
+
+        let base_anchor = if source_select == "random" {
+            unit_f32(mix_hash(&[s_seed, 11])) * max_along
+        } else {
+            let raw = source_pos * max_along;
+            if source_variation > 1e-6 {
+                (raw + signed_f32(mix_hash(&[s_seed, 17])) * source_variation * max_along)
+                    .clamp(0.0, max_along)
+            } else {
+                raw
+            }
+        };
+
+        let (seg0, seg1) = if full_extent_override || stream_length >= 1.0 {
+            (0.0, max_along)
+        } else {
+            let len_px = (stream_length * max_along).max(1.0);
+            let shift = if coverage >= 0.999 {
+                0.0
+            } else {
+                signed_f32(mix_hash(&[s_seed, 23])) * (max_along - len_px).max(0.0) * 0.35
+            };
+            let center = (base_anchor + shift)
+                .clamp(0.5 * len_px, (max_along - 0.5 * len_px).max(0.5 * len_px));
+            (
+                (center - 0.5 * len_px).clamp(0.0, max_along),
+                (center + 0.5 * len_px).clamp(0.0, max_along),
+            )
+        };
+
+        let jitter_perp = if jitter_px > 1e-6 {
+            signed_f32(mix_hash(&[s_seed, 31])) * jitter_px
+        } else {
+            0.0
+        };
+
+        items.push(RegionGpu {
+            rect: [p0, 0, p1 - p0, 0],
+            transform0: [base_anchor, seg0, seg1, jitter_perp],
+            transform1: [0.0; 4],
+            meta: [if selected { 1 } else { 0 }, 0, si, 0],
+            params: [0.0; 4],
+        });
+    }
+
+    Some((sw, items))
+}
+
+/// Build stable deterministic region IDs & survival score table for `disintegrate_main` (`GLT-030`).
+fn build_disintegrate_gpu_data(
+    w: u32,
+    h: u32,
+    module: &GlitchModuleInstance,
+    mod_seed: u32,
+    ref_h: u32,
+) -> Option<(Vec<u32>, Vec<RegionGpu>)> {
+    let layout = module.str_param("layout", "hybrid");
+    let survival_order = module.str_param("survival_order", "random");
+    let min_size = module.param("min_size", 4.0).clamp(1.0, 512.0);
+    let max_size = module.param("max_size", 48.0).clamp(min_size, 512.0);
+    let collapse_angle_deg = module.param("collapse_angle_deg", 90.0);
+
+    let mid_size = ((min_size + max_size) * 0.5).max(min_size).round() as u32;
+    let band_count = ((ref_h.max(1) as f32) / mid_size.max(1) as f32)
+        .round()
+        .clamp(4.0, 256.0) as u32;
+    let reg_kind = match layout {
+        "bands" => RegionLayoutKind::Horizontal,
+        "columns" => RegionLayoutKind::Vertical,
+        _ => RegionLayoutKind::RectGrid,
+    };
+
+    let rmap = build_region_map(
+        w,
+        h,
+        &RegionLayoutParams {
+            kind: reg_kind,
+            count: band_count,
+            min_thickness: min_size.round().max(1.0) as u32,
+            max_thickness: max_size.round().max(1.0) as u32,
+            block_w: max_size.round().max(1.0) as u32,
+            block_h: ((max_size * 0.65).max(min_size)).round().max(1.0) as u32,
+            coverage: 1.0,
+            clustering: 0.0,
+            seed: mod_seed,
+            epoch: 0, // strictly stable across progress/frames (`GLT-030`)
+            ref_height: ref_h,
+            ..RegionLayoutParams::default()
+        },
+        None,
+        None,
+    );
+    if rmap.regions.len() > MAX_GLITCH_REGIONS {
+        return None;
+    }
+
+    let theta = collapse_angle_deg.to_radians();
+    let dir_x = theta.cos();
+    let dir_y = theta.sin();
+
+    let mut gpu_regions = Vec::with_capacity(rmap.regions.len().max(1));
+    for (rid, r) in rmap.regions.iter().enumerate() {
+        let rnd = unit_f32(mix_hash(&[mod_seed, rid as u32, 0x4449_5352]));
+        let raw = if survival_order == "directional" {
+            let rcx = (r.x0 as f32 + r.w as f32 * 0.5) / w.max(1) as f32 - 0.5;
+            let rcy = (r.y0 as f32 + r.h as f32 * 0.5) / h.max(1) as f32 - 0.5;
+            let proj = (rcx * dir_x + rcy * dir_y) + 0.5;
+            proj.clamp(0.0, 1.0) * 0.86 + rnd * 0.14
+        } else {
+            rnd
+        };
+        let score = raw.clamp(0.0, 0.998);
+        let color_t = unit_f32(mix_hash(&[mod_seed, rid as u32, 0x434F_4C52]));
+        gpu_regions.push(RegionGpu {
+            rect: [r.x0, r.y0, r.w, r.h],
+            transform0: [0.0; 4],
+            transform1: [0.0; 4],
+            meta: [1, 0, rid as u32, 0],
+            params: [score, color_t, 0.0, 0.0],
+        });
+    }
+    if gpu_regions.is_empty() {
+        gpu_regions.push(RegionGpu::default());
+    }
+    Some((rmap.ids, gpu_regions))
+}
+
+fn palette_3_linear_interp(palette_srgb: &[String], defaults: [&str; 3]) -> [[f32; 3]; 3] {
+    match palette_srgb.len() {
+        0 => [
+            parse_hex_srgb_linear(defaults[0]),
+            parse_hex_srgb_linear(defaults[1]),
+            parse_hex_srgb_linear(defaults[2]),
+        ],
+        1 => {
+            let c0 = parse_hex_srgb_linear(&palette_srgb[0]);
+            [c0, c0, c0]
+        }
+        2 => {
+            let c0 = parse_hex_srgb_linear(&palette_srgb[0]);
+            let c1 = parse_hex_srgb_linear(&palette_srgb[1]);
+            let mid = [
+                0.5 * (c0[0] + c1[0]),
+                0.5 * (c0[1] + c1[1]),
+                0.5 * (c0[2] + c1[2]),
+            ];
+            [c0, mid, c1]
+        }
+        _ => [
+            parse_hex_srgb_linear(&palette_srgb[0]),
+            parse_hex_srgb_linear(&palette_srgb[1]),
+            parse_hex_srgb_linear(&palette_srgb[2]),
+        ],
+    }
+}
+
+/// Attempt to execute the longest GPU-eligible prefix of `items` (up to `MAX_BATCH_PASSES`)
+/// in a SINGLE VRAM upload -> N ping-pong compute passes -> ONE `device.poll(Wait)` readback!
+///
+/// Updates `frame` in place for all `outcome.executed` leading modules.
+pub(crate) fn try_execute_batch_gpu(
+    frame: &mut GlitchFrame,
+    items: &[(&GlitchModuleInstance, u32, u32, i64)],
+    ref_h: u32,
+) -> GpuBatchOutcome {
+    let empty = GpuBatchOutcome {
+        executed: 0,
+        elapsed_ms: Vec::new(),
+    };
+    if items.is_empty() || is_software_forced() {
+        return empty;
+    }
+
+    let w = frame.width;
+    let h = frame.height;
+    if w == 0 || h == 0 {
+        return empty;
+    }
+    let Some(pixels) = (w as usize).checked_mul(h as usize) else {
+        return empty;
+    };
+    if pixels < MIN_GPU_PIXELS || pixels > MAX_GPU_PIXELS {
+        return empty;
+    }
+    if frame.rgba.len() != pixels
+        || frame.emission.len() != pixels
+        || frame.signal.len() != pixels
+        || frame.damage_mask.len() != pixels
+        || frame.region_ids.len() != pixels
+    {
+        return empty;
+    }
+
+    let t_batch_start = std::time::Instant::now();
+
+    #[derive(Clone, Copy)]
+    enum PassOp {
+        NoOp,
+        SourceGate,
+        Overload,
+        ChannelDesync,
+        Static,
+        SignalInject,
+        Fragment,
+        PixelStream,
+        Disintegrate,
+    }
+
+    struct PreparedPass {
+        op: PassOp,
+        uniforms: GlitchUniforms,
+    }
+
+    let mut passes: Vec<PreparedPass> = Vec::with_capacity(items.len().min(MAX_BATCH_PASSES));
+    let mut all_regions: Vec<RegionGpu> = Vec::new();
+    let mut upload_region_ids: Option<Vec<u32>> = None;
+    let mut upload_edge_dist: Option<Vec<f32>> = None;
+    let mut need_em_upload = false;
+    let mut readback_em = false;
+    let mut need_sig_upload = false;
+    let mut readback_sig = false;
+    let mut gpu_writes_rids = false;
+    let mut prev_wrote_damage = false;
+    let mut frame_has_damage_cache: Option<bool> = None;
+
+    for &(module, mod_seed, epoch, clock_f) in items.iter().take(MAX_BATCH_PASSES) {
+        // Reject if module carries spatial field bindings (CPU path blends masks cleanly)
+        if module.fields.iter().any(|f| f.enabled) {
+            break;
+        }
+
+        let mut uniforms = GlitchUniforms::default();
+        uniforms.u0[0] = w;
+        uniforms.u0[1] = h;
+        uniforms.u1[0] = mod_seed;
+        uniforms.u1[1] = epoch;
+        uniforms.u1[2] = ref_h.max(1);
+        uniforms.u1[3] = clock_f as u32;
+
+        let op = match module.kind {
+            GlitchModuleKind::SourceGate => {
+                let vis = module.param("visibility", 1.0).clamp(0.0, 1.0);
+                let blk_all = module.param("blackout_all", 0.0) > 0.5;
+                if vis >= 1.0 && !blk_all {
+                    PassOp::NoOp
+                } else {
+                    let mode = match module.str_param("blackout_mode", "opaque_black") {
+                        "transparent" => 1u32,
+                        "preserve_alpha" => 2u32,
+                        _ => 0u32,
+                    };
+                    let gate_gen = if module.param("gate_generated", 0.0) > 0.5 { 1u32 } else { 0u32 };
+                    let gate_em = if module.param("gate_emission", 0.0) > 0.5 { 1u32 } else { 0u32 };
+                    let blk_u = if blk_all { 1u32 } else { 0u32 };
+                    uniforms.u0[2] = mode;
+                    uniforms.u0[3] = gate_gen | (gate_em << 1) | (blk_u << 2);
+                    uniforms.f0 = [vis, 0.0, 0.0, 0.0];
+                    if gate_em != 0 || blk_all {
+                        need_em_upload = true;
+                        readback_em = true;
+                    }
+                    if gate_gen != 0 || blk_all {
+                        need_sig_upload = true;
+                        readback_sig = true;
+                    }
+                    PassOp::SourceGate
+                }
+            }
+            GlitchModuleKind::Overload => {
+                let shaper_s = module.str_param("shaper", "soft_clip");
+                let target_s = module.str_param("target", "injected");
+                let cov = module.param("coverage", 0.50).clamp(0.0, 1.0);
+                let amt = module.param("amount", 1.0);
+                let sev = module.param("severity", 0.35);
+                if amt <= 0.0 || sev <= 0.0 || cov <= 0.0 {
+                    PassOp::NoOp
+                } else if cov >= 0.999
+                    && matches!(shaper_s, "soft_clip" | "hard_clip" | "fold" | "none")
+                    && matches!(target_s, "injected" | "source" | "combined")
+                {
+                    let target = match target_s {
+                        "source" => 1u32,
+                        "combined" => 2u32,
+                        _ => 0u32,
+                    };
+                    let shaper = match shaper_s {
+                        "hard_clip" => 1u32,
+                        "fold" => 2u32,
+                        "none" => 3u32,
+                        _ => 0u32,
+                    };
+                    uniforms.u0[2] = target;
+                    uniforms.u0[3] = shaper;
+                    uniforms.f0 = [
+                        amt.clamp(0.0, 1.0),
+                        module.param("gain", 3.0).clamp(0.0, 64.0),
+                        module.param("rail", 4.0).clamp(0.05, 64.0),
+                        module.param("bias", 0.0).clamp(-4.0, 4.0),
+                    ];
+                    uniforms.f1 = [
+                        module.param("chroma_gain", 1.2).clamp(0.0, 4.0),
+                        module.param("white_core", 0.35).clamp(0.0, 1.0),
+                        module.param("luma_floor", 0.0).clamp(0.0, 1.0),
+                        module.param("source_attenuation", 0.25).clamp(0.0, 1.0),
+                    ];
+                    uniforms.f2 = [module.param("emission_mix", 1.0).clamp(0.0, 1.0), cov, 0.0, 0.0];
+                    need_em_upload = true;
+                    readback_em = true;
+                    PassOp::Overload
+                } else {
+                    break;
+                }
+            }
+            GlitchModuleKind::ChannelDesync => {
+                let dom = module.str_param("color_domain", "rgb");
+                let alpha_pol_s = module.str_param("alpha_policy", "follow_source");
+                let cov = module.param("coverage", 1.0).clamp(0.0, 1.0);
+                let region_only = module.param("region_only", 0.0) >= 0.5;
+                let has_dmg = if !region_only || prev_wrote_damage {
+                    true
+                } else {
+                    *frame_has_damage_cache
+                        .get_or_insert_with(|| frame.damage_mask.par_iter().any(|&v| v > 1e-4))
+                };
+                let has_delay = module.param("r_delay", 0.0).abs() >= 0.5
+                    || module.param("g_delay", 0.0).abs() >= 0.5
+                    || module.param("b_delay", 0.0).abs() >= 0.5;
+                let has_pix = module.param("r_pixelate", 1.0) > 1.01
+                    || module.param("g_pixelate", 1.0) > 1.01
+                    || module.param("b_pixelate", 1.0) > 1.01;
+                if dom == "rgb"
+                    && alpha_pol_s != "independent"
+                    && cov >= 0.999
+                    && has_dmg
+                    && !has_delay
+                    && !has_pix
+                {
+                    let flt = filter_code(parse_filter(module.str_param("sampling", "nearest")));
+                    let edge = edge_code(parse_edge(module.str_param("edge_mode", "clamp")));
+                    let alpha_pol = match alpha_pol_s {
+                        "union" | "union_shifted" => 1u32,
+                        "independent" => 2u32,
+                        _ => 0u32,
+                    };
+                    let mut ch_flags = 0u32;
+                    if module.param("r_mute", 0.0) > 0.5 { ch_flags |= 1 << 0; }
+                    if module.param("g_mute", 0.0) > 0.5 { ch_flags |= 1 << 1; }
+                    if module.param("b_mute", 0.0) > 0.5 { ch_flags |= 1 << 2; }
+                    if module.param("r_invert", 0.0) > 0.5 { ch_flags |= 1 << 3; }
+                    if module.param("g_invert", 0.0) > 0.5 { ch_flags |= 1 << 4; }
+                    if module.param("b_invert", 0.0) > 0.5 { ch_flags |= 1 << 5; }
+
+                    uniforms.u0[2] = flt | (edge << 2) | (alpha_pol << 4);
+                    uniforms.u0[3] = ch_flags;
+                    uniforms.f0 = [
+                        to_out_px(module, module.param("r_dx", -2.0), h, ref_h),
+                        to_out_px(module, module.param("r_dy", 0.0), h, ref_h),
+                        to_out_px(module, module.param("g_dx", 0.0), h, ref_h),
+                        to_out_px(module, module.param("g_dy", 0.0), h, ref_h),
+                    ];
+                    uniforms.f1 = [
+                        to_out_px(module, module.param("b_dx", 2.0), h, ref_h),
+                        to_out_px(module, module.param("b_dy", 0.0), h, ref_h),
+                        module.param("r_scale", 1.0).clamp(0.125, 8.0),
+                        module.param("g_scale", 1.0).clamp(0.125, 8.0),
+                    ];
+                    uniforms.f2 = [
+                        module.param("b_scale", 1.0).clamp(0.125, 8.0),
+                        module.param("r_gain", 1.0).clamp(0.0, 16.0),
+                        module.param("g_gain", 1.0).clamp(0.0, 16.0),
+                        module.param("b_gain", 1.0).clamp(0.0, 16.0),
+                    ];
+                    uniforms.f3 = [
+                        module.param("r_bias", 0.0).clamp(-4.0, 4.0),
+                        module.param("g_bias", 0.0).clamp(-4.0, 4.0),
+                        module.param("b_bias", 0.0).clamp(-4.0, 4.0),
+                        module.param("amount", 1.0).clamp(0.0, 1.0),
+                    ];
+                    uniforms.f4 = [
+                        module.param("m00", 1.0),
+                        module.param("m01", 0.0),
+                        module.param("m02", 0.0),
+                        module.param("quant_bits", 0.0).clamp(0.0, 16.0),
+                    ];
+                    uniforms.f5 = [
+                        module.param("m10", 0.0),
+                        module.param("m11", 1.0),
+                        module.param("m12", 0.0),
+                        module.param("region_only", 0.0),
+                    ];
+                    uniforms.f6 = [
+                        module.param("m20", 0.0),
+                        module.param("m21", 0.0),
+                        module.param("m22", 1.0),
+                        cov,
+                    ];
+                    need_em_upload = true;
+                    if !region_only {
+                        readback_em = true;
+                        if uniforms.f3[3] > 1e-4 {
+                            prev_wrote_damage = true;
+                        }
+                    }
+                    PassOp::ChannelDesync
+                } else {
+                    break;
+                }
+            }
+            GlitchModuleKind::Static => {
+                let mode_s = module.str_param("mode", "clustered_speckle");
+                let has_tail = module.param("impulse_tail", 0.0) > 0.5;
+                if !has_tail
+                    && matches!(
+                        mode_s,
+                        "white"
+                            | "impulse"
+                            | "scanline"
+                            | "vertical_column"
+                            | "block"
+                            | "clustered_speckle"
+                            | "raster_interference"
+                    )
+                {
+                    let mode = match mode_s {
+                        "white" => 0u32,
+                        "impulse" => 1u32,
+                        "scanline" => 2u32,
+                        "vertical_column" => 3u32,
+                        "block" => 4u32,
+                        "raster_interference" => 6u32,
+                        _ => 5u32,
+                    };
+                    let alpha_pol = match module.str_param("alpha_policy", "respect_source_alpha") {
+                        "generate_coverage" => 0u32,
+                        "separate_emission" => 2u32,
+                        _ => 1u32,
+                    };
+                    let sep_em = if module.str_param("placement", "overlay") == "separate_emission" {
+                        1u32
+                    } else {
+                        0u32
+                    };
+                    let use_dmg = if module.param("use_damage_mask", 0.0) > 0.5 {
+                        1u32
+                    } else {
+                        0u32
+                    };
+                    let pal = palette_3_linear(&module.palette_srgb, ["#FFFFFF", "#3BF0FF", "#7B5CFF"]);
+
+                    uniforms.u0[2] = mode;
+                    uniforms.u0[3] = alpha_pol | (sep_em << 2) | (use_dmg << 3);
+                    uniforms.f0 = [
+                        module.param("amount", 1.0).clamp(0.0, 1.0),
+                        module.param("density", 0.10).clamp(0.0, 1.0),
+                        module.param("amplitude", 0.20).clamp(0.0, 8.0),
+                        scale_ref_px(module.param("coarse_scale", 32.0).max(1.0), h, ref_h).max(1.0),
+                    ];
+                    uniforms.f1 = [
+                        scale_ref_px(module.param("fine_scale", 1.0).max(0.5), h, ref_h).max(1.0),
+                        module.param("correlation", 0.60).clamp(0.0, 1.0),
+                        module.param("anisotropy", 0.70).clamp(0.0, 1.0),
+                        module.param("channel_corr", 0.80).clamp(0.0, 1.0),
+                    ];
+                    uniforms.f2 = [
+                        pal[0][0],
+                        pal[0][1],
+                        pal[0][2],
+                        module.param("direction_deg", 90.0).to_radians(),
+                    ];
+                    uniforms.f3 = [pal[1][0], pal[1][1], pal[1][2], 0.0];
+                    uniforms.f4 = [pal[2][0], pal[2][1], pal[2][2], 0.0];
+                    need_em_upload = true;
+                    readback_em = true;
+                    need_sig_upload = true;
+                    readback_sig = true;
+                    PassOp::Static
+                } else {
+                    break;
+                }
+            }
+            GlitchModuleKind::SignalInject => {
+                let src = module.str_param("signal_source", "procedural");
+                let orient = module.str_param("orientation", "horizontal");
+                if src == "procedural" && matches!(orient, "horizontal" | "vertical" | "diagonal") {
+                    let sig_items =
+                        build_signal_inject_items(w, h, module, mod_seed, epoch, clock_f, ref_h);
+                    if all_regions.len() + sig_items.len() > MAX_BATCH_REGIONS {
+                        break;
+                    }
+                    let reg_base = all_regions.len() as u32;
+                    let item_count = sig_items.len() as u32;
+                    all_regions.extend(sig_items);
+
+                    let blend = match module.str_param("blend", "replace") {
+                        "add_emission" | "add" => 1u32,
+                        "screen" => 2u32,
+                        "subtract" => 3u32,
+                        "over" => 4u32,
+                        _ => 0u32,
+                    };
+                    let hole_pol = match module.str_param("hole_policy", "reveal_source") {
+                        "reveal_lower" => 1u32,
+                        "black" => 2u32,
+                        "transparent" => 3u32,
+                        _ => 0u32,
+                    };
+                    let alpha_pol = match module.str_param("alpha_policy", "generate_coverage") {
+                        "respect_source_alpha" => 1u32,
+                        "separate_emission" => 2u32,
+                        _ => 0u32,
+                    };
+                    let wave = match module.str_param("waveform", "pulse") {
+                        "sine" => 1u32,
+                        "constant" => 2u32,
+                        "raster" | "raster_stripe" => 3u32,
+                        "binary_noise" | "binary" => 4u32,
+                        _ => 0u32,
+                    };
+                    let overlap = match module.str_param("overlap_mode", "over") {
+                        "max" => 1u32,
+                        "add" | "additive" => 2u32,
+                        _ => 0u32,
+                    };
+                    let pal = palette_3_linear(&module.palette_srgb, ["#1734A0", "#24DDEB", "#D6FFFF"]);
+
+                    uniforms.u0[2] = item_count;
+                    uniforms.u0[3] = blend
+                        | (hole_pol << 3)
+                        | (alpha_pol << 5)
+                        | (wave << 7)
+                        | (overlap << 10);
+                    uniforms.u2[0] = reg_base;
+
+                    let res_scale = h.max(1) as f32 / ref_h.max(1) as f32;
+                    let detail_scale = module.param("detail_scale", 1.0).clamp(0.1, 8.0);
+                    let fine_cell_ref = module.param("fine_cell_size", 3.0).clamp(0.5, 64.0);
+                    let hole_w_px = to_out_px(
+                        module,
+                        module.param("hole_w", 40.0).clamp(1.0, 512.0) * detail_scale,
+                        h,
+                        ref_h,
+                    )
+                    .max(1.0);
+                    let hole_h_px = to_out_px(
+                        module,
+                        module.param("hole_h", 8.0).clamp(1.0, 512.0) * detail_scale,
+                        h,
+                        ref_h,
+                    )
+                    .max(1.0);
+                    let fine_cell_x = to_out_px(module, fine_cell_ref * detail_scale, h, ref_h).max(1.0);
+                    let fine_cell_y =
+                        to_out_px(module, fine_cell_ref * (2.0 / 3.0) * detail_scale, h, ref_h)
+                            .max(1.0);
+
+                    let amt = module.param("amount", 1.0).clamp(0.0, 1.0);
+                    uniforms.f0 = [
+                        pal[0][0],
+                        pal[0][1],
+                        pal[0][2],
+                        module.param("white_core", 0.25).clamp(0.0, 1.0),
+                    ];
+                    uniforms.f1 = [
+                        pal[1][0],
+                        pal[1][1],
+                        pal[1][2],
+                        module.param("emission_gain", 2.5).clamp(0.0, 64.0),
+                    ];
+                    uniforms.f2 = [
+                        pal[2][0],
+                        pal[2][1],
+                        pal[2][2],
+                        module.param("source_attenuation", 0.0).clamp(0.0, 1.0),
+                    ];
+                    uniforms.f3 = [
+                        amt,
+                        to_out_px(module, module.param("feather", 1.0).max(0.0), h, ref_h),
+                        module.param("coarse_hole_coverage", 0.18).clamp(0.0, 1.0),
+                        module.param("fine_dropout", 0.12).clamp(0.0, 1.0),
+                    ];
+                    uniforms.f4 = [
+                        hole_w_px,
+                        hole_h_px,
+                        module.param("carrier_freq", 90.0).clamp(0.0, 1024.0),
+                        module.param("carrier_phase", 0.0),
+                    ];
+                    uniforms.f5 = [
+                        module.param("carrier_contrast", 0.25).clamp(0.0, 1.0),
+                        module.param("static_amount", 0.25).clamp(0.0, 1.0),
+                        res_scale.max(0.05),
+                        module.param("coverage_target", 0.0).clamp(0.0, 1.0),
+                    ];
+                    uniforms.f6 = [fine_cell_x, fine_cell_y, hole_w_px.max(2.0), 0.0];
+
+                    need_em_upload = true;
+                    readback_em = true;
+                    need_sig_upload = true;
+                    readback_sig = true;
+                    gpu_writes_rids = true;
+                    let cov_t = module.params.get("coverage_target").copied().unwrap_or(1.0);
+                    if amt > 1e-4 && cov_t > 1e-4 {
+                        prev_wrote_damage = true;
+                    }
+                    PassOp::SignalInject
+                } else {
+                    break;
+                }
+            }
+            GlitchModuleKind::Fragment => {
+                let tmode = module.str_param("transform_mode", "sample_displacement");
+                let fmode = module.str_param("fill_mode", "source");
+                let special_ops = module.param("dup_prob", 0.0) > 1e-4
+                    || module.param("op_invert_w", 0.0) > 1e-4
+                    || module.param("op_tint_w", 0.0) > 1e-4
+                    || module.param("op_swap_w", 0.0) > 1e-4
+                    || module.param("op_pixelate_w", 0.0) > 1e-4
+                    || module.param("op_erase_w", 0.0) > 1e-4;
+                if tmode == "sample_displacement" && fmode == "source" && !special_ops {
+                    // Flush batch before Fragment if a prior pass already touched region_ids or if
+                    // content-adaptive layout needs the updated frame.rgba from prior passes.
+                    let lkind = RegionLayoutKind::from_str(module.str_param("layout", "horizontal"));
+                    let needs_luma = matches!(
+                        lkind,
+                        RegionLayoutKind::AdaptiveQuadtree | RegionLayoutKind::LumaEdge
+                    );
+                    if upload_region_ids.is_some()
+                        || gpu_writes_rids
+                        || (needs_luma && !passes.is_empty())
+                    {
+                        break;
+                    }
+                    let Some((rids, edist, regs)) =
+                        build_fragment_gpu_data(frame, module, mod_seed, epoch, ref_h)
+                    else {
+                        break;
+                    };
+                    if all_regions.len() + regs.len() > MAX_BATCH_REGIONS {
+                        break;
+                    }
+                    let any_selected = regs.iter().any(|r| (r.meta[0] & 1) != 0);
+                    let reg_base = all_regions.len() as u32;
+                    let reg_count = regs.len() as u32;
+                    all_regions.extend(regs);
+
+                    let flt = filter_code(parse_filter(module.str_param("sampling", "nearest")));
+                    let edge = edge_code(parse_edge(module.str_param("edge_mode", "clamp")));
+                    uniforms.u0[2] = reg_count;
+                    uniforms.u0[3] = flt | (edge << 2);
+                    uniforms.u2[0] = reg_base;
+
+                    upload_region_ids = Some(rids);
+                    upload_edge_dist = Some(edist);
+                    need_em_upload = true;
+                    readback_em = true;
+                    need_sig_upload = true;
+                    if any_selected && module.param("amount", 1.0) > 1e-4 {
+                        prev_wrote_damage = true;
+                    }
+                    PassOp::Fragment
+                } else {
+                    break;
+                }
+            }
+            GlitchModuleKind::PixelStream => {
+                let amount = module.param("amount", 1.0).clamp(0.0, 1.0);
+                let coverage = module.param("coverage", 0.30).clamp(0.0, 1.0);
+                let collapse = module.param("collapse", 0.50).clamp(0.0, 1.0);
+                let feedback = module.param("feedback", 0.0).clamp(0.0, 0.95);
+                let emission_boost = module.param("emission_boost", 0.0).clamp(0.0, 16.0);
+                let variant_s = module.str_param("variant", "single_sample");
+                let dir_s = module.str_param("direction", "vertical");
+                let src_sel = module.str_param("source_select", "manual");
+                let ch_var = module.param("channel_variation", 0.0).clamp(0.0, 1.0);
+
+                if amount <= 1e-6
+                    || coverage <= 1e-6
+                    || (collapse <= 1e-6 && feedback <= 1e-6 && emission_boost <= 1e-6)
+                {
+                    PassOp::NoOp
+                } else if feedback <= 1e-6
+                    && ch_var <= 1e-6
+                    && matches!(
+                        variant_s,
+                        "single_sample" | "strip_stretch" | "repeat" | "step"
+                    )
+                    && matches!(dir_s, "vertical" | "horizontal")
+                    && matches!(src_sel, "manual" | "random")
+                {
+                    let is_horiz = dir_s == "horizontal";
+                    let Some((sw, strip_items)) =
+                        build_pixel_stream_gpu_items(w, h, module, mod_seed, epoch, ref_h, is_horiz)
+                    else {
+                        break;
+                    };
+                    if all_regions.len() + strip_items.len() > MAX_BATCH_REGIONS {
+                        break;
+                    }
+                    let any_strip_sel = strip_items.iter().any(|r| (r.meta[0] & 1) != 0);
+                    let reg_base = all_regions.len() as u32;
+                    let n_strips = strip_items.len() as u32;
+                    all_regions.extend(strip_items);
+
+                    let is_abs_px = matches!(
+                        module.str_param("size_units", "reference_px"),
+                        "absolute_px" | "px"
+                    );
+                    let to_px = |v: f32| -> f32 {
+                        if is_abs_px {
+                            v
+                        } else {
+                            scale_ref_px(v, h, ref_h)
+                        }
+                    };
+                    let flt = filter_code(parse_filter(module.str_param("sampling", "linear")));
+                    let edge = edge_code(parse_edge(module.str_param("edge_mode", "clamp")));
+                    let var_code = match variant_s {
+                        "strip_stretch" => 1u32,
+                        "repeat" => 2u32,
+                        "step" => 3u32,
+                        _ => 0u32,
+                    };
+                    let alpha_ext = if module.str_param("alpha_policy", "follow_source") == "extend"
+                    {
+                        1u32
+                    } else {
+                        0u32
+                    };
+                    let stream_length = module.param("stream_length", 0.80).clamp(0.01, 2.0);
+                    let full_ext = if coverage >= 0.999 && stream_length >= 0.799 {
+                        1u32
+                    } else {
+                        0u32
+                    };
+                    let strip_w_src =
+                        to_px(module.param("strip_width", 2.0).clamp(1.0, 512.0)).max(1.0);
+                    let step_px = module.param("step_px", 1.0).clamp(1.0, 128.0);
+                    let feather_px = to_px(module.param("feather", 0.0).clamp(0.0, 64.0));
+
+                    uniforms.u0[2] = n_strips;
+                    uniforms.u0[3] = flt
+                        | (edge << 2)
+                        | ((if is_horiz { 1u32 } else { 0u32 }) << 4)
+                        | (var_code << 5)
+                        | (alpha_ext << 7)
+                        | (full_ext << 8);
+                    uniforms.u2 = [reg_base, sw, 0, 0];
+                    uniforms.f0 = [amount, collapse, strip_w_src, step_px];
+                    uniforms.f1 = [feather_px, emission_boost, 0.0, 0.0];
+
+                    need_em_upload = true;
+                    readback_em = true;
+                    if emission_boost > 1e-6 {
+                        need_sig_upload = true;
+                        readback_sig = true;
+                    }
+                    if any_strip_sel {
+                        prev_wrote_damage = true;
+                    }
+                    PassOp::PixelStream
+                } else {
+                    break;
+                }
+            }
+            GlitchModuleKind::Disintegrate => {
+                let amount = module.param("amount", 1.0).clamp(0.0, 1.0);
+                let progress = module.param("progress", 0.0).clamp(0.0, 1.0);
+                let survival_order = module.str_param("survival_order", "random");
+                if amount <= 1e-6 || progress <= 0.0 {
+                    PassOp::NoOp
+                } else if matches!(survival_order, "random" | "directional")
+                    && module.palette_srgb.len() <= 3
+                {
+                    if upload_region_ids.is_some() || gpu_writes_rids {
+                        break;
+                    }
+                    let Some((rids, regs)) =
+                        build_disintegrate_gpu_data(w, h, module, mod_seed, ref_h)
+                    else {
+                        break;
+                    };
+                    if all_regions.len() + regs.len() > MAX_BATCH_REGIONS {
+                        break;
+                    }
+                    let any_disint = regs.iter().any(|r| r.params[0] < progress);
+                    let reg_base = all_regions.len() as u32;
+                    let n_reg = regs.len() as u32;
+                    all_regions.extend(regs);
+
+                    let layout = module.str_param("layout", "hybrid");
+                    let is_hybrid = if layout == "hybrid" { 1u32 } else { 0u32 };
+                    let alpha_mode = match module.str_param("alpha_mode", "opaque_black") {
+                        "transparent" => 1u32,
+                        "preserve_alpha" => 2u32,
+                        _ => 0u32,
+                    };
+                    let softness = module.param("softness", 0.04).clamp(0.0, 0.5);
+                    let line_conv = module.param("line_conv_point", 0.55).clamp(0.10, 0.90);
+                    let line_w_px =
+                        scale_ref_px(module.param("line_width", 2.0).clamp(0.5, 64.0), h, ref_h)
+                            .max(1.0);
+                    let pt_px = scale_ref_px(
+                        module.param("point_size", 2.0).clamp(1.0, 32.0),
+                        h,
+                        ref_h,
+                    )
+                    .round()
+                    .max(1.0) as u32;
+                    let source_color_mix = module.param("source_color_mix", 0.50).clamp(0.0, 1.0);
+                    let emission_gain = module.param("emission_gain", 1.8).clamp(0.0, 16.0);
+                    let persistence_frames =
+                        module.param("persistence_frames", 0.0).clamp(0.0, 60.0);
+                    let release_win = (0.12 + persistence_frames * 0.012).clamp(0.08, 0.65);
+                    let theta = module.param("collapse_angle_deg", 90.0).to_radians();
+                    let dir_x = theta.cos();
+                    let dir_y = theta.sin();
+                    let axis_span = ((w as f32) * dir_x.abs() + (h as f32) * dir_y.abs()).max(1.0);
+                    let pal = palette_3_linear_interp(
+                        &module.palette_srgb,
+                        ["#2738CD", "#6145FF", "#E336EB"],
+                    );
+
+                    uniforms.u0[2] = n_reg;
+                    uniforms.u0[3] = is_hybrid | (alpha_mode << 1);
+                    uniforms.u1[3] = pt_px;
+                    uniforms.u2[0] = reg_base;
+                    uniforms.f0 = [amount, progress, softness, line_conv];
+                    uniforms.f1 = [line_w_px, source_color_mix, emission_gain, persistence_frames];
+                    uniforms.f2 = [release_win, dir_x, dir_y, axis_span];
+                    uniforms.f3 = [pal[0][0], pal[0][1], pal[0][2], 0.0];
+                    uniforms.f4 = [pal[1][0], pal[1][1], pal[1][2], 0.0];
+                    uniforms.f5 = [pal[2][0], pal[2][1], pal[2][2], 0.0];
+
+                    upload_region_ids = Some(rids);
+                    need_em_upload = true;
+                    readback_em = true;
+                    if emission_gain > 1e-6 && (progress < 1.0 || persistence_frames > 1e-5) {
+                        need_sig_upload = true;
+                        readback_sig = true;
+                    }
+                    if any_disint {
+                        prev_wrote_damage = true;
+                    }
+                    PassOp::Disintegrate
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        };
+
+        passes.push(PreparedPass { op, uniforms });
+    }
+
+    if passes.is_empty() {
+        return empty;
+    }
+
+    let executed_count = passes.len();
+    let active_passes: Vec<&PreparedPass> = passes
+        .iter()
+        .filter(|p| !matches!(p.op, PassOp::NoOp))
+        .collect();
+
+    // Lock shared GPU device and sync if GPU config changed
+    let mut guard = gpu_lock().lock().unwrap_or_else(|e| e.into_inner());
+    sync_glitch_gpu_cache(&mut guard);
+    let Some(st) = guard.state.as_mut() else {
+        return empty;
+    };
+
+    // Fast path when every module in the GPU batch was a verified neutral bypass
+    if active_passes.is_empty() {
+        let per_ms = t_batch_start.elapsed().as_secs_f64() * 1000.0 / executed_count as f64;
+        return GpuBatchOutcome {
+            executed: executed_count,
+            elapsed_ms: vec![per_ms; executed_count],
+        };
+    }
+
+    let reg_count = all_regions.len().max(16);
+    if !st.ensure_pool(pixels, reg_count) {
+        return empty;
+    }
+
+    let pool = match st.pool.as_ref() {
+        Some(p) => p,
+        None => return empty,
+    };
+
+    let vec4_bytes = (pixels * 16) as u64;
+    let u32_bytes = (pixels * 4) as u64;
+
+    // Pack all active passes' uniforms into one aligned contiguous upload
+    let stride = st.uniform_stride as usize;
+    let mut uniform_blob = vec![0u8; active_passes.len() * stride];
+    for (slot, pass) in active_passes.iter().enumerate() {
+        let dst = &mut uniform_blob[slot * stride..slot * stride + std::mem::size_of::<GlitchUniforms>()];
+        dst.copy_from_slice(bytemuck::bytes_of(&pass.uniforms));
+    }
+    st.queue.write_buffer(&st.uniform_buf, 0, &uniform_blob);
+
+    // Single VRAM upload for the entire batch
+    st.queue
+        .write_buffer(&pool.src_rgba, 0, bytemuck::cast_slice(&frame.rgba));
+
+    if need_em_upload {
+        let em_packed = pack_em_dmg(frame);
+        st.queue
+            .write_buffer(&pool.em_buf, 0, bytemuck::cast_slice(&em_packed));
+    }
+
+    if need_sig_upload {
+        let sig_packed = pack_sig_edge(frame, upload_edge_dist.as_deref());
+        st.queue
+            .write_buffer(&pool.sig_buf, 0, bytemuck::cast_slice(&sig_packed));
+    }
+
+    if let Some(ref rids) = upload_region_ids {
+        st.queue
+            .write_buffer(&pool.region_ids, 0, bytemuck::cast_slice(rids));
+    } else if gpu_writes_rids {
+        st.queue
+            .write_buffer(&pool.region_ids, 0, bytemuck::cast_slice(&frame.region_ids));
+    }
+
+    if !all_regions.is_empty() {
+        st.queue
+            .write_buffer(&pool.regions, 0, bytemuck::cast_slice(&all_regions));
+    }
+
+    // Encode all active passes with ping-pong RGBA bind groups in ONE CommandEncoder submission!
+    // One ComputePass per module guarantees strict cross-vendor storage-buffer memory barriers
+    // and valid read/write aliasing transitions on Vulkan, DX12, and Metal.
+    let mut encoder = st
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("glitch_batch_enc"),
+        });
+
+    let wg_x = (w + 7) / 8;
+    let wg_y = (h + 7) / 8;
+    let mut ping = false; // false => src_rgba -> dst_rgba; true => dst_rgba -> src_rgba
+
+    for (slot, pass) in active_passes.iter().enumerate() {
+        let pipe = match pass.op {
+            PassOp::SourceGate => &st.p_source_gate,
+            PassOp::Overload => &st.p_overload,
+            PassOp::ChannelDesync => &st.p_channel_desync,
+            PassOp::Static => &st.p_static,
+            PassOp::SignalInject => &st.p_signal_inject,
+            PassOp::Fragment => &st.p_fragment_gather,
+            PassOp::PixelStream => &st.p_pixel_stream,
+            PassOp::Disintegrate => &st.p_disintegrate,
+            PassOp::NoOp => continue,
+        };
+        let bg = if !ping {
+            &pool.bg_a_to_b
+        } else {
+            &pool.bg_b_to_a
+        };
+        let dyn_off = (slot as u32) * (st.uniform_stride as u32);
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("glitch_batch_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(pipe);
+            cpass.set_bind_group(0, bg, &[dyn_off]);
+            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        ping = !ping;
+    }
+
+    let final_rgba_buf = if ping { &pool.dst_rgba } else { &pool.src_rgba };
+    let need_rid_readback = gpu_writes_rids;
+
+    encoder.copy_buffer_to_buffer(final_rgba_buf, 0, &pool.staging_rgba, 0, vec4_bytes);
+    if readback_em {
+        encoder.copy_buffer_to_buffer(&pool.em_buf, 0, &pool.staging_em, 0, vec4_bytes);
+    }
+    if readback_sig {
+        encoder.copy_buffer_to_buffer(&pool.sig_buf, 0, &pool.staging_sig, 0, vec4_bytes);
+    }
+    if need_rid_readback {
+        encoder.copy_buffer_to_buffer(&pool.region_ids, 0, &pool.staging_u32, 0, u32_bytes);
+    }
+
+    st.queue.submit(Some(encoder.finish()));
+
+    // Queue ALL staging map requests first, then wait with ONE single `device.poll(Maintain::Wait)`,
+    // and unpack directly from mapped memory with ZERO intermediate `Vec<u8>` readback copies!
+    let rgba_slice = pool.staging_rgba.slice(0..vec4_bytes);
+    let (tx_rgba, rx_rgba) = std::sync::mpsc::channel();
+    rgba_slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx_rgba.send(r);
+    });
+
+    let em_map = if readback_em {
+        let s = pool.staging_em.slice(0..vec4_bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        Some((s, rx))
+    } else {
+        None
+    };
+
+    let sig_map = if readback_sig {
+        let s = pool.staging_sig.slice(0..vec4_bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        Some((s, rx))
+    } else {
+        None
+    };
+
+    let rid_map = if need_rid_readback {
+        let s = pool.staging_u32.slice(0..u32_bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        Some((s, rx))
+    } else {
+        None
+    };
+
+    st.device.poll(wgpu::Maintain::Wait);
+
+    let ok_rgba = matches!(rx_rgba.recv(), Ok(Ok(())));
+    let ok_em = em_map
+        .as_ref()
+        .map(|(_, rx)| matches!(rx.recv(), Ok(Ok(()))))
+        .unwrap_or(true);
+    let ok_sig = sig_map
+        .as_ref()
+        .map(|(_, rx)| matches!(rx.recv(), Ok(Ok(()))))
+        .unwrap_or(true);
+    let ok_rid = rid_map
+        .as_ref()
+        .map(|(_, rx)| matches!(rx.recv(), Ok(Ok(()))))
+        .unwrap_or(true);
+
+    if !(ok_rgba && ok_em && ok_sig && ok_rid) {
+        if ok_rgba {
+            pool.staging_rgba.unmap();
+        }
+        if readback_em && ok_em {
+            pool.staging_em.unmap();
+        }
+        if readback_sig && ok_sig {
+            pool.staging_sig.unmap();
+        }
+        if need_rid_readback && ok_rid {
+            pool.staging_u32.unmap();
+        }
+        return empty;
+    }
+
+    {
+        let mapped = rgba_slice.get_mapped_range();
+        let dst_slice: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        frame.rgba.copy_from_slice(dst_slice);
+    }
+    pool.staging_rgba.unmap();
+
+    if let Some((s, _)) = em_map {
+        {
+            let mapped = s.get_mapped_range();
+            unpack_em_dmg(&mapped, frame);
+        }
+        pool.staging_em.unmap();
+    }
+
+    if let Some((s, _)) = sig_map {
+        {
+            let mapped = s.get_mapped_range();
+            unpack_sig(&mapped, frame);
+        }
+        pool.staging_sig.unmap();
+    }
+
+    if let Some((s, _)) = rid_map {
+        {
+            let mapped = s.get_mapped_range();
+            let rid_slice: &[u32] = bytemuck::cast_slice(&mapped);
+            frame.region_ids.copy_from_slice(rid_slice);
+        }
+        pool.staging_u32.unmap();
+    } else if let Some(rids) = upload_region_ids {
+        frame.region_ids = rids;
+    }
+
+    let per_ms = t_batch_start.elapsed().as_secs_f64() * 1000.0 / executed_count as f64;
+    GpuBatchOutcome {
+        executed: executed_count,
+        elapsed_ms: vec![per_ms; executed_count],
+    }
+}
+
 /// Attempt to execute `module` on the GPU in full 32-bit float HDR precision (`G-012`, `GLT-021`).
 /// Returns `true` if handled on GPU (updating `frame` in place), or `false` to fall back seamlessly
 /// to the CPU reference implementation.
@@ -1025,535 +2226,7 @@ pub fn try_execute_module_gpu(
     clock_f: i64,
     ref_h: u32,
 ) -> bool {
-    if is_software_forced() {
-        return false;
-    }
-
-    let w = frame.width;
-    let h = frame.height;
-    if w == 0 || h == 0 {
-        return false;
-    }
-    let Some(pixels) = (w as usize).checked_mul(h as usize) else {
-        return false;
-    };
-    if pixels < MIN_GPU_PIXELS || pixels > MAX_GPU_PIXELS {
-        return false;
-    }
-    if frame.rgba.len() != pixels
-        || frame.emission.len() != pixels
-        || frame.signal.len() != pixels
-        || frame.damage_mask.len() != pixels
-        || frame.region_ids.len() != pixels
-    {
-        return false;
-    }
-
-    // Reject if module carries spatial field bindings (CPU path blends masks cleanly)
-    if module.fields.iter().any(|f| f.enabled) {
-        return false;
-    }
-
-    // Eligibility check per module kind before acquiring GPU lock
-    enum PassPlan {
-        SourceGate,
-        Overload,
-        ChannelDesync,
-        Static,
-        SignalInject,
-        Fragment,
-    }
-
-    let plan = match module.kind {
-        GlitchModuleKind::SourceGate => PassPlan::SourceGate,
-        GlitchModuleKind::Overload => {
-            let shaper = module.str_param("shaper", "soft_clip");
-            let target = module.str_param("target", "injected");
-            let cov = module.param("coverage", 0.50).clamp(0.0, 1.0);
-            let amt = module.param("amount", 1.0);
-            let sev = module.param("severity", 0.35);
-            if amt <= 0.0 || sev <= 0.0 || cov <= 0.0 {
-                // Exact neutral bypass (`GLT-028`)
-                return true;
-            }
-            if cov >= 0.999
-                && matches!(shaper, "soft_clip" | "hard_clip" | "fold" | "none")
-                && matches!(target, "injected" | "source" | "combined")
-            {
-                PassPlan::Overload
-            } else {
-                return false;
-            }
-        }
-        GlitchModuleKind::ChannelDesync => {
-            let dom = module.str_param("color_domain", "rgb");
-            let alpha_pol = module.str_param("alpha_policy", "follow_source");
-            let cov = module.param("coverage", 1.0).clamp(0.0, 1.0);
-            let region_only = module.param("region_only", 0.0) >= 0.5;
-            let has_dmg = !region_only || frame.damage_mask.iter().any(|&v| v > 1e-4);
-            let has_delay = module.param("r_delay", 0.0).abs() >= 0.5
-                || module.param("g_delay", 0.0).abs() >= 0.5
-                || module.param("b_delay", 0.0).abs() >= 0.5;
-            let has_pix = module.param("r_pixelate", 1.0) > 1.01
-                || module.param("g_pixelate", 1.0) > 1.01
-                || module.param("b_pixelate", 1.0) > 1.01;
-            if dom == "rgb"
-                && alpha_pol != "independent"
-                && cov >= 0.999
-                && has_dmg
-                && !has_delay
-                && !has_pix
-            {
-                PassPlan::ChannelDesync
-            } else {
-                return false;
-            }
-        }
-        GlitchModuleKind::Static => {
-            let mode = module.str_param("mode", "clustered_speckle");
-            let has_tail = module.param("impulse_tail", 0.0) > 0.5;
-            if !has_tail
-                && matches!(
-                    mode,
-                    "white"
-                        | "impulse"
-                        | "scanline"
-                        | "vertical_column"
-                        | "block"
-                        | "clustered_speckle"
-                        | "raster_interference"
-                )
-            {
-                PassPlan::Static
-            } else {
-                return false;
-            }
-        }
-        GlitchModuleKind::SignalInject => {
-            let src = module.str_param("signal_source", "procedural");
-            let orient = module.str_param("orientation", "horizontal");
-            if src == "procedural" && matches!(orient, "horizontal" | "vertical" | "diagonal") {
-                PassPlan::SignalInject
-            } else {
-                return false;
-            }
-        }
-        GlitchModuleKind::Fragment => {
-            let tmode = module.str_param("transform_mode", "sample_displacement");
-            let fmode = module.str_param("fill_mode", "source");
-            let special_ops = module.param("dup_prob", 0.0) > 1e-4
-                || module.param("op_invert_w", 0.0) > 1e-4
-                || module.param("op_tint_w", 0.0) > 1e-4
-                || module.param("op_swap_w", 0.0) > 1e-4
-                || module.param("op_pixelate_w", 0.0) > 1e-4
-                || module.param("op_erase_w", 0.0) > 1e-4;
-            if tmode == "sample_displacement" && fmode == "source" && !special_ops {
-                PassPlan::Fragment
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
-    };
-
-    // Prepare host-side descriptors before locking GPU
-    let mut uniforms = GlitchUniforms::default();
-    uniforms.u0[0] = w;
-    uniforms.u0[1] = h;
-    uniforms.u1[0] = mod_seed;
-    uniforms.u1[1] = epoch;
-    uniforms.u1[2] = ref_h.max(1);
-    uniforms.u1[3] = clock_f as u32;
-
-    let mut upload_regions: Option<Vec<RegionGpu>> = None;
-    let mut upload_region_ids: Option<Vec<u32>> = None;
-    let mut upload_edge_dist: Option<Vec<f32>> = None;
-    let mut readback_sig = false;
-    let mut readback_rids = false;
-
-    match plan {
-        PassPlan::SourceGate => {
-            let vis = module.param("visibility", 1.0).clamp(0.0, 1.0);
-            let mode = match module.str_param("blackout_mode", "opaque_black") {
-                "transparent" => 1u32,
-                "preserve_alpha" => 2u32,
-                _ => 0u32,
-            };
-            let gate_gen = if module.param("gate_generated", 0.0) > 0.5 { 1u32 } else { 0u32 };
-            let gate_em = if module.param("gate_emission", 0.0) > 0.5 { 1u32 } else { 0u32 };
-            let blk_all = if module.param("blackout_all", 0.0) > 0.5 { 1u32 } else { 0u32 };
-            uniforms.u0[2] = mode;
-            uniforms.u0[3] = gate_gen | (gate_em << 1) | (blk_all << 2);
-            uniforms.f0 = [vis, 0.0, 0.0, 0.0];
-            readback_sig = gate_gen != 0 || blk_all != 0;
-        }
-        PassPlan::Overload => {
-            let target = match module.str_param("target", "injected") {
-                "source" => 1u32,
-                "combined" => 2u32,
-                _ => 0u32,
-            };
-            let shaper = match module.str_param("shaper", "soft_clip") {
-                "hard_clip" => 1u32,
-                "fold" => 2u32,
-                "none" => 3u32,
-                _ => 0u32,
-            };
-            uniforms.u0[2] = target;
-            uniforms.u0[3] = shaper;
-            uniforms.f0 = [
-                module.param("amount", 1.0).clamp(0.0, 1.0),
-                module.param("gain", 3.0).clamp(0.0, 64.0),
-                module.param("rail", 4.0).clamp(0.05, 64.0),
-                module.param("bias", 0.0).clamp(-4.0, 4.0),
-            ];
-            uniforms.f1 = [
-                module.param("chroma_gain", 1.2).clamp(0.0, 4.0),
-                module.param("white_core", 0.35).clamp(0.0, 1.0),
-                module.param("luma_floor", 0.0).clamp(0.0, 1.0),
-                module.param("source_attenuation", 0.25).clamp(0.0, 1.0),
-            ];
-            uniforms.f2 = [
-                module.param("emission_mix", 1.0).clamp(0.0, 1.0),
-                module.param("coverage", 0.50).clamp(0.0, 1.0),
-                0.0,
-                0.0,
-            ];
-        }
-        PassPlan::ChannelDesync => {
-            let flt = filter_code(parse_filter(module.str_param("sampling", "nearest")));
-            let edge = edge_code(parse_edge(module.str_param("edge_mode", "clamp")));
-            let alpha_pol = match module.str_param("alpha_policy", "follow_source") {
-                "union" | "union_shifted" => 1u32,
-                "independent" => 2u32,
-                _ => 0u32,
-            };
-            let mut ch_flags = 0u32;
-            if module.param("r_mute", 0.0) > 0.5 { ch_flags |= 1 << 0; }
-            if module.param("g_mute", 0.0) > 0.5 { ch_flags |= 1 << 1; }
-            if module.param("b_mute", 0.0) > 0.5 { ch_flags |= 1 << 2; }
-            if module.param("r_invert", 0.0) > 0.5 { ch_flags |= 1 << 3; }
-            if module.param("g_invert", 0.0) > 0.5 { ch_flags |= 1 << 4; }
-            if module.param("b_invert", 0.0) > 0.5 { ch_flags |= 1 << 5; }
-
-            uniforms.u0[2] = flt | (edge << 2) | (alpha_pol << 4);
-            uniforms.u0[3] = ch_flags;
-
-            uniforms.f0 = [
-                to_out_px(module, module.param("r_dx", -2.0), h, ref_h),
-                to_out_px(module, module.param("r_dy", 0.0), h, ref_h),
-                to_out_px(module, module.param("g_dx", 0.0), h, ref_h),
-                to_out_px(module, module.param("g_dy", 0.0), h, ref_h),
-            ];
-            uniforms.f1 = [
-                to_out_px(module, module.param("b_dx", 2.0), h, ref_h),
-                to_out_px(module, module.param("b_dy", 0.0), h, ref_h),
-                module.param("r_scale", 1.0).clamp(0.125, 8.0),
-                module.param("g_scale", 1.0).clamp(0.125, 8.0),
-            ];
-            uniforms.f2 = [
-                module.param("b_scale", 1.0).clamp(0.125, 8.0),
-                module.param("r_gain", 1.0).clamp(0.0, 16.0),
-                module.param("g_gain", 1.0).clamp(0.0, 16.0),
-                module.param("b_gain", 1.0).clamp(0.0, 16.0),
-            ];
-            uniforms.f3 = [
-                module.param("r_bias", 0.0).clamp(-4.0, 4.0),
-                module.param("g_bias", 0.0).clamp(-4.0, 4.0),
-                module.param("b_bias", 0.0).clamp(-4.0, 4.0),
-                module.param("amount", 1.0).clamp(0.0, 1.0),
-            ];
-            uniforms.f4 = [
-                module.param("m00", 1.0),
-                module.param("m01", 0.0),
-                module.param("m02", 0.0),
-                module.param("quant_bits", 0.0).clamp(0.0, 16.0),
-            ];
-            uniforms.f5 = [
-                module.param("m10", 0.0),
-                module.param("m11", 1.0),
-                module.param("m12", 0.0),
-                module.param("region_only", 0.0),
-            ];
-            uniforms.f6 = [
-                module.param("m20", 0.0),
-                module.param("m21", 0.0),
-                module.param("m22", 1.0),
-                module.param("coverage", 1.0).clamp(0.0, 1.0),
-            ];
-        }
-        PassPlan::Static => {
-            let mode = match module.str_param("mode", "clustered_speckle") {
-                "white" => 0u32,
-                "impulse" => 1u32,
-                "scanline" => 2u32,
-                "vertical_column" => 3u32,
-                "block" => 4u32,
-                "raster_interference" => 6u32,
-                _ => 5u32, // clustered_speckle
-            };
-            let alpha_pol = match module.str_param("alpha_policy", "respect_source_alpha") {
-                "generate_coverage" => 0u32,
-                "separate_emission" => 2u32,
-                _ => 1u32, // respect_source_alpha
-            };
-            let sep_em = if module.str_param("placement", "overlay") == "separate_emission" {
-                1u32
-            } else {
-                0u32
-            };
-            let use_dmg = if module.param("use_damage_mask", 0.0) > 0.5 {
-                1u32
-            } else {
-                0u32
-            };
-            let pal = palette_3_linear(&module.palette_srgb, ["#FFFFFF", "#3BF0FF", "#7B5CFF"]);
-
-            uniforms.u0[2] = mode;
-            uniforms.u0[3] = alpha_pol | (sep_em << 2) | (use_dmg << 3);
-            uniforms.f0 = [
-                module.param("amount", 1.0).clamp(0.0, 1.0),
-                module.param("density", 0.10).clamp(0.0, 1.0),
-                module.param("amplitude", 0.20).clamp(0.0, 8.0),
-                scale_ref_px(module.param("coarse_scale", 32.0).max(1.0), h, ref_h).max(1.0),
-            ];
-            uniforms.f1 = [
-                scale_ref_px(module.param("fine_scale", 1.0).max(0.5), h, ref_h).max(1.0),
-                module.param("correlation", 0.60).clamp(0.0, 1.0),
-                module.param("anisotropy", 0.70).clamp(0.0, 1.0),
-                module.param("channel_corr", 0.80).clamp(0.0, 1.0),
-            ];
-            uniforms.f2 = [pal[0][0], pal[0][1], pal[0][2], module.param("direction_deg", 90.0).to_radians()];
-            uniforms.f3 = [pal[1][0], pal[1][1], pal[1][2], 0.0];
-            uniforms.f4 = [pal[2][0], pal[2][1], pal[2][2], 0.0];
-            readback_sig = true;
-        }
-        PassPlan::SignalInject => {
-            let items = build_signal_inject_items(w, h, module, mod_seed, epoch, clock_f, ref_h);
-            let item_count = items.len() as u32;
-            let blend = match module.str_param("blend", "replace") {
-                "add_emission" | "add" => 1u32,
-                "screen" => 2u32,
-                "subtract" => 3u32,
-                "over" => 4u32,
-                _ => 0u32, // replace
-            };
-            let hole_pol = match module.str_param("hole_policy", "reveal_source") {
-                "reveal_lower" => 1u32,
-                "black" => 2u32,
-                "transparent" => 3u32,
-                _ => 0u32, // reveal_source
-            };
-            let alpha_pol = match module.str_param("alpha_policy", "generate_coverage") {
-                "respect_source_alpha" => 1u32,
-                "separate_emission" => 2u32,
-                _ => 0u32, // generate_coverage
-            };
-            let wave = match module.str_param("waveform", "pulse") {
-                "sine" => 1u32,
-                "constant" => 2u32,
-                "raster" | "raster_stripe" => 3u32,
-                "binary_noise" | "binary" => 4u32,
-                _ => 0u32, // pulse
-            };
-            let overlap = match module.str_param("overlap_mode", "over") {
-                "max" => 1u32,
-                "add" | "additive" => 2u32,
-                _ => 0u32, // over
-            };
-            let pal = palette_3_linear(&module.palette_srgb, ["#1734A0", "#24DDEB", "#D6FFFF"]);
-
-            uniforms.u0[2] = item_count;
-            uniforms.u0[3] = blend
-                | (hole_pol << 3)
-                | (alpha_pol << 5)
-                | (wave << 7)
-                | (overlap << 10);
-
-            let res_scale = h.max(1) as f32 / ref_h.max(1) as f32;
-            let detail_scale = module.param("detail_scale", 1.0).clamp(0.1, 8.0);
-            let fine_cell_ref = module.param("fine_cell_size", 3.0).clamp(0.5, 64.0);
-            let hole_w_px = to_out_px(module, module.param("hole_w", 40.0).clamp(1.0, 512.0) * detail_scale, h, ref_h).max(1.0);
-            let hole_h_px = to_out_px(module, module.param("hole_h", 8.0).clamp(1.0, 512.0) * detail_scale, h, ref_h).max(1.0);
-            let fine_cell_x = to_out_px(module, fine_cell_ref * detail_scale, h, ref_h).max(1.0);
-            let fine_cell_y = to_out_px(module, fine_cell_ref * (2.0 / 3.0) * detail_scale, h, ref_h).max(1.0);
-            uniforms.f0 = [
-                pal[0][0],
-                pal[0][1],
-                pal[0][2],
-                module.param("white_core", 0.25).clamp(0.0, 1.0),
-            ];
-            uniforms.f1 = [
-                pal[1][0],
-                pal[1][1],
-                pal[1][2],
-                module.param("emission_gain", 2.5).clamp(0.0, 64.0),
-            ];
-            uniforms.f2 = [
-                pal[2][0],
-                pal[2][1],
-                pal[2][2],
-                module.param("source_attenuation", 0.0).clamp(0.0, 1.0),
-            ];
-            uniforms.f3 = [
-                module.param("amount", 1.0).clamp(0.0, 1.0),
-                to_out_px(module, module.param("feather", 1.0).max(0.0), h, ref_h),
-                module.param("coarse_hole_coverage", 0.18).clamp(0.0, 1.0),
-                module.param("fine_dropout", 0.12).clamp(0.0, 1.0),
-            ];
-            uniforms.f4 = [
-                hole_w_px,
-                hole_h_px,
-                module.param("carrier_freq", 90.0).clamp(0.0, 1024.0),
-                module.param("carrier_phase", 0.0),
-            ];
-            uniforms.f5 = [
-                module.param("carrier_contrast", 0.25).clamp(0.0, 1.0),
-                module.param("static_amount", 0.25).clamp(0.0, 1.0),
-                res_scale.max(0.05),
-                module.param("coverage_target", 0.0).clamp(0.0, 1.0),
-            ];
-            uniforms.f6 = [
-                fine_cell_x,
-                fine_cell_y,
-                hole_w_px.max(2.0),
-                0.0,
-            ];
-
-            upload_regions = Some(items);
-            readback_sig = true;
-            readback_rids = true;
-        }
-        PassPlan::Fragment => {
-            let Some((rids, edist, regs)) =
-                build_fragment_gpu_data(frame, module, mod_seed, epoch, ref_h)
-            else {
-                return false;
-            };
-            let flt = filter_code(parse_filter(module.str_param("sampling", "nearest")));
-            let edge = edge_code(parse_edge(module.str_param("edge_mode", "clamp")));
-            uniforms.u0[2] = regs.len() as u32;
-            uniforms.u0[3] = flt | (edge << 2);
-            upload_region_ids = Some(rids);
-            upload_edge_dist = Some(edist);
-            upload_regions = Some(regs);
-            readback_rids = true;
-        }
-    }
-
-    // Lock shared GPU device, sync if GPU config changed, upload, dispatch, and read back exact f32 buffers
-    let mut guard = gpu_lock().lock().unwrap_or_else(|e| e.into_inner());
-    sync_glitch_gpu_cache(&mut guard);
-    let Some(st) = guard.state.as_mut() else {
-        return false;
-    };
-
-    let reg_count = upload_regions.as_ref().map(|v| v.len()).unwrap_or(16);
-    if !st.ensure_pool(pixels, reg_count) {
-        return false;
-    }
-
-    let pool = match st.pool.as_ref() {
-        Some(p) => p,
-        None => return false,
-    };
-
-    let vec4_bytes = (pixels * 16) as u64;
-    let u32_bytes = (pixels * 4) as u64;
-
-    let em_packed = pack_em_dmg(frame);
-    st.queue
-        .write_buffer(&st.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-    st.queue
-        .write_buffer(&pool.src_rgba, 0, bytemuck::cast_slice(&frame.rgba));
-    st.queue
-        .write_buffer(&pool.em_buf, 0, bytemuck::cast_slice(&em_packed));
-
-    if upload_edge_dist.is_some() || readback_sig {
-        let sig_packed = pack_sig_edge(frame, upload_edge_dist.as_deref());
-        st.queue
-            .write_buffer(&pool.sig_buf, 0, bytemuck::cast_slice(&sig_packed));
-    }
-
-    if let Some(ref rids) = upload_region_ids {
-        st.queue
-            .write_buffer(&pool.region_ids, 0, bytemuck::cast_slice(rids));
-    } else if readback_rids {
-        st.queue
-            .write_buffer(&pool.region_ids, 0, bytemuck::cast_slice(&frame.region_ids));
-    }
-
-    if let Some(ref regs) = upload_regions {
-        st.queue
-            .write_buffer(&pool.regions, 0, bytemuck::cast_slice(regs));
-    }
-
-    let pipe = match plan {
-        PassPlan::SourceGate => &st.p_source_gate,
-        PassPlan::Overload => &st.p_overload,
-        PassPlan::ChannelDesync => &st.p_channel_desync,
-        PassPlan::Static => &st.p_static,
-        PassPlan::SignalInject => &st.p_signal_inject,
-        PassPlan::Fragment => &st.p_fragment_gather,
-    };
-
-    let mut encoder = st
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("glitch_module_enc"),
-        });
-    {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("glitch_module_pass"),
-            timestamp_writes: None,
-        });
-        cpass.set_pipeline(pipe);
-        cpass.set_bind_group(0, &pool.bind_group, &[]);
-        cpass.dispatch_workgroups((w + 7) / 8, (h + 7) / 8, 1);
-    }
-
-    encoder.copy_buffer_to_buffer(&pool.dst_rgba, 0, &pool.staging_rgba, 0, vec4_bytes);
-    encoder.copy_buffer_to_buffer(&pool.em_buf, 0, &pool.staging_em, 0, vec4_bytes);
-    if readback_sig {
-        encoder.copy_buffer_to_buffer(&pool.sig_buf, 0, &pool.staging_sig, 0, vec4_bytes);
-    }
-    if readback_rids && upload_region_ids.is_none() {
-        encoder.copy_buffer_to_buffer(&pool.region_ids, 0, &pool.staging_u32, 0, u32_bytes);
-    }
-
-    st.queue.submit(Some(encoder.finish()));
-
-    let Some(rgba_bytes) = st.readback_bytes(&pool.staging_rgba, vec4_bytes) else {
-        return false;
-    };
-    let Some(em_bytes) = st.readback_bytes(&pool.staging_em, vec4_bytes) else {
-        return false;
-    };
-    let sig_bytes = if readback_sig {
-        st.readback_bytes(&pool.staging_sig, vec4_bytes)
-    } else {
-        None
-    };
-    let rid_bytes = if readback_rids && upload_region_ids.is_none() {
-        st.readback_bytes(&pool.staging_u32, u32_bytes)
-    } else {
-        None
-    };
-
-    let dst_slice: &[[f32; 4]] = bytemuck::cast_slice(&rgba_bytes);
-    frame.rgba.copy_from_slice(dst_slice);
-    unpack_em_dmg(&em_bytes, frame);
-    if let Some(sb) = sig_bytes {
-        unpack_sig(&sb, frame);
-    }
-    if let Some(rids) = upload_region_ids {
-        frame.region_ids = rids;
-    } else if let Some(rb) = rid_bytes {
-        let rid_slice: &[u32] = bytemuck::cast_slice(&rb);
-        frame.region_ids.copy_from_slice(rid_slice);
-    }
-
-    true
+    try_execute_batch_gpu(frame, &[(module, mod_seed, epoch, clock_f)], ref_h).executed == 1
 }
 
 /// Complete native WGSL compute shader library for Undithered Advanced Glitch (`G-012`).
@@ -1760,12 +2433,14 @@ fn fragment_gather_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let orig = src_rgba[idx];
     let rid = region_ids[idx];
     let region_count = params.u0.z;
-    if (rid >= region_count || rid >= arrayLength(&regions)) {
+    let reg_base = params.u2.x;
+    let reg_len = arrayLength(&regions);
+    if (rid >= region_count || reg_base >= reg_len || rid >= reg_len - reg_base) {
         dst_rgba[idx] = orig;
         return;
     }
 
-    let r = regions[rid];
+    let r = regions[reg_base + rid];
     let selected = (r.r_meta.x & 1u) != 0u;
     let amt = clamp(r.r_params.x, 0.0, 1.0);
     if (!selected || amt <= 0.00001) {
@@ -1812,7 +2487,13 @@ fn signal_inject_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let orig = src_rgba[idx];
     let old_em = em_buf[idx];
 
-    let item_count = min(params.u0.z, arrayLength(&regions));
+    let reg_base = params.u2.x;
+    let reg_len = arrayLength(&regions);
+    var max_avail: u32 = 0u;
+    if (reg_base < reg_len) {
+        max_avail = reg_len - reg_base;
+    }
+    let item_count = min(params.u0.z, max_avail);
     let flags = params.u0.w;
     let blend_mode = flags & 7u;
     let hole_policy = (flags >> 3u) & 3u;
@@ -1862,7 +2543,7 @@ fn signal_inject_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fcy = gid.y;
 
     for (var i: u32 = 0u; i < item_count; i = i + 1u) {
-        let it = regions[i];
+        let it = regions[reg_base + i];
         let kind = it.r_meta.x;
         let item_hash = it.r_meta.y;
         let rid = it.r_meta.z;
@@ -2508,6 +3189,341 @@ fn static_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_rgba[idx] = vec4<f32>(added, clamp(out_a, 0.0, 1.0));
         em_buf[idx] = vec4<f32>(old_em.xyz, max(old_em.w, gated_eff));
     }
+}
+
+// ============================================================================
+// 8. Coordinate-Collapse Pixel Stream Kernel (G-009, GLT-023)
+// ============================================================================
+
+fn eval_stream_along(
+    variant: u32,
+    p_along: f32,
+    s_src: f32,
+    seg0: f32,
+    seg1: f32,
+    max_along: f32,
+    collapse: f32,
+    strip_w_src: f32,
+    step_px: f32,
+) -> f32 {
+    let a = clamp(collapse, 0.0, 1.0);
+    if (a <= 0.000001) {
+        return p_along;
+    }
+    if (variant == 1u) {
+        // strip_stretch
+        let span = max(seg1 - seg0, 1.0);
+        let u = clamp((p_along - seg0) / span, 0.0, 1.0);
+        let dst_along = clamp(s_src + (u - 0.5) * strip_w_src, 0.0, max_along);
+        return mix(p_along, dst_along, a);
+    } else if (variant == 2u) {
+        // repeat
+        let period = max(strip_w_src, 1.0);
+        let d = p_along - seg0;
+        let off = d - floor(d / period) * period;
+        let dst_along = clamp(s_src - 0.5 * period + off, 0.0, max_along);
+        return mix(p_along, dst_along, a);
+    } else if (variant == 3u) {
+        // step
+        let st = clamp(step_px, 1.0, 128.0);
+        let q_raw = mix(p_along, s_src, a);
+        let q_step = floor((q_raw - s_src) / st) * st + s_src;
+        return clamp(q_step, 0.0, max_along);
+    }
+    // single_sample (default)
+    return mix(p_along, s_src, a);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn pixel_stream_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let extent = params.u0.xy;
+    if (any(gid.xy >= extent)) {
+        return;
+    }
+    let idx = gid.y * extent.x + gid.x;
+    let orig = src_rgba[idx];
+    let n_strips = params.u0.z;
+    let flags = params.u0.w;
+    let flt = flags & 3u;
+    let edge = (flags >> 2u) & 3u;
+    let is_horiz = ((flags >> 4u) & 1u) != 0u;
+    let variant = (flags >> 5u) & 3u;
+    let alpha_extend = ((flags >> 7u) & 1u) != 0u;
+    let full_extent = ((flags >> 8u) & 1u) != 0u;
+
+    let reg_base = params.u2.x;
+    let sw = max(params.u2.y, 1u);
+    let si = select(gid.x, gid.y, is_horiz) / sw;
+    let reg_len = arrayLength(&regions);
+    if (si >= n_strips || reg_base >= reg_len || si >= reg_len - reg_base) {
+        dst_rgba[idx] = orig;
+        return;
+    }
+
+    let r = regions[reg_base + si];
+    if ((r.r_meta.x & 1u) == 0u) {
+        dst_rgba[idx] = orig;
+        return;
+    }
+
+    let src_anchor = r.transform0.x;
+    let seg0 = r.transform0.y;
+    let seg1 = r.transform0.z;
+    let jitter_perp = r.transform0.w;
+
+    let amount = clamp(params.f0.x, 0.0, 1.0);
+    let collapse = clamp(params.f0.y, 0.0, 1.0);
+    let strip_w_src = params.f0.z;
+    let step_px = params.f0.w;
+    let feather_px = params.f1.x;
+    let emission_boost = params.f1.y;
+
+    let xf = f32(gid.x);
+    let yf = f32(gid.y);
+    let p_along = select(yf, xf, is_horiz);
+    if (p_along < seg0 - 0.0001 || p_along > seg1 + 0.0001) {
+        dst_rgba[idx] = orig;
+        return;
+    }
+
+    var seg_mask: f32 = 1.0;
+    if (feather_px > 0.001 && !full_extent) {
+        let d = max(min(p_along - seg0, seg1 - p_along), 0.0);
+        let t = clamp(d / feather_px, 0.0, 1.0);
+        seg_mask = t * t * (3.0 - 2.0 * t);
+    }
+    let eff = amount * seg_mask;
+    if (eff <= 0.000001) {
+        dst_rgba[idx] = orig;
+        return;
+    }
+
+    let max_along = f32(select(extent.y, extent.x, is_horiz) - 1u);
+    let q_along = eval_stream_along(
+        variant,
+        p_along,
+        src_anchor,
+        seg0,
+        seg1,
+        max_along,
+        collapse,
+        strip_w_src,
+        step_px
+    );
+    let qx = select(xf + jitter_perp, q_along, is_horiz);
+    let qy = select(q_along, yf + jitter_perp, is_horiz);
+
+    let s_px = sample_rgba_hdr(qx, qy, extent, flt, edge);
+    var sampled = s_px;
+    let orig_a = clamp(orig.w, 0.0, 1.0);
+    if (!alpha_extend) {
+        if (orig_a <= 0.00001) {
+            sampled = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        } else if (abs(s_px.w - orig_a) > 0.00001) {
+            var rgb = vec3<f32>(0.0, 0.0, 0.0);
+            var cov_w: f32 = 0.0;
+            if (s_px.w > 0.00001) {
+                rgb = s_px.xyz / s_px.w;
+                cov_w = min(s_px.w / orig_a, 1.0);
+            }
+            sampled = vec4<f32>(rgb * cov_w * orig_a, orig_a);
+        }
+    }
+
+    let dst_px = select(mix(orig, sampled, eff), sampled, eff >= 0.9999);
+    dst_rgba[idx] = dst_px;
+
+    let old_em = em_buf[idx];
+    var out_em = old_em.xyz;
+    if (emission_boost > 0.000001) {
+        let boost = emission_boost * eff;
+        let add_rgb = max(dst_px.xyz, vec3<f32>(0.0)) * boost;
+        out_em = out_em + add_rgb;
+        let old_sig = sig_buf[idx];
+        sig_buf[idx] = vec4<f32>(max(old_sig.xyz, add_rgb), old_sig.w);
+    }
+    em_buf[idx] = vec4<f32>(out_em, max(old_em.w, eff));
+}
+
+// ============================================================================
+// 9. Structured Monotonic Disintegration Kernel (G-010, GLT-030)
+// ============================================================================
+
+fn eval_monotonic_survival(score: f32, progress: f32, softness: f32) -> f32 {
+    if (progress <= 0.0) {
+        return 1.0;
+    }
+    if (progress >= 1.0) {
+        return 0.0;
+    }
+    if (softness <= 0.00001) {
+        return select(0.0, 1.0, score >= progress);
+    }
+    let p_eff = progress * (1.0 + softness) - 0.5 * softness;
+    let t = clamp((score - p_eff) / softness + 0.5, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn disintegrate_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let extent = params.u0.xy;
+    if (any(gid.xy >= extent)) {
+        return;
+    }
+    let idx = gid.y * extent.x + gid.x;
+    let orig = src_rgba[idx];
+    let n_reg = params.u0.z;
+    let flags = params.u0.w;
+    let is_hybrid = (flags & 1u) != 0u;
+    let alpha_mode = (flags >> 1u) & 3u;
+    let mod_seed = params.u1.x;
+    let pt_px = max(params.u1.w, 1u);
+    let reg_base = params.u2.x;
+
+    let amount = clamp(params.f0.x, 0.0, 1.0);
+    let progress = clamp(params.f0.y, 0.0, 1.0);
+    let softness = clamp(params.f0.z, 0.0, 0.5);
+    let line_conv = clamp(params.f0.w, 0.10, 0.90);
+
+    let line_w_px = max(params.f1.x, 1.0);
+    let source_color_mix = clamp(params.f1.y, 0.0, 1.0);
+    let emission_gain = max(params.f1.z, 0.0);
+    let persistence_frames = max(params.f1.w, 0.0);
+
+    let release_win = params.f2.x;
+    let dir_x = params.f2.y;
+    let dir_y = params.f2.z;
+    let axis_span = max(params.f2.w, 1.0);
+    let perp_x = -dir_y;
+    let perp_y = dir_x;
+
+    let rid = region_ids[idx];
+    let reg_len = arrayLength(&regions);
+    var base_score: f32 = 0.0;
+    var color_t: f32 = 0.0;
+    if (rid != INVALID_REGION_ID && rid < n_reg && reg_base < reg_len && rid < reg_len - reg_base) {
+        let r = regions[reg_base + rid];
+        base_score = r.r_params.x;
+        color_t = r.r_params.y;
+    } else {
+        base_score = random01(mix4(mod_seed, gid.x, gid.y, 0x4446424bu)) * 0.998;
+        color_t = random01(mix3(mod_seed, rid, 0x434f4c52u));
+    }
+
+    var is_line: bool = false;
+    var is_point: bool = false;
+    var line_score: f32 = 0.0;
+    var point_score: f32 = 0.0;
+    var s_pixel: f32 = base_score;
+
+    if (is_hybrid) {
+        let s_block = base_score * line_conv;
+        let cx = f32(extent.x - 1u) * 0.5;
+        let cy = f32(extent.y - 1u) * 0.5;
+        let rx = f32(gid.x) - cx;
+        let ry = f32(gid.y) - cy;
+        let t_perp = rx * perp_x + ry * perp_y;
+        let s_along = (rx * dir_x + ry * dir_y) / axis_span + 0.5;
+        let col_id = i32(floor(t_perp / line_w_px));
+        let col_h = mix3(mod_seed, bitcast<u32>(col_id), 0x4c494e45u);
+        if (random01(col_h) < 0.22) {
+            let seg_center = random01(mix2(col_h, 11u));
+            let seg_half = 0.14 + 0.34 * random01(mix2(col_h, 17u));
+            if (abs(s_along - seg_center) <= seg_half) {
+                is_line = true;
+                let lo = line_conv * 0.72;
+                line_score = lo + (0.92 - lo) * random01(mix2(col_h, 23u));
+                color_t = random01(mix2(col_h, 31u));
+            }
+        }
+
+        let gx = gid.x / pt_px;
+        let gy = gid.y / pt_px;
+        let pt_h = mix4(mod_seed, gx, gy, 0x504f494eu);
+        if (random01(pt_h) < 0.045) {
+            is_point = true;
+            point_score = 0.85 + 0.148 * random01(mix2(pt_h, 7u));
+            color_t = random01(mix2(pt_h, 13u));
+        }
+        s_pixel = max(s_block, max(line_score, point_score));
+    }
+
+    let surv = eval_monotonic_survival(s_pixel, progress, softness);
+    let eff_surv = 1.0 - (1.0 - surv) * amount;
+    let orig_a = clamp(orig.w, 0.0, 1.0);
+
+    if (eff_surv <= 0.0) {
+        if (alpha_mode == 1u) {
+            dst_rgba[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        } else if (alpha_mode == 2u) {
+            dst_rgba[idx] = vec4<f32>(0.0, 0.0, 0.0, orig_a);
+        } else {
+            dst_rgba[idx] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+    } else if (eff_surv >= 1.0) {
+        dst_rgba[idx] = orig;
+    } else {
+        let rgb = orig.xyz * eff_surv;
+        if (alpha_mode == 1u) {
+            dst_rgba[idx] = vec4<f32>(rgb, orig_a * eff_surv);
+        } else if (alpha_mode == 2u) {
+            dst_rgba[idx] = vec4<f32>(rgb, orig_a);
+        } else {
+            dst_rgba[idx] = vec4<f32>(rgb, orig_a + (1.0 - orig_a) * (1.0 - eff_surv));
+        }
+    }
+
+    let old_em = em_buf[idx];
+    var out_em = old_em.xyz;
+    if (emission_gain > 0.000001 && (progress < 1.0 || persistence_frames > 0.00001)) {
+        var emit_env: f32 = 0.0;
+        if (is_hybrid) {
+            if (is_line && progress >= line_conv * 0.45) {
+                if (progress <= line_score) {
+                    let ramp = clamp((progress - line_conv * 0.45) / max(line_conv * 0.35, 0.05), 0.0, 1.0);
+                    emit_env = max(emit_env, ramp);
+                } else {
+                    let dt = progress - line_score;
+                    if (dt < release_win) {
+                        let rel = 1.0 - dt / release_win;
+                        emit_env = max(emit_env, rel * rel);
+                    }
+                }
+            }
+            if (is_point && progress >= line_conv * 0.72) {
+                if (progress <= point_score) {
+                    let ramp = clamp((progress - line_conv * 0.72) / 0.18, 0.0, 1.0);
+                    emit_env = max(emit_env, ramp * 1.15);
+                } else {
+                    let dt = progress - point_score;
+                    let pt_rel = max(release_win * 0.5, 0.06);
+                    if (dt < pt_rel) {
+                        let rel = 1.0 - dt / pt_rel;
+                        emit_env = max(emit_env, rel * rel);
+                    }
+                }
+            }
+        } else if (progress > s_pixel && (progress - s_pixel) < release_win) {
+            let rel = 1.0 - (progress - s_pixel) / release_win;
+            emit_env = max(emit_env, rel * rel * 0.75);
+        }
+
+        if (emit_env > 0.00001) {
+            let pal_rgb = sample_palette3(params.f3.xyz, params.f4.xyz, params.f5.xyz, color_t);
+            var src_rgb = vec3<f32>(0.0, 0.0, 0.0);
+            if (orig_a > 0.00001) {
+                src_rgb = orig.xyz / orig_a;
+            }
+            let src_mix = clamp(source_color_mix * (1.0 - progress * 0.75), 0.0, 1.0);
+            let col = mix(pal_rgb, src_rgb, src_mix);
+            let sc = emission_gain * emit_env * amount;
+            let add_rgb = max(col * sc, vec3<f32>(0.0));
+            out_em = out_em + add_rgb;
+            let old_sig = sig_buf[idx];
+            sig_buf[idx] = vec4<f32>(max(old_sig.xyz, add_rgb), old_sig.w);
+        }
+    }
+    em_buf[idx] = vec4<f32>(out_em, max(old_em.w, clamp(1.0 - eff_surv, 0.0, 1.0)));
 }
 "#;
 

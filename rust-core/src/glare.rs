@@ -86,11 +86,13 @@ fn blur_linear_rgb(src: &[[f32; 3]], w: usize, h: usize, sigma: f32) -> Vec<[f32
     if sigma < 0.25 || w == 0 || h == 0 {
         return src.to_vec();
     }
-    let rad = (sigma * 3.0).ceil().clamp(1.0, 48.0) as i32;
-    let mut k = Vec::with_capacity((2 * rad + 1) as usize);
+    let rad = (sigma * 3.0).ceil().clamp(1.0, 48.0) as usize;
+    let klen = 2 * rad + 1;
+    let mut k = Vec::with_capacity(klen);
     let inv2s2 = 0.5 / (sigma * sigma).max(1e-4);
     let mut ksum = 0.0f32;
-    for i in -rad..=rad {
+    let rad_i = rad as i32;
+    for i in -rad_i..=rad_i {
         let v = (-(i * i) as f32 * inv2s2).exp();
         k.push(v);
         ksum += v;
@@ -101,42 +103,119 @@ fn blur_linear_rgb(src: &[[f32; 3]], w: usize, h: usize, sigma: f32) -> Vec<[f32
     }
 
     let mut tmp = vec![[0.0f32; 3]; w * h];
+    let left_end = rad.min(w);
+    let right_start = w.saturating_sub(rad).max(left_end);
     tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
         let srow = &src[y * w..(y + 1) * w];
-        for x in 0..w {
-            let mut acc = [0.0f32; 3];
-            for (ki, dx) in (-rad..=rad).enumerate() {
-                let sx = x as i32 + dx;
-                if sx >= 0 && sx < w as i32 {
-                    let p = srow[sx as usize];
-                    let wt = k[ki];
-                    acc[0] += p[0] * wt;
-                    acc[1] += p[1] * wt;
-                    acc[2] += p[2] * wt;
-                }
+        // Left border
+        for x in 0..left_end {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let sx_lo = rad - x;
+            let sx_hi = (rad + (w - 1 - x)).min(klen - 1);
+            for ki in sx_lo..=sx_hi {
+                let p = srow[x + ki - rad];
+                let wt = k[ki];
+                r += p[0] * wt;
+                g += p[1] * wt;
+                b += p[2] * wt;
             }
-            row[x] = acc;
+            row[x] = [r, g, b];
+        }
+        // Branchless interior
+        for x in left_end..right_start {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let win = &srow[x - rad..x + rad + 1];
+            for (p, &wt) in win.iter().zip(k.iter()) {
+                r += p[0] * wt;
+                g += p[1] * wt;
+                b += p[2] * wt;
+            }
+            row[x] = [r, g, b];
+        }
+        // Right border
+        for x in right_start..w {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let sx_lo = rad.saturating_sub(x);
+            let sx_hi = (rad + (w - 1 - x)).min(klen - 1);
+            for ki in sx_lo..=sx_hi {
+                let p = srow[x + ki - rad];
+                let wt = k[ki];
+                r += p[0] * wt;
+                g += p[1] * wt;
+                b += p[2] * wt;
+            }
+            row[x] = [r, g, b];
         }
     });
 
+    // Row-major stride-1 vertical blur (eliminates stride-w cache thrashing!)
     let mut out = vec![[0.0f32; 3]; w * h];
+    let hi_i = h as i32;
     out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let mut acc = [0.0f32; 3];
-            for (ki, dy) in (-rad..=rad).enumerate() {
-                let sy = y as i32 + dy;
-                if sy >= 0 && sy < h as i32 {
-                    let p = tmp[sy as usize * w + x];
-                    let wt = k[ki];
-                    acc[0] += p[0] * wt;
-                    acc[1] += p[1] * wt;
-                    acc[2] += p[2] * wt;
-                }
+        let yi = y as i32;
+        let dy_lo = (-rad_i).max(-yi);
+        let dy_hi = rad_i.min(hi_i - 1 - yi);
+        for dy in dy_lo..=dy_hi {
+            let wt = k[(dy + rad_i) as usize];
+            let srow = &tmp[(yi + dy) as usize * w..(yi + dy + 1) as usize * w];
+            for (dst, src_px) in row.iter_mut().zip(srow.iter()) {
+                dst[0] += src_px[0] * wt;
+                dst[1] += src_px[1] * wt;
+                dst[2] += src_px[2] * wt;
             }
-            row[x] = acc;
         }
     });
     out
+}
+
+/// Bilinear tent upsample of `src (sw×sh)` accumulated into `dst (tw×th)` as `dst = dst * dst_w + upsample(src) * src_w`.
+fn upsample_bilinear_accum(
+    dst: &mut [[f32; 3]],
+    src: &[[f32; 3]],
+    sw: usize,
+    sh: usize,
+    tw: usize,
+    th: usize,
+    dst_w: f32,
+    src_w: f32,
+) {
+    let sx_scale = sw as f32 / tw.max(1) as f32;
+    let sy_scale = sh as f32 / th.max(1) as f32;
+    let max_x = (sw.saturating_sub(1)) as f32;
+    let max_y = (sh.saturating_sub(1)) as f32;
+    let mut x_lut = Vec::with_capacity(tw);
+    for x in 0..tw {
+        let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, max_x);
+        let x0 = fx.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        x_lut.push((x0, x1, fx - x0 as f32));
+    }
+    dst.par_chunks_exact_mut(tw).enumerate().for_each(|(y, row)| {
+        let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, max_y);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        let r0 = &src[y0 * sw..(y0 + 1) * sw];
+        let r1 = &src[y1 * sw..(y1 + 1) * sw];
+        for (px, &(x0, x1, wx)) in row.iter_mut().zip(x_lut.iter()) {
+            let p00 = r0[x0];
+            let p10 = r0[x1];
+            let p01 = r1[x0];
+            let p11 = r1[x1];
+            let r = (p00[0] + (p10[0] - p00[0]) * wx) * (1.0 - wy) + (p01[0] + (p11[0] - p01[0]) * wx) * wy;
+            let g = (p00[1] + (p10[1] - p00[1]) * wx) * (1.0 - wy) + (p01[1] + (p11[1] - p01[1]) * wx) * wy;
+            let b = (p00[2] + (p10[2] - p00[2]) * wx) * (1.0 - wy) + (p01[2] + (p11[2] - p01[2]) * wx) * wy;
+            px[0] = px[0] * dst_w + r * src_w;
+            px[1] = px[1] * dst_w + g * src_w;
+            px[2] = px[2] * dst_w + b * src_w;
+        }
+    });
 }
 
 /// Box 2x downsample preserving exact linear energy (G09).
@@ -973,19 +1052,15 @@ pub fn fx_glare_v3_f32(
             let (d2, w2, h2) = downsample_2x(&highlights, wi, hi);
             let (d4, w4, h4) = downsample_2x(&d2, w2, h2);
             let (d8, w8, h8) = downsample_2x(&d4, w4, h4);
-            let b0 = blur_linear_rgb(&highlights, wi, hi, (r_eff * 0.25).clamp(0.6, 12.0));
-            let b1 = upsample_bilinear(&blur_linear_rgb(&d2, w2, h2, (r_eff * 0.60).clamp(1.0, 18.0)), w2, h2, wi, hi);
-            let b2 = upsample_bilinear(&blur_linear_rgb(&d4, w4, h4, (r_eff * 1.10).clamp(1.5, 24.0)), w4, h4, wi, hi);
-            let b3 = upsample_bilinear(&blur_linear_rgb(&d8, w8, h8, (r_eff * 1.80).clamp(2.0, 32.0)), w8, h8, wi, hi);
-            let norm = (0.35 + 0.30 + 0.20 + 0.35 * fog_tail).max(1e-5);
-            (0..n)
-                .into_par_iter()
-                .map(|i| [
-                    (b0[i][0] * 0.35 + b1[i][0] * 0.30 + b2[i][0] * 0.20 + b3[i][0] * 0.35 * fog_tail) / norm,
-                    (b0[i][1] * 0.35 + b1[i][1] * 0.30 + b2[i][1] * 0.20 + b3[i][1] * 0.35 * fog_tail) / norm,
-                    (b0[i][2] * 0.35 + b1[i][2] * 0.30 + b2[i][2] * 0.20 + b3[i][2] * 0.35 * fog_tail) / norm,
-                ])
-                .collect()
+            let mut b0 = blur_linear_rgb(&highlights, wi, hi, (r_eff * 0.25).clamp(0.6, 12.0));
+            let mut b1 = blur_linear_rgb(&d2, w2, h2, (r_eff * 0.60).clamp(1.0, 18.0));
+            let mut b2 = blur_linear_rgb(&d4, w4, h4, (r_eff * 1.10).clamp(1.5, 24.0));
+            let b3 = blur_linear_rgb(&d8, w8, h8, (r_eff * 1.80).clamp(2.0, 32.0));
+            let inv_norm = 1.0 / (0.35 + 0.30 + 0.20 + 0.35 * fog_tail).max(1e-5);
+            upsample_bilinear_accum(&mut b2, &b3, w8, h8, w4, h4, 0.20 * inv_norm, 0.35 * fog_tail * inv_norm);
+            upsample_bilinear_accum(&mut b1, &b2, w4, h4, w2, h2, 0.30 * inv_norm, 1.0);
+            upsample_bilinear_accum(&mut b0, &b1, w2, h2, wi, hi, 0.35 * inv_norm, 1.0);
+            b0
         }
         _ => {
             let nw = finite_guard(nums.get("near_weight").copied().unwrap_or(0.55), 0.55).max(0.0);
@@ -996,22 +1071,18 @@ pub fn fx_glare_v3_f32(
             if wsum <= 1e-6 {
                 vec![[0.0f32; 3]; n]
             } else {
+                let inv = 1.0 / wsum;
                 let (d2, w2, h2) = downsample_2x(&highlights, wi, hi);
                 let (d4, w4, h4) = downsample_2x(&d2, w2, h2);
                 let (d8, w8, h8) = downsample_2x(&d4, w4, h4);
-                let b0 = blur_linear_rgb(&highlights, wi, hi, (r_eff * 0.22).clamp(0.6, 12.0));
-                let b1 = upsample_bilinear(&blur_linear_rgb(&d2, w2, h2, (r_eff * 0.45).clamp(1.0, 18.0)), w2, h2, wi, hi);
-                let b2 = upsample_bilinear(&blur_linear_rgb(&d4, w4, h4, (r_eff * 0.90).clamp(1.5, 24.0)), w4, h4, wi, hi);
-                let b3 = upsample_bilinear(&blur_linear_rgb(&d8, w8, h8, (r_eff * 1.50).clamp(2.0, 32.0)), w8, h8, wi, hi);
-                let inv = 1.0 / wsum;
-                (0..n)
-                    .into_par_iter()
-                    .map(|i| [
-                        (b0[i][0] * nw + b1[i][0] * mw + b2[i][0] * ww + b3[i][0] * aw) * inv,
-                        (b0[i][1] * nw + b1[i][1] * mw + b2[i][1] * ww + b3[i][1] * aw) * inv,
-                        (b0[i][2] * nw + b1[i][2] * mw + b2[i][2] * ww + b3[i][2] * aw) * inv,
-                    ])
-                    .collect()
+                let mut b0 = blur_linear_rgb(&highlights, wi, hi, (r_eff * 0.22).clamp(0.6, 12.0));
+                let mut b1 = blur_linear_rgb(&d2, w2, h2, (r_eff * 0.45).clamp(1.0, 18.0));
+                let mut b2 = blur_linear_rgb(&d4, w4, h4, (r_eff * 0.90).clamp(1.5, 24.0));
+                let b3 = blur_linear_rgb(&d8, w8, h8, (r_eff * 1.50).clamp(2.0, 32.0));
+                upsample_bilinear_accum(&mut b2, &b3, w8, h8, w4, h4, ww * inv, aw * inv);
+                upsample_bilinear_accum(&mut b1, &b2, w4, h4, w2, h2, mw * inv, 1.0);
+                upsample_bilinear_accum(&mut b0, &b1, w2, h2, wi, hi, nw * inv, 1.0);
+                b0
             }
         }
     };

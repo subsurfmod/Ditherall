@@ -710,6 +710,8 @@ pub struct ExportJobSummary {
     pub profile: ExportProfileId,
     #[serde(default = "default_source_mode_eq")]
     pub source_mode: String,
+    #[serde(default)]
+    pub precomp_clip_id: Option<u64>,
     pub status: ExportJobStatus,
     pub phase: String,
     pub progress: f32,
@@ -887,6 +889,7 @@ impl ExportQueue {
             output_path,
             profile,
             source_mode: "sequence".into(),
+            precomp_clip_id: None,
             status: ExportJobStatus::Queued,
             phase: "queued".into(),
             progress: 0.0,
@@ -1325,7 +1328,17 @@ impl ExportQueue {
 
     pub fn set_job_source_mode(&mut self, job_id: u64, mode: &str) {
         if let Some(j) = self.jobs.iter_mut().find(|j| j.summary.job_id == job_id) {
-            j.summary.source_mode = if mode == "loop" { "loop".into() } else { "sequence".into() };
+            j.summary.source_mode = match mode {
+                "loop" => "loop".into(),
+                "precomp" => "precomp".into(),
+                _ => "sequence".into(),
+            };
+        }
+    }
+
+    pub fn set_job_precomp_clip_id(&mut self, job_id: u64, clip_id: Option<u64>) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.summary.job_id == job_id) {
+            j.summary.precomp_clip_id = clip_id;
         }
     }
 

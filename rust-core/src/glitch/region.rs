@@ -245,8 +245,9 @@ pub fn build_region_map(
     let ref_h = params.ref_height.max(1);
     let ref_w = ((w as f64 / h.max(1) as f64) * ref_h as f64).round().max(1.0) as u32;
     let mut ids = vec![INVALID_REGION_ID; n_px];
-    let mut edge_dist = vec![1e6f32; n_px];
+    let mut edge_dist = vec![0.0f32; n_px];
     let mut regions: Vec<RegionInfo> = Vec::new();
+    let wu = w as usize;
 
     match params.kind {
         RegionLayoutKind::Horizontal => {
@@ -258,6 +259,8 @@ pub fn build_region_map(
                 params.max_thickness.max(params.min_thickness.max(1)),
                 layout_seed,
             );
+            let mut y_rid = vec![INVALID_REGION_ID; h as usize];
+            let mut y_ed = vec![1e6f32; h as usize];
             let mut prev_y1 = 0u32;
             for (idx, &(ry0, rlen)) in ref_spans.iter().enumerate() {
                 let y0 = prev_y1;
@@ -282,22 +285,18 @@ pub fn build_region_map(
                     score: 0.0,
                     edge_dist_norm: 0.0,
                 });
-                let y0_u = y0 as usize;
-                let y1_u = y1 as usize;
-                let wu = w as usize;
-                if y1_u > y0_u {
-                    ids[y0_u * wu..y1_u * wu]
-                        .par_chunks_exact_mut(wu)
-                        .zip(edge_dist[y0_u * wu..y1_u * wu].par_chunks_exact_mut(wu))
-                        .enumerate()
-                        .for_each(|(dy_u, (id_row, ed_row))| {
-                            let y = y0 + dy_u as u32;
-                            let d = (y - y0).min(y1 - 1 - y) as f32 + 0.5;
-                            id_row.fill(rid);
-                            ed_row.fill(d);
-                        });
+                for y in y0..y1 {
+                    y_rid[y as usize] = rid;
+                    y_ed[y as usize] = (y - y0).min(y1 - 1 - y) as f32 + 0.5;
                 }
             }
+            ids.par_chunks_exact_mut(wu)
+                .zip(edge_dist.par_chunks_exact_mut(wu))
+                .enumerate()
+                .for_each(|(y, (id_row, ed_row))| {
+                    id_row.fill(y_rid[y]);
+                    ed_row.fill(y_ed[y]);
+                });
         }
         RegionLayoutKind::Vertical => {
             let ref_spans = partition_axis(
@@ -351,62 +350,100 @@ pub fn build_region_map(
             let cnt = params.count.clamp(2, 64);
             let yspans = partition_axis(ref_h, cnt, params.min_thickness.max(1), params.max_thickness.max(1), layout_seed);
             let xspans = partition_axis(ref_w, cnt, params.min_thickness.max(1), params.max_thickness.max(1), mix_hash(&[layout_seed, 7]));
+            let cols = xspans.len() as u32;
+            let mut x_bounds = Vec::with_capacity(xspans.len());
+            let mut x_col = vec![0u32; wu];
+            let mut x_dx = vec![0.5f32; wu];
+            let mut px = 0u32;
+            for (xi, &(rx0, clen)) in xspans.iter().enumerate() {
+                let x0 = px;
+                let x1 = if xi + 1 == xspans.len() { w } else { (((rx0 + clen) as f64 / ref_w as f64) * w as f64).round().clamp(x0 as f64, w as f64) as u32 };
+                px = x1;
+                x_bounds.push((x0, x1));
+                for x in x0..x1 {
+                    x_col[x as usize] = xi as u32;
+                    x_dx[x as usize] = (x - x0).min(x1 - 1 - x) as f32 + 0.5;
+                }
+            }
+            let mut y_row = vec![0u32; h as usize];
+            let mut y_dy = vec![0.5f32; h as usize];
             let mut py = 0u32;
             for (yi, &(ry0, rlen)) in yspans.iter().enumerate() {
                 let y0 = py;
                 let y1 = if yi + 1 == yspans.len() { h } else { (((ry0 + rlen) as f64 / ref_h as f64) * h as f64).round().clamp(y0 as f64, h as f64) as u32 };
                 py = y1;
-                let mut px = 0u32;
-                for (xi, &(rx0, clen)) in xspans.iter().enumerate() {
-                    let x0 = px;
-                    let x1 = if xi + 1 == xspans.len() { w } else { (((rx0 + clen) as f64 / ref_w as f64) * w as f64).round().clamp(x0 as f64, w as f64) as u32 };
-                    px = x1;
+                let rh = y1.saturating_sub(y0);
+                for y in y0..y1 {
+                    y_row[y as usize] = yi as u32;
+                    y_dy[y as usize] = (y - y0).min(y1 - 1 - y) as f32 + 0.5;
+                }
+                for &(x0, x1) in &x_bounds {
                     let rid = regions.len() as u32;
                     let rw = x1.saturating_sub(x0);
-                    let rh = y1.saturating_sub(y0);
                     regions.push(RegionInfo {
                         id: rid, x0, y0, w: rw, h: rh, area_px: rw * rh, selected: false, score: 0.0, edge_dist_norm: 0.0,
                     });
-                    for y in y0..y1 {
-                        let dy = (y - y0).min(y1 - 1 - y) as f32 + 0.5;
-                        let row = (y * w) as usize;
-                        for x in x0..x1 {
-                            let dx = (x - x0).min(x1 - 1 - x) as f32 + 0.5;
-                            ids[row + x as usize] = rid;
-                            edge_dist[row + x as usize] = dx.min(dy);
-                        }
-                    }
                 }
             }
+            ids.par_chunks_exact_mut(wu)
+                .zip(edge_dist.par_chunks_exact_mut(wu))
+                .enumerate()
+                .for_each(|(y, (id_row, ed_row))| {
+                    let base = y_row[y] * cols;
+                    let dy = y_dy[y];
+                    for x in 0..wu {
+                        id_row[x] = base + x_col[x];
+                        ed_row[x] = x_dx[x].min(dy);
+                    }
+                });
         }
         RegionLayoutKind::RectGrid => {
             let bw_ref = params.block_w.max(1);
             let bh_ref = params.block_h.max(1);
             let cols = ref_w.div_ceil(bw_ref).clamp(1, 256);
             let rows = ref_h.div_ceil(bh_ref).clamp(1, 256);
+            let mut x_bounds = Vec::with_capacity(cols as usize);
+            let mut x_col = vec![0u32; wu];
+            let mut x_dx = vec![0.5f32; wu];
+            for gx in 0..cols {
+                let x0 = ((gx as f64 / cols as f64) * w as f64).floor() as u32;
+                let x1 = if gx + 1 == cols { w } else { (((gx + 1) as f64 / cols as f64) * w as f64).floor() as u32 };
+                x_bounds.push((x0, x1));
+                for x in x0..x1 {
+                    x_col[x as usize] = gx;
+                    x_dx[x as usize] = (x - x0).min(x1 - 1 - x) as f32 + 0.5;
+                }
+            }
+            let mut y_row = vec![0u32; h as usize];
+            let mut y_dy = vec![0.5f32; h as usize];
+            regions.reserve((rows * cols) as usize);
             for gy in 0..rows {
                 let y0 = ((gy as f64 / rows as f64) * h as f64).floor() as u32;
                 let y1 = if gy + 1 == rows { h } else { (((gy + 1) as f64 / rows as f64) * h as f64).floor() as u32 };
-                for gx in 0..cols {
-                    let x0 = ((gx as f64 / cols as f64) * w as f64).floor() as u32;
-                    let x1 = if gx + 1 == cols { w } else { (((gx + 1) as f64 / cols as f64) * w as f64).floor() as u32 };
+                let rh = y1.saturating_sub(y0);
+                for y in y0..y1 {
+                    y_row[y as usize] = gy;
+                    y_dy[y as usize] = (y - y0).min(y1 - 1 - y) as f32 + 0.5;
+                }
+                for &(x0, x1) in &x_bounds {
                     let rid = regions.len() as u32;
                     let rw = x1.saturating_sub(x0);
-                    let rh = y1.saturating_sub(y0);
                     regions.push(RegionInfo {
                         id: rid, x0, y0, w: rw, h: rh, area_px: rw * rh, selected: false, score: 0.0, edge_dist_norm: 0.0,
                     });
-                    for y in y0..y1 {
-                        let dy = (y - y0).min(y1 - 1 - y) as f32 + 0.5;
-                        let row = (y * w) as usize;
-                        for x in x0..x1 {
-                            let dx = (x - x0).min(x1 - 1 - x) as f32 + 0.5;
-                            ids[row + x as usize] = rid;
-                            edge_dist[row + x as usize] = dx.min(dy);
-                        }
-                    }
                 }
             }
+            ids.par_chunks_exact_mut(wu)
+                .zip(edge_dist.par_chunks_exact_mut(wu))
+                .enumerate()
+                .for_each(|(y, (id_row, ed_row))| {
+                    let base = y_row[y] * cols;
+                    let dy = y_dy[y];
+                    for x in 0..wu {
+                        id_row[x] = base + x_col[x];
+                        ed_row[x] = x_dx[x].min(dy);
+                    }
+                });
         }
         RegionLayoutKind::Hierarchical | RegionLayoutKind::AdaptiveQuadtree => {
             let adaptive = params.kind == RegionLayoutKind::AdaptiveQuadtree;
@@ -459,23 +496,34 @@ pub fn build_region_map(
                     leaves.push((x0, y0, rw, rh));
                 }
             }
-            for (x0, y0, rw, rh) in leaves {
+            let mut row_buckets: Vec<Vec<u32>> = vec![Vec::new(); h as usize];
+            for &(x0, y0, rw, rh) in &leaves {
                 let rid = regions.len() as u32;
                 regions.push(RegionInfo {
                     id: rid, x0, y0, w: rw, h: rh, area_px: rw * rh, selected: false, score: 0.0, edge_dist_norm: 0.0,
                 });
-                let y1 = y0 + rh;
-                let x1 = x0 + rw;
+                let y1 = (y0 + rh).min(h);
                 for y in y0..y1 {
-                    let dy = (y - y0).min(y1 - 1 - y) as f32 + 0.5;
-                    let row = (y * w) as usize;
-                    for x in x0..x1 {
-                        let dx = (x - x0).min(x1 - 1 - x) as f32 + 0.5;
-                        ids[row + x as usize] = rid;
-                        edge_dist[row + x as usize] = dx.min(dy);
-                    }
+                    row_buckets[y as usize].push(rid);
                 }
             }
+            ids.par_chunks_exact_mut(wu)
+                .zip(edge_dist.par_chunks_exact_mut(wu))
+                .enumerate()
+                .for_each(|(y_u, (id_row, ed_row))| {
+                    let y = y_u as u32;
+                    for &rid in &row_buckets[y_u] {
+                        let r = &regions[rid as usize];
+                        let y1 = r.y0 + r.h;
+                        let x1 = r.x0 + r.w;
+                        let dy = (y - r.y0).min(y1 - 1 - y) as f32 + 0.5;
+                        for x in r.x0..x1 {
+                            let dx = (x - r.x0).min(x1 - 1 - x) as f32 + 0.5;
+                            id_row[x as usize] = rid;
+                            ed_row[x as usize] = dx.min(dy);
+                        }
+                    }
+                });
         }
         RegionLayoutKind::Diagonal => {
             let theta = params.angle_deg.to_radians();
@@ -484,25 +532,48 @@ pub fn build_region_map(
             let cx = params.center_x * w as f32;
             let cy = params.center_y * h as f32;
             let pitch = scale_ref_px(params.max_thickness.max(4) as f32, h, ref_h).max(2.0);
+            let inv_pitch = 1.0 / pitch;
             let n_bins = params.count.clamp(2, 256) as i64;
+            let n_bins_u = n_bins as usize;
             for i in 0..n_bins as u32 {
                 regions.push(RegionInfo {
                     id: i, x0: 0, y0: 0, w, h, area_px: 0, selected: false, score: 0.0, edge_dist_norm: 0.0,
                 });
             }
-            for y in 0..h {
-                let row = (y * w) as usize;
-                let py = y as f32 + 0.5 - cy;
-                for x in 0..w {
-                    let px = x as f32 + 0.5 - cx;
-                    let s = (px * dir_x + py * dir_y) / pitch;
-                    let bi = s.floor() as i64;
-                    let frac = s - s.floor();
-                    let rid = euclid_mod(bi, n_bins) as u32;
-                    ids[row + x as usize] = rid;
-                    edge_dist[row + x as usize] = frac.min(1.0 - frac) * pitch;
-                    regions[rid as usize].area_px += 1;
-                }
+            let areas = ids
+                .par_chunks_exact_mut(wu)
+                .zip(edge_dist.par_chunks_exact_mut(wu))
+                .enumerate()
+                .fold(
+                    || vec![0u32; n_bins_u],
+                    |mut local_areas, (y_u, (id_row, ed_row))| {
+                        let py = y_u as f32 + 0.5 - cy;
+                        let py_term = py * dir_y;
+                        for x in 0..wu {
+                            let px = x as f32 + 0.5 - cx;
+                            let s = (px * dir_x + py_term) * inv_pitch;
+                            let sf = s.floor();
+                            let bi = sf as i64;
+                            let frac = s - sf;
+                            let rid = euclid_mod(bi, n_bins) as u32;
+                            id_row[x] = rid;
+                            ed_row[x] = frac.min(1.0 - frac) * pitch;
+                            local_areas[rid as usize] += 1;
+                        }
+                        local_areas
+                    },
+                )
+                .reduce(
+                    || vec![0u32; n_bins_u],
+                    |mut a, b| {
+                        for (da, sb) in a.iter_mut().zip(b.iter()) {
+                            *da += *sb;
+                        }
+                        a
+                    },
+                );
+            for (r, &a) in regions.iter_mut().zip(areas.iter()) {
+                r.area_px = a;
             }
         }
         RegionLayoutKind::Radial => {
@@ -511,41 +582,66 @@ pub fn build_region_map(
             let sectors = params.count.clamp(3, 128);
             let rings = (params.block_h.max(1) / 8).clamp(1, 16);
             let max_r = ((w as f32).hypot(h as f32) * 0.55).max(1.0);
-            let total_r = sectors * rings;
-            for i in 0..total_r {
+            let inv_max_r = 1.0 / max_r;
+            let ring_w = max_r / rings as f32;
+            let sec_arc = std::f32::consts::TAU / sectors as f32;
+            let inv_tau = 1.0 / std::f32::consts::TAU;
+            let total_r = (sectors * rings) as usize;
+            for i in 0..total_r as u32 {
                 regions.push(RegionInfo {
                     id: i, x0: 0, y0: 0, w, h, area_px: 0, selected: false, score: 0.0, edge_dist_norm: 0.0,
                 });
             }
             let twist = params.angle_deg.to_radians();
-            for y in 0..h {
-                let row = (y * w) as usize;
-                let py = y as f32 + 0.5 - cy;
-                for x in 0..w {
-                    let px = x as f32 + 0.5 - cx;
-                    let r = px.hypot(py);
-                    // Guard center singularity & wrap angle cleanly across [-pi, pi] seam (`GLT-010`)
-                    let ang = if r < 1e-4 {
-                        0.0
-                    } else {
-                        (py.atan2(px) + twist).rem_euclid(std::f32::consts::TAU)
-                    };
-                    let sf = (ang / std::f32::consts::TAU) * sectors as f32;
-                    let si = (sf.floor() as u32).min(sectors - 1);
-                    let rf = (r / max_r).clamp(0.0, 0.9999) * rings as f32;
-                    let ri = (rf.floor() as u32).min(rings - 1);
-                    let rid = ri * sectors + si;
-                    ids[row + x as usize] = rid;
-                    let arc_d = (sf - sf.floor()).min(1.0 - (sf - sf.floor())) * (r * std::f32::consts::TAU / sectors as f32).max(1.0);
-                    let rad_d = (rf - rf.floor()).min(1.0 - (rf - rf.floor())) * (max_r / rings as f32);
-                    edge_dist[row + x as usize] = arc_d.min(rad_d);
-                    regions[rid as usize].area_px += 1;
-                }
+            let areas = ids
+                .par_chunks_exact_mut(wu)
+                .zip(edge_dist.par_chunks_exact_mut(wu))
+                .enumerate()
+                .fold(
+                    || vec![0u32; total_r],
+                    |mut local_areas, (y_u, (id_row, ed_row))| {
+                        let py = y_u as f32 + 0.5 - cy;
+                        for x in 0..wu {
+                            let px = x as f32 + 0.5 - cx;
+                            let r = px.hypot(py);
+                            let ang = if r < 1e-4 {
+                                0.0
+                            } else {
+                                (py.atan2(px) + twist).rem_euclid(std::f32::consts::TAU)
+                            };
+                            let sf = (ang * inv_tau) * sectors as f32;
+                            let sfl = sf.floor();
+                            let si = (sfl as u32).min(sectors - 1);
+                            let rf = (r * inv_max_r).clamp(0.0, 0.9999) * rings as f32;
+                            let rfl = rf.floor();
+                            let ri = (rfl as u32).min(rings - 1);
+                            let rid = ri * sectors + si;
+                            id_row[x] = rid;
+                            let arc_d = (sf - sfl).min(1.0 - (sf - sfl)) * (r * sec_arc).max(1.0);
+                            let rad_d = (rf - rfl).min(1.0 - (rf - rfl)) * ring_w;
+                            ed_row[x] = arc_d.min(rad_d);
+                            local_areas[rid as usize] += 1;
+                        }
+                        local_areas
+                    },
+                )
+                .reduce(
+                    || vec![0u32; total_r],
+                    |mut a, b| {
+                        for (da, sb) in a.iter_mut().zip(b.iter()) {
+                            *da += *sb;
+                        }
+                        a
+                    },
+                );
+            for (r, &a) in regions.iter_mut().zip(areas.iter()) {
+                r.area_px = a;
             }
         }
         RegionLayoutKind::Voronoi => {
             let cell_n = params.count.clamp(4, 128);
-            let mut pts = Vec::with_capacity(cell_n as usize);
+            let cell_nu = cell_n as usize;
+            let mut pts = Vec::with_capacity(cell_nu);
             for i in 0..cell_n {
                 let fx = unit_f32(mix_hash(&[layout_seed, i, 11])) * w as f32;
                 let fy = unit_f32(mix_hash(&[layout_seed, i, 23])) * h as f32;
@@ -554,53 +650,97 @@ pub fn build_region_map(
                     id: i, x0: 0, y0: 0, w, h, area_px: 0, selected: false, score: 0.0, edge_dist_norm: 0.0,
                 });
             }
-            for y in 0..h {
-                let row = (y * w) as usize;
-                let py = y as f32 + 0.5;
-                for x in 0..w {
-                    let px = x as f32 + 0.5;
-                    let mut best_i = 0u32;
-                    let mut best_d = f32::INFINITY;
-                    let mut second_d = f32::INFINITY;
-                    for (i, &(fx, fy)) in pts.iter().enumerate() {
-                        let d = (px - fx) * (px - fx) + (py - fy) * (py - fy);
-                        if d < best_d {
-                            second_d = best_d;
-                            best_d = d;
-                            best_i = i as u32;
-                        } else if d < second_d {
-                            second_d = d;
+            let areas = ids
+                .par_chunks_exact_mut(wu)
+                .zip(edge_dist.par_chunks_exact_mut(wu))
+                .enumerate()
+                .fold(
+                    || vec![0u32; cell_nu],
+                    |mut local_areas, (y_u, (id_row, ed_row))| {
+                        let py = y_u as f32 + 0.5;
+                        for x in 0..wu {
+                            let px = x as f32 + 0.5;
+                            let mut best_i = 0u32;
+                            let mut best_d = f32::INFINITY;
+                            let mut second_d = f32::INFINITY;
+                            for (i, &(fx, fy)) in pts.iter().enumerate() {
+                                let dx = px - fx;
+                                let dy = py - fy;
+                                let d = dx * dx + dy * dy;
+                                if d < best_d {
+                                    second_d = best_d;
+                                    best_d = d;
+                                    best_i = i as u32;
+                                } else if d < second_d {
+                                    second_d = d;
+                                }
+                            }
+                            id_row[x] = best_i;
+                            ed_row[x] = ((second_d.sqrt() - best_d.sqrt()) * 0.5).max(0.5);
+                            local_areas[best_i as usize] += 1;
                         }
-                    }
-                    ids[row + x as usize] = best_i;
-                    edge_dist[row + x as usize] = ((second_d.sqrt() - best_d.sqrt()) * 0.5).max(0.5);
-                    regions[best_i as usize].area_px += 1;
-                }
+                        local_areas
+                    },
+                )
+                .reduce(
+                    || vec![0u32; cell_nu],
+                    |mut a, b| {
+                        for (da, sb) in a.iter_mut().zip(b.iter()) {
+                            *da += *sb;
+                        }
+                        a
+                    },
+                );
+            for (r, &a) in regions.iter_mut().zip(areas.iter()) {
+                r.area_px = a;
             }
         }
         RegionLayoutKind::LumaEdge | RegionLayoutKind::ExternalId => {
             // Quantize guide field or external mask into stable bins
             let bins = params.count.clamp(2, 64);
+            let bins_u = bins as usize;
             for i in 0..bins {
                 regions.push(RegionInfo {
                     id: i, x0: 0, y0: 0, w, h, area_px: 0, selected: false, score: 0.0, edge_dist_norm: 0.0,
                 });
             }
-            for y in 0..h {
-                let row = (y * w) as usize;
-                for x in 0..w {
-                    let v = if let Some(ext) = external_mask {
-                        ext.sample_aligned(x, y, w, h, crate::signal::FieldAddress::Clamp)
-                    } else if let Some(luma) = luma_guide {
-                        luma[row + x as usize]
-                    } else {
-                        y as f32 / h.max(1) as f32
-                    };
-                    let rid = ((v.clamp(0.0, 0.9999)) * bins as f32).floor() as u32;
-                    ids[row + x as usize] = rid;
-                    edge_dist[row + x as usize] = 1.0;
-                    regions[rid as usize].area_px += 1;
-                }
+            let areas = ids
+                .par_chunks_exact_mut(wu)
+                .zip(edge_dist.par_chunks_exact_mut(wu))
+                .enumerate()
+                .fold(
+                    || vec![0u32; bins_u],
+                    |mut local_areas, (y_u, (id_row, ed_row))| {
+                        let y = y_u as u32;
+                        let row = y_u * wu;
+                        let fallback_v = y as f32 / h.max(1) as f32;
+                        for x in 0..wu {
+                            let v = if let Some(ext) = external_mask {
+                                ext.sample_aligned(x as u32, y, w, h, crate::signal::FieldAddress::Clamp)
+                            } else if let Some(luma) = luma_guide {
+                                luma[row + x]
+                            } else {
+                                fallback_v
+                            };
+                            let rid = ((v.clamp(0.0, 0.9999)) * bins as f32).floor() as u32;
+                            id_row[x] = rid;
+                            ed_row[x] = 1.0;
+                            local_areas[rid as usize] += 1;
+                        }
+                        local_areas
+                    },
+                )
+                .reduce(
+                    || vec![0u32; bins_u],
+                    |mut a, b| {
+                        for (da, sb) in a.iter_mut().zip(b.iter()) {
+                            *da += *sb;
+                        }
+                        a
+                    },
+                );
+            for (r, &a) in regions.iter_mut().zip(areas.iter()) {
+                r.area_px = a;
             }
         }
     }

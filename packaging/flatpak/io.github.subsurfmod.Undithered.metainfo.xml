@@ -86,6 +86,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="3.1.0" date="2026-12-08">
+      <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v3.1.0</url>
+      <description>
+        <p>Undithered Studio v3.1.0 adds real-time SDL2 audio playback with hot-swappable PipeWire/PulseAudio/ALSA/JACK output device switching and automatic linked audio track creation, a full 15-category Application Preferences suite with interactive key rebinding and cache controls, full Pre-Comp sub-timeline editing and isolated single/batch Pre-Comp rendering, After Effects everyday NLE editing parity (Null Objects, Parenting, Motion Blur, Track Mattes, Clip Masks, Transform Gizmo, Marquee Multi-Select, Markers, Easy Ease), CRT TV Turn-Off effect, continuous default glitch timing, and major temporal/adjustment playback speedups.</p>
+      </description>
+    </release>
     <release version="3.0.0" date="2026-12-05">
       <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v3.0.0</url>
       <description>

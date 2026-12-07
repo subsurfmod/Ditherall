@@ -206,6 +206,8 @@ pub enum ImageLayerContent {
     },
     Text {
         text: String,
+        #[serde(default)]
+        font_family: String,
         #[serde(default = "default_text_size")]
         size_px: f32,
         #[serde(default = "default_white_rgba")]
@@ -971,11 +973,43 @@ pub fn composite_rgba_premul_linear(
     }
     let mask_ok = mask.filter(|m| m.len() >= wi * hi);
     let row_bytes = wi * 4;
+    let fast_opaque_normal = op >= 0.9999 && blend == BlendMode::Normal && mask_ok.is_none();
     dst[..need]
         .par_chunks_exact_mut(row_bytes)
         .enumerate()
         .for_each(|(y, drow)| {
             let srow = &src[y * row_bytes..(y + 1) * row_bytes];
+            if fast_opaque_normal {
+                let mut all_opaque = true;
+                for px in srow.chunks_exact(4) {
+                    if px[3] != 255 {
+                        all_opaque = false;
+                        break;
+                    }
+                }
+                if all_opaque {
+                    drow.copy_from_slice(srow);
+                    return;
+                }
+                for x in 0..wi {
+                    let i = x * 4;
+                    let sa_u8 = srow[i + 3];
+                    if sa_u8 == 0 {
+                        continue;
+                    }
+                    if sa_u8 == 255 {
+                        drow[i..i + 4].copy_from_slice(&srow[i..i + 4]);
+                    } else {
+                        blend_pixel_premul_linear(
+                            &mut drow[i..i + 4],
+                            [srow[i], srow[i + 1], srow[i + 2], sa_u8],
+                            1.0,
+                            BlendMode::Normal,
+                        );
+                    }
+                }
+                return;
+            }
             let mrow = mask_ok.map(|mp| &mp[y * wi..(y + 1) * wi]);
             for x in 0..wi {
                 let i = x * 4;
@@ -1211,7 +1245,308 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 /// Rasterize a crisp tight-bbox text patch `(patch_rgba, patch_w, patch_h, origin_x, origin_y)`
 /// so high-res canvases never allocate or scan empty transparent margins!
 #[allow(clippy::too_many_arguments)]
-fn render_text_patch(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FontInfo {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+}
+
+static FONT_CATALOG_CACHE: std::sync::OnceLock<Vec<FontInfo>> = std::sync::OnceLock::new();
+static LOADED_FONTS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, Option<std::sync::Arc<ab_glyph::FontVec>>>>,
+> = std::sync::OnceLock::new();
+
+fn find_bundled_jetbrains_path() -> Option<String> {
+    let mut candidates = vec![
+        std::path::PathBuf::from("love-ui/assets/JetBrainsMono.ttf"),
+        std::path::PathBuf::from("assets/JetBrainsMono.ttf"),
+        std::path::PathBuf::from("../love-ui/assets/JetBrainsMono.ttf"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets/JetBrainsMono.ttf"));
+            candidates.push(dir.join("../love-ui/assets/JetBrainsMono.ttf"));
+        }
+    }
+    for p in candidates {
+        if p.is_file() {
+            return Some(p.display().to_string());
+        }
+    }
+    None
+}
+
+fn discover_system_fonts() -> Vec<FontInfo> {
+    let mut out: Vec<FontInfo> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Some(jb) = find_bundled_jetbrains_path() {
+        seen_ids.insert("JetBrains Mono".into());
+        out.push(FontInfo {
+            id: "JetBrains Mono".into(),
+            label: "JetBrains Mono (Bundled)".into(),
+            path: jb,
+        });
+    }
+
+    let mut raw_entries: Vec<(String, String)> = Vec::new();
+    if let Ok(cmd_out) = std::process::Command::new("fc-list")
+        .args([":", "family", "style", "file"])
+        .output()
+    {
+        if cmd_out.status.success() {
+            let stdout = String::from_utf8_lossy(&cmd_out.stdout);
+            for line in stdout.lines() {
+                // Format: "/path/to/font.ttf: Family,Alt:style=Regular"
+                let Some((path_part, rest)) = line.split_once(':') else { continue; };
+                let path = path_part.trim();
+                let lower = path.to_ascii_lowercase();
+                if !(lower.ends_with(".ttf") || lower.ends_with(".otf")) {
+                    continue;
+                }
+                let (fam_part, style_part) = rest.split_once(":style=").unwrap_or((rest, ""));
+                let family = fam_part.split(',').next().unwrap_or("").trim();
+                if family.is_empty() {
+                    continue;
+                }
+                let style = style_part.split(',').next().unwrap_or("").trim();
+                let id = if style.is_empty() || style.eq_ignore_ascii_case("regular") {
+                    family.to_string()
+                } else {
+                    format!("{family} {style}")
+                };
+                raw_entries.push((id, path.to_string()));
+            }
+        }
+    }
+
+    // Cross-platform fallback scan if fc-list was unavailable
+    if raw_entries.is_empty() {
+        let dirs = [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            "/Library/Fonts",
+            "/System/Library/Fonts",
+            "C:\\Windows\\Fonts",
+        ];
+        fn scan_dir(dir: &std::path::Path, depth: usize, acc: &mut Vec<(String, String)>) {
+            if depth > 4 || acc.len() > 400 {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else { return; };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    scan_dir(&p, depth + 1, acc);
+                } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                    let le = ext.to_ascii_lowercase();
+                    if le == "ttf" || le == "otf" {
+                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            acc.push((stem.replace(['_', '-'], " "), p.display().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        for d in dirs {
+            scan_dir(std::path::Path::new(d), 0, &mut raw_entries);
+        }
+    }
+
+    // Prioritize clean widely-used editorial/UI/mono families first, then alphabetical
+    let priority = |name: &str| -> u8 {
+        let l = name.to_ascii_lowercase();
+        if l.starts_with("inter") || l.starts_with("noto sans") || l.starts_with("noto serif")
+            || l.starts_with("liberation") || l.starts_with("source code") || l.starts_with("dejavu")
+            || l.starts_with("adwaita") || l.starts_with("freesans") || l.starts_with("freeserif")
+            || l.starts_with("roboto") || l.starts_with("ubuntu") || l.starts_with("cantarell")
+            || l.starts_with("helvetica") || l.starts_with("arial") || l.starts_with("georgia")
+            || l.starts_with("segoe") || l.starts_with("consolas")
+        {
+            0
+        } else {
+            1
+        }
+    };
+    raw_entries.sort_by(|a, b| priority(&a.0).cmp(&priority(&b.0)).then_with(|| a.0.cmp(&b.0)));
+
+    // Keep clean Regular/Bold/Italic/Black/Medium/Light styles, avoiding 15+ Condensed/ExtraLight duplicates per family
+    for (id, path) in raw_entries {
+        if out.len() >= 120 {
+            break;
+        }
+        let low = id.to_ascii_lowercase();
+        if low.contains("extracondensed") || low.contains("semicondensed") || low.contains("extralight")
+            || low.contains("emoji") || low.contains("symbols") || low.contains("math")
+        {
+            continue;
+        }
+        if seen_ids.insert(id.clone()) {
+            out.push(FontInfo {
+                label: id.clone(),
+                id,
+                path,
+            });
+        }
+    }
+
+    // Always include the classic built-in retro pixel bitmap font!
+    out.push(FontInfo {
+        id: "Pixel 5x7".into(),
+        label: "Pixel 5x7 (Retro Bitmap)".into(),
+        path: String::new(),
+    });
+    out
+}
+
+pub fn list_available_fonts() -> Vec<FontInfo> {
+    FONT_CATALOG_CACHE.get_or_init(discover_system_fonts).clone()
+}
+
+fn load_font_for_key(font_family: &str) -> Option<std::sync::Arc<ab_glyph::FontVec>> {
+    let key = font_family.trim();
+    if key.eq_ignore_ascii_case("Pixel 5x7") || key.eq_ignore_ascii_case("pixel") {
+        return None;
+    }
+    let cache = LOADED_FONTS_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let lookup_key = if key.is_empty() { "__default__" } else { key };
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(lookup_key) {
+            return hit.clone();
+        }
+    }
+
+    let path_opt: Option<String> = if !key.is_empty() && std::path::Path::new(key).is_file() {
+        Some(key.to_string())
+    } else {
+        let catalog = FONT_CATALOG_CACHE.get_or_init(discover_system_fonts);
+        if key.is_empty() {
+            // Default to first available crisp TrueType/OpenType font (e.g. JetBrains Mono / Inter / Noto Sans)
+            catalog
+                .iter()
+                .find(|f| !f.path.is_empty())
+                .map(|f| f.path.clone())
+        } else {
+            catalog
+                .iter()
+                .find(|f| f.id.eq_ignore_ascii_case(key) || f.label.eq_ignore_ascii_case(key))
+                .or_else(|| {
+                    let kl = key.to_ascii_lowercase();
+                    catalog.iter().find(|f| !f.path.is_empty() && f.id.to_ascii_lowercase().contains(&kl))
+                })
+                .and_then(|f| if f.path.is_empty() { None } else { Some(f.path.clone()) })
+        }
+    };
+
+    let loaded = path_opt
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|bytes| ab_glyph::FontVec::try_from_vec(bytes).ok())
+        .map(std::sync::Arc::new);
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(lookup_key.to_string(), loaded.clone());
+    }
+    loaded
+}
+
+#[inline]
+fn blend_straight_over(dst: &mut [u8], src: [u8; 4], cov: u8) {
+    if cov == 0 || src[3] == 0 {
+        return;
+    }
+    let sa = (src[3] as f32 / 255.0) * (cov as f32 / 255.0);
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-6 {
+        return;
+    }
+    let inv = 1.0 / out_a;
+    let da_rem = da * (1.0 - sa);
+    dst[0] = ((src[0] as f32 * sa + dst[0] as f32 * da_rem) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    dst[1] = ((src[1] as f32 * sa + dst[1] as f32 * da_rem) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    dst[2] = ((src[2] as f32 * sa + dst[2] as f32 * da_rem) * inv + 0.5).clamp(0.0, 255.0) as u8;
+    dst[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_text_mask_to_patch(
+    out: &mut [u8],
+    mask: &[u8],
+    pw: u32,
+    ph: u32,
+    color: [u8; 4],
+    outline_px: f32,
+    outline_color: [u8; 4],
+    shadow_px: f32,
+) {
+    let pwi = pw as usize;
+    let phi = ph as usize;
+    let out_r = if outline_color[3] > 0 { outline_px.round().clamp(0.0, 16.0) as i32 } else { 0 };
+    let sh_off = shadow_px.round().clamp(0.0, 48.0) as i32;
+
+    if sh_off > 0 {
+        for y in sh_off..(ph as i32) {
+            let sy = (y - sh_off) as usize;
+            let dy = y as usize;
+            for x in sh_off..(pw as i32) {
+                let cov = mask[sy * pwi + (x - sh_off) as usize];
+                if cov > 0 {
+                    let idx = (dy * pwi + x as usize) * 4;
+                    blend_straight_over(&mut out[idx..idx + 4], [0, 0, 0, 175], cov);
+                }
+            }
+        }
+    }
+
+    if out_r > 0 {
+        let r2 = out_r * out_r;
+        out.par_chunks_exact_mut(pwi * 4).enumerate().for_each(|(y, row)| {
+            let yi = y as i32;
+            for x in 0..pwi {
+                let xi = x as i32;
+                let mut best: u8 = 0;
+                for dy in -out_r..=out_r {
+                    let ny = yi + dy;
+                    if ny < 0 || ny >= ph as i32 { continue; }
+                    let n_off = ny as usize * pwi;
+                    let dy2 = dy * dy;
+                    for dx in -out_r..=out_r {
+                        if dx * dx + dy2 > r2 { continue; }
+                        let nx = xi + dx;
+                        if nx >= 0 && nx < pw as i32 {
+                            let c = mask[n_off + nx as usize];
+                            if c > best {
+                                best = c;
+                                if best == 255 { break; }
+                            }
+                        }
+                    }
+                    if best == 255 { break; }
+                }
+                if best > 0 {
+                    let idx = x * 4;
+                    blend_straight_over(&mut row[idx..idx + 4], outline_color, best);
+                }
+            }
+        });
+    }
+
+    for p in 0..(pwi * phi) {
+        let cov = mask[p];
+        if cov > 0 {
+            let idx = p * 4;
+            blend_straight_over(&mut out[idx..idx + 4], color, cov);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_patch_ttf(
+    font: &ab_glyph::FontVec,
     w: u32,
     h: u32,
     text: &str,
@@ -1225,6 +1560,218 @@ fn render_text_patch(
     shadow_px: f32,
     bg_color: [u8; 4],
 ) -> (Vec<u8>, u32, u32, i32, i32) {
+    use ab_glyph::{point, Font, PxScale, ScaleFont};
+    let lines: Vec<&str> = if text.is_empty() { vec!["TITLE"] } else { text.lines().collect() };
+    let sz = size_px.clamp(8.0, 900.0);
+    let scale = PxScale::from(sz);
+    let sf = font.as_scaled(scale);
+    let ascent = sf.ascent().max(sz * 0.65);
+    let descent = sf.descent().min(-sz * 0.15);
+    let line_h = (ascent - descent).max(sz * 0.8);
+    let adv_y = (line_h * line_spacing.clamp(0.75, 3.0)).max(1.0);
+    let track = tracking_px.clamp(-500.0, 500.0);
+
+    let line_widths: Vec<f32> = lines
+        .iter()
+        .take(256)
+        .map(|line| {
+            let mut cur_x = 0.0f32;
+            let mut prev: Option<ab_glyph::GlyphId> = None;
+            let mut count = 0usize;
+            for ch in line.chars().take(4096) {
+                let gid = sf.glyph_id(ch);
+                if let Some(p) = prev {
+                    cur_x += sf.kern(p, gid);
+                }
+                cur_x += sf.h_advance(gid);
+                if count > 0 {
+                    cur_x += track;
+                }
+                prev = Some(gid);
+                count += 1;
+            }
+            cur_x.max(0.0)
+        })
+        .collect();
+
+    let max_line_w = line_widths.iter().copied().fold(0.0f32, f32::max).ceil() as i32;
+    let total_h = (((line_widths.len().saturating_sub(1)) as f32) * adv_y + line_h).ceil() as i32;
+    let start_y = (h as i32 - total_h) / 2;
+
+    let bg_pad = if bg_color[3] > 0 { (sz * 0.22).round().max(6.0) as i32 } else { 0 };
+    let out_r = if outline_color[3] > 0 { outline_px.round().clamp(0.0, 16.0) as i32 } else { 0 };
+    let sh_off = shadow_px.round().clamp(0.0, 48.0) as i32;
+    let glyph_pad = (sz * 0.15).ceil() as i32;
+    let margin = bg_pad.max(out_r).max(sh_off) + glyph_pad + 4;
+
+    let base_x0 = match align {
+        "left" => w as i32 / 12,
+        "right" => w as i32 - w as i32 / 12 - max_line_w,
+        _ => (w as i32 - max_line_w) / 2,
+    };
+    let bx0 = (base_x0 - margin).clamp(0, w as i32);
+    let bx1 = (base_x0 + max_line_w + margin + sh_off).clamp(bx0, w as i32);
+    let by0 = (start_y - margin).clamp(0, h as i32);
+    let by1 = (start_y + total_h + margin + sh_off).clamp(by0, h as i32);
+    let pw = (bx1 - bx0).max(0) as u32;
+    let ph = (by1 - by0).max(0) as u32;
+    if pw == 0 || ph == 0 {
+        return (Vec::new(), 0, 0, bx0, by0);
+    }
+
+    let pwi = pw as usize;
+    let phi = ph as usize;
+    let mut out = vec![0u8; pwi * phi * 4];
+
+    if bg_color[3] > 0 {
+        let rx0 = (base_x0 - bg_pad - bx0).clamp(0, pw as i32) as usize;
+        let rx1 = (base_x0 + max_line_w + bg_pad - bx0).clamp(rx0 as i32, pw as i32) as usize;
+        let ry0 = (start_y - bg_pad - by0).clamp(0, ph as i32) as usize;
+        let ry1 = (start_y + total_h + bg_pad - by0).clamp(ry0 as i32, ph as i32) as usize;
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let idx = (y * pwi + x) * 4;
+                out[idx..idx + 4].copy_from_slice(&bg_color);
+            }
+        }
+    }
+
+    let mut mask = vec![0u8; pwi * phi];
+    for (li, (line, &lw_f)) in lines.iter().zip(line_widths.iter()).enumerate() {
+        let line_w = lw_f.ceil() as i32;
+        let sx = (match align {
+            "left" => w as i32 / 12,
+            "right" => w as i32 - w as i32 / 12 - line_w,
+            _ => (w as i32 - line_w) / 2,
+        } - bx0) as f32;
+        let baseline_y = (start_y - by0) as f32 + (li as f32) * adv_y + ascent;
+        let mut cur_x = sx;
+        let mut prev: Option<ab_glyph::GlyphId> = None;
+        for (ci, ch) in line.chars().take(4096).enumerate() {
+            let gid = sf.glyph_id(ch);
+            if let Some(p) = prev {
+                cur_x += sf.kern(p, gid);
+            }
+            if ci > 0 {
+                cur_x += track;
+            }
+            let glyph = gid.with_scale_and_position(scale, point(cur_x, baseline_y));
+            if let Some(outlined) = sf.outline_glyph(glyph) {
+                let b = outlined.px_bounds();
+                let ox0 = b.min.x.floor() as i32;
+                let oy0 = b.min.y.floor() as i32;
+                outlined.draw(|rx, ry, cov| {
+                    let px = ox0 + rx as i32;
+                    let py = oy0 + ry as i32;
+                    if px >= 0 && px < pw as i32 && py >= 0 && py < ph as i32 {
+                        let a = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        let idx = py as usize * pwi + px as usize;
+                        if a > mask[idx] {
+                            mask[idx] = a;
+                        }
+                    }
+                });
+            }
+            cur_x += sf.h_advance(gid);
+            prev = Some(gid);
+        }
+    }
+
+    composite_text_mask_to_patch(&mut out, &mask, pw, ph, color, outline_px, outline_color, shadow_px);
+    (out, pw, ph, bx0, by0)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextPatchKey {
+    w: u32,
+    h: u32,
+    text: String,
+    font_family: String,
+    size_bits: u32,
+    color: [u8; 4],
+    align: String,
+    tracking_bits: u32,
+    line_spacing_bits: u32,
+    outline_bits: u32,
+    outline_color: [u8; 4],
+    shadow_bits: u32,
+    bg_color: [u8; 4],
+}
+
+static TEXT_PATCH_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<TextPatchKey, (Vec<u8>, u32, u32, i32, i32)>>> =
+    std::sync::OnceLock::new();
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_patch(
+    w: u32,
+    h: u32,
+    text: &str,
+    font_family: &str,
+    size_px: f32,
+    color: [u8; 4],
+    align: &str,
+    tracking_px: f32,
+    line_spacing: f32,
+    outline_px: f32,
+    outline_color: [u8; 4],
+    shadow_px: f32,
+    bg_color: [u8; 4],
+) -> (Vec<u8>, u32, u32, i32, i32) {
+    let key = TextPatchKey {
+        w,
+        h,
+        text: text.to_string(),
+        font_family: font_family.to_string(),
+        size_bits: size_px.to_bits(),
+        color,
+        align: align.to_string(),
+        tracking_bits: tracking_px.to_bits(),
+        line_spacing_bits: line_spacing.to_bits(),
+        outline_bits: outline_px.to_bits(),
+        outline_color,
+        shadow_bits: shadow_px.to_bits(),
+        bg_color,
+    };
+    let cache = TEXT_PATCH_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let res = render_text_patch_uncached(
+        w, h, text, font_family, size_px, color, align, tracking_px, line_spacing, outline_px, outline_color, shadow_px, bg_color,
+    );
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, res.clone());
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_text_patch_uncached(
+    w: u32,
+    h: u32,
+    text: &str,
+    font_family: &str,
+    size_px: f32,
+    color: [u8; 4],
+    align: &str,
+    tracking_px: f32,
+    line_spacing: f32,
+    outline_px: f32,
+    outline_color: [u8; 4],
+    shadow_px: f32,
+    bg_color: [u8; 4],
+) -> (Vec<u8>, u32, u32, i32, i32) {
+    if let Some(font) = load_font_for_key(font_family) {
+        return render_text_patch_ttf(
+            &font, w, h, text, size_px, color, align, tracking_px,
+            line_spacing, outline_px, outline_color, shadow_px, bg_color,
+        );
+    }
     let lines: Vec<&str> = if text.is_empty() { vec!["TITLE"] } else { text.lines().collect() };
     let px_scale = (size_px / 7.0).clamp(1.0, 140.0).round() as i32;
     let char_w = 5 * px_scale;
@@ -1376,9 +1923,30 @@ pub fn render_text_rgba(
     shadow_px: f32,
     bg_color: [u8; 4],
 ) -> Vec<u8> {
+    render_text_rgba_with_font(
+        w, h, text, "", size_px, color, align, tracking_px, line_spacing, outline_px, outline_color, shadow_px, bg_color,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_text_rgba_with_font(
+    w: u32,
+    h: u32,
+    text: &str,
+    font_family: &str,
+    size_px: f32,
+    color: [u8; 4],
+    align: &str,
+    tracking_px: f32,
+    line_spacing: f32,
+    outline_px: f32,
+    outline_color: [u8; 4],
+    shadow_px: f32,
+    bg_color: [u8; 4],
+) -> Vec<u8> {
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
     let (patch, pw, ph, bx0, by0) = render_text_patch(
-        w, h, text, size_px, color, align, tracking_px, line_spacing, outline_px, outline_color, shadow_px, bg_color,
+        w, h, text, font_family, size_px, color, align, tracking_px, line_spacing, outline_px, outline_color, shadow_px, bg_color,
     );
     if pw == 0 || ph == 0 {
         return out;
@@ -1992,11 +2560,11 @@ pub fn render_image_document_ex(
                 (buf, cw, ch)
             }
             ImageLayerContent::Text {
-                text, size_px, color, align, tracking_px, line_spacing,
+                text, font_family, size_px, color, align, tracking_px, line_spacing,
                 outline_px, outline_color, shadow_px, bg_color,
             } => (
-                render_text_rgba(
-                    cw, ch, text, *size_px, *color, align, *tracking_px,
+                render_text_rgba_with_font(
+                    cw, ch, text, font_family, *size_px, *color, align, *tracking_px,
                     *line_spacing, *outline_px, *outline_color, *shadow_px, *bg_color,
                 ),
                 cw,
@@ -2208,6 +2776,10 @@ pub fn render_image_document_ex(
                     let op = layer.opacity.clamp(0.0, 1.0);
                     let blend = layer.blend_mode;
                     let mask_ref = mask_plane.as_deref();
+                    if op >= 0.9999 && blend == BlendMode::Normal && mask_ref.is_none() && processed.len() == canvas.len() {
+                        *canvas = processed;
+                        continue;
+                    }
                     canvas
                         .par_chunks_exact_mut(4)
                         .zip(processed.par_chunks_exact(4))
@@ -2262,14 +2834,14 @@ pub fn render_image_document_ex(
                     *canvas_empty = false;
                 }
                 ImageLayerContent::Text {
-                    text, size_px, color, align, tracking_px, line_spacing,
+                    text, font_family, size_px, color, align, tracking_px, line_spacing,
                     outline_px, outline_color, shadow_px, bg_color,
                 } if layer.effects.is_empty() && !layer.mask.is_active() && layer.track_matte.is_none() => {
                     if canvas.is_empty() {
                         *canvas = vec![0u8; (cw as usize) * (ch as usize) * 4];
                     }
                     let (patch, pw, ph, bx0, by0) = render_text_patch(
-                        cw, ch, text, *size_px, *color, align, *tracking_px,
+                        cw, ch, text, font_family, *size_px, *color, align, *tracking_px,
                         *line_spacing, *outline_px, *outline_color, *shadow_px, *bg_color,
                     );
                     if pw > 0 && ph > 0 {

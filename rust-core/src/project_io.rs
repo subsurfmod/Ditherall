@@ -587,6 +587,13 @@ pub fn validate_nle_graph(
                         cl.name, cl.id, cid
                     ));
                 }
+            } else if let Some(ref cid) = cl.source_comp_id {
+                if cid.trim().is_empty() || !has_comp_ref(cid) {
+                    return Err(format!(
+                        "Media clip '{}' (id {}) references empty or missing composition '{}'",
+                        cl.name, cl.id, cid
+                    ));
+                }
             }
             validate_effect_stack(&cl.effects, &format!("video clip {}", cl.id), &mut warns)?;
         }

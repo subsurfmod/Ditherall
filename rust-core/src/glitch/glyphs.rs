@@ -17,6 +17,7 @@
 //!   transparent logos, per-region settling displacement/tint/emission, and ghost duplicates.
 
 use crate::compositor::render_text_rgba;
+use rayon::prelude::*;
 
 use super::region::{
     build_region_map, scale_ref_px, RegionLayoutKind, RegionLayoutParams, INVALID_REGION_ID,
@@ -1428,22 +1429,27 @@ pub fn apply_fragment_reveal(
         }
     }
 
-    for i in 0..n_px {
-        let o = orig[i];
-        let n = out_rgba[i];
-        frame.rgba[i] = [
-            o[0] + (n[0] - o[0]) * amount,
-            o[1] + (n[1] - o[1]) * amount,
-            o[2] + (n[2] - o[2]) * amount,
-            o[3] + (n[3] - o[3]) * amount,
-        ];
-        frame.emission[i][0] += add_em[i][0] * amount;
-        frame.emission[i][1] += add_em[i][1] * amount;
-        frame.emission[i][2] += add_em[i][2] * amount;
-        if out_dmg[i] > 0.0 {
-            frame.damage_mask[i] = frame.damage_mask[i].max(out_dmg[i] * amount);
-        }
-    }
+    frame.rgba[..n_px]
+        .par_iter_mut()
+        .zip(frame.emission[..n_px].par_iter_mut())
+        .zip(frame.damage_mask[..n_px].par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((rgba_dst, em_dst), dmg_dst))| {
+            let o = orig[i];
+            let n = out_rgba[i];
+            *rgba_dst = [
+                o[0] + (n[0] - o[0]) * amount,
+                o[1] + (n[1] - o[1]) * amount,
+                o[2] + (n[2] - o[2]) * amount,
+                o[3] + (n[3] - o[3]) * amount,
+            ];
+            em_dst[0] += add_em[i][0] * amount;
+            em_dst[1] += add_em[i][1] * amount;
+            em_dst[2] += add_em[i][2] * amount;
+            if out_dmg[i] > 0.0 {
+                *dmg_dst = dmg_dst.max(out_dmg[i] * amount);
+            }
+        });
 }
 
 #[cfg(test)]

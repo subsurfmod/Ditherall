@@ -9,7 +9,9 @@ local UI = require("lib.ui")
 local SchemaInsp = require("lib.inspector")
 local Popovers = require("widgets.popovers")
 local GlitchInspector = require("widgets.glitch_inspector")
+local Dialogs = require("lib.dialogs")
 local json = require("lib.json")
+local KTimeline = require("editor.timeline")
 
 local Inspector = {}
 
@@ -17,13 +19,32 @@ Inspector.tab = "fx" -- "props" | "fx" | "mask" | "motion"
 Inspector.scroll = 0
 Inspector.source_expanded = true
 Inspector.comp_master_expanded = true
-Inspector.clip_fx_expanded = true
+Inspector.clip_fx_expanded = false
 Inspector.transition_expanded = true
 Inspector._layer_expanded = {}
 Inspector._scale_linked = {}
+Inspector._clip_scale_unlinked = {}
+Inspector._reveal_section = nil -- "opacity" | "position" | "scale" | "rotation" | "anchor" | nil
+Inspector._last_reveal_key = nil
 Inspector._eval_cache = { key = nil, values = {}, base_values = {}, domain_frames = {}, mapped_source_frame = nil }
 Inspector._speed_drag = nil
 Inspector._tr_drag = nil
+
+local CLIP_EASING_OPTS = {
+    { value = "Linear",    label = "Linear" },
+    { value = "EaseIn",    label = "EaseIn" },
+    { value = "EaseOut",   label = "EaseOut" },
+    { value = "EaseInOut", label = "EaseInOut" },
+    { value = "Step",      label = "Step" },
+}
+
+local TRACK_MATTE_MODES = {
+    { value = "",               label = "None" },
+    { value = "alpha",          label = "Alpha Matte" },
+    { value = "alpha_inverted", label = "Alpha Inverted" },
+    { value = "luma",           label = "Luma Matte" },
+    { value = "luma_inverted",  label = "Luma Inverted" },
+}
 
 local BLEND_MODES = {
     { value = "Normal",     label = "Normal" },
@@ -1013,17 +1034,26 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
                 { label = "Amber",    bg = { 14, 10, 6 }, fg = { 255, 196, 78 } },
                 { label = "Crimson",  bg = { 12, 10, 14 }, fg = { 242, 72, 92 } },
             }
-            local px = x
-            local pw = math.floor((w - 9) / 4)
+            local cols_p = 4
+            for _, pr in ipairs(pairs_list) do
+                if UI.button_width(pr.label, UI.fonts.xs, 8) > math.floor((w - 9) / 4) then
+                    cols_p = 2
+                    break
+                end
+            end
+            local pw = math.floor((w - (cols_p - 1) * 3) / cols_p)
             for idx, pr in ipairs(pairs_list) do
-                if UI.button("fgbg_" .. tostring(fx.id) .. "_" .. idx, UI.truncate(UI.fonts.xs, pr.label, math.max(20, pw - 6)), px, cy, pw, 22, { font = UI.fonts.xs, align = "center" }) then
+                local col = (idx - 1) % cols_p
+                local row = math.floor((idx - 1) / cols_p)
+                local px = x + col * (pw + 3)
+                local py_b = cy + row * 25
+                if UI.button("fgbg_" .. tostring(fx.id) .. "_" .. idx, pr.label, px, py_b, pw, 22, { font = UI.fonts.xs, align = "center" }) then
                     dc.palette.source = "Custom"
                     dc.palette.custom_colors = { pr.bg, pr.fg }
                     dirty_fx = true
                 end
-                px = px + pw + 3
             end
-            cy = cy + 28
+            cy = cy + math.ceil(#pairs_list / cols_p) * 25 + 3
         end
 
         -- Basic | Advanced (+N) for ALL non-Spectral Dither algorithms (algorithm-gated real Rust controls!)
@@ -1441,7 +1471,7 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
             local dkind = (ch.driver and ch.driver.kind)
                 or (mod_cnt > 0 and (mod_cnt .. " mod") or ((ch.keys and #ch.keys > 0) and (#ch.keys .. " keys") or "manual"))
             local row_lbl = "f() " .. tostring(ch.path) .. " [" .. tostring(dkind) .. "]"
-            if UI.button("ed_ch_" .. tostring(fx.id) .. "_" .. idx, UI.truncate(UI.fonts.xs, row_lbl, math.max(0, w - 42)), x, cy, w - 28, 20, { ghost = true, font = UI.fonts.xs }) then
+            if UI.button("ed_ch_" .. tostring(fx.id) .. "_" .. idx, row_lbl, x, cy, w - 28, 20, { ghost = true, font = UI.fonts.xs, allow_truncate = true, tooltip = row_lbl }) then
                 open_prop_driver(ch.path, ch.path, nil, nil, nil, { x = x, y = cy, w = w - 28, h = 20 }, "")
             end
             if UI.button("rm_ch_" .. tostring(fx.id) .. "_" .. idx, "×", x + w - 24, cy, 22, 20, { danger = true, font = UI.fonts.xs, align = "center" }) then
@@ -1466,7 +1496,7 @@ local function resolve_clip_track_id(target, state, clip_id)
     if target and target.track_id and target.track_id > 0 then
         return target.track_id
     end
-    local tracks = state and state.nle and state.nle.tracks
+    local tracks = (KTimeline.get_active_tracks and state and state.nle) and KTimeline.get_active_tracks(state.nle) or (state and state.nle and state.nle.tracks)
     if tracks then
         if target and target.track_idx ~= nil then
             local tr = tracks[target.track_idx + 1]
@@ -1496,7 +1526,7 @@ local function count_linked_clips_for_comp(state, comp_id)
     local n = 0
     for _, tr in ipairs(state.nle.tracks or {}) do
         for _, cl in ipairs(tr.clips or {}) do
-            if cl.clip_kind == "composition" and cl.source_comp_id == comp_id then
+            if cl.source_comp_id == comp_id then
                 n = n + 1
             end
         end
@@ -1507,7 +1537,7 @@ end
 local function resolve_source_comp_info(target, state)
     if not target then return nil, 0, false end
     local comp = target.source_comp
-    if not comp and target.clip and target.clip.clip_kind == "composition" and target.clip.source_comp_id then
+    if not comp and target.clip and target.clip.source_comp_id and target.clip.source_comp_id ~= "" then
         comp = find_comp_by_id(state, target.clip.source_comp_id)
     end
     if comp then
@@ -1943,6 +1973,127 @@ local CORRUPTION_BRUSH_MODES = {
     { value = "erase",     label = "Erase" },
 }
 
+local function build_font_options(state, cur_font)
+    local opts = {}
+    local seen = {}
+    local fonts = (state and state.catalog and state.catalog.fonts) or {}
+    for _, f in ipairs(fonts) do
+        local fid = tostring(f.id or "")
+        if fid ~= "" and not seen[fid] then
+            seen[fid] = true
+            opts[#opts + 1] = { value = fid, label = tostring(f.label or fid) }
+        end
+    end
+    if #opts == 0 then
+        opts[1] = { value = "JetBrains Mono", label = "JetBrains Mono (Bundled)" }
+        opts[2] = { value = "Pixel 5x7", label = "Pixel 5x7 (Retro Bitmap)" }
+        seen["JetBrains Mono"] = true
+        seen["Pixel 5x7"] = true
+    end
+    local cf = tostring(cur_font or "")
+    if cf ~= "" and not seen[cf] then
+        local fname = cf:match("([^/\\]+)$") or cf
+        table.insert(opts, 1, { value = cf, label = fname .. " (Custom)" })
+    end
+    return opts
+end
+
+-- Shared Text Content, Font Picker & Style Controls (used identically by Image Text Layers & Video Text Clips!)
+local function draw_text_style_controls(id_pfx, box_id, txt, ix, dy, iw, state)
+    local changed = false
+    love.graphics.setFont(UI.fonts.xs)
+    UI.set_color(UI.theme.accent or UI.theme.text)
+    love.graphics.print("TEXT CONTENT & STYLE", ix, dy)
+    dy = dy + 17
+
+    UI.text_box(box_id, txt.text or "", "Type title text…", ix, dy, iw, 26, {
+        on_change = function(nv)
+            txt.text = nv
+            changed = true
+        end,
+    })
+    dy = dy + 32
+
+    -- Font Family selector (system TTF/OTF + bundled JetBrains Mono + Pixel 5x7 + Browse custom .ttf/.otf)
+    local font_opts = build_font_options(state, txt.font_family)
+    local cur_font_val = (txt.font_family and txt.font_family ~= "") and txt.font_family or (font_opts[1] and font_opts[1].value or "JetBrains Mono")
+    local nf, nfch, nfh = UI.select_list(id_pfx .. "_font", "Font Family", font_opts, cur_font_val, ix, dy, iw)
+    if nfch then
+        txt.font_family = nf
+        changed = true
+    end
+    dy = dy + nfh + 2
+
+    local br_lbl = UI.fit_label(UI.fonts.xs, iw - 10, "Load Custom Font (.ttf / .otf)…", "Load Font (.ttf/.otf)…", "Load Font…")
+    if UI.button(id_pfx .. "_font_file", br_lbl, ix, dy, iw, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Load any .ttf or .otf font file from disk" }) then
+        local p = Dialogs.open_file("Select Font File", "Fonts", "*.ttf *.otf")
+        if p and p ~= "" then
+            txt.font_family = p
+            changed = true
+        end
+    end
+    dy = dy + 28
+
+    local sz, szch, szh = UI.slider(id_pfx .. "_tsz", "Font Size", txt.size_px or 84, 16, 800, ix, dy, iw, { int = true, default = 84, suffix = " px" })
+    if szch then txt.size_px = sz; changed = true end
+    dy = dy + szh
+
+    local al, alch, alh = UI.switcher(id_pfx .. "_tal", "Alignment", {
+        { value = "left", label = "Left" },
+        { value = "center", label = "Center" },
+        { value = "right", label = "Right" },
+    }, (txt.align and txt.align ~= "") and txt.align or "center", ix, dy, iw)
+    if alch then txt.align = al; changed = true end
+    dy = dy + alh + 2
+
+    local trk, trkch, trkh = UI.slider(id_pfx .. "_ttrk", "Letter Tracking", txt.tracking_px or 2.0, -8.0, 48.0, ix, dy, iw, { int = true, default = 2, suffix = " px" })
+    if trkch then txt.tracking_px = trk; changed = true end
+    dy = dy + trkh
+
+    local outp, outch, outh = UI.slider(id_pfx .. "_tout", "Outline", txt.outline_px or 0.0, 0.0, 16.0, ix, dy, iw, { int = true, default = 3, suffix = " px" })
+    if outch then txt.outline_px = outp; changed = true end
+    dy = dy + outh
+
+    local shdp, shdch, shdh = UI.slider(id_pfx .. "_tshd", "Drop Shadow", txt.shadow_px or 0.0, 0.0, 48.0, ix, dy, iw, { int = true, default = 4, suffix = " px" })
+    if shdch then txt.shadow_px = shdp; changed = true end
+    dy = dy + shdh
+
+    txt.color = txt.color or { 245, 245, 250, 255 }
+    local tc = txt.color
+    love.graphics.setFont(UI.fonts.xs)
+    UI.set_color(UI.theme.text_dim)
+    love.graphics.print("Text Color:", ix, dy)
+    dy = dy + 16
+    local sw = math.max(12, math.min(20, math.floor((iw - 15) / 6)))
+    local tx_sw = ix
+    for ci, qc in ipairs({ { 245, 245, 250 }, { 15, 17, 22 }, { 40, 230, 200 }, { 255, 78, 108 }, { 250, 204, 65 }, { 112, 255, 140 } }) do
+        if UI.color_swatch(id_pfx .. "_tcol_" .. ci, qc, tx_sw, dy, sw, 16, tc[1] == qc[1] and tc[2] == qc[2] and tc[3] == qc[3]) then
+            tc[1], tc[2], tc[3], tc[4] = qc[1], qc[2], qc[3], 255; changed = true
+        end
+        tx_sw = tx_sw + sw + 3
+    end
+    dy = dy + 22
+    local tr, trch, trh = UI.slider(id_pfx .. "_tcr", "Text R", tc[1] or 245, 0, 255, ix, dy, iw, { int = true })
+    if trch then tc[1] = math.floor(tr + 0.5); changed = true end
+    dy = dy + trh
+    local tg, tgch, tgh = UI.slider(id_pfx .. "_tcg", "Text G", tc[2] or 245, 0, 255, ix, dy, iw, { int = true })
+    if tgch then tc[2] = math.floor(tg + 0.5); changed = true end
+    dy = dy + tgh
+    local tb, tbch, tbh = UI.slider(id_pfx .. "_tcb", "Text B", tc[3] or 250, 0, 255, ix, dy, iw, { int = true })
+    if tbch then tc[3] = math.floor(tb + 0.5); changed = true end
+    dy = dy + tbh
+
+    txt.bg_color = txt.bg_color or { 0, 0, 0, 0 }
+    local has_bg = (txt.bg_color[4] or 0) > 0
+    local bgv, bgch, bgh = UI.toggle(id_pfx .. "_tbg", "Text Background Box", has_bg, ix, dy, iw)
+    if bgch then
+        txt.bg_color = bgv and { 0, 0, 0, 210 } or { 0, 0, 0, 0 }
+        changed = true
+    end
+    dy = dy + bgh
+    return dy, changed
+end
+
 local function draw_clip_transition_section(c, clip_tid, locked, ix, dy, iw, dispatch)
     local tr = (type(c.transition_in) == "table") and c.transition_in or nil
     local hdr_lbl = tr and ("Transition In · " .. tostring(tr.kind or "cross_dissolve")) or "Transition In"
@@ -2154,31 +2305,43 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
     UI.dotted_hline(x, cy, w)
     cy = cy + 6
 
-    -- Tabs (UX-25: Image Inspector has Props | FX Stack | Mask ONLY — no duplicate Motion tab!)
-    local narrow_insp = iw < 220
+    -- Tabs (Image: Props | FX Stack | Mask; Video: Clip | FX Stack | [Mask] | Motion)
     local is_video_ws = (state.workspace_tab == "video")
-    if is_video_ws and Inspector.tab == "mask" then
+    local can_clip_mask = is_video_ws and target and target.clip and target.clip.clip_kind ~= "null"
+    if is_video_ws and Inspector.tab == "mask" and not can_clip_mask then
         Inspector.tab = "fx"
     elseif (not is_video_ws) and Inspector.tab == "motion" then
         Inspector.tab = "fx"
     end
 
-    local tabs = is_video_ws
-        and {
-            { id = "props", label = "Clip" },
-            { id = "fx", label = narrow_insp and "FX" or "FX Stack" },
+    local narrow_insp = iw < (can_clip_mask and 258 or 220)
+    local tabs
+    if is_video_ws and can_clip_mask then
+        tabs = {
+            { id = "props",  label = "Clip" },
+            { id = "fx",     label = narrow_insp and "FX" or "FX Stack" },
+            { id = "mask",   label = narrow_insp and "Msk" or "Mask" },
             { id = "motion", label = narrow_insp and "Mot" or "Motion" },
         }
-        or  {
-            { id = "props", label = narrow_insp and "Prp" or "Props" },
-            { id = "fx", label = narrow_insp and "FX" or "FX Stack" },
-            { id = "mask", label = narrow_insp and "Msk" or "Mask" },
+    elseif is_video_ws then
+        tabs = {
+            { id = "props",  label = "Clip" },
+            { id = "fx",     label = narrow_insp and "FX" or "FX Stack" },
+            { id = "motion", label = narrow_insp and "Mot" or "Motion" },
         }
+    else
+        tabs = {
+            { id = "props", label = narrow_insp and "Prp" or "Props" },
+            { id = "fx",    label = narrow_insp and "FX" or "FX Stack" },
+            { id = "mask",  label = narrow_insp and "Msk" or "Mask" },
+        }
+    end
 
     local tw = math.floor((iw - (#tabs - 1) * 3) / #tabs)
     for i, t in ipairs(tabs) do
         local bx = ix + (i - 1) * (tw + 3)
-        if UI.button("insp_tab_" .. t.id, t.label, bx, cy, tw, 24, { active = Inspector.tab == t.id, font = UI.fonts.xs, align = "center" }) then
+        local bw = (i == #tabs) and (iw - (i - 1) * (tw + 3)) or tw
+        if UI.button("insp_tab_" .. t.id, t.label, bx, cy, bw, 24, { active = Inspector.tab == t.id, font = UI.fonts.xs, align = "center" }) then
             Inspector.tab = t.id
             Inspector.scroll = 0
         end
@@ -2198,6 +2361,7 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
     local y0 = body_y - Inspector.scroll
     local dy = y0
     local changed = false
+    local reveal_target_y = nil
 
     -- Guard when target is invalid (e.g. Clip Scope with no clip selected -> dynamic wrapped amber banner!)
     if not target or not target.valid then
@@ -2462,86 +2626,723 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
                 end
             end
 
-            -- Text layer full controls (content, size up to 800px, align, tracking, color, outline, shadow, bg matte)
+            -- Text layer full controls (content, font picker, size up to 800px, align, tracking, color, outline, shadow, bg matte)
             if l.content and l.content.type == "text" then
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                local ndy, tch = draw_text_style_controls("lp", "layer_text_edit", l.content, ix, dy, iw, state)
+                dy = ndy
+                if tch then changed = true end
+            elseif l.content and l.content.type == "solid" then
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                l.content.color = l.content.color or { 36, 44, 62, 255 }
+                local col = l.content.color
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("SOLID MATTE COLOR", ix, dy); dy = dy + 17
+                local sw = math.max(12, math.min(20, math.floor((iw - 15) / 6)))
+                local fx_sw = ix
+                for ci, qc in ipairs({ { 36, 44, 62 }, { 12, 13, 18 }, { 245, 245, 250 }, { 40, 230, 200 }, { 255, 78, 108 }, { 250, 204, 65 } }) do
+                    if UI.color_swatch("lp_sol_" .. ci, qc, fx_sw, dy, sw, 16, col[1] == qc[1] and col[2] == qc[2] and col[3] == qc[3]) then
+                        col[1], col[2], col[3] = qc[1], qc[2], qc[3]; changed = true
+                    end
+                    fx_sw = fx_sw + sw + 3
+                end
+                dy = dy + 22
+                local sr, srch, srh = UI.slider("lp_solr", "Red", col[1] or 36, 0, 255, ix, dy, iw, { int = true })
+                if srch then col[1] = math.floor(sr + 0.5); changed = true end; dy = dy + srh
+                local sg, sgch, sgh = UI.slider("lp_solg", "Green", col[2] or 44, 0, 255, ix, dy, iw, { int = true })
+                if sgch then col[2] = math.floor(sg + 0.5); changed = true end; dy = dy + sgh
+                local sb, sbch, sbh = UI.slider("lp_solb", "Blue", col[3] or 62, 0, 255, ix, dy, iw, { int = true })
+                if sbch then col[3] = math.floor(sb + 0.5); changed = true end; dy = dy + sbh
+                local sa, sach, sah = UI.slider("lp_sola", "Alpha", (col[4] or 255) / 2.55, 0, 100, ix, dy, iw, { int = true, default = 100, suffix = "%" })
+                if sach then col[4] = math.floor(sa * 2.55 + 0.5); changed = true end; dy = dy + sah
+            elseif l.content and l.content.type == "gradient" then
                 UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
                 love.graphics.setFont(UI.fonts.xs)
                 UI.set_color(UI.theme.accent or UI.theme.text)
-                love.graphics.print("TEXT CONTENT & STYLE", ix, dy)
-                dy = dy + 17
-                UI.text_box("layer_text_edit", l.content.text or "", "Type title text…", ix, dy, iw, 26, {
-                    on_change = function(nv)
-                        l.content.text = nv
-                        changed = true
-                    end,
-                })
-                dy = dy + 32
-                local sz, szch, szh = UI.slider("lp_tsz", "Font Size", l.content.size_px or 96, 16, 800, ix, dy, iw, { int = true, default = 96, suffix = " px" })
-                if szch then l.content.size_px = sz; changed = true end
-                dy = dy + szh
-
-                local al, alch, alh = UI.switcher("lp_tal", "Alignment", {
-                    { value = "left", label = "Left" },
-                    { value = "center", label = "Center" },
-                    { value = "right", label = "Right" },
-                }, l.content.align or "center", ix, dy, iw)
-                if alch then l.content.align = al; changed = true end
-                dy = dy + alh + 2
-
-                local trk, trkch, trkh = UI.slider("lp_ttrk", "Letter Tracking", l.content.tracking_px or 2.0, -4.0, 48.0, ix, dy, iw, { int = true, default = 2, suffix = " px" })
-                if trkch then l.content.tracking_px = trk; changed = true end
-                dy = dy + trkh
-
-                local outp, outch, outh = UI.slider("lp_tout", "Outline", l.content.outline_px or 0.0, 0.0, 16.0, ix, dy, iw, { int = true, default = 3, suffix = " px" })
-                if outch then l.content.outline_px = outp; changed = true end
-                dy = dy + outh
-
-                local shdp, shdch, shdh = UI.slider("lp_tshd", "Drop Shadow", l.content.shadow_px or 0.0, 0.0, 48.0, ix, dy, iw, { int = true, default = 4, suffix = " px" })
-                if shdch then l.content.shadow_px = shdp; changed = true end
-                dy = dy + shdh
-
-                l.content.color = l.content.color or { 245, 245, 250, 255 }
-                local tc = l.content.color
-                love.graphics.setFont(UI.fonts.xs)
-                UI.set_color(UI.theme.text_dim)
-                love.graphics.print("Text Color:", ix, dy)
-                dy = dy + 16
-                local sw = math.max(12, math.min(20, math.floor((iw - 15) / 6)))
-                local tx_sw = ix
-                for ci, qc in ipairs({ { 245, 245, 250 }, { 15, 17, 22 }, { 40, 230, 200 }, { 255, 78, 108 }, { 250, 204, 65 }, { 112, 255, 140 } }) do
-                    if UI.color_swatch("lp_tcol_" .. ci, qc, tx_sw, dy, sw, 16, tc[1] == qc[1] and tc[2] == qc[2] and tc[3] == qc[3]) then
-                        tc[1], tc[2], tc[3], tc[4] = qc[1], qc[2], qc[3], 255; changed = true
-                    end
-                    tx_sw = tx_sw + sw + 3
+                love.graphics.print("GRADIENT FILL", ix, dy); dy = dy + 17
+                local rad, radch, radh = UI.toggle("lp_grad_rad", "Radial Gradient", l.content.radial == true, ix, dy, iw)
+                if radch then l.content.radial = rad; changed = true end; dy = dy + radh
+                local ang, angch, angh = UI.slider("lp_grad_ang", "Angle", l.content.angle_deg or 135.0, 0.0, 360.0, ix, dy, iw, { default = 135.0, suffix = "°" })
+                if angch then l.content.angle_deg = ang; changed = true end; dy = dy + angh
+                if l.content.stops then
+                    local new_stops, g_ch, g_h = SchemaInsp.draw_gradient_editor("lp_grad_" .. tostring(l.id), l.content.stops, ix, dy, iw, nil, {
+                        title = "gradient stops (" .. tostring(#l.content.stops) .. ")",
+                        gradient_prefix = "gradient",
+                    })
+                    dy = dy + g_h
+                    if g_ch and new_stops then l.content.stops = new_stops; changed = true end
                 end
-                dy = dy + 22
-                local tr, trch, trh = UI.slider("lp_tcr", "Text R", tc[1] or 245, 0, 255, ix, dy, iw, { int = true })
-                if trch then tc[1] = math.floor(tr + 0.5); changed = true end
-                dy = dy + trh
-                local tg, tgch, tgh = UI.slider("lp_tcg", "Text G", tc[2] or 245, 0, 255, ix, dy, iw, { int = true })
-                if tgch then tc[2] = math.floor(tg + 0.5); changed = true end
-                dy = dy + tgh
-                local tb, tbch, tbh = UI.slider("lp_tcb", "Text B", tc[3] or 250, 0, 255, ix, dy, iw, { int = true })
-                if tbch then tc[3] = math.floor(tb + 0.5); changed = true end
-                dy = dy + tbh
-
-                l.content.bg_color = l.content.bg_color or { 0, 0, 0, 0 }
-                local has_bg = (l.content.bg_color[4] or 0) > 0
-                local bgv, bgch, bgh = UI.toggle("lp_tbg", "Text Background Box", has_bg, ix, dy, iw)
-                if bgch then
-                    l.content.bg_color = bgv and { 12, 14, 20, 210 } or { 0, 0, 0, 0 }
-                    changed = true
-                end
-                dy = dy + bgh
             end
         elseif target.clip then
             local c = target.clip
             local clip_tid = resolve_clip_track_id(target, state, c.id)
             local speed_st = check_clip_speed_status(target, state)
+            local is_null = (c.clip_kind == "null")
+            local is_adj = (c.clip_kind == "adjustment")
 
-            local ov, och, oh = UI.slider("cp_op", "Clip Opacity", c.opacity or 1.0, 0.0, 1.0, ix, dy, iw, { default = 1.0 })
-            if och then c.opacity = ov; changed = true end
-            dy = dy + oh
+            if is_null then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("NULL OBJECT (PARENT CARRIER)", ix, dy); dy = dy + 16
+                UI.set_color(UI.theme.text_muted)
+                local msg = "Invisible transform carrier. Assign other clips' Parent Clip to this Null to drive group motion."
+                local _, mlines = UI.fonts.xs:getWrap(msg, iw)
+                love.graphics.printf(msg, ix, dy, iw, "left")
+                dy = dy + #mlines * UI.fonts.xs:getHeight() + 8
+                UI.dotted_hline(ix, dy, iw); dy = dy + 6
+            elseif is_adj then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("ADJUSTMENT LAYER CLIP", ix, dy); dy = dy + 16
+                UI.set_color(UI.theme.text_muted)
+                local msg = "Processes all lower tracks through this clip's FX Stack. Switch to FX Stack to add effects."
+                local _, mlines = UI.fonts.xs:getWrap(msg, iw)
+                love.graphics.printf(msg, ix, dy, iw, "left")
+                dy = dy + #mlines * UI.fonts.xs:getHeight() + 6
+                if UI.button("cp_adj_open_fx", "Open FX Stack ->", ix, dy, iw, 24, { primary = true, font = UI.fonts.xs, align = "center" }) then
+                    Inspector.tab = "fx"
+                    Inspector.scroll = 0
+                end
+                dy = dy + 30
+            elseif c.clip_kind == "precomp" then
+                local nt = (type(c.nested_tracks) == "table") and #c.nested_tracks or 0
+                local nc = 0
+                for _, ntr in ipairs(c.nested_tracks or {}) do
+                    nc = nc + #(ntr.clips or {})
+                end
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("ISOLATED PRE-COMPOSITION", ix, dy); dy = dy + 16
+                UI.set_color(UI.theme.text_muted)
+                local msg = string.format("%d nested track(s), %d clip(s). Internal Adjustment Layers & FX stay isolated from tracks below.", nt, nc)
+                local _, mlines = UI.fonts.xs:getWrap(msg, iw)
+                love.graphics.printf(msg, ix, dy, iw, "left")
+                dy = dy + #mlines * UI.fonts.xs:getHeight() + 6
+                if UI.button("cp_precomp_enter", "Open Pre-Comp Timeline", ix, dy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Step inside this Pre-Comp to edit its nested tracks directly" }) then
+                    dispatch("nle.enter_precomp", { clip_id = c.id })
+                end
+                dy = dy + 30
+                if UI.button("cp_precomp_unpack", "Unpack Pre-Comp to Tracks", ix, dy, iw, 24, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                    dispatch("nle.unpack_precomp", { track_id = clip_tid, clip_id = c.id })
+                end
+                dy = dy + 30
+                UI.dotted_hline(ix, dy, iw); dy = dy + 8
+            elseif c.clip_kind == "solid" then
+                c.solid_color = c.solid_color or { 36, 44, 62, 255 }
+                local col = c.solid_color
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("SOLID MATTE COLOR", ix, dy); dy = dy + 17
+                local sw = math.max(12, math.min(20, math.floor((iw - 15) / 6)))
+                local fx_sw = ix
+                for ci, qc in ipairs({ { 36, 44, 62 }, { 12, 13, 18 }, { 245, 245, 250 }, { 40, 230, 200 }, { 255, 78, 108 }, { 250, 204, 65 } }) do
+                    if UI.color_swatch("cp_sol_" .. ci, qc, fx_sw, dy, sw, 16, col[1] == qc[1] and col[2] == qc[2] and col[3] == qc[3]) then
+                        col[1], col[2], col[3] = qc[1], qc[2], qc[3]; changed = true
+                    end
+                    fx_sw = fx_sw + sw + 3
+                end
+                dy = dy + 22
+                local sr, srch, srh = UI.slider("cp_solr", "Red", col[1] or 36, 0, 255, ix, dy, iw, { int = true })
+                if srch then col[1] = math.floor(sr + 0.5); changed = true end; dy = dy + srh
+                local sg, sgch, sgh = UI.slider("cp_solg", "Green", col[2] or 44, 0, 255, ix, dy, iw, { int = true })
+                if sgch then col[2] = math.floor(sg + 0.5); changed = true end; dy = dy + sgh
+                local sb, sbch, sbh = UI.slider("cp_solb", "Blue", col[3] or 62, 0, 255, ix, dy, iw, { int = true })
+                if sbch then col[3] = math.floor(sb + 0.5); changed = true end; dy = dy + sbh
+                local sa, sach, sah = UI.slider("cp_sola", "Alpha", (col[4] or 255) / 2.55, 0, 100, ix, dy, iw, { int = true, default = 100, suffix = "%" })
+                if sach then col[4] = math.floor(sa * 2.55 + 0.5); changed = true end; dy = dy + sah
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+            elseif c.clip_kind == "generator" then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print("PROCEDURAL GENERATOR", ix, dy); dy = dy + 17
+                local gen_opts = {
+                    { value = "wave",              label = "Wave Field (Sine)" },
+                    { value = "signal_ramp",       label = "Signal Ramp (Linear)" },
+                    { value = "smooth_noise",      label = "Smooth Value Noise" },
+                    { value = "fractal_noise",     label = "Fractal fBm Noise" },
+                    { value = "voronoi",           label = "Voronoi Cellular" },
+                    { value = "plasma",            label = "Interference Plasma" },
+                    { value = "spiral",            label = "Logarithmic Spiral" },
+                    { value = "truchet",           label = "Truchet Arc Tiles" },
+                    { value = "interference",      label = "3-Carrier Interference" },
+                    { value = "optical_test_card", label = "Optical Showcase Test Card" },
+                    { value = "radial_edge",       label = "Radial Falloff" },
+                    { value = "luma_ramp",         label = "Luma Ramp" },
+                    { value = "checker",           label = "Checkerboard" },
+                    { value = "noise",             label = "White Hash Noise" },
+                    { value = "color_bars",        label = "SMPTE Color Bars" },
+                }
+                local gk, gkch, gkh = UI.select_list("cp_gk_" .. tostring(c.id), "Generator Pattern", gen_opts, c.generator_kind or "plasma", ix, dy, iw)
+                if gkch then c.generator_kind = gk; changed = true end
+                dy = dy + gkh + 6
+                UI.dotted_hline(ix, dy, iw); dy = dy + 8
+            elseif c.clip_kind == "composition" and target.source_comp and target.source_comp.layers and target.source_comp.layers[1] then
+                local sl = target.source_comp.layers[1]
+                if sl.content and sl.content.type == "shape" then
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.accent or UI.theme.text)
+                    love.graphics.print("SHAPE CLIP (" .. tostring(target.source_comp.name or "Shape") .. ")", ix, dy); dy = dy + 17
+                    local shape_opts = {
+                        { value = "rect",         label = "Rectangle" },
+                        { value = "rounded_rect", label = "Rounded Rectangle" },
+                        { value = "ellipse",      label = "Circle / Ellipse" },
+                        { value = "triangle",     label = "Triangle" },
+                        { value = "diamond",      label = "Diamond / Rhombus" },
+                        { value = "star",         label = "5-Point Star" },
+                        { value = "ring",         label = "Hollow Ring" },
+                    }
+                    local sk, skch, skh = UI.select_list("cp_sk_" .. tostring(c.id), "Shape Type", shape_opts, sl.content.shape or "rect", ix, dy, iw)
+                    if skch then sl.content.shape = sk; changed = true end; dy = dy + skh + 2
+                    local wf, wfch, wfh = UI.slider("cp_swf", "Shape Width", (sl.content.width_frac or 0.45) * 100.0, 2.0, 100.0, ix, dy, iw, { default = 45.0, suffix = "%" })
+                    if wfch then sl.content.width_frac = wf / 100.0; changed = true end; dy = dy + wfh
+                    local hf, hfch, hfh = UI.slider("cp_shf", "Shape Height", (sl.content.height_frac or 0.45) * 100.0, 2.0, 100.0, ix, dy, iw, { default = 45.0, suffix = "%" })
+                    if hfch then sl.content.height_frac = hf / 100.0; changed = true end; dy = dy + hfh
+                    sl.content.fill = sl.content.fill or { 240, 240, 250, 255 }
+                    local fc = sl.content.fill
+                    local fr, frch, frh = UI.slider("cp_sfr", "Fill R", fc[1] or 240, 0, 255, ix, dy, iw, { int = true })
+                    if frch then fc[1] = math.floor(fr + 0.5); changed = true end; dy = dy + frh
+                    local fg, fgch, fgh = UI.slider("cp_sfg", "Fill G", fc[2] or 240, 0, 255, ix, dy, iw, { int = true })
+                    if fgch then fc[2] = math.floor(fg + 0.5); changed = true end; dy = dy + fgh
+                    local fb, fbch, fbh = UI.slider("cp_sfb", "Fill B", fc[3] or 250, 0, 255, ix, dy, iw, { int = true })
+                    if fbch then fc[3] = math.floor(fb + 0.5); changed = true end; dy = dy + fbh
+                    local fa, fach, fah = UI.slider("cp_sfa", "Fill Alpha", (fc[4] or 255) / 2.55, 0, 100, ix, dy, iw, { int = true, default = 100, suffix = "%" })
+                    if fach then fc[4] = math.floor(fa * 2.55 + 0.5); changed = true end; dy = dy + fah
+                    local spx, spxch, spxh = UI.slider("cp_sstk", "Stroke Width", sl.content.stroke_px or 0.0, 0.0, 80.0, ix, dy, iw, { default = 0.0, suffix = " px" })
+                    if spxch then sl.content.stroke_px = spx; changed = true end; dy = dy + spxh
+                    UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                elseif sl.content and sl.content.type == "gradient" then
+                    love.graphics.setFont(UI.fonts.xs)
+                    UI.set_color(UI.theme.accent or UI.theme.text)
+                    love.graphics.print("GRADIENT CLIP", ix, dy); dy = dy + 17
+                    local rad, radch, radh = UI.toggle("cp_grad_rad", "Radial Gradient", sl.content.radial == true, ix, dy, iw)
+                    if radch then sl.content.radial = rad; changed = true end; dy = dy + radh
+                    local ang, angch, angh = UI.slider("cp_grad_ang", "Angle", sl.content.angle_deg or 135.0, 0.0, 360.0, ix, dy, iw, { default = 135.0, suffix = "°" })
+                    if angch then sl.content.angle_deg = ang; changed = true end; dy = dy + angh
+                    if sl.content.stops then
+                        local new_stops, g_ch, g_h = SchemaInsp.draw_gradient_editor("cp_grad_" .. tostring(c.id), sl.content.stops, ix, dy, iw, nil, {
+                            title = "gradient stops (" .. tostring(#sl.content.stops) .. ")",
+                            gradient_prefix = "gradient",
+                        })
+                        dy = dy + g_h
+                        if g_ch and new_stops then sl.content.stops = new_stops; changed = true end
+                    end
+                    UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                end
+            elseif c.clip_kind == "text" then
+                local txt_proxy = {
+                    text = c.text or "TITLE",
+                    font_family = c.text_font or "",
+                    size_px = c.text_size or 84,
+                    color = c.text_color or { 245, 245, 250, 255 },
+                    align = c.text_align or "center",
+                    tracking_px = c.text_tracking or 2.0,
+                    outline_px = c.text_outline or 3.0,
+                    shadow_px = c.text_shadow or 4.0,
+                    bg_color = c.text_bg_color or { 0, 0, 0, 0 },
+                }
+                local ndy, tch = draw_text_style_controls("cp_txt_" .. tostring(c.id), "clip_text_edit", txt_proxy, ix, dy, iw, state)
+                dy = ndy
+                if tch then
+                    c.text = txt_proxy.text
+                    c.name = (txt_proxy.text ~= "" and txt_proxy.text:sub(1, 24)) or "Text"
+                    c.text_font = txt_proxy.font_family
+                    c.text_size = txt_proxy.size_px
+                    c.text_color = txt_proxy.color
+                    c.text_align = txt_proxy.align
+                    c.text_tracking = txt_proxy.tracking_px
+                    c.text_outline = txt_proxy.outline_px
+                    c.text_shadow = txt_proxy.shadow_px
+                    c.text_bg_color = txt_proxy.bg_color
+                    changed = true
+                end
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+            end
+
+            -- Enable Clip toggle (mute/unmute clip without deleting)
+            local en_v, en_ch, en_h = UI.toggle("cp_en_" .. tostring(c.id), "Enable Clip", c.enabled ~= false, ix, dy, iw, {
+                tooltip = "Enable or disable this clip during compositing",
+            })
+            if en_ch then c.enabled = en_v; changed = true end
+            dy = dy + en_h
+
+            -- Keyframeable clip property slider (reads/writes `c.keyframes` in Rust KeyframeTrack format; uses Pre-Comp local frame when inside a Pre-Comp!)
+            local pc_time_off = 0
+            if KTimeline.get_active_precomp and state.nle then
+                local _, _, off = KTimeline.get_active_precomp(state.nle)
+                pc_time_off = off or 0
+            end
+            local cur_f = math.max(0, math.floor(((state.status and state.status.current_frame) or 0) - pc_time_off + 0.5))
+            local function find_clip_kf_track(param_name)
+                if type(c.keyframes) ~= "table" then return nil, nil end
+                for idx, trk in ipairs(c.keyframes) do
+                    if trk.param == param_name then return trk, idx end
+                end
+                return nil, nil
+            end
+            local function eval_clip_kf(trk, fallback)
+                local ks = trk and trk.keyframes
+                if type(ks) ~= "table" or #ks == 0 then return fallback end
+                if #ks == 1 or cur_f <= (ks[1].frame or 0) then return ks[1].value end
+                local last = ks[#ks]
+                if cur_f >= (last.frame or 0) then return last.value end
+                for i = 1, #ks - 1 do
+                    local a, b = ks[i], ks[i + 1]
+                    local fa, fb = a.frame or 0, b.frame or 0
+                    if cur_f >= fa and cur_f <= fb then
+                        local span = fb - fa
+                        if span <= 0 then return b.value end
+                        local raw_t = (cur_f - fa) / span
+                        local ease = a.easing or "Linear"
+                        local t = raw_t
+                        if ease == "EaseIn" then
+                            t = raw_t * raw_t * raw_t
+                        elseif ease == "EaseOut" then
+                            local inv = 1.0 - raw_t
+                            t = 1.0 - inv * inv * inv
+                        elseif ease == "EaseInOut" then
+                            if raw_t < 0.5 then
+                                t = 4.0 * raw_t * raw_t * raw_t
+                            else
+                                local inv = -2.0 * raw_t + 2.0
+                                t = 1.0 - (inv * inv * inv) * 0.5
+                            end
+                        elseif ease == "Step" then
+                            t = (cur_f >= fb) and 1.0 or 0.0
+                        end
+                        return a.value + (b.value - a.value) * t
+                    end
+                end
+                return last.value
+            end
+            local function upsert_clip_kf(param_name, raw_val)
+                c.keyframes = c.keyframes or {}
+                local trk = find_clip_kf_track(param_name)
+                if not trk then
+                    trk = { param = param_name, keyframes = {} }
+                    c.keyframes[#c.keyframes + 1] = trk
+                end
+                trk.keyframes = trk.keyframes or {}
+                for _, k in ipairs(trk.keyframes) do
+                    if (k.frame or 0) == cur_f then
+                        k.value = raw_val
+                        return
+                    end
+                end
+                trk.keyframes[#trk.keyframes + 1] = { frame = cur_f, value = raw_val, easing = "Linear" }
+                table.sort(trk.keyframes, function(a, b) return (a.frame or 0) < (b.frame or 0) end)
+            end
+            local function set_clip_prop_val(param_name, prop_field, raw_val)
+                local trk = find_clip_kf_track(param_name)
+                if trk and type(trk.keyframes) == "table" and #trk.keyframes > 0 then
+                    upsert_clip_kf(param_name, raw_val)
+                end
+                c[prop_field] = raw_val
+            end
+            local function eval_clip_prop(param_name, prop_field, fallback_raw)
+                local trk = find_clip_kf_track(param_name)
+                local base_raw = (c[prop_field] ~= nil) and c[prop_field] or fallback_raw
+                if trk and type(trk.keyframes) == "table" and #trk.keyframes > 0 then
+                    return eval_clip_kf(trk, base_raw)
+                end
+                return base_raw
+            end
+            local function clip_kf_slider(uid, label, param_name, prop_field, fallback_raw, min_ui, max_ui, opts)
+                opts = opts or {}
+                local scale_mul = opts.scale_mul or 1.0
+                local reveal_tag = opts.reveal
+                local is_revealed = (reveal_tag ~= nil and Inspector._reveal_section == reveal_tag)
+                if is_revealed and reveal_target_y == nil then
+                    reveal_target_y = dy - y0
+                end
+                local trk, trk_idx = find_clip_kf_track(param_name)
+                local has_keys = (trk ~= nil and type(trk.keyframes) == "table" and #trk.keyframes > 0)
+                local on_key_idx = nil
+                local prev_kf_f = nil
+                local next_kf_f = nil
+                local ease_kf = nil
+                if has_keys then
+                    for ki, k in ipairs(trk.keyframes) do
+                        local kf = k.frame or 0
+                        if kf == cur_f then
+                            on_key_idx = ki
+                            ease_kf = k
+                        elseif kf < cur_f then
+                            if prev_kf_f == nil or kf > prev_kf_f then prev_kf_f = kf end
+                            ease_kf = k
+                        elseif kf > cur_f then
+                            if next_kf_f == nil or kf < next_kf_f then next_kf_f = kf end
+                        end
+                    end
+                    if not ease_kf then ease_kf = trk.keyframes[1] end
+                end
+                local base_raw = (c[prop_field] ~= nil) and c[prop_field] or fallback_raw
+                local cur_raw = has_keys and eval_clip_kf(trk, base_raw) or base_raw
+                local s_opts = {}
+                for k, v in pairs(opts) do s_opts[k] = v end
+                s_opts.kf_state = on_key_idx and "key" or (has_keys and "track" or "none")
+
+                local row_y = dy
+                if is_revealed then
+                    local hl_h = (UI.compact_spacing and 34 or 40) + (has_keys and 22 or 0)
+                    UI.set_color(UI.theme.accent_bg, 0.72)
+                    love.graphics.rectangle("fill", ix - 4, row_y - 1, iw + 8, hl_h + 2)
+                    UI.set_color(UI.theme.accent or UI.theme.border_solid)
+                    love.graphics.rectangle("fill", ix - 4, row_y - 1, 2, hl_h + 2)
+                end
+
+                local nv, chg, hh, kfc = UI.slider(uid, label, cur_raw * scale_mul, min_ui, max_ui, ix, dy, iw, s_opts)
+                if kfc then
+                    if on_key_idx then
+                        table.remove(trk.keyframes, on_key_idx)
+                        if #trk.keyframes == 0 and trk_idx then
+                            table.remove(c.keyframes, trk_idx)
+                        end
+                    else
+                        upsert_clip_kf(param_name, cur_raw)
+                    end
+                    changed = true
+                elseif chg then
+                    local raw_new = nv / scale_mul
+                    if has_keys then
+                        upsert_clip_kf(param_name, raw_new)
+                    else
+                        c[prop_field] = raw_new
+                    end
+                    changed = true
+                end
+                dy = dy + hh
+
+                -- Compact keyframe navigation (< >) + easing selector when param has keyframes
+                if has_keys then
+                    local btn_w = 22
+                    if UI.button(uid .. "_kfp", "<", ix, dy, btn_w, 18, {
+                        ghost = true,
+                        disabled = (prev_kf_f == nil),
+                        font = UI.fonts.xs,
+                        align = "center",
+                        tooltip = prev_kf_f and ("Jump to previous keyframe (f" .. tostring(prev_kf_f) .. ")") or "No previous keyframe",
+                    }) and prev_kf_f ~= nil then
+                        dispatch("playback.seek", prev_kf_f)
+                    end
+                    if UI.button(uid .. "_kfn", ">", ix + btn_w + 3, dy, btn_w, 18, {
+                        ghost = true,
+                        disabled = (next_kf_f == nil),
+                        font = UI.fonts.xs,
+                        align = "center",
+                        tooltip = next_kf_f and ("Jump to next keyframe (f" .. tostring(next_kf_f) .. ")") or "No next keyframe",
+                    }) and next_kf_f ~= nil then
+                        dispatch("playback.seek", next_kf_f)
+                    end
+                    local ex = ix + (btn_w + 3) * 2 + 2
+                    local ew = math.max(56, iw - (ex - ix))
+                    local cur_ease = (ease_kf and ease_kf.easing) or "Linear"
+                    local ne, nech, neh = UI.select_list(uid .. "_kfe", nil, CLIP_EASING_OPTS, cur_ease, ex, dy, ew, {
+                        h = 18,
+                        row_h = 20,
+                        max_h = 120,
+                        font = UI.fonts.xs,
+                        tooltip = "Keyframe interpolation easing (" .. tostring(#trk.keyframes) .. " key" .. (#trk.keyframes == 1 and "" or "s") .. ")",
+                    })
+                    if nech and ease_kf then
+                        ease_kf.easing = ne
+                        changed = true
+                    end
+                    dy = dy + math.max(22, neh)
+                end
+            end
+
+            if not is_null then
+                clip_kf_slider("cp_op_" .. tostring(c.id), "Clip Opacity", "opacity", "opacity", 1.0, 0.0, 1.0, { default = 1.0, reveal = "opacity" })
+
+                local bm, bmch, bmh = UI.switcher("cp_bm", "Clip Blend Mode", BLEND_MODES, c.blend_mode or "Normal", ix, dy, iw)
+                if bmch then c.blend_mode = bm; changed = true end
+                dy = dy + bmh + 4
+            end
+
+            -- TRANSFORM section (all non-Adjustment clips, including Null Objects!)
+            if not is_adj then
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print("TRANSFORM", ix, dy); dy = dy + 16
+
+                clip_kf_slider("cp_px_" .. tostring(c.id), "Position X", "pos_x", "pos_x", 0.0, -100.0, 100.0, { default = 0.0, suffix = "%", scale_mul = 100.0, reveal = "position" })
+                clip_kf_slider("cp_py_" .. tostring(c.id), "Position Y", "pos_y", "pos_y", 0.0, -100.0, 100.0, { default = 0.0, suffix = "%", scale_mul = 100.0, reveal = "position" })
+                clip_kf_slider("cp_scl_" .. tostring(c.id), "Scale", "scale", "scale", 1.0, 10.0, 400.0, { default = 100.0, suffix = "%", scale_mul = 100.0, reveal = "scale" })
+
+                if Inspector._clip_scale_unlinked[c.id] == nil then
+                    Inspector._clip_scale_unlinked[c.id] = math.abs((c.scale_x or 1.0) - (c.scale_y or 1.0)) > 1e-3
+                end
+                local scale_unlinked = (Inspector._clip_scale_unlinked[c.id] == true)
+                    or (math.abs((c.scale_x or 1.0) - (c.scale_y or 1.0)) > 1e-3)
+                local ul_v, ul_ch, ul_h = UI.toggle("cp_scl_ul_" .. tostring(c.id), "Unlink Scale X/Y", scale_unlinked, ix, dy, iw, {
+                    tooltip = "Expose independent Scale X and Scale Y stretch multipliers",
+                })
+                if ul_ch then
+                    Inspector._clip_scale_unlinked[c.id] = ul_v
+                    scale_unlinked = ul_v
+                    if not ul_v then
+                        set_clip_prop_val("scale_x", "scale_x", 1.0)
+                        set_clip_prop_val("scale_y", "scale_y", 1.0)
+                        changed = true
+                    end
+                end
+                dy = dy + ul_h
+
+                if scale_unlinked then
+                    clip_kf_slider("cp_sclx_" .. tostring(c.id), "Scale X", "scale_x", "scale_x", 1.0, 10.0, 400.0, { default = 100.0, suffix = "%", scale_mul = 100.0, reveal = "scale" })
+                    clip_kf_slider("cp_scly_" .. tostring(c.id), "Scale Y", "scale_y", "scale_y", 1.0, 10.0, 400.0, { default = 100.0, suffix = "%", scale_mul = 100.0, reveal = "scale" })
+                end
+
+                clip_kf_slider("cp_rot_" .. tostring(c.id), "Rotation", "rotation_deg", "rotation_deg", 0.0, -360.0, 360.0, { default = 0.0, suffix = "°", reveal = "rotation" })
+                clip_kf_slider("cp_ax_" .. tostring(c.id), "Anchor X", "anchor_x", "anchor_x", 0.5, 0.0, 1.0, { default = 0.5, reveal = "anchor" })
+                clip_kf_slider("cp_ay_" .. tostring(c.id), "Anchor Y", "anchor_y", "anchor_y", 0.5, 0.0, 1.0, { default = 0.5, reveal = "anchor" })
+
+                -- Flip H / Flip V + Motion Blur toggles
+                local fh_v, fh_ch, fh_h = UI.toggle("cp_fliph_" .. tostring(c.id), "Flip H", c.flip_h == true, ix, dy, iw)
+                if fh_ch then c.flip_h = fh_v; changed = true end; dy = dy + fh_h
+                local fv_v, fv_ch, fv_h = UI.toggle("cp_flipv_" .. tostring(c.id), "Flip V", c.flip_v == true, ix, dy, iw)
+                if fv_ch then c.flip_v = fv_v; changed = true end; dy = dy + fv_h
+                local mb_v, mb_ch, mb_h = UI.toggle("cp_mblur_" .. tostring(c.id), "Motion Blur", c.motion_blur == true, ix, dy, iw, {
+                    tooltip = "Enable shutter motion blur for fast animated clip transforms",
+                })
+                if mb_ch then c.motion_blur = mb_v; changed = true end; dy = dy + mb_h + 2
+
+                -- Quick-action row: Fit | Fill | Reset | Center Anchor
+                local qa_gap = 3
+                local two_row_qa = (iw < 236)
+                if two_row_qa then
+                    local qw = math.floor((iw - qa_gap) * 0.5)
+                    local qw2 = iw - qw - qa_gap
+                    if UI.button("cp_qa_fit_" .. tostring(c.id), "Fit", ix, dy, qw, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Fit clip inside frame (Pos 0, Scale 100%, Rot 0°)" }) then
+                        set_clip_prop_val("pos_x", "pos_x", 0.0)
+                        set_clip_prop_val("pos_y", "pos_y", 0.0)
+                        set_clip_prop_val("scale", "scale", 1.0)
+                        set_clip_prop_val("scale_x", "scale_x", 1.0)
+                        set_clip_prop_val("scale_y", "scale_y", 1.0)
+                        set_clip_prop_val("rotation_deg", "rotation_deg", 0.0)
+                        Inspector._clip_scale_unlinked[c.id] = false
+                        changed = true
+                    end
+                    if UI.button("cp_qa_fill_" .. tostring(c.id), "Fill", ix + qw + qa_gap, dy, qw2, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Scale to cover full canvas aspect ratio" }) then
+                        local cw_n = (state.nle and state.nle.width and state.nle.width > 0) and state.nle.width or 1920
+                        local ch_n = (state.nle and state.nle.height and state.nle.height > 0) and state.nle.height or 1080
+                        local sw_c = (c.source_width and c.source_width > 0) and c.source_width or cw_n
+                        local sh_c = (c.source_height and c.source_height > 0) and c.source_height or ch_n
+                        local fit_s = math.min(cw_n / sw_c, ch_n / sh_c)
+                        local cov_s = math.max(cw_n / sw_c, ch_n / sh_c)
+                        local fill_mul = math.max(1.0, math.min(4.0, cov_s / math.max(1e-5, fit_s)))
+                        set_clip_prop_val("pos_x", "pos_x", 0.0)
+                        set_clip_prop_val("pos_y", "pos_y", 0.0)
+                        set_clip_prop_val("scale", "scale", fill_mul)
+                        set_clip_prop_val("scale_x", "scale_x", 1.0)
+                        set_clip_prop_val("scale_y", "scale_y", 1.0)
+                        set_clip_prop_val("rotation_deg", "rotation_deg", 0.0)
+                        Inspector._clip_scale_unlinked[c.id] = false
+                        changed = true
+                    end
+                    dy = dy + 23
+                    if UI.button("cp_qa_rst_" .. tostring(c.id), "Reset", ix, dy, qw, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Reset all transform properties to defaults" }) then
+                        set_clip_prop_val("pos_x", "pos_x", 0.0)
+                        set_clip_prop_val("pos_y", "pos_y", 0.0)
+                        set_clip_prop_val("scale", "scale", 1.0)
+                        set_clip_prop_val("scale_x", "scale_x", 1.0)
+                        set_clip_prop_val("scale_y", "scale_y", 1.0)
+                        set_clip_prop_val("rotation_deg", "rotation_deg", 0.0)
+                        set_clip_prop_val("anchor_x", "anchor_x", 0.5)
+                        set_clip_prop_val("anchor_y", "anchor_y", 0.5)
+                        c.flip_h = false
+                        c.flip_v = false
+                        c.motion_blur = false
+                        Inspector._clip_scale_unlinked[c.id] = false
+                        changed = true
+                    end
+                    local ca_lbl = UI.fit_label(UI.fonts.xs, qw2 - 6, "Center Anchor", "Ctr Anchor", "Ctr Anc")
+                    if UI.button("cp_qa_ca_" .. tostring(c.id), ca_lbl, ix + qw + qa_gap, dy, qw2, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Center Anchor Point to (0.5, 0.5)" }) then
+                        set_clip_prop_val("anchor_x", "anchor_x", 0.5)
+                        set_clip_prop_val("anchor_y", "anchor_y", 0.5)
+                        changed = true
+                    end
+                    dy = dy + 25
+                else
+                    local w_fit = 34
+                    local w_fill = 38
+                    local w_rst = 46
+                    local w_ca = math.max(58, iw - w_fit - w_fill - w_rst - qa_gap * 3)
+                    local qx = ix
+                    if UI.button("cp_qa_fit_" .. tostring(c.id), "Fit", qx, dy, w_fit, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Fit clip inside frame (Pos 0, Scale 100%, Rot 0°)" }) then
+                        set_clip_prop_val("pos_x", "pos_x", 0.0)
+                        set_clip_prop_val("pos_y", "pos_y", 0.0)
+                        set_clip_prop_val("scale", "scale", 1.0)
+                        set_clip_prop_val("scale_x", "scale_x", 1.0)
+                        set_clip_prop_val("scale_y", "scale_y", 1.0)
+                        set_clip_prop_val("rotation_deg", "rotation_deg", 0.0)
+                        Inspector._clip_scale_unlinked[c.id] = false
+                        changed = true
+                    end
+                    qx = qx + w_fit + qa_gap
+                    if UI.button("cp_qa_fill_" .. tostring(c.id), "Fill", qx, dy, w_fill, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Scale to cover full canvas aspect ratio" }) then
+                        local cw_n = (state.nle and state.nle.width and state.nle.width > 0) and state.nle.width or 1920
+                        local ch_n = (state.nle and state.nle.height and state.nle.height > 0) and state.nle.height or 1080
+                        local sw_c = (c.source_width and c.source_width > 0) and c.source_width or cw_n
+                        local sh_c = (c.source_height and c.source_height > 0) and c.source_height or ch_n
+                        local fit_s = math.min(cw_n / sw_c, ch_n / sh_c)
+                        local cov_s = math.max(cw_n / sw_c, ch_n / sh_c)
+                        local fill_mul = math.max(1.0, math.min(4.0, cov_s / math.max(1e-5, fit_s)))
+                        set_clip_prop_val("pos_x", "pos_x", 0.0)
+                        set_clip_prop_val("pos_y", "pos_y", 0.0)
+                        set_clip_prop_val("scale", "scale", fill_mul)
+                        set_clip_prop_val("scale_x", "scale_x", 1.0)
+                        set_clip_prop_val("scale_y", "scale_y", 1.0)
+                        set_clip_prop_val("rotation_deg", "rotation_deg", 0.0)
+                        Inspector._clip_scale_unlinked[c.id] = false
+                        changed = true
+                    end
+                    qx = qx + w_fill + qa_gap
+                    if UI.button("cp_qa_rst_" .. tostring(c.id), "Reset", qx, dy, w_rst, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Reset all transform properties to defaults" }) then
+                        set_clip_prop_val("pos_x", "pos_x", 0.0)
+                        set_clip_prop_val("pos_y", "pos_y", 0.0)
+                        set_clip_prop_val("scale", "scale", 1.0)
+                        set_clip_prop_val("scale_x", "scale_x", 1.0)
+                        set_clip_prop_val("scale_y", "scale_y", 1.0)
+                        set_clip_prop_val("rotation_deg", "rotation_deg", 0.0)
+                        set_clip_prop_val("anchor_x", "anchor_x", 0.5)
+                        set_clip_prop_val("anchor_y", "anchor_y", 0.5)
+                        c.flip_h = false
+                        c.flip_v = false
+                        c.motion_blur = false
+                        Inspector._clip_scale_unlinked[c.id] = false
+                        changed = true
+                    end
+                    qx = qx + w_rst + qa_gap
+                    local ca_lbl = UI.fit_label(UI.fonts.xs, w_ca - 6, "Center Anchor", "Ctr Anchor", "Ctr Anc")
+                    if UI.button("cp_qa_ca_" .. tostring(c.id), ca_lbl, qx, dy, w_ca, 20, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Center Anchor Point to (0.5, 0.5)" }) then
+                        set_clip_prop_val("anchor_x", "anchor_x", 0.5)
+                        set_clip_prop_val("anchor_y", "anchor_y", 0.5)
+                        changed = true
+                    end
+                    dy = dy + 25
+                end
+
+                -- Compact Align to Comp row (L, C, R, T, M, B)
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                local al_lbl = "Align:"
+                local al_lw = UI.fonts.xs:getWidth(al_lbl) + 6
+                love.graphics.print(al_lbl, ix, dy + 3)
+                local al_bx = ix + al_lw
+                local al_avail = math.max(96, iw - al_lw)
+                local al_gap = 2
+                local al_bw = math.floor((al_avail - al_gap * 5) / 6)
+                local function align_clip(mode)
+                    local cw_n = (state.nle and state.nle.width and state.nle.width > 0) and state.nle.width or 1920
+                    local ch_n = (state.nle and state.nle.height and state.nle.height > 0) and state.nle.height or 1080
+                    local sw_c = (c.source_width and c.source_width > 0 and (c.clip_kind == "media" or c.clip_kind == "composition" or c.clip_kind == nil)) and c.source_width or cw_n
+                    local sh_c = (c.source_height and c.source_height > 0 and (c.clip_kind == "media" or c.clip_kind == "composition" or c.clip_kind == nil)) and c.source_height or ch_n
+                    local fit_s = math.min(cw_n / sw_c, ch_n / sh_c)
+                    local base_wf = (sw_c * fit_s) / cw_n
+                    local base_hf = (sh_c * fit_s) / ch_n
+                    local eff_sc = math.max(0.05, eval_clip_prop("scale", "scale", 1.0))
+                    local eff_sx = math.max(0.05, eval_clip_prop("scale_x", "scale_x", 1.0))
+                    local eff_sy = math.max(0.05, eval_clip_prop("scale_y", "scale_y", 1.0))
+                    local ax = math.max(0.0, math.min(1.0, eval_clip_prop("anchor_x", "anchor_x", 0.5)))
+                    local ay = math.max(0.0, math.min(1.0, eval_clip_prop("anchor_y", "anchor_y", 0.5)))
+                    local ew = base_wf * eff_sc * eff_sx
+                    local eh = base_hf * eff_sc * eff_sy
+                    if mode == "L" then
+                        set_clip_prop_val("pos_x", "pos_x", math.max(-1.0, math.min(1.0, ax * (ew - 1.0))))
+                    elseif mode == "C" then
+                        set_clip_prop_val("pos_x", "pos_x", math.max(-1.0, math.min(1.0, (0.5 - ax) * (1.0 - ew))))
+                    elseif mode == "R" then
+                        set_clip_prop_val("pos_x", "pos_x", math.max(-1.0, math.min(1.0, (1.0 - ax) * (1.0 - ew))))
+                    elseif mode == "T" then
+                        set_clip_prop_val("pos_y", "pos_y", math.max(-1.0, math.min(1.0, ay * (eh - 1.0))))
+                    elseif mode == "M" then
+                        set_clip_prop_val("pos_y", "pos_y", math.max(-1.0, math.min(1.0, (0.5 - ay) * (1.0 - eh))))
+                    elseif mode == "B" then
+                        set_clip_prop_val("pos_y", "pos_y", math.max(-1.0, math.min(1.0, (1.0 - ay) * (1.0 - eh))))
+                    end
+                    changed = true
+                end
+                local align_defs = {
+                    { k = "L", tip = "Align Left edge to Comp Left" },
+                    { k = "C", tip = "Align Horizontal Center to Comp Center" },
+                    { k = "R", tip = "Align Right edge to Comp Right" },
+                    { k = "T", tip = "Align Top edge to Comp Top" },
+                    { k = "M", tip = "Align Vertical Middle to Comp Center" },
+                    { k = "B", tip = "Align Bottom edge to Comp Bottom" },
+                }
+                for ai, ad in ipairs(align_defs) do
+                    local bx = al_bx + (ai - 1) * (al_bw + al_gap)
+                    local bw = (ai == 6) and math.max(14, (ix + iw) - bx) or al_bw
+                    if UI.button("cp_al_" .. ad.k .. "_" .. tostring(c.id), ad.k, bx, dy, bw, 19, {
+                        ghost = true, font = UI.fonts.xs, align = "center", tooltip = ad.tip,
+                    }) then
+                        align_clip(ad.k)
+                    end
+                end
+                dy = dy + 24
+
+                -- PARENTING & TRACK MATTE section (non-Adjustment)
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print(is_null and "PARENTING" or "PARENTING & TRACK MATTE", ix, dy); dy = dy + 16
+
+                local parent_opts = { { value = 0, label = "None" } }
+                local active_tracks = (KTimeline.get_active_tracks and state.nle) and KTimeline.get_active_tracks(state.nle) or ((state.nle and state.nle.tracks) or {})
+                for ti, tr in ipairs(active_tracks) do
+                    local tr_name = (tr.name and tr.name ~= "") and tr.name or ("V" .. tostring(ti))
+                    for _, ocl in ipairs(tr.clips or {}) do
+                        if ocl.id ~= c.id then
+                            parent_opts[#parent_opts + 1] = {
+                                value = ocl.id,
+                                label = string.format("%s · %s (#%d)", tr_name, tostring(ocl.name or "Clip"), tonumber(ocl.id) or 0),
+                            }
+                        end
+                    end
+                end
+                local cur_parent = c.parent_clip_id or 0
+                local np_v, np_ch, np_h = UI.select_list("cp_parent_" .. tostring(c.id), "Parent Clip", parent_opts, cur_parent, ix, dy, iw, {
+                    tooltip = "Inherit position, scale, and rotation from a parent clip or Null Object",
+                })
+                if np_ch then
+                    c.parent_clip_id = (np_v ~= 0) and np_v or nil
+                    changed = true
+                end
+                dy = dy + np_h + 2
+
+                if not is_null then
+                    local cur_tm = c.track_matte_mode or ""
+                    local tm_v, tm_ch, tm_h = UI.select_list("cp_tmatte_" .. tostring(c.id), "Track Matte (Track Above)", TRACK_MATTE_MODES, cur_tm, ix, dy, iw, {
+                        tooltip = "Use the clip on the track directly above as an Alpha or Luma Matte",
+                    })
+                    if tm_ch then
+                        c.track_matte_mode = tm_v
+                        changed = true
+                    end
+                    dy = dy + tm_h + 2
+                end
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+            end
+
+            -- CROP section (Media / Composition / Solid / Generator / Precomp)
+            local can_crop = (c.clip_kind == nil or c.clip_kind == "media" or c.clip_kind == "composition" or c.clip_kind == "solid" or c.clip_kind == "generator" or c.clip_kind == "precomp")
+            if can_crop then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print("CROP", ix, dy); dy = dy + 16
+                local cl_v, cl_ch, cl_h = UI.slider("cp_crl_" .. tostring(c.id), "Crop Left", c.crop_left or 0.0, 0.0, 0.49, ix, dy, iw, { default = 0.0 })
+                if cl_ch then c.crop_left = cl_v; changed = true end; dy = dy + cl_h
+                local cr_v, cr_ch, cr_h = UI.slider("cp_crr_" .. tostring(c.id), "Crop Right", c.crop_right or 0.0, 0.0, 0.49, ix, dy, iw, { default = 0.0 })
+                if cr_ch then c.crop_right = cr_v; changed = true end; dy = dy + cr_h
+                local ct_v, ct_ch, ct_h = UI.slider("cp_crt_" .. tostring(c.id), "Crop Top", c.crop_top or 0.0, 0.0, 0.49, ix, dy, iw, { default = 0.0 })
+                if ct_ch then c.crop_top = ct_v; changed = true end; dy = dy + ct_h
+                local cb_v, cb_ch, cb_h = UI.slider("cp_crb_" .. tostring(c.id), "Crop Bottom", c.crop_bottom or 0.0, 0.0, 0.49, ix, dy, iw, { default = 0.0 })
+                if cb_ch then c.crop_bottom = cb_v; changed = true end; dy = dy + cb_h
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+            end
 
             -- Custom Timeline Clip Color picker (8 studio colors + Auto reset)
             love.graphics.setFont(UI.fonts.xs)
@@ -2570,84 +3371,132 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             end
             dy = dy + 24
 
-            -- V1-010: Route Playback Speed & Reverse through authoritative Rust NLE commands (syncs linked audio + checks locks!)
-            local drag = Inspector._speed_drag
-            if drag and drag.clip_id ~= c.id then
-                Inspector._speed_drag = nil
-                drag = nil
-            end
-            local shown_sp = (drag and drag.value) or (c.speed or 1.0)
-            local sp, spch, sph = UI.slider("cp_sp", "Playback Speed", shown_sp, 0.25, 4.0, ix, dy, iw, { default = 1.0, suffix = "x", disabled = speed_st.locked })
-            if spch then
-                if UI.active_id == "cp_sp" and UI.down and not UI.released then
-                    Inspector._speed_drag = { clip_id = c.id, track_id = clip_tid, value = sp }
-                else
+            -- TIMING & FADES + Speed/Reverse + Source Links + Transition In (non-Null)
+            if not is_null then
+                UI.dotted_hline(ix, dy + 2, iw); dy = dy + 8
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_dim)
+                love.graphics.print("TIMING & FADES", ix, dy); dy = dy + 16
+
+                local fi_v, fi_ch, fi_h = UI.slider("cp_fin_" .. tostring(c.id), "Fade In (f)", c.fade_in or 0, 0, 120, ix, dy, iw, { int = true, default = 0, suffix = " f" })
+                if fi_ch then c.fade_in = math.floor(fi_v + 0.5); changed = true end; dy = dy + fi_h
+                local fo_v, fo_ch, fo_h = UI.slider("cp_fout_" .. tostring(c.id), "Fade Out (f)", c.fade_out or 0, 0, 120, ix, dy, iw, { int = true, default = 0, suffix = " f" })
+                if fo_ch then c.fade_out = math.floor(fo_v + 0.5); changed = true end; dy = dy + fo_h
+
+                local lp_v, lp_ch, lp_h = UI.toggle("cp_loop_" .. tostring(c.id), "Loop Clip", c.loop_media == true, ix, dy, iw, {
+                    tooltip = "Loop clip source frames continuously when extended past source duration",
+                })
+                if lp_ch then c.loop_media = lp_v; changed = true end; dy = dy + lp_h
+
+                local frz_on = (c.freeze_frame ~= nil)
+                local fz_v, fz_ch, fz_h = UI.toggle("cp_frz_" .. tostring(c.id), "Hold / Freeze Frame", frz_on, ix, dy, iw, {
+                    tooltip = "Hold a single source frame across the clip duration",
+                })
+                if fz_ch then
+                    if fz_v then
+                        c.freeze_frame = math.max(0, math.floor((c.in_frame or 0) + math.max(0, cur_f - (c.timeline_start or 0))))
+                    else
+                        c.freeze_frame = nil
+                    end
+                    frz_on = (c.freeze_frame ~= nil)
+                    changed = true
+                end
+                dy = dy + fz_h
+
+                if frz_on then
+                    local max_ff = math.max(1, (c.source_frames or c.out_frame or 300) - 1, c.freeze_frame or 0)
+                    local ff_v, ff_ch, ff_h = UI.slider("cp_frzf_" .. tostring(c.id), "Freeze Frame #", c.freeze_frame or 0, 0, max_ff, ix, dy, iw, { int = true, default = 0, suffix = " f" })
+                    if ff_ch then c.freeze_frame = math.floor(ff_v + 0.5); changed = true end
+                    dy = dy + ff_h
+                end
+
+                -- V1-010: Route Playback Speed & Reverse through authoritative Rust NLE commands (syncs linked audio + checks locks!)
+                local drag = Inspector._speed_drag
+                if drag and drag.clip_id ~= c.id then
                     Inspector._speed_drag = nil
+                    drag = nil
+                end
+                local shown_sp = (drag and drag.value) or (c.speed or 1.0)
+                local sp, spch, sph = UI.slider("cp_sp", "Playback Speed", shown_sp, 0.25, 4.0, ix, dy, iw, { default = 1.0, suffix = "x", disabled = speed_st.locked })
+                if spch then
+                    if UI.active_id == "cp_sp" and UI.down and not UI.released then
+                        Inspector._speed_drag = { clip_id = c.id, track_id = clip_tid, value = sp }
+                    else
+                        Inspector._speed_drag = nil
+                        dispatch("nle.command", {
+                            op = "set_clip_speed",
+                            track_id = clip_tid,
+                            clip_id = c.id,
+                            speed = sp,
+                        })
+                    end
+                elseif Inspector._speed_drag and Inspector._speed_drag.clip_id == c.id and (UI.released or (not UI.down and UI.active_id ~= "cp_sp")) then
+                    local final_sp = Inspector._speed_drag.value
+                    local final_tid = Inspector._speed_drag.track_id
+                    Inspector._speed_drag = nil
+                    if math.abs(final_sp - (c.speed or 1.0)) > 1e-4 then
+                        dispatch("nle.command", {
+                            op = "set_clip_speed",
+                            track_id = final_tid,
+                            clip_id = c.id,
+                            speed = final_sp,
+                        })
+                    end
+                end
+                dy = dy + sph
+
+                local rv, rvch, rvh = UI.toggle("cp_rev", "Reverse Clip", c.reverse == true, ix, dy, iw, { disabled = speed_st.locked })
+                if rvch then
                     dispatch("nle.command", {
-                        op = "set_clip_speed",
+                        op = "set_clip_reverse",
                         track_id = clip_tid,
                         clip_id = c.id,
-                        speed = sp,
+                        reverse = rv,
                     })
                 end
-            elseif Inspector._speed_drag and Inspector._speed_drag.clip_id == c.id and (UI.released or (not UI.down and UI.active_id ~= "cp_sp")) then
-                local final_sp = Inspector._speed_drag.value
-                local final_tid = Inspector._speed_drag.track_id
-                Inspector._speed_drag = nil
-                if math.abs(final_sp - (c.speed or 1.0)) > 1e-4 then
-                    dispatch("nle.command", {
-                        op = "set_clip_speed",
-                        track_id = final_tid,
-                        clip_id = c.id,
-                        speed = final_sp,
-                    })
+                dy = dy + rvh + 2
+
+                -- UX-23: Explicit status / consequence note for Playback Speed & Reverse
+                local sp_note = speed_st.locked and speed_st.lock_reason
+                    or (speed_st.has_linked_audio
+                        and "Linked audio synced atomically; timeline duration scales inversely with speed."
+                        or "Timeline duration scales inversely with speed; linked audio syncs atomically when present.")
+                love.graphics.setFont(UI.fonts.xs)
+                local _, sp_lines = UI.fonts.xs:getWrap(sp_note, iw - 10)
+                local sp_nh = math.max(20, #sp_lines * (UI.fonts.xs:getHeight() + 2) + 8)
+                UI.set_color(speed_st.locked and UI.theme.warn_bg or UI.theme.bg)
+                love.graphics.rectangle("fill", ix, dy, iw, sp_nh)
+                if speed_st.locked then
+                    UI.solid_rect_outline(ix, dy, iw, sp_nh, UI.theme.warn)
+                else
+                    UI.dotted_rect(ix, dy, iw, sp_nh)
                 end
-            end
-            dy = dy + sph
+                UI.set_color(speed_st.locked and UI.theme.warn or UI.theme.text_muted)
+                love.graphics.printf(sp_note, ix + 5, dy + 4, iw - 10, "left")
+                dy = dy + sp_nh + 8
 
-            local rv, rvch, rvh = UI.toggle("cp_rev", "Reverse Clip", c.reverse == true, ix, dy, iw, { disabled = speed_st.locked })
-            if rvch then
-                dispatch("nle.command", {
-                    op = "set_clip_reverse",
-                    track_id = clip_tid,
-                    clip_id = c.id,
-                    reverse = rv,
-                })
-            end
-            dy = dy + rvh + 2
-
-            -- UX-23: Explicit status / consequence note for Playback Speed & Reverse
-            local sp_note = speed_st.locked and speed_st.lock_reason
-                or (speed_st.has_linked_audio
-                    and "Linked audio synced atomically; timeline duration scales inversely with speed."
-                    or "Timeline duration scales inversely with speed; linked audio syncs atomically when present.")
-            love.graphics.setFont(UI.fonts.xs)
-            local _, sp_lines = UI.fonts.xs:getWrap(sp_note, iw - 10)
-            local sp_nh = math.max(20, #sp_lines * (UI.fonts.xs:getHeight() + 2) + 8)
-            UI.set_color(speed_st.locked and UI.theme.warn_bg or UI.theme.bg)
-            love.graphics.rectangle("fill", ix, dy, iw, sp_nh)
-            if speed_st.locked then
-                UI.solid_rect_outline(ix, dy, iw, sp_nh, UI.theme.warn)
-            else
-                UI.dotted_rect(ix, dy, iw, sp_nh)
-            end
-            UI.set_color(speed_st.locked and UI.theme.warn or UI.theme.text_muted)
-            love.graphics.printf(sp_note, ix + 5, dy + 4, iw - 10, "left")
-            dy = dy + sp_nh + 8
-
-            if c.clip_kind == "composition" and c.source_comp_id then
-                if UI.button("cp_edit_src", UI.truncate(UI.fonts.xs, "Edit Source Composition in Image…", math.max(0, iw - 12)), ix, dy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
-                    dispatch("comp.edit_source", c.source_comp_id)
+                if c.source_comp_id and c.source_comp_id ~= "" then
+                    local edit_src_lbl = UI.fit_label(UI.fonts.xs, iw - 12, "Edit in Image Editor", "Edit Source")
+                    if UI.button("cp_edit_src", edit_src_lbl, ix, dy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Open the linked composition in Image Editor (live 2-way synced)" }) then
+                        dispatch("comp.edit_source", { comp_id = c.source_comp_id, clip_id = c.id })
+                    end
+                    dy = dy + 32
+                    local uniq_lbl = UI.fit_label(UI.fonts.xs, iw - 12, "Make Unique Composition Copy", "Make Unique Copy", "Make Unique")
+                    if UI.button("cp_make_uniq", uniq_lbl, ix, dy, iw, 26, { font = UI.fonts.xs, align = "center", tooltip = "Duplicate composition so edits only affect this clip" }) then
+                        dispatch("comp.make_unique", { track_idx = target.track_idx or 0, clip_id = c.id })
+                    end
+                    dy = dy + 32
+                elseif c.path and c.path ~= "" then
+                    local lnk_lbl = UI.fit_label(UI.fonts.xs, iw - 12, "Link to Image Editor", "Link to Image")
+                    if UI.button("cp_link_src", lnk_lbl, ix, dy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Link this clip two-way with Image Editor so effects stay synced" }) then
+                        dispatch("comp.link_clip", { clip_id = c.id })
+                    end
+                    dy = dy + 32
                 end
-                dy = dy + 32
-                if UI.button("cp_make_uniq", UI.truncate(UI.fonts.xs, "Make Unique Composition Copy", math.max(0, iw - 12)), ix, dy, iw, 26, { font = UI.fonts.xs, align = "center" }) then
-                    dispatch("comp.make_unique", { track_idx = target.track_idx or 0, clip_id = c.id })
-                end
-                dy = dy + 32
-            end
 
-            -- Collapsible Transition In section (all built-in + 11 Glitch Transitions)
-            dy = draw_clip_transition_section(c, clip_tid, speed_st.locked, ix, dy + 4, iw, dispatch)
+                -- Collapsible Transition In section (all built-in + 11 Glitch Transitions)
+                dy = draw_clip_transition_section(c, clip_tid, speed_st.locked, ix, dy + 4, iw, dispatch)
+            end
         else
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
@@ -2658,11 +3507,12 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
         end
 
     elseif Inspector.tab == "mask" then
-        local mask_owner = target.layer
+        local mask_owner = target.layer or (target.clip and target.clip.clip_kind ~= "null" and target.clip or nil)
         if mask_owner then
             mask_owner.mask = mask_owner.mask or { shape = "none", x = 0.5, y = 0.5, width = 0.6, height = 0.6, feather = 0.05, invert = false }
             local m = mask_owner.mask
-            local ms, msch, msh = UI.switcher("mk_sh", "Layer Mask Mode", MASK_SHAPES, m.shape or "none", ix, dy, iw)
+            local mask_lbl = (target.clip and not target.layer) and "Clip Mask Mode" or "Layer Mask Mode"
+            local ms, msch, msh = UI.switcher("mk_sh", mask_lbl, MASK_SHAPES, m.shape or "none", ix, dy, iw)
             if msch then m.shape = ms; changed = true end
             dy = dy + msh + 4
             if m.shape and m.shape ~= "none" then
@@ -2688,7 +3538,7 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
         else
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
-            local msg = "Select a layer to author Rect/Ellipse/Luma/Chroma masks."
+            local msg = "Select a layer or video clip to author Rect/Ellipse/Luma/Chroma masks."
             local _, mlines = UI.fonts.xs:getWrap(msg, math.max(40, iw))
             love.graphics.printf(msg, ix, dy + 6, iw, "left")
             dy = dy + 6 + math.max(1, #mlines) * (UI.fonts.xs:getHeight() + 2) + 8
@@ -2719,19 +3569,21 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             { id = "ink_hatch_sweep",    label = "Engraving Hatch Sweep" },
             { id = "rgb_phase_dance",    label = "RGB Chromatic Orbit" },
         }) do
-            if UI.button("qm_mp_" .. mp.id, UI.truncate(UI.fonts.xs, "+ " .. mp.label, math.max(0, iw - 12)), ix, dy, iw, 24, { font = UI.fonts.xs }) then
+            if UI.button("qm_mp_" .. mp.id, "+ " .. mp.label, ix, dy, iw, 24, { font = UI.fonts.xs, allow_truncate = true, tooltip = "Apply seamless loop preset: " .. mp.label }) then
                 dispatch("motion.apply_preset_by_id", { id = mp.id })
             end
             dy = dy + 28
         end
 
         dy = dy + 4
-        if UI.button("qm_open_motion", UI.truncate(UI.fonts.xs, "Open Video Animation & Curves →", math.max(0, iw - 12)), ix, dy, iw, 26, { font = UI.fonts.xs, align = "center" }) then
+        local open_mot_lbl = UI.fit_label(UI.fonts.xs, iw - 12, "Open Video Animation & Curves →", "Open Animation & Curves →", "Open Animation →")
+        if UI.button("qm_open_motion", open_mot_lbl, ix, dy, iw, 26, { font = UI.fonts.xs, align = "center" }) then
             dispatch("workspace.video_anim")
         end
         dy = dy + 32
 
-        if UI.button("qm_validate", UI.truncate(UI.fonts.xs, "Validate Seamless Loop Seam", math.max(0, iw - 12)), ix, dy, iw, 26, { font = UI.fonts.xs, align = "center" }) then
+        local val_lbl = UI.fit_label(UI.fonts.xs, iw - 12, "Validate Seamless Loop Seam", "Validate Loop Seam", "Validate Loop")
+        if UI.button("qm_validate", val_lbl, ix, dy, iw, 26, { font = UI.fonts.xs, align = "center" }) then
             dispatch("motion.validate_loop")
         end
         dy = dy + 32
@@ -2767,7 +3619,7 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             local comp_name = source_comp.name or source_comp.comp_id or "Artwork"
             source_comp.layers = source_comp.layers or {}
             source_comp.master_fx = source_comp.master_fx or {}
-            local clip_list = target.effects or {}
+            local clip_list = target.clip_effects or (target.clip and target.clip.effects) or {}
             local flat_layers = collect_comp_layers_flat(source_comp.layers, 0, {}, {})
 
             local active_fx = nil
@@ -2854,9 +3706,51 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             love.graphics.print(link_badge, right_x, dy + 6)
             UI.set_color(UI.theme.accent or UI.theme.text)
             local src_prefix = Inspector.source_expanded and "[-] " or "[+] "
-            local src_lbl = (iw < 250) and (src_prefix .. "SRC · " .. comp_name) or (src_prefix .. "SOURCE ARTWORK · " .. comp_name)
+            local src_lbl = (iw < 250) and (src_prefix .. "SYNCED · " .. comp_name) or (src_prefix .. "LINKED ARTWORK · " .. comp_name)
             love.graphics.print(UI.truncate(UI.fonts.xs, src_lbl, math.max(0, right_x - left_x - 4)), left_x, dy + 6)
             dy = dy + hdr_h + 5
+
+            -- Primary [+ Add Effect…] adds straight into the live-synced Image/Video composition!
+            local add_main_w = math.max(88, iw - 74)
+            local edit_img_w = iw - add_main_w - 4
+            local add_main_lbl = UI.fit_label(UI.fonts.xs, add_main_w - 8, "+ Add Effect…", "+ Add FX…")
+            if UI.button("insp_add_synced_fx", add_main_lbl, ix, dy, add_main_w, 26, {
+                primary = true, font = UI.fonts.xs, align = "center",
+                tooltip = "Add Effect synced two-way with Image Editor (" .. tostring(target.breadcrumb or comp_name) .. ")",
+            }) then
+                local frozen_synced = {
+                    comp_id = source_comp.comp_id,
+                    clip_id = clip_id,
+                    scope = target.scope,
+                    owner_id = target.owner_id or 0,
+                    breadcrumb = target.breadcrumb or comp_name,
+                }
+                Popovers.open_effect_picker({ x = ix, y = dy, w = add_main_w, h = 26 }, frozen_synced, state)
+            end
+            local img_btn_lbl = UI.fit_label(UI.fonts.xs, edit_img_w - 6, "Image ->", "Image")
+            if UI.button("insp_open_img_src", img_btn_lbl, ix + add_main_w + 4, dy, edit_img_w, 26, {
+                ghost = true, font = UI.fonts.xs, align = "center",
+                tooltip = "Open this exact clip & effect stack in Image Editor",
+            }) then
+                dispatch("comp.edit_source", { comp_id = source_comp.comp_id, clip_id = clip_id })
+            end
+            dy = dy + 30
+
+            local cfx_w = math.floor((iw - 4) * 0.5)
+            local pfx_w = iw - cfx_w - 4
+            if UI.button("insp_copy_fx_lnk", "Copy FX", ix, dy, cfx_w, 21, {
+                ghost = true, font = UI.fonts.xs, align = "center",
+                tooltip = "Copy this target's FX Stack to clipboard",
+            }) then
+                dispatch("nle.copy_fx")
+            end
+            if UI.button("insp_paste_fx_lnk", "Paste FX", ix + cfx_w + 4, dy, pfx_w, 21, {
+                ghost = true, font = UI.fonts.xs, align = "center",
+                tooltip = "Paste copied FX Stack onto this target",
+            }) then
+                dispatch("nle.paste_fx")
+            end
+            dy = dy + 26
 
             if Inspector.source_expanded then
                 -- Every layer recursively (including Group children, cycle-safe!)
@@ -2997,24 +3891,26 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
             UI.dotted_hline(ix, dy, iw)
             dy = dy + 8
 
-            -- SECTION 2: CLIP FX (N) — additional processing after source
+            -- SECTION 2: CLIP-ONLY OVERRIDE FX (N) — optional per-clip processing not mirrored to Image Editor
+            local show_clip_fx = Inspector.clip_fx_expanded or (#clip_list > 0)
             local cf_hdr_h = 24
             UI.set_color(UI.theme.surface_hi)
             love.graphics.rectangle("fill", ix, dy, iw, cf_hdr_h)
             UI.dotted_rect(ix, dy, iw, cf_hdr_h)
             local cf_hov = UI.in_rect(ix, dy, iw, cf_hdr_h) and UI.active_id == nil
             if cf_hov and UI.pressed then
-                Inspector.clip_fx_expanded = not Inspector.clip_fx_expanded
+                Inspector.clip_fx_expanded = not show_clip_fx
             end
             love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(UI.theme.text)
-            local cf_prefix = Inspector.clip_fx_expanded and "[-] " or "[+] "
-            local cf_title = cf_prefix .. string.format("CLIP FX (%d) — additional processing after source", #clip_list)
+            UI.set_color(UI.theme.text_dim)
+            local cf_prefix = show_clip_fx and "[-] " or "[+] "
+            local cf_title = cf_prefix .. string.format("CLIP-ONLY OVERRIDE FX (%d)", #clip_list)
             love.graphics.print(UI.truncate(UI.fonts.xs, cf_title, iw - 10), ix + 6, dy + 5)
             dy = dy + cf_hdr_h + 5
 
-            if Inspector.clip_fx_expanded then
-                if UI.button("insp_add_clip_fx", "+ Add Effect… (to clip)", ix, dy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Add an additional effect on top of the source composition for this clip only" }) then
+            if show_clip_fx then
+                local ov_lbl = UI.fit_label(UI.fonts.xs, iw - 10, "+ Add Clip-Only Override…", "+ Clip Override…")
+                if UI.button("insp_add_clip_fx", ov_lbl, ix, dy, iw, 24, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Add an optional override effect that applies only to this timeline clip (not synced to Image Editor)" }) then
                     local frozen_clip_target = {
                         comp_id = nil,
                         clip_id = clip_id,
@@ -3022,15 +3918,15 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
                         owner_id = clip_id,
                         breadcrumb = target.breadcrumb or "Clip",
                     }
-                    Popovers.open_effect_picker({ x = ix, y = dy, w = iw, h = 26 }, frozen_clip_target, state)
+                    Popovers.open_effect_picker({ x = ix, y = dy, w = iw, h = 24 }, frozen_clip_target, state)
                 end
-                dy = dy + 31
+                dy = dy + 29
 
                 if #clip_list == 0 then
                     love.graphics.setFont(UI.fonts.xs)
                     UI.set_color(UI.theme.text_muted)
-                    love.graphics.printf("No additional Clip FX. Source artwork effects above already render live.", ix + 2, dy, iw - 4, "left")
-                    local _, cl_w = UI.fonts.xs:getWrap("No additional Clip FX. Source artwork effects above already render live.", iw - 4)
+                    love.graphics.printf("No clip-only overrides. Use + Add Effect above for two-way synced Image & Video FX.", ix + 2, dy, iw - 4, "left")
+                    local _, cl_w = UI.fonts.xs:getWrap("No clip-only overrides. Use + Add Effect above for two-way synced Image & Video FX.", iw - 4)
                     dy = dy + #cl_w * (UI.fonts.xs:getHeight() + 2) + 6
                 else
                     for eidx, fx in ipairs(clip_list) do
@@ -3079,9 +3975,9 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
                 fx_list = list,
             }
 
-            -- FU-T16: Clear 1-line note when a Video media clip has no linked editable artwork (Original / Snapshot)
+            -- Clear note + 1-click link action when a legacy / Original / Snapshot clip has no linked composition
             if is_video_ws and is_orig_or_snap then
-                local note_txt = "No linked editable artwork (Original / Snapshot clip). Clip FX below apply on top of media."
+                local note_txt = "Unlinked media clip (Original / Snapshot). Link it to edit live two-way in Image Editor."
                 love.graphics.setFont(UI.fonts.xs)
                 local _, nw = UI.fonts.xs:getWrap(note_txt, iw - 12)
                 local nh = math.max(22, #nw * (UI.fonts.xs:getHeight() + 2) + 8)
@@ -3090,7 +3986,14 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
                 UI.dotted_rect(ix, dy, iw, nh)
                 UI.set_color(UI.theme.text_muted)
                 love.graphics.printf(note_txt, ix + 6, dy + 4, iw - 12, "left")
-                dy = dy + nh + 6
+                dy = dy + nh + 5
+                if target.clip and target.clip.path and target.clip.path ~= "" then
+                    local lnk_lbl = UI.fit_label(UI.fonts.xs, iw - 10, "Link to Image Editor", "Link to Image")
+                    if UI.button("insp_link_clip_btn", lnk_lbl, ix, dy, iw, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Create a two-way synced Image Editor composition for this clip (migrates existing Clip FX)" }) then
+                        dispatch("comp.link_clip", { clip_id = clip_id_std })
+                    end
+                    dy = dy + 27
+                end
             end
 
             -- UX-01 / FU-17: ONE local primary [+ Add Effect…] button opening anchored Popover (NEVER hijacks left dock!)
@@ -3107,7 +4010,27 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
                 }
                 Popovers.open_effect_picker({ x = ix, y = dy, w = iw, h = 26 }, frozen_target, state)
             end
-            dy = dy + 32
+            dy = dy + 30
+
+            if is_video_ws then
+                local cfx_w = math.floor((iw - 4) * 0.5)
+                local pfx_w = iw - cfx_w - 4
+                if UI.button("insp_copy_fx_std", "Copy FX", ix, dy, cfx_w, 21, {
+                    ghost = true, font = UI.fonts.xs, align = "center",
+                    tooltip = "Copy this target's FX Stack to clipboard",
+                }) then
+                    dispatch("nle.copy_fx")
+                end
+                if UI.button("insp_paste_fx_std", "Paste FX", ix + cfx_w + 4, dy, pfx_w, 21, {
+                    ghost = true, font = UI.fonts.xs, align = "center",
+                    tooltip = "Paste copied FX Stack onto this target",
+                }) then
+                    dispatch("nle.paste_fx")
+                end
+                dy = dy + 26
+            else
+                dy = dy + 2
+            end
 
             if #list == 0 then
                 love.graphics.setFont(UI.fonts.xs)
@@ -3163,6 +4086,15 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
     UI.pop_clip()
     local total_h = (dy - y0) + 24
     Inspector._max_scroll = math.max(0, total_h - body_h)
+    local cur_reveal_key = (Inspector._reveal_section ~= nil and target and target.clip)
+        and (tostring(target.clip.id) .. ":" .. tostring(Inspector._reveal_section))
+        or nil
+    if cur_reveal_key ~= Inspector._last_reveal_key then
+        Inspector._last_reveal_key = cur_reveal_key
+        if reveal_target_y ~= nil then
+            Inspector.scroll = math.max(0, math.min(Inspector._max_scroll, reveal_target_y - 10))
+        end
+    end
     Inspector.scroll = math.max(0, math.min(Inspector._max_scroll, Inspector.scroll))
     Inspector._rect = { x = x, y = body_y, w = w, h = body_h }
 

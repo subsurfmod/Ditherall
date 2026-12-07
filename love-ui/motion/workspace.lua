@@ -2,9 +2,10 @@
 -- Tabs inside Video bottom dock: Timeline | Keyframes | Curves | Drivers & Loop
 -- Uses authoritative Rust FFI evaluation (`sample_property_curve`, `eval_effect_channels`,
 -- `check_recipe_compat`, `list_animatable_properties`) with canonical `comp_id`/`clip_id` routing.
-local UI       = require("lib.ui")
-local json     = require("lib.json")
-local Popovers = require("widgets.popovers")
+local UI        = require("lib.ui")
+local json      = require("lib.json")
+local Popovers  = require("widgets.popovers")
+local KTimeline = require("editor.timeline")
 
 local MotionWS = {}
 
@@ -21,6 +22,14 @@ MotionWS._expr_sync_sig = nil
 MotionWS.selected_key_idx = 1
 MotionWS._drag_key = nil
 MotionWS._clipboard_ch = nil
+MotionWS._sel_clip_kf = nil        -- { clip_id, param, frame }
+MotionWS._sel_clip_param = nil     -- { clip_id, param }
+MotionWS._drag_clip_kf = nil       -- active drag state for clip keyframes (dopesheet or curve)
+MotionWS._clip_kf_clipboard = nil  -- { param, value, easing }
+MotionWS._curves_target_mode = nil -- "clip" | "effect" | nil
+MotionWS._curves_tree_scroll = 0
+MotionWS._curves_tree_max_scroll = 0
+MotionWS._curves_tree_rect = nil
 MotionWS.driver_scroll = 0
 MotionWS.recipe_scroll = 0
 MotionWS.keyframes_scroll = 0
@@ -46,6 +55,345 @@ MotionWS._recipe_cache = {}
 MotionWS._recipe_cache_rev = nil
 MotionWS._props_cache = {}
 MotionWS._props_cache_rev = nil
+
+local CLIP_KEYFRAME_PROPS = {
+    { param = "opacity",      label = "Opacity",    min = 0.0,    max = 1.0,   default = 1.0, fmt = "%.2f", unit = "" },
+    { param = "pos_x",        label = "Position X", min = -1.0,   max = 1.0,   default = 0.0, fmt = "%.3f", unit = "" },
+    { param = "pos_y",        label = "Position Y", min = -1.0,   max = 1.0,   default = 0.0, fmt = "%.3f", unit = "" },
+    { param = "scale",        label = "Scale",      min = 0.1,    max = 4.0,   default = 1.0, fmt = "%.2f", unit = "x" },
+    { param = "scale_x",      label = "Scale X",    min = 0.1,    max = 4.0,   default = 1.0, fmt = "%.2f", unit = "x" },
+    { param = "scale_y",      label = "Scale Y",    min = 0.1,    max = 4.0,   default = 1.0, fmt = "%.2f", unit = "x" },
+    { param = "rotation_deg", label = "Rotation",   min = -360.0, max = 360.0, default = 0.0, fmt = "%.1f", unit = "°" },
+    { param = "anchor_x",     label = "Anchor X",   min = 0.0,    max = 1.0,   default = 0.5, fmt = "%.2f", unit = "" },
+    { param = "anchor_y",     label = "Anchor Y",   min = 0.0,    max = 1.0,   default = 0.5, fmt = "%.2f", unit = "" },
+}
+
+local CLIP_PROP_BY_PARAM = {}
+for _, cp in ipairs(CLIP_KEYFRAME_PROPS) do
+    CLIP_PROP_BY_PARAM[cp.param] = cp
+end
+
+local function resolve_selected_video_clip(state)
+    local nle = state and state.nle
+    local cid = KTimeline.selected_clip_id
+    if not nle or cid == nil then return nil, nil end
+    local tracks = KTimeline.get_active_tracks(nle)
+    for _, tr in ipairs(tracks) do
+        for _, cl in ipairs(tr.clips or {}) do
+            if cl.id == cid then return cl, tr end
+        end
+    end
+    return nil, nil
+end
+
+local function find_clip_kf_track(clip, param, create)
+    if not clip or not param then return nil, nil end
+    if type(clip.keyframes) == "table" then
+        for ti, ktr in ipairs(clip.keyframes) do
+            if ktr.param == param then
+                ktr.keyframes = ktr.keyframes or json.array({})
+                json.array(ktr.keyframes)
+                return ktr, ti
+            end
+        end
+    end
+    if not create then return nil, nil end
+    clip.keyframes = clip.keyframes or json.array({})
+    json.array(clip.keyframes)
+    local ktr = { param = param, keyframes = json.array({}) }
+    clip.keyframes[#clip.keyframes + 1] = ktr
+    return ktr, #clip.keyframes
+end
+
+local function cleanup_empty_clip_kf_tracks(clip)
+    if not clip or type(clip.keyframes) ~= "table" then return end
+    for i = #clip.keyframes, 1, -1 do
+        local ktr = clip.keyframes[i]
+        if not ktr or type(ktr.keyframes) ~= "table" or #ktr.keyframes == 0 then
+            table.remove(clip.keyframes, i)
+        end
+    end
+    json.array(clip.keyframes)
+end
+
+local function sort_clip_keyframes(ktr)
+    if not ktr or type(ktr.keyframes) ~= "table" then return end
+    table.sort(ktr.keyframes, function(a, b) return (a.frame or 0) < (b.frame or 0) end)
+    json.array(ktr.keyframes)
+end
+
+local function eval_clip_kf_easing(raw_t, easing)
+    local t = math.max(0.0, math.min(1.0, raw_t))
+    if easing == "Step" then
+        return 0.0
+    elseif easing == "Linear" then
+        return t
+    elseif easing == "EaseIn" then
+        return t * t * t
+    elseif easing == "EaseOut" then
+        local inv = 1.0 - t
+        return 1.0 - inv * inv * inv
+    else
+        -- EaseInOut / Bezier default smooth S-curve matching rust-core/src/keyframes.rs
+        if t < 0.5 then
+            return 4.0 * t * t * t
+        else
+            local inv = -2.0 * t + 2.0
+            return 1.0 - (inv * inv * inv) * 0.5
+        end
+    end
+end
+
+local function eval_clip_param_at(clip, param, frame)
+    local pdef = CLIP_PROP_BY_PARAM[param]
+    local base_v = (clip and tonumber(clip[param])) or (pdef and pdef.default) or 0.0
+    local ktr = find_clip_kf_track(clip, param, false)
+    if not ktr or not ktr.keyframes or #ktr.keyframes == 0 then
+        return base_v
+    end
+    local sorted = {}
+    for i, k in ipairs(ktr.keyframes) do sorted[i] = k end
+    table.sort(sorted, function(a, b) return (a.frame or 0) < (b.frame or 0) end)
+    if frame <= (sorted[1].frame or 0) then return tonumber(sorted[1].value) or base_v end
+    local last = sorted[#sorted]
+    if frame >= (last.frame or 0) then return tonumber(last.value) or base_v end
+    for i = 1, #sorted - 1 do
+        local a, b = sorted[i], sorted[i + 1]
+        local af, bf = a.frame or 0, b.frame or 0
+        if frame >= af and frame <= bf then
+            if bf <= af then return tonumber(b.value) or base_v end
+            if a.easing == "Step" then
+                return (frame >= bf) and (tonumber(b.value) or base_v) or (tonumber(a.value) or base_v)
+            end
+            local raw_t = (frame - af) / (bf - af)
+            local et = eval_clip_kf_easing(raw_t, a.easing or "EaseInOut")
+            local av = tonumber(a.value) or base_v
+            local bv = tonumber(b.value) or base_v
+            return av + (bv - av) * et
+        end
+    end
+    return tonumber(last.value) or base_v
+end
+
+local function find_active_clip_kf(clip, cur_f, preferred_param)
+    if not clip then return nil, nil, nil, nil end
+    local sk = MotionWS._sel_clip_kf
+    if sk and sk.clip_id == clip.id and (not preferred_param or sk.param == preferred_param) then
+        local ktr = find_clip_kf_track(clip, sk.param, false)
+        if ktr and ktr.keyframes then
+            for ki, k in ipairs(ktr.keyframes) do
+                if math.abs((k.frame or 0) - (sk.frame or -1)) < 0.5 then
+                    return ktr, ki, k, sk.param
+                end
+            end
+        end
+    end
+    local check_param = preferred_param or (MotionWS._sel_clip_param and MotionWS._sel_clip_param.clip_id == clip.id and MotionWS._sel_clip_param.param) or nil
+    if check_param then
+        local ktr = find_clip_kf_track(clip, check_param, false)
+        if ktr and ktr.keyframes then
+            for ki, k in ipairs(ktr.keyframes) do
+                if math.abs((k.frame or 0) - cur_f) < 0.5 then
+                    return ktr, ki, k, check_param
+                end
+            end
+        end
+    end
+    if not preferred_param and type(clip.keyframes) == "table" then
+        for _, ktr in ipairs(clip.keyframes) do
+            for ki, k in ipairs(ktr.keyframes or {}) do
+                if math.abs((k.frame or 0) - cur_f) < 0.5 then
+                    return ktr, ki, k, ktr.param
+                end
+            end
+        end
+    end
+    return nil, nil, nil, nil
+end
+
+local function toggle_clip_kf_at(clip, param, frame, dispatch)
+    if not clip or not param then return end
+    local f_int = math.max(0, math.floor((frame or 0) + 0.5))
+    local ktr = find_clip_kf_track(clip, param, false)
+    if ktr and ktr.keyframes then
+        for ki, k in ipairs(ktr.keyframes) do
+            if math.abs((k.frame or 0) - f_int) < 0.5 then
+                table.remove(ktr.keyframes, ki)
+                cleanup_empty_clip_kf_tracks(clip)
+                if MotionWS._sel_clip_kf and MotionWS._sel_clip_kf.clip_id == clip.id
+                    and MotionWS._sel_clip_kf.param == param
+                    and math.abs((MotionWS._sel_clip_kf.frame or -1) - f_int) < 0.5
+                then
+                    MotionWS._sel_clip_kf = nil
+                end
+                dispatch("nle.commit_live")
+                return
+            end
+        end
+    end
+    local val = eval_clip_param_at(clip, param, f_int)
+    local trk = find_clip_kf_track(clip, param, true)
+    trk.keyframes[#trk.keyframes + 1] = {
+        frame = f_int,
+        value = val,
+        easing = "EaseInOut",
+    }
+    sort_clip_keyframes(trk)
+    MotionWS._sel_clip_kf = { clip_id = clip.id, param = param, frame = f_int }
+    MotionWS._sel_clip_param = { clip_id = clip.id, param = param }
+    dispatch("nle.commit_live")
+end
+
+local CLIP_CORE_PARAMS = {
+    opacity      = true,
+    pos_x        = true,
+    pos_y        = true,
+    scale        = true,
+    rotation_deg = true,
+}
+
+local function clip_allows_param(clip, param)
+    if not clip or not param then return false end
+    if clip.clip_kind == "adjustment" then
+        return param == "opacity"
+    end
+    return CLIP_PROP_BY_PARAM[param] ~= nil
+end
+
+local function clip_has_kf_at(ktr, frame)
+    if not ktr or type(ktr.keyframes) ~= "table" then return false end
+    local f_int = math.max(0, math.floor((frame or 0) + 0.5))
+    for _, k in ipairs(ktr.keyframes) do
+        if math.abs((k.frame or 0) - f_int) < 0.5 then
+            return true
+        end
+    end
+    return false
+end
+
+local function get_visible_clip_props(clip, only_animated)
+    local out = {}
+    local keyed_count = 0
+    if not clip then return out, 0 end
+    for _, cp in ipairs(CLIP_KEYFRAME_PROPS) do
+        if clip_allows_param(clip, cp.param) then
+            local ktr = find_clip_kf_track(clip, cp.param, false)
+            local cnt = (ktr and ktr.keyframes) and #ktr.keyframes or 0
+            if cnt > 0 then keyed_count = keyed_count + 1 end
+            if only_animated then
+                if cnt > 0 then
+                    out[#out + 1] = { cp = cp, ktr = ktr, key_count = cnt }
+                end
+            else
+                if CLIP_CORE_PARAMS[cp.param] or cnt > 0 then
+                    out[#out + 1] = { cp = cp, ktr = ktr, key_count = cnt }
+                end
+            end
+        end
+    end
+    return out, keyed_count
+end
+
+local function first_keyed_clip_param(clip)
+    if not clip then return nil end
+    for _, cp in ipairs(CLIP_KEYFRAME_PROPS) do
+        if clip_allows_param(clip, cp.param) then
+            local ktr = find_clip_kf_track(clip, cp.param, false)
+            if ktr and ktr.keyframes and #ktr.keyframes > 0 then
+                return cp.param
+            end
+        end
+    end
+    return nil
+end
+
+local function apply_clip_kf_toolbar_action(act, clip, cur_f, preferred_param, state, dispatch)
+    if not act or not clip then return false end
+    if act == "prev" then
+        MotionWS.jump_keyframe(state, dispatch, -1)
+        return true
+    elseif act == "next" then
+        MotionWS.jump_keyframe(state, dispatch, 1)
+        return true
+    elseif act == "Linear" or act == "EaseIn" or act == "EaseOut" or act == "EaseInOut" or act == "Step" then
+        local ktr, _, k, param = find_active_clip_kf(clip, cur_f, preferred_param)
+        if ktr and k then
+            k.easing = act
+            MotionWS._sel_clip_kf = { clip_id = clip.id, param = param, frame = k.frame }
+            MotionWS._sel_clip_param = { clip_id = clip.id, param = param }
+            dispatch("nle.commit_live")
+            return true
+        elseif act == "EaseInOut" then
+            return MotionWS.apply_easy_ease(state, dispatch)
+        end
+        return false
+    elseif act == "copy" then
+        local _, _, k, param = find_active_clip_kf(clip, cur_f, preferred_param)
+        if k then
+            MotionWS._clip_kf_clipboard = {
+                param = param,
+                value = k.value,
+                easing = k.easing or "EaseInOut",
+            }
+            return true
+        end
+        return false
+    elseif act == "paste" then
+        local cb = MotionWS._clip_kf_clipboard
+        if not cb then return false end
+        local target_param = preferred_param
+        if not target_param and MotionWS._sel_clip_param and MotionWS._sel_clip_param.clip_id == clip.id then
+            target_param = MotionWS._sel_clip_param.param
+        end
+        if not target_param or not clip_allows_param(clip, target_param) then
+            target_param = cb.param
+        end
+        if not target_param or not clip_allows_param(clip, target_param) then
+            return false
+        end
+        local cp = CLIP_PROP_BY_PARAM[target_param]
+        local f_int = math.max(0, math.floor((cur_f or 0) + 0.5))
+        local val = tonumber(cb.value) or (cp and cp.default) or 0.0
+        if cp then
+            val = math.max(cp.min, math.min(cp.max, val))
+        end
+        local ktr = find_clip_kf_track(clip, target_param, true)
+        local replaced = false
+        for _, k in ipairs(ktr.keyframes) do
+            if math.abs((k.frame or 0) - f_int) < 0.5 then
+                k.value = val
+                k.easing = cb.easing or "EaseInOut"
+                replaced = true
+                break
+            end
+        end
+        if not replaced then
+            ktr.keyframes[#ktr.keyframes + 1] = {
+                frame = f_int,
+                value = val,
+                easing = cb.easing or "EaseInOut",
+            }
+        end
+        sort_clip_keyframes(ktr)
+        MotionWS._sel_clip_kf = { clip_id = clip.id, param = target_param, frame = f_int }
+        MotionWS._sel_clip_param = { clip_id = clip.id, param = target_param }
+        MotionWS._curves_target_mode = "clip"
+        dispatch("nle.commit_live")
+        return true
+    elseif act == "del" then
+        local ktr, ki = find_active_clip_kf(clip, cur_f, preferred_param)
+        if ktr and ki then
+            table.remove(ktr.keyframes, ki)
+            cleanup_empty_clip_kf_tracks(clip)
+            MotionWS._sel_clip_kf = nil
+            MotionWS._drag_clip_kf = nil
+            dispatch("nle.commit_live")
+            return true
+        end
+        return false
+    end
+    return false
+end
 
 -- Exact serde enum definitions verified against `rust-core/src/animation.rs`
 local DOMAIN_OPTS = {
@@ -374,6 +722,15 @@ local function find_effect_by_ref(state, ref)
         end
     elseif ns == "clip" then
         local cid = (oid ~= 0) and oid or ref.clip_id
+        for _, tr in ipairs(KTimeline.get_active_tracks(nle)) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if (not cid) or cl.id == cid then
+                    for _, fx in ipairs(cl.effects or {}) do
+                        if fx.id == eid then return fx end
+                    end
+                end
+            end
+        end
         for _, tr in ipairs(nle.tracks or {}) do
             for _, cl in ipairs(tr.clips or {}) do
                 if (not cid) or cl.id == cid then
@@ -384,6 +741,13 @@ local function find_effect_by_ref(state, ref)
             end
         end
     elseif ns == "track" then
+        for _, tr in ipairs(KTimeline.get_active_tracks(nle)) do
+            if tr.id == oid then
+                for _, fx in ipairs(tr.effects or {}) do
+                    if fx.id == eid then return fx end
+                end
+            end
+        end
         for _, tr in ipairs(nle.tracks or {}) do
             if tr.id == oid then
                 for _, fx in ipairs(tr.effects or {}) do
@@ -612,7 +976,7 @@ local function collect_eligible_effects(target, state)
 
     if target and target.valid then
         -- 1. Linked Source Artwork Composition layer FX + composition Master FX
-        if target.clip and target.clip.clip_kind == "composition" and target.clip.source_comp_id then
+        if target.clip and target.clip.source_comp_id and target.clip.source_comp_id ~= "" then
             local comp = find_comp_by_id(state, target.clip.source_comp_id)
             push_comp_effects(comp, clip_id)
         end
@@ -645,8 +1009,26 @@ local function collect_eligible_effects(target, state)
             })
         end
 
+        -- 2b. Optional Clip-Only Override FX when a linked clip also has per-clip overrides
+        if target.clip and t_ns ~= "clip" then
+            local cl_lbl = (target.clip.name and target.clip.name ~= "") and target.clip.name or "Clip Override"
+            for _, fx in ipairs(target.clip_effects or target.clip.effects or {}) do
+                push_fx({
+                    comp_id     = nil,
+                    clip_id     = clip_id,
+                    scope       = "clip",
+                    owner_id    = target.clip.id,
+                    effect_id   = fx.id,
+                    owner_label = cl_lbl,
+                    effect_name = fx.name or fx.kind or "Effect",
+                    is_source   = false,
+                    fx          = fx,
+                })
+            end
+        end
+
         -- 3. Parent Track FX when a Clip is selected
-        if t_ns == "clip" and target.track_id and nle then
+        if (t_ns == "clip" or target.clip ~= nil) and target.track_id and nle then
             for _, tr in ipairs(nle.tracks or {}) do
                 if tr.id == target.track_id then
                     local tr_lbl = "Track " .. ((tr.name and tr.name ~= "") and tr.name or tostring(tr.id))
@@ -723,7 +1105,7 @@ local function resolve_inspector_fx_ref(target, state, eligible_effects)
             local ref = clone_fx_ref(raw)
             ref.effect_name = (ref.effect_name and ref.effect_name ~= "" and ref.effect_name ~= "Effect")
                 and ref.effect_name or (fx.name or fx.kind or "Effect")
-            if not ref.clip_id and target and target.clip and target.clip.clip_kind == "composition"
+            if not ref.clip_id and target and target.clip and target.clip.source_comp_id
                 and ref.comp_id and target.clip.source_comp_id == ref.comp_id then
                 ref.clip_id = target.clip.id
             end
@@ -756,7 +1138,7 @@ local function sync_animation_dock_target(target, state, eligible_effects)
     if MotionWS.pinned then
         if MotionWS.pinned_ref and find_effect_by_ref(state, MotionWS.pinned_ref) then
             local pref = MotionWS.pinned_ref
-            if not pref.clip_id and target and target.clip and target.clip.clip_kind == "composition"
+            if not pref.clip_id and target and target.clip and target.clip.source_comp_id
                 and pref.comp_id and target.clip.source_comp_id == pref.comp_id then
                 pref.clip_id = target.clip.id
             end
@@ -860,7 +1242,7 @@ local function enrich_sel_with_context(sel, target, eligible_effects)
         local ns = norm_scope(sel.scope)
         if ns == "clip" and (sel.owner_id or 0) == target.clip.id then
             sel.clip_id = target.clip.id
-        elseif is_source_scope(sel.scope) and target.clip.clip_kind == "composition"
+        elseif is_source_scope(sel.scope) and target.clip.source_comp_id
             and (not sel.comp_id or sel.comp_id == target.clip.source_comp_id) then
             sel.clip_id = target.clip.id
             sel.comp_id = sel.comp_id or target.clip.source_comp_id
@@ -1358,10 +1740,12 @@ local function wrap_chip_row(id_prefix, items, active_val, x, y, w, opts)
             ghost = (not item.primary) and (not item.danger) and (not is_act),
             primary = item.primary,
             danger = item.danger,
+            disabled = item.disabled == true,
+            tooltip = item.tooltip,
             font = f,
             align = "center",
         }
-        if UI.button(id_prefix .. "_" .. tostring(val or idx), UI.truncate(f, lbl, bw - 4), cx, cy, bw, bh, bopts) then
+        if UI.button(id_prefix .. "_" .. tostring(val or idx), lbl, cx, cy, bw, bh, bopts) then
             clicked_val = val
         end
         cx = cx + bw + gap_x
@@ -1464,6 +1848,30 @@ local function build_keyframes_rows(target, state, eligible_effects, cur_f)
 
     local rows = {}
     local seen_prop = {}
+    local clip_keyed_count = 0
+
+    local sel_clip = resolve_selected_video_clip(state)
+    if sel_clip then
+        local cprops, keyed_cnt = get_visible_clip_props(sel_clip, MotionWS.only_animated == true)
+        clip_keyed_count = keyed_cnt
+        if #cprops > 0 then
+            rows[#rows + 1] = {
+                kind = "header",
+                is_clip = true,
+                title = string.format("CLIP PROPERTIES — %s (%d keyed)", tostring(sel_clip.name or "Clip"), keyed_cnt),
+            }
+            for _, item in ipairs(cprops) do
+                rows[#rows + 1] = {
+                    kind = "clip_prop",
+                    clip = sel_clip,
+                    cp = item.cp,
+                    ktr = item.ktr,
+                    key_count = item.key_count,
+                }
+            end
+        end
+    end
+
     local src_chans, clip_chans = {}, {}
     for _, c in ipairs(chans) do
         local pk = string.format("%s|%s|%s|%s|%s",
@@ -1556,12 +1964,54 @@ local function build_keyframes_rows(target, state, eligible_effects, cur_f)
         end
     end
 
-    return rows, #chans
+    return rows, #chans + clip_keyed_count, sel_clip
 end
 
 local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible_effects)
     local _, _, total_f, _, cur_f = active_work_range(state)
-    local rows, anim_count = build_keyframes_rows(target, state, eligible_effects, cur_f)
+    local rows, anim_count, sel_clip = build_keyframes_rows(target, state, eligible_effects, cur_f)
+
+    -- Compact clip keyframe toolbar strip above the dopesheet when a Video clip is selected
+    if sel_clip then
+        local _, _, active_k = find_active_clip_kf(sel_clip, cur_f, nil)
+        local cur_easing = active_k and (active_k.easing or "EaseInOut") or nil
+        local has_act = (active_k ~= nil)
+        local tb_items = {
+            { id = "Linear",    label = "Linear",          active = (cur_easing == "Linear"),    disabled = not has_act, tooltip = "Linear interpolation on selected clip keyframe" },
+            { id = "EaseIn",    label = "Ease In",         active = (cur_easing == "EaseIn"),    disabled = not has_act, tooltip = "Cubic Ease In on selected clip keyframe" },
+            { id = "EaseOut",   label = "Ease Out",        active = (cur_easing == "EaseOut"),   disabled = not has_act, tooltip = "Cubic Ease Out on selected clip keyframe" },
+            { id = "EaseInOut", label = "Easy Ease (F9)",  active = (cur_easing == "EaseInOut"), disabled = not has_act, tooltip = "Smooth Easy Ease (EaseInOut) on selected clip keyframe (F9)" },
+            { id = "Step",      label = "Hold",            active = (cur_easing == "Step"),      disabled = not has_act, tooltip = "Hold / Step keyframe (no interpolation)" },
+            { id = "copy",      label = "Copy KF",         disabled = not has_act,               tooltip = "Copy selected clip keyframe value & easing" },
+            { id = "paste",     label = "Paste KF",        active = (MotionWS._clip_kf_clipboard ~= nil), disabled = (MotionWS._clip_kf_clipboard == nil), tooltip = "Paste copied clip keyframe at playhead" },
+            { id = "del",       label = "Del KF",          danger = true, disabled = not has_act, tooltip = "Delete selected clip keyframe" },
+            { id = "prev",      label = "< Prev",          tooltip = "Jump to previous keyframe" },
+            { id = "next",      label = "Next >",          tooltip = "Jump to next keyframe" },
+        }
+        UI.set_color(UI.theme.surface)
+        -- Pre-paint background after measuring height cleanly via a compact top strip
+        local pad_tb = 6
+        local f_tb = UI.fonts.xs
+        love.graphics.setFont(f_tb)
+        local sim_x, sim_y, max_r = x + pad_tb, y + 3, x + math.max(60, w - pad_tb)
+        for _, item in ipairs(tb_items) do
+            local bw = math.min(max_r - (x + pad_tb), f_tb:getWidth(item.label) + 12)
+            if sim_x > x + pad_tb and (sim_x + bw) > max_r then
+                sim_x = x + pad_tb
+                sim_y = sim_y + 19 + 3
+            end
+            sim_x = sim_x + bw + 3
+        end
+        local tb_h = (sim_y - y) + 19 + 4
+        love.graphics.rectangle("fill", x, y, w, tb_h)
+        UI.dotted_hline(x, y + tb_h - 1, w)
+        local tb_clicked = wrap_chip_row("kf_clip_tb", tb_items, nil, x + pad_tb, y + 3, w - pad_tb * 2, { h = 19, pad_x = 12, gap_x = 3, gap_y = 3 })
+        if tb_clicked then
+            apply_clip_kf_toolbar_action(tb_clicked, sel_clip, cur_f, nil, state, dispatch)
+        end
+        y = y + tb_h
+        h = math.max(40, h - tb_h)
+    end
 
     local sb_pad = 8
     local left_w = math.min(340, math.max(185, math.floor(w * 0.43)))
@@ -1584,7 +2034,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
     love.graphics.print(UI.truncate(UI.fonts.xs, kf_hdr, left_w - 12), x + 8, y + 4)
 
     -- Scrubbable frame ruler
-    if UI.in_rect(gx, y, gw, hdr_h) and UI.down and UI.active_id == nil then
+    if UI.in_rect(gx, y, gw, hdr_h) and UI.down and UI.active_id == nil and MotionWS._drag_clip_kf == nil then
         local f = math.floor(((UI.mx - gx) / math.max(1, gw)) * (total_f - 1) + 0.5)
         dispatch("playback.seek", math.max(0, math.min(total_f - 1, f)))
     end
@@ -1662,10 +2112,133 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
                 love.graphics.rectangle("fill", x + 2, ry, w - sb_pad - 4, hdr_row_h)
                 UI.dotted_hline(x + 2, ry + hdr_row_h - 1, w - sb_pad - 4)
                 love.graphics.setFont(f_xs)
-                UI.set_color(r.is_source and (UI.theme.accent or UI.theme.text) or UI.theme.text_dim)
+                UI.set_color((r.is_clip and UI.theme.kf_active) or (r.is_source and (UI.theme.accent or UI.theme.text)) or UI.theme.text_dim)
                 love.graphics.print(UI.truncate(f_xs, r.title, w - sb_pad - 16), x + 8, ry + 3)
             end
             ry = ry + hdr_row_h + 2
+
+        elseif r.kind == "clip_prop" then
+            if ry + row_h >= body_y and ry <= body_y + body_h then
+                local clip = r.clip
+                local cp = r.cp
+                local ktr = r.ktr
+                local is_sel = (MotionWS._sel_clip_param ~= nil
+                    and MotionWS._sel_clip_param.clip_id == clip.id
+                    and MotionWS._sel_clip_param.param == cp.param)
+                local has_kf_here = clip_has_kf_at(ktr, cur_f)
+                local has_any_kf = (ktr ~= nil and ktr.keyframes ~= nil and #ktr.keyframes > 0)
+                local eval_v = eval_clip_param_at(clip, cp.param, cur_f)
+
+                local kbtn_w = 24
+                local hov = UI.in_rect(x + 2, ry, left_w - kbtn_w - 10, row_h)
+                    and UI.in_rect(x, body_y, w - sb_pad, body_h)
+                    and UI.active_id == nil and MotionWS._drag_clip_kf == nil
+                UI.set_color(is_sel and UI.theme.surface_active or (hov and UI.theme.surface_hi or UI.theme.surface))
+                love.graphics.rectangle("fill", x + 2, ry, left_w - 5, row_h)
+                if is_sel then
+                    UI.solid_rect_outline(x + 2, ry, left_w - 5, row_h, UI.theme.kf_active or UI.theme.accent or UI.theme.border_solid)
+                end
+
+                love.graphics.setFont(f_xs)
+                local bw_pill = UI.pill("Clip", x + 5, ry + 2, UI.theme.surface_hi, has_any_kf and UI.theme.kf_active or UI.theme.text_dim, f_xs)
+                UI.set_color(is_sel and UI.theme.text or UI.theme.text_dim)
+                love.graphics.print(UI.truncate(f_xs, cp.label, math.max(30, left_w - kbtn_w - bw_pill - 18)), x + 8 + bw_pill, ry + 3)
+
+                UI.set_color(has_any_kf and UI.theme.text_dim or UI.theme.text_muted)
+                local val_str = string.format(cp.fmt, eval_v) .. tostring(cp.unit or "")
+                local cnt = (ktr and ktr.keyframes) and #ktr.keyframes or 0
+                local sub_txt = (cnt > 0)
+                    and string.format("%s · %d %s", val_str, cnt, cnt == 1 and "key" or "keys")
+                    or string.format("%s · static", val_str)
+                love.graphics.print(UI.truncate(f_xs, sub_txt, left_w - kbtn_w - 14), x + 7, ry + 22)
+
+                if hov and UI.pressed then
+                    MotionWS._sel_clip_param = { clip_id = clip.id, param = cp.param }
+                    MotionWS._curves_target_mode = "clip"
+                end
+
+                -- ◇ Toggle keyframe button at playhead
+                local kbx = x + left_w - kbtn_w - 5
+                local kby = ry + 8
+                if UI.button("kf_cp_tog_" .. cp.param, "", kbx, kby, kbtn_w, 22, {
+                    active = has_kf_here,
+                    ghost = not has_kf_here,
+                    font = f_xs,
+                    align = "center",
+                    tooltip = has_kf_here
+                        and ("Remove " .. cp.label .. " keyframe at frame " .. cur_f)
+                        or ("Add " .. cp.label .. " keyframe at frame " .. cur_f),
+                }) then
+                    MotionWS._sel_clip_param = { clip_id = clip.id, param = cp.param }
+                    MotionWS._curves_target_mode = "clip"
+                    toggle_clip_kf_at(clip, cp.param, cur_f, dispatch)
+                end
+                local dcol = has_kf_here and UI.theme.kf_active
+                    or (has_any_kf and UI.theme.kf_active or UI.theme.text_muted)
+                UI.diamond(kbx + kbtn_w * 0.5, kby + 11, 4.5, has_kf_here, dcol)
+                if has_any_kf and not has_kf_here then
+                    UI.diamond(kbx + kbtn_w * 0.5, kby + 11, 1.8, true, dcol)
+                end
+
+                -- Dope sheet lane: gold keyframe diamonds (clickable & horizontally draggable)
+                UI.dotted_hline(gx, ry + row_h, gw)
+                if has_any_kf then
+                    -- Subtle span bar between first and last keyframe
+                    if #ktr.keyframes >= 2 then
+                        local f_first = ktr.keyframes[1].frame or 0
+                        local f_last  = ktr.keyframes[#ktr.keyframes].frame or 0
+                        local x1 = math.max(gx, gx + (f_first / math.max(1, total_f - 1)) * gw)
+                        local x2 = math.min(gx + gw, gx + (f_last / math.max(1, total_f - 1)) * gw)
+                        if x2 > x1 then
+                            UI.set_color(UI.theme.kf_active, 0.16)
+                            love.graphics.rectangle("fill", x1, ry + math.floor(row_h * 0.5) - 3, x2 - x1, 6)
+                        end
+                    end
+                    for _, k in ipairs(ktr.keyframes) do
+                        local kf = k.frame or 0
+                        local kx = gx + (kf / math.max(1, total_f - 1)) * gw
+                        if kx >= gx - 6 and kx <= gx + gw + 6 then
+                            local is_sel_k = (MotionWS._sel_clip_kf ~= nil
+                                and MotionWS._sel_clip_kf.clip_id == clip.id
+                                and MotionWS._sel_clip_kf.param == cp.param
+                                and math.abs((MotionWS._sel_clip_kf.frame or -1) - kf) < 0.5)
+                            local khov = UI.in_rect(kx - 7, ry + 7, 14, row_h - 14)
+                                and UI.in_rect(gx - 6, body_y, gw + 12, body_h)
+                                and UI.active_id == nil and MotionWS._drag_clip_kf == nil
+                            if khov then
+                                UI.set_cursor("sizewe", 5)
+                                UI.set_tooltip(string.format("%s @ F:%d = %s (%s) — Drag to move",
+                                    cp.label, math.floor(kf + 0.5), string.format(cp.fmt, tonumber(k.value) or cp.default) .. tostring(cp.unit or ""), tostring(k.easing or "EaseInOut")))
+                            end
+                            local kcol = is_sel_k and UI.theme.text or UI.theme.kf_active
+                            UI.diamond(kx, ry + row_h * 0.5, (khov or is_sel_k) and 6.5 or 5, true, kcol)
+                            if is_sel_k then
+                                UI.diamond(kx, ry + row_h * 0.5, 8.5, false, UI.theme.kf_active)
+                            end
+                            if khov and UI.pressed then
+                                MotionWS._sel_clip_kf = { clip_id = clip.id, param = cp.param, frame = kf }
+                                MotionWS._sel_clip_param = { clip_id = clip.id, param = cp.param }
+                                MotionWS._curves_target_mode = "clip"
+                                MotionWS._drag_clip_kf = {
+                                    mode = "dopesheet",
+                                    clip_id = clip.id,
+                                    param = cp.param,
+                                    ktr = ktr,
+                                    key_ref = k,
+                                    orig_frame = kf,
+                                    orig_value = k.value,
+                                    last_frame = kf,
+                                    dispatch = dispatch,
+                                }
+                            end
+                        end
+                    end
+                else
+                    UI.set_color(UI.theme.text_muted, 0.45)
+                    love.graphics.print(UI.truncate(f_xs, "click ◇ to keyframe " .. cp.label, gw - 16), gx + 8, ry + 11)
+                end
+            end
+            ry = ry + row_h + 2
 
         elseif r.kind == "channel" then
             if ry + row_h >= body_y and ry <= body_y + body_h then
@@ -1709,6 +2282,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
                 love.graphics.print(UI.truncate(f_xs, sub_txt, left_w - rm_w - 14), x + 7, ry + 22)
 
                 if hov and UI.pressed then
+                    MotionWS._curves_target_mode = "effect"
                     dispatch("motion.select_property", {
                         comp_id = c.comp_id, clip_id = c.clip_id,
                         scope = c.scope, owner_id = c.owner_id or 0,
@@ -1755,6 +2329,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
                             UI.diamond(kx, ry + row_h * 0.5, khov and 6 or 5, true, UI.theme.kf_active)
                             if khov and UI.pressed then
                                 MotionWS.selected_key_idx = ki
+                                MotionWS._curves_target_mode = "effect"
                                 dispatch("motion.select_property", {
                                     comp_id = c.comp_id, clip_id = c.clip_id,
                                     scope = c.scope, owner_id = c.owner_id or 0,
@@ -1805,6 +2380,7 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
                     keep_tab = true,
                 }
                 if hov and UI.pressed then
+                    MotionWS._curves_target_mode = "effect"
                     dispatch("motion.select_property", spec)
                 end
 
@@ -1835,6 +2411,47 @@ local function draw_keyframes_view(x, y, w, h, target, state, dispatch, eligible
         end
     end
     pop_clip()
+
+    -- Active horizontal drag for clip keyframe diamonds in dopesheet
+    local drag = MotionWS._drag_clip_kf
+    if drag and drag.mode == "dopesheet" then
+        if sel_clip and drag.clip_id == sel_clip.id and drag.key_ref then
+            local ktr = find_clip_kf_track(sel_clip, drag.param, false) or drag.ktr
+            if UI._esc_pressed then
+                drag.key_ref.frame = drag.orig_frame
+                if ktr then sort_clip_keyframes(ktr) end
+                MotionWS._sel_clip_kf = { clip_id = sel_clip.id, param = drag.param, frame = drag.orig_frame }
+                MotionWS._drag_clip_kf = nil
+                dispatch("nle.commit_live")
+            elseif UI.down then
+                local new_f = math.max(0, math.min(total_f - 1, math.floor(((UI.mx - gx) / math.max(1, gw)) * (total_f - 1) + 0.5)))
+                if new_f ~= drag.last_frame then
+                    drag.key_ref.frame = new_f
+                    drag.last_frame = new_f
+                    if ktr then sort_clip_keyframes(ktr) end
+                    MotionWS._sel_clip_kf = { clip_id = sel_clip.id, param = drag.param, frame = new_f }
+                    dispatch("nle.commit_live")
+                end
+                local d_txt = string.format("F:%d (Esc=cancel)", new_f)
+                love.graphics.setFont(UI.fonts.xs)
+                local dw = UI.fonts.xs:getWidth(d_txt) + 10
+                local dx = math.max(gx + 2, math.min(gx + gw - dw - 2, UI.mx + 10))
+                local dy = math.max(body_y + 2, UI.my - 22)
+                UI.set_color(UI.theme.surface_active)
+                love.graphics.rectangle("fill", dx, dy, dw, 18)
+                UI.solid_rect_outline(dx, dy, dw, 18, UI.theme.kf_active)
+                UI.set_color(UI.theme.kf_active)
+                love.graphics.print(d_txt, dx + 5, dy + 2)
+            else
+                if ktr then sort_clip_keyframes(ktr) end
+                MotionWS._sel_clip_kf = { clip_id = sel_clip.id, param = drag.param, frame = drag.key_ref.frame }
+                MotionWS._drag_clip_kf = nil
+                dispatch("nle.commit_live")
+            end
+        else
+            MotionWS._drag_clip_kf = nil
+        end
+    end
 
     local new_s = draw_scrollbar("mot_kf_sb", x, body_y, w, body_h, MotionWS.keyframes_scroll, total_content_h)
     MotionWS.keyframes_scroll = math.max(0, math.min(max_scroll, new_s))
@@ -1880,12 +2497,317 @@ local function infer_wrap_period(curve_res, ch, path)
     return nil
 end
 
+local function draw_clip_curve_pane(x, y, w, h, clip, param, total_f, cur_f, state, dispatch)
+    local cp = CLIP_PROP_BY_PARAM[param]
+    if not cp then return end
+    local ktr = find_clip_kf_track(clip, param, false)
+    local keys = (ktr and ktr.keyframes) or {}
+    local eval_now = eval_clip_param_at(clip, param, cur_f)
+
+    local full_start_f = 0
+    local full_end_f = math.max(1, total_f - 1)
+    local view_sig = "clip|" .. tostring(clip.id) .. "|" .. tostring(param)
+    local start_f, end_f = full_start_f, full_end_f
+    if MotionWS.curve_view and MotionWS.curve_view.sig == view_sig then
+        start_f = math.max(full_start_f, math.min(full_end_f - 1, MotionWS.curve_view.start_f or full_start_f))
+        end_f = math.max(start_f + 1, math.min(full_end_f, MotionWS.curve_view.end_f or full_end_f))
+    end
+
+    local pad = 8
+    local axis_w = 58
+    local ty = y + 4
+    local tw_avail = math.max(100, w - pad * 2)
+    love.graphics.setFont(UI.fonts.xs)
+
+    -- Header line
+    local val_str = string.format(cp.fmt, eval_now) .. tostring(cp.unit or "")
+    local hdr_txt = string.format("CLIP: %s · %s  |  Eval: %s  |  Keys: %d  |  F:%d",
+        tostring(clip.name or "Clip"), cp.label, val_str, #keys, cur_f)
+    UI.set_color(UI.theme.kf_active or UI.theme.accent or UI.theme.text)
+    love.graphics.print(UI.truncate(UI.fonts.xs, hdr_txt, tw_avail), x + pad, ty + 2)
+    ty = ty + 18
+
+    -- Compact toolbar: +Key, Linear, EaseIn, EaseOut, EaseInOut, Step, < Prev, Next >, Del KF, Fit
+    local _, _, active_k = find_active_clip_kf(clip, cur_f, param)
+    local has_act = (active_k ~= nil)
+    local cur_easing = active_k and (active_k.easing or "EaseInOut") or nil
+    local has_kf_here = clip_has_kf_at(ktr, cur_f)
+
+    local tb_items = {
+        { id = "toggle_k",  label = has_kf_here and ("-Key@" .. cur_f) or ("+Key@" .. cur_f), primary = not has_kf_here, active = has_kf_here, tooltip = "Toggle clip keyframe at playhead" },
+        { id = "Linear",    label = "Linear",    active = (cur_easing == "Linear"),    disabled = not has_act, tooltip = "Linear interpolation" },
+        { id = "EaseIn",    label = "EaseIn",    active = (cur_easing == "EaseIn"),    disabled = not has_act, tooltip = "Cubic Ease In" },
+        { id = "EaseOut",   label = "EaseOut",   active = (cur_easing == "EaseOut"),   disabled = not has_act, tooltip = "Cubic Ease Out" },
+        { id = "EaseInOut", label = "EaseInOut", active = (cur_easing == "EaseInOut"), disabled = not has_act, tooltip = "Easy Ease (EaseInOut / F9)" },
+        { id = "Step",      label = "Step",      active = (cur_easing == "Step"),      disabled = not has_act, tooltip = "Hold / Step keyframe" },
+        { id = "prev",      label = "< Prev",    tooltip = "Jump to previous keyframe" },
+        { id = "next",      label = "Next >",    tooltip = "Jump to next keyframe" },
+        { id = "del",       label = "Del KF",    danger = true, disabled = not has_act, tooltip = "Delete selected keyframe" },
+        { id = "fit",       label = "Fit",       tooltip = "Reset horizontal curve zoom" },
+    }
+    local act_clicked, tb_h = wrap_chip_row("cg_clip_act", tb_items, nil, x + pad, ty, tw_avail, { h = 19, pad_x = 8 })
+    ty = ty + tb_h
+
+    if act_clicked == "toggle_k" then
+        toggle_clip_kf_at(clip, param, cur_f, dispatch)
+        ktr = find_clip_kf_track(clip, param, false)
+        keys = (ktr and ktr.keyframes) or {}
+    elseif act_clicked == "fit" then
+        MotionWS.curve_view = nil
+    elseif act_clicked then
+        apply_clip_kf_toolbar_action(act_clicked, clip, cur_f, param, state, dispatch)
+        ktr = find_clip_kf_track(clip, param, false)
+        keys = (ktr and ktr.keyframes) or {}
+    end
+
+    local gx = x + axis_w
+    local gy = ty + 2
+    local gw = math.max(64, w - axis_w - pad)
+    local gh = math.max(28, (y + h) - gy - 6)
+    UI.dotted_rect(gx, gy, gw, gh)
+
+    -- Wheel zoom on clip curve graph (Fit resets)
+    register_scroll("mot_clip_curve_graph", gx, gy, gw, gh, 20, function(dy)
+        if dy == 0 or full_end_f <= full_start_f + 1 then return false end
+        local span = end_f - start_f
+        local factor = (dy > 0) and 0.8 or 1.25
+        local new_span = math.max(4, math.min(full_end_f - full_start_f, span * factor))
+        if new_span >= (full_end_f - full_start_f) - 0.5 then
+            MotionWS.curve_view = nil
+        else
+            local rel = math.max(0.0, math.min(1.0, (UI.mx - gx) / math.max(1, gw)))
+            local pivot = start_f + rel * span
+            local ns = math.max(full_start_f, math.min(full_end_f - new_span, pivot - rel * new_span))
+            MotionWS.curve_view = { sig = view_sig, start_f = ns, end_f = ns + new_span }
+        end
+        return true
+    end)
+
+    -- Y-axis range covering [cp.min, cp.max] with subtle visual padding so endpoints are easy to drag
+    local lo_v, hi_v = cp.min, cp.max
+    for _, k in ipairs(keys) do
+        local kv = tonumber(k.value)
+        if kv then
+            if kv < lo_v then lo_v = kv end
+            if kv > hi_v then hi_v = kv end
+        end
+    end
+    local v_span = math.max(0.01, hi_v - lo_v)
+    local pad_v = v_span * 0.08
+    local min_v, max_v = lo_v - pad_v, hi_v + pad_v
+
+    local function to_sx(f) return gx + ((f - start_f) / math.max(1e-4, end_f - start_f)) * gw end
+    local function to_sy(v)
+        local clamped = math.max(min_v, math.min(max_v, v))
+        return gy + gh - ((clamped - min_v) / (max_v - min_v)) * gh
+    end
+
+    -- Guides & Y-axis labels
+    if min_v < 0.0 and max_v > 0.0 then
+        UI.dotted_hline(gx, to_sy(0.0), gw, UI.theme.border_dotted)
+    end
+    UI.dotted_hline(gx, to_sy(cp.max), gw, UI.theme.surface_hi)
+    UI.dotted_hline(gx, to_sy(cp.min), gw, UI.theme.surface_hi)
+    UI.dotted_hline(gx, gy + gh * 0.5, gw, UI.theme.surface_hi)
+
+    local f_axis = UI.fonts.xs
+    love.graphics.setFont(f_axis)
+    local axis_txt_w = math.max(20, axis_w - 6)
+    UI.set_color(UI.theme.text_muted)
+    love.graphics.print(UI.truncate(f_axis, string.format(cp.fmt, cp.max), axis_txt_w), x + 4, math.max(gy, to_sy(cp.max) - 5))
+    if gh >= 52 then
+        love.graphics.print(UI.truncate(f_axis, string.format(cp.fmt, (cp.min + cp.max) * 0.5), axis_txt_w), x + 4, gy + gh * 0.5 - 6)
+    end
+    love.graphics.print(UI.truncate(f_axis, string.format(cp.fmt, cp.min), axis_txt_w), x + 4, math.min(gy + gh - f_axis:getHeight(), to_sy(cp.min) - 5))
+
+    -- Plot curve using eval_clip_kf_easing
+    local line_col = UI.theme.kf_active or UI.theme.accent or UI.theme.text
+    push_clip(gx, gy, gw, gh)
+    if #keys == 0 then
+        local sy = to_sy(eval_now)
+        UI.set_color(line_col, 0.45)
+        love.graphics.setLineWidth(1.5)
+        love.graphics.line(gx, sy, gx + gw, sy)
+        love.graphics.setLineWidth(1)
+        UI.set_color(UI.theme.text_muted)
+        love.graphics.printf("No keyframes on " .. cp.label .. " — click [+Key@" .. cur_f .. "] to animate",
+            gx + 10, gy + math.max(6, gh * 0.4 - 6), math.max(40, gw - 20), "center")
+    elseif #keys == 1 then
+        local sy = to_sy(tonumber(keys[1].value) or cp.default)
+        UI.set_color(line_col, 0.7)
+        love.graphics.setLineWidth(2)
+        love.graphics.line(gx, sy, gx + gw, sy)
+        love.graphics.setLineWidth(1)
+    else
+        local sorted = {}
+        for i, k in ipairs(keys) do sorted[i] = k end
+        table.sort(sorted, function(a, b) return (a.frame or 0) < (b.frame or 0) end)
+
+        -- Pre-hold line before first key
+        local f1, v1 = sorted[1].frame or 0, tonumber(sorted[1].value) or cp.default
+        if f1 > start_f then
+            UI.set_color(line_col, 0.45)
+            love.graphics.setLineWidth(1.5)
+            love.graphics.line(to_sx(start_f), to_sy(v1), to_sx(f1), to_sy(v1))
+        end
+
+        -- Segments between adjacent keyframes
+        for i = 1, #sorted - 1 do
+            local a, b = sorted[i], sorted[i + 1]
+            local af, bf = a.frame or 0, b.frame or 0
+            local av, bv = tonumber(a.value) or cp.default, tonumber(b.value) or cp.default
+            if a.easing == "Step" then
+                UI.set_color(line_col)
+                love.graphics.setLineWidth(2)
+                love.graphics.line(to_sx(af), to_sy(av), to_sx(bf), to_sy(av))
+                UI.set_color(line_col, 0.35)
+                love.graphics.setLineWidth(1)
+                love.graphics.line(to_sx(bf), to_sy(av), to_sx(bf), to_sy(bv))
+            else
+                local pts = {}
+                local steps = 28
+                for s = 0, steps do
+                    local raw_t = s / steps
+                    local et = eval_clip_kf_easing(raw_t, a.easing or "EaseInOut")
+                    local sf = af + (bf - af) * raw_t
+                    local sv = av + (bv - av) * et
+                    pts[#pts + 1] = to_sx(sf)
+                    pts[#pts + 1] = to_sy(sv)
+                end
+                UI.set_color(line_col)
+                love.graphics.setLineWidth(2)
+                if #pts >= 4 then
+                    love.graphics.line(pts)
+                end
+            end
+        end
+
+        -- Post-hold line after last key
+        local fn, vn = sorted[#sorted].frame or 0, tonumber(sorted[#sorted].value) or cp.default
+        if fn < end_f then
+            UI.set_color(line_col, 0.45)
+            love.graphics.setLineWidth(1.5)
+            love.graphics.line(to_sx(fn), to_sy(vn), to_sx(end_f), to_sy(vn))
+        end
+        love.graphics.setLineWidth(1)
+    end
+
+    -- Playhead line + evaluated dot
+    local phx = to_sx(cur_f)
+    if phx >= gx and phx <= gx + gw then
+        UI.set_color(UI.theme.border_solid, 0.7)
+        love.graphics.rectangle("fill", math.floor(phx), gy, 1, gh)
+        UI.set_color(line_col)
+        love.graphics.circle("fill", phx, to_sy(eval_now), 3.5)
+    end
+    pop_clip()
+
+    -- Draggable keyframe diamonds (X = frame, Y = value clamped to [cp.min, cp.max])
+    local hit_key = false
+    for _, k in ipairs(keys) do
+        local kf = k.frame or 0
+        local kv = tonumber(k.value) or cp.default
+        local kx, ky = to_sx(kf), to_sy(kv)
+        if kx >= gx - 8 and kx <= gx + gw + 8 then
+            local is_sel_k = (MotionWS._sel_clip_kf ~= nil
+                and MotionWS._sel_clip_kf.clip_id == clip.id
+                and MotionWS._sel_clip_kf.param == param
+                and math.abs((MotionWS._sel_clip_kf.frame or -1) - kf) < 0.5)
+            local hov = math.abs(UI.mx - kx) < 8 and math.abs(UI.my - ky) < 8
+                and UI.in_rect(gx - 8, gy - 8, gw + 16, gh + 16)
+                and UI.active_id == nil and MotionWS._drag_clip_kf == nil
+            if hov then
+                UI.set_cursor("sizeall", 5)
+                UI.set_tooltip(string.format("%s @ F:%d = %s (%s) — Drag X/Y",
+                    cp.label, math.floor(kf + 0.5), string.format(cp.fmt, kv) .. tostring(cp.unit or ""), tostring(k.easing or "EaseInOut")))
+            end
+            UI.diamond(kx, ky, (hov or is_sel_k) and 6.5 or 5, true, is_sel_k and UI.theme.kf_active or UI.theme.text)
+            if is_sel_k then
+                UI.diamond(kx, ky, 8.5, false, UI.theme.kf_active)
+            end
+            if hov and UI.pressed then
+                hit_key = true
+                MotionWS._sel_clip_kf = { clip_id = clip.id, param = param, frame = kf }
+                MotionWS._sel_clip_param = { clip_id = clip.id, param = param }
+                MotionWS._drag_clip_kf = {
+                    mode = "curve",
+                    clip_id = clip.id,
+                    param = param,
+                    ktr = ktr,
+                    key_ref = k,
+                    orig_frame = kf,
+                    orig_value = kv,
+                    last_frame = kf,
+                    last_value = kv,
+                    dispatch = dispatch,
+                }
+            end
+        end
+    end
+
+    -- Active curve drag handler
+    local drag = MotionWS._drag_clip_kf
+    if drag and drag.mode == "curve" and drag.clip_id == clip.id and drag.param == param and drag.key_ref then
+        local dktr = find_clip_kf_track(clip, param, false) or drag.ktr
+        if UI._esc_pressed then
+            drag.key_ref.frame = drag.orig_frame
+            drag.key_ref.value = drag.orig_value
+            if dktr then sort_clip_keyframes(dktr) end
+            MotionWS._sel_clip_kf = { clip_id = clip.id, param = param, frame = drag.orig_frame }
+            MotionWS._drag_clip_kf = nil
+            dispatch("nle.commit_live")
+        elseif UI.down then
+            local new_f = start_f + ((UI.mx - gx) / math.max(1, gw)) * (end_f - start_f)
+            new_f = math.max(full_start_f, math.min(full_end_f, math.floor(new_f + 0.5)))
+            local new_v = max_v - ((UI.my - gy) / math.max(1, gh)) * (max_v - min_v)
+            new_v = math.max(cp.min, math.min(cp.max, new_v))
+            if new_f ~= drag.last_frame or math.abs(new_v - (drag.last_value or 0)) > 1e-5 then
+                drag.key_ref.frame = new_f
+                drag.key_ref.value = new_v
+                drag.last_frame = new_f
+                drag.last_value = new_v
+                if dktr then sort_clip_keyframes(dktr) end
+                MotionWS._sel_clip_kf = { clip_id = clip.id, param = param, frame = new_f }
+                dispatch("nle.commit_live")
+            end
+            local d_txt = string.format("F:%d  v=%s%s  (Esc=cancel)", new_f, string.format(cp.fmt, new_v), tostring(cp.unit or ""))
+            love.graphics.setFont(UI.fonts.xs)
+            local dw = UI.fonts.xs:getWidth(d_txt) + 10
+            local dx = math.max(gx + 2, math.min(gx + gw - dw - 2, UI.mx + 10))
+            local dy = math.max(gy + 2, UI.my - 22)
+            UI.set_color(UI.theme.surface_active)
+            love.graphics.rectangle("fill", dx, dy, dw, 18)
+            UI.solid_rect_outline(dx, dy, dw, 18, UI.theme.kf_active)
+            UI.set_color(UI.theme.kf_active)
+            love.graphics.print(d_txt, dx + 5, dy + 2)
+        else
+            if dktr then sort_clip_keyframes(dktr) end
+            MotionWS._sel_clip_kf = { clip_id = clip.id, param = param, frame = drag.key_ref.frame }
+            MotionWS._drag_clip_kf = nil
+            dispatch("nle.commit_live")
+        end
+    end
+
+    -- Scrub empty graph area to seek playhead
+    if (not hit_key) and (not MotionWS._drag_clip_kf) and UI.in_rect(gx, gy, gw, gh) and UI.down and UI.active_id == nil then
+        local f = math.floor(start_f + ((UI.mx - gx) / math.max(1, gw)) * (end_f - start_f) + 0.5)
+        dispatch("playback.seek", math.max(0, math.min(total_f - 1, f)))
+    end
+end
+
 local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_effects)
     local _, _, total_f, fps, cur_f = active_work_range(state)
 
     push_clip(x, y, w, h)
     UI.set_color(UI.theme.bg)
     love.graphics.rectangle("fill", x, y, w, h)
+
+    local sel_clip = resolve_selected_video_clip(state)
+    local clip_props = sel_clip and get_visible_clip_props(sel_clip, false) or {}
+    local first_clip_kp = sel_clip and first_keyed_clip_param(sel_clip) or nil
+
+    local restrict_tree = (MotionWS.pinned and MotionWS.pinned_ref) or nil
+    local effect_chans = collect_target_channels(target, state, eligible_effects, restrict_tree)
 
     local sel, fx, ch = resolve_selected_prop(target, state, eligible_effects)
     -- FU-06: Only auto-select a channel from the currently synced/pinned effect (never steal from a different effect!)
@@ -1916,6 +2838,174 @@ local function draw_curves_view(x, y, w, h, target, state, dispatch, eligible_ef
                 }
             end
         end
+    end
+
+    -- Resolve active clip parameter & whether Curves displays Clip Property vs Effect Channel
+    local active_clip_param = nil
+    if sel_clip then
+        if MotionWS._sel_clip_param and MotionWS._sel_clip_param.clip_id == sel_clip.id
+            and clip_allows_param(sel_clip, MotionWS._sel_clip_param.param)
+        then
+            active_clip_param = MotionWS._sel_clip_param.param
+        elseif first_clip_kp then
+            active_clip_param = first_clip_kp
+        elseif #clip_props > 0 then
+            active_clip_param = clip_props[1].cp.param
+        end
+    end
+
+    local use_clip_curve = false
+    if sel_clip and active_clip_param then
+        if MotionWS._curves_target_mode == "clip" then
+            use_clip_curve = true
+        elseif (not sel or not fx) and first_clip_kp ~= nil then
+            use_clip_curve = true
+        elseif MotionWS._curves_target_mode == nil and (not sel or not fx)
+            and MotionWS._sel_clip_param and MotionWS._sel_clip_param.clip_id == sel_clip.id
+        then
+            use_clip_curve = true
+        end
+    end
+
+    -- Left Channel Tree (CLIP PROPERTIES at top, EFFECT CHANNELS underneath)
+    local show_tree = (w >= 320) and (#clip_props > 0 or #effect_chans > 0)
+    if show_tree then
+        local tree_w = math.min(200, math.max(138, math.floor(w * 0.24)))
+        local tree_sb = 6
+        local tx, ty_top, th = x, y, h
+
+        UI.set_color(UI.theme.surface)
+        love.graphics.rectangle("fill", tx, ty_top, tree_w, th)
+        UI.dotted_vline(tx + tree_w - 1, ty_top, th)
+
+        local tree_rows = {}
+        if #clip_props > 0 then
+            tree_rows[#tree_rows + 1] = { kind = "hdr", title = "CLIP PROPERTIES", is_clip = true }
+            for _, item in ipairs(clip_props) do
+                tree_rows[#tree_rows + 1] = { kind = "clip", item = item }
+            end
+        end
+        if #effect_chans > 0 then
+            tree_rows[#tree_rows + 1] = { kind = "hdr", title = "EFFECT CHANNELS", is_clip = false }
+            for _, c in ipairs(effect_chans) do
+                tree_rows[#tree_rows + 1] = { kind = "fx", c = c }
+            end
+        end
+
+        local hdr_h = 19
+        local item_h = 22
+        local total_th = 4
+        for _, tr in ipairs(tree_rows) do
+            total_th = total_th + ((tr.kind == "hdr") and (hdr_h + 2) or (item_h + 1))
+        end
+        local max_ts = math.max(0, total_th - th)
+        MotionWS._curves_tree_max_scroll = max_ts
+        MotionWS._curves_tree_scroll = math.max(0, math.min(max_ts, MotionWS._curves_tree_scroll or 0))
+        MotionWS._curves_tree_rect = { x = tx, y = ty_top, w = tree_w, h = th }
+
+        register_scroll("mot_curves_tree_scroll", tx, ty_top, tree_w, th, 20, function(dy)
+            MotionWS._curves_tree_scroll = math.max(0, math.min(max_ts, (MotionWS._curves_tree_scroll or 0) - dy * 28))
+            return true
+        end)
+
+        push_clip(tx, ty_top, tree_w - tree_sb, th)
+        local cy = ty_top + 2 - MotionWS._curves_tree_scroll
+        local f_xs = UI.fonts.xs
+        love.graphics.setFont(f_xs)
+        local row_w = tree_w - tree_sb - 4
+
+        for _, tr in ipairs(tree_rows) do
+            if tr.kind == "hdr" then
+                if cy + hdr_h >= ty_top and cy <= ty_top + th then
+                    UI.set_color(UI.theme.surface_hi)
+                    love.graphics.rectangle("fill", tx + 2, cy, row_w, hdr_h)
+                    UI.dotted_hline(tx + 2, cy + hdr_h - 1, row_w)
+                    UI.set_color(tr.is_clip and UI.theme.kf_active or (UI.theme.accent or UI.theme.text_dim))
+                    love.graphics.print(UI.truncate(f_xs, tr.title, row_w - 8), tx + 6, cy + 3)
+                end
+                cy = cy + hdr_h + 2
+            elseif tr.kind == "clip" then
+                if cy + item_h >= ty_top and cy <= ty_top + th then
+                    local cp = tr.item.cp
+                    local cnt = tr.item.key_count or 0
+                    local is_sel = use_clip_curve and (active_clip_param == cp.param)
+                    local hov = UI.in_rect(tx + 2, cy, row_w, item_h)
+                        and UI.in_rect(tx, ty_top, tree_w - tree_sb, th)
+                        and UI.active_id == nil and MotionWS._drag_clip_kf == nil
+                    if is_sel or hov then
+                        UI.set_color(is_sel and UI.theme.surface_active or UI.theme.surface_hi)
+                        love.graphics.rectangle("fill", tx + 2, cy, row_w, item_h)
+                    end
+                    if is_sel then
+                        UI.solid_rect_outline(tx + 2, cy, row_w, item_h, UI.theme.kf_active or UI.theme.accent or UI.theme.border_solid)
+                    end
+                    local has_here = clip_has_kf_at(tr.item.ktr, cur_f)
+                    local dcol = (cnt > 0) and UI.theme.kf_active or UI.theme.text_muted
+                    UI.diamond(tx + 10, cy + item_h * 0.5, 3.5, has_here or cnt > 0, dcol)
+                    UI.set_color(is_sel and UI.theme.text or (cnt > 0 and UI.theme.text_dim or UI.theme.text_muted))
+                    local tag = (cnt > 0) and (" (" .. cnt .. ")") or ""
+                    love.graphics.print(UI.truncate(f_xs, cp.label .. tag, row_w - 20), tx + 18, cy + 4)
+                    if hov and UI.pressed then
+                        MotionWS._sel_clip_param = { clip_id = sel_clip.id, param = cp.param }
+                        MotionWS._curves_target_mode = "clip"
+                        MotionWS._drag_clip_kf = nil
+                        active_clip_param = cp.param
+                        use_clip_curve = true
+                    end
+                end
+                cy = cy + item_h + 1
+            elseif tr.kind == "fx" then
+                if cy + item_h >= ty_top and cy <= ty_top + th then
+                    local c = tr.c
+                    local is_sel = (not use_clip_curve) and sel ~= nil
+                        and sel.effect_id == c.fx.id and sel.path == c.ch.path
+                        and norm_scope(sel.scope) == norm_scope(c.scope)
+                        and (sel.owner_id or 0) == (c.owner_id or 0)
+                    local hov = UI.in_rect(tx + 2, cy, row_w, item_h)
+                        and UI.in_rect(tx, ty_top, tree_w - tree_sb, th)
+                        and UI.active_id == nil and MotionWS._drag_clip_kf == nil
+                    if is_sel or hov then
+                        UI.set_color(is_sel and UI.theme.surface_active or UI.theme.surface_hi)
+                        love.graphics.rectangle("fill", tx + 2, cy, row_w, item_h)
+                    end
+                    if is_sel then
+                        UI.solid_rect_outline(tx + 2, cy, row_w, item_h, UI.theme.accent or UI.theme.border_solid)
+                    end
+                    UI.set_color(is_sel and UI.theme.text or UI.theme.text_dim)
+                    love.graphics.print(UI.truncate(f_xs, c.label, row_w - 10), tx + 6, cy + 4)
+                    if hov and UI.pressed then
+                        MotionWS._curves_target_mode = "effect"
+                        MotionWS._drag_clip_kf = nil
+                        use_clip_curve = false
+                        dispatch("motion.select_property", {
+                            comp_id = c.comp_id, clip_id = c.clip_id,
+                            scope = c.scope, owner_id = c.owner_id or 0,
+                            owner_label = c.owner_label, is_source = c.is_source,
+                            effect_id = c.fx.id, effect_name = c.fx.name or c.fx.kind,
+                            path = c.ch.path, label = c.ch.path, keep_tab = true,
+                        })
+                    end
+                end
+                cy = cy + item_h + 1
+            end
+        end
+        pop_clip()
+
+        local new_ts = draw_scrollbar("mot_curves_tree_sb", tx, ty_top, tree_w, th, MotionWS._curves_tree_scroll, total_th)
+        MotionWS._curves_tree_scroll = math.max(0, math.min(max_ts, new_ts))
+
+        x = x + tree_w
+        w = math.max(120, w - tree_w)
+    else
+        MotionWS._curves_tree_rect = nil
+        MotionWS._curves_tree_max_scroll = 0
+    end
+
+    if use_clip_curve and sel_clip and active_clip_param then
+        MotionWS._sel_clip_param = { clip_id = sel_clip.id, param = active_clip_param }
+        draw_clip_curve_pane(x, y, w, h, sel_clip, active_clip_param, total_f, cur_f, state, dispatch)
+        pop_clip()
+        return
     end
 
     if not sel or not fx then
@@ -3372,7 +4462,7 @@ local function draw_recipes_and_validator_section(rx, ry, col_w, target, sel, fx
             ry = ry + 16
             for i, ef in ipairs(eligible_effects) do
                 local lbl = format_fx_ref_label(ef)
-                if UI.button("rec_pick_fx_" .. i, UI.truncate(f, lbl, col_w - 14), rx, ry, col_w - 4, 21, { ghost = true, font = f, align = "left" }) then
+                if UI.button("rec_pick_fx_" .. i, lbl, rx, ry, col_w - 4, 21, { ghost = true, font = f, align = "left", allow_truncate = true, tooltip = lbl }) then
                     local picked = clone_fx_ref(ef)
                     state.selected_fx_ref = picked
                     state.selected_fx_id = picked.effect_id
@@ -3467,8 +4557,9 @@ local function draw_recipes_and_validator_section(rx, ry, col_w, target, sel, fx
 
         -- Collapsed / dimmed Incompatible (N) drawer showing exact Rust `reason`
         if #incompat_list > 0 then
-            local toggle_lbl = (MotionWS.show_incompat_recipes and "[-] " or "[+] ") .. "Incompatible (" .. tostring(#incompat_list) .. ")"
-            if UI.button("mot_inc_tog", UI.truncate(f, toggle_lbl, math.max(24, col_w - 14)), rx, ry, col_w - 4, 20, { ghost = true, font = f, align = "left" }) then
+            local pfx_inc = MotionWS.show_incompat_recipes and "[-] " or "[+] "
+            local toggle_lbl = UI.fit_label(f, col_w - 14, pfx_inc .. "Incompatible (" .. tostring(#incompat_list) .. ")", pfx_inc .. "Incompat (" .. tostring(#incompat_list) .. ")")
+            if UI.button("mot_inc_tog", toggle_lbl, rx, ry, col_w - 4, 20, { ghost = true, font = f, align = "left" }) then
                 MotionWS.show_incompat_recipes = not MotionWS.show_incompat_recipes
             end
             ry = ry + 23
@@ -3511,8 +4602,9 @@ local function draw_recipes_and_validator_section(rx, ry, col_w, target, sel, fx
     if mode_clk == "fast" then MotionWS.validate_native = false
     elseif mode_clk == "native" then MotionWS.validate_native = true end
 
-    local vbtn_lbl = string.format("Validate Loop [%d..%d] (%s)", work_in, last_inc, MotionWS.validate_native and "Native" or "384p")
-    if UI.button("mot_val_btn", UI.truncate(f, vbtn_lbl, col_w - 12), rx, ry, col_w - 4, 24, { primary = true, font = f, align = "center" }) then
+    local vbtn_full = string.format("Validate Loop [%d..%d] (%s)", work_in, last_inc, MotionWS.validate_native and "Native" or "384p")
+    local vbtn_lbl = UI.fit_label(f, col_w - 12, vbtn_full, string.format("Validate [%d..%d]", work_in, last_inc), "Validate Loop")
+    if UI.button("mot_val_btn", vbtn_lbl, rx, ry, col_w - 4, 24, { primary = true, font = f, align = "center", tooltip = vbtn_full }) then
         dispatch("motion.validate_loop", {
             start_frame = work_in,
             period_frames = period_f,
@@ -3678,7 +4770,7 @@ local function draw_drivers_view(x, y, w, h, target, state, dispatch, eligible_e
                 for i, c in ipairs(existing) do
                     local is_orp = (c.ch.orphan_reason ~= nil and c.ch.orphan_reason ~= "")
                     local lbl = (c.badge or scope_badge(c)) .. " " .. (is_orp and ("[ORPHAN] " .. c.label) or c.label)
-                    if UI.button("pdrv_pick_" .. i, UI.truncate(f, lbl, col_w - 18), lx, ly, col_w - 8, 21, { ghost = true, danger = is_orp, font = f, align = "left" }) then
+                    if UI.button("pdrv_pick_" .. i, lbl, lx, ly, col_w - 8, 21, { ghost = true, danger = is_orp, font = f, align = "left", allow_truncate = true, tooltip = lbl }) then
                         dispatch("motion.select_property", {
                             comp_id = c.comp_id, clip_id = c.clip_id,
                             scope = c.scope, owner_id = c.owner_id or 0,
@@ -3699,7 +4791,7 @@ local function draw_drivers_view(x, y, w, h, target, state, dispatch, eligible_e
                     for i = 1, max_show do
                         local pr = gprops[i]
                         local lbl = string.format("%s  (%s)", pr.label, pr.path)
-                        if UI.button("pdrv_gpick_" .. i, UI.truncate(f, lbl, col_w - 18), lx, ly, col_w - 8, 21, { ghost = true, font = f, align = "left" }) then
+                        if UI.button("pdrv_gpick_" .. i, lbl, lx, ly, col_w - 8, 21, { ghost = true, font = f, align = "left", allow_truncate = true, tooltip = lbl }) then
                             dispatch("motion.select_property", {
                                 comp_id = restrict_ref.comp_id, clip_id = restrict_ref.clip_id,
                                 scope = restrict_ref.scope, owner_id = restrict_ref.owner_id or 0,
@@ -3961,6 +5053,7 @@ function MotionWS.draw_dock(x, y, w, h, mode, target, state, dispatch)
     if mode == "keyframes" then
         MotionWS._drv_rect = nil
         MotionWS._rec_rect = nil
+        MotionWS._curves_tree_rect = nil
         draw_keyframes_view(x, body_y, w, body_h, target, state, dispatch, eligible_effects)
     elseif mode == "curves" then
         MotionWS._kf_rect = nil
@@ -3969,13 +5062,149 @@ function MotionWS.draw_dock(x, y, w, h, mode, target, state, dispatch)
         draw_curves_view(x, body_y, w, body_h, target, state, dispatch, eligible_effects)
     else
         MotionWS._kf_rect = nil
+        MotionWS._curves_tree_rect = nil
         draw_drivers_view(x, body_y, w, body_h, target, state, dispatch, eligible_effects)
     end
+end
+
+-- Public shortcut helper (F9): apply "EaseInOut" to selected clip keyframe, or clip keyframe(s) at playhead.
+function MotionWS.apply_easy_ease(state, dispatch)
+    local clip = resolve_selected_video_clip(state)
+    if not clip then return false end
+    local _, _, _, _, cur_f = active_work_range(state)
+
+    local sk = MotionWS._sel_clip_kf
+    if sk and sk.clip_id == clip.id then
+        local ktr, _, k, param = find_active_clip_kf(clip, cur_f, sk.param)
+        if ktr and k then
+            k.easing = "EaseInOut"
+            MotionWS._sel_clip_kf = { clip_id = clip.id, param = param, frame = k.frame }
+            MotionWS._sel_clip_param = { clip_id = clip.id, param = param }
+            if dispatch then dispatch("nle.commit_live") end
+            return true
+        end
+    end
+
+    local sp = MotionWS._sel_clip_param
+    if sp and sp.clip_id == clip.id then
+        local ktr, _, k, param = find_active_clip_kf(clip, cur_f, sp.param)
+        if ktr and k then
+            k.easing = "EaseInOut"
+            MotionWS._sel_clip_kf = { clip_id = clip.id, param = param, frame = k.frame }
+            if dispatch then dispatch("nle.commit_live") end
+            return true
+        end
+    end
+
+    local applied = false
+    if type(clip.keyframes) == "table" then
+        for _, ktr in ipairs(clip.keyframes) do
+            for _, k in ipairs(ktr.keyframes or {}) do
+                if math.abs((k.frame or 0) - cur_f) < 0.5 then
+                    k.easing = "EaseInOut"
+                    applied = true
+                end
+            end
+        end
+    end
+    if applied then
+        if dispatch then dispatch("nle.commit_live") end
+        return true
+    end
+    return false
+end
+
+-- Public shortcut helper: jump playhead to nearest previous (dir < 0) or next (dir > 0) keyframe across clip & active effect channels.
+function MotionWS.jump_keyframe(state, dispatch, dir)
+    if not state or not dir or dir == 0 then return nil end
+    local _, _, total_f, _, cur_f = active_work_range(state)
+    local frames = {}
+    local seen = {}
+    local function add_frame(f)
+        if not is_finite(f) then return end
+        local fi = math.max(0, math.min(total_f - 1, math.floor(f + 0.5)))
+        if not seen[fi] then
+            seen[fi] = true
+            frames[#frames + 1] = fi
+        end
+    end
+
+    local clip = resolve_selected_video_clip(state)
+    if clip and type(clip.keyframes) == "table" then
+        for _, ktr in ipairs(clip.keyframes) do
+            for _, k in ipairs(ktr.keyframes or {}) do
+                add_frame(k.frame or 0)
+            end
+        end
+    end
+
+    local visited_fx = {}
+    local function collect_fx_frames(fx, ref, clip_start)
+        if not fx or visited_fx[fx] then return end
+        visited_fx[fx] = true
+        for _, ch in ipairs(fx.animated_channels or {}) do
+            local dom_offset = 0
+            if ref then
+                local pt = fetch_point_eval_cached(
+                    state, ref.comp_id, ref.clip_id, ref.scope, ref.owner_id,
+                    fx.id, ch.path, cur_f, fx, 0.0
+                )
+                dom_offset = cur_f - (pt.domain_frame or cur_f)
+            elseif ch.domain == "clip_local" and clip_start then
+                dom_offset = clip_start
+            end
+            for _, k in ipairs(ch.keys or {}) do
+                add_frame((k.frame or 0) + dom_offset)
+            end
+        end
+    end
+
+    local refs = { MotionWS.active_fx_ref, state.selected_anim_prop }
+    for _, ref in ipairs(refs) do
+        if type(ref) == "table" and ref.effect_id then
+            local fx = find_effect_by_ref(state, ref)
+            collect_fx_frames(fx, ref, clip and clip.start_frame or 0)
+        end
+    end
+    if clip and type(clip.effects) == "table" then
+        for _, fx in ipairs(clip.effects) do
+            collect_fx_frames(fx, nil, clip.start_frame or 0)
+        end
+    end
+
+    if #frames == 0 then return nil end
+    table.sort(frames)
+
+    local target_frame = nil
+    if dir < 0 then
+        for i = #frames, 1, -1 do
+            if frames[i] < cur_f then
+                target_frame = frames[i]
+                break
+            end
+        end
+    else
+        for i = 1, #frames do
+            if frames[i] > cur_f then
+                target_frame = frames[i]
+                break
+            end
+        end
+    end
+
+    if target_frame ~= nil and dispatch then
+        dispatch("playback.seek", target_frame)
+    end
+    return target_frame
 end
 
 function MotionWS.on_wheel(wy)
     if MotionWS._kf_rect and UI.in_rect(MotionWS._kf_rect.x, MotionWS._kf_rect.y, MotionWS._kf_rect.w, MotionWS._kf_rect.h) then
         MotionWS.keyframes_scroll = math.max(0, math.min(MotionWS._kf_max_scroll or 0, MotionWS.keyframes_scroll - wy * 34))
+        return true
+    end
+    if MotionWS._curves_tree_rect and UI.in_rect(MotionWS._curves_tree_rect.x, MotionWS._curves_tree_rect.y, MotionWS._curves_tree_rect.w, MotionWS._curves_tree_rect.h) then
+        MotionWS._curves_tree_scroll = math.max(0, math.min(MotionWS._curves_tree_max_scroll or 0, (MotionWS._curves_tree_scroll or 0) - wy * 28))
         return true
     end
     if MotionWS._drv_rect and UI.in_rect(MotionWS._drv_rect.x, MotionWS._drv_rect.y, MotionWS._drv_rect.w, MotionWS._drv_rect.h) then
@@ -4008,7 +5237,19 @@ function MotionWS.handle_text(t)
 end
 
 function MotionWS.handle_key(key)
-    -- UX-31: Escape cancels active Curve keyframe drag cleanly without committing
+    -- UX-31: Escape cancels active Curve / Clip keyframe drag cleanly without committing
+    if key == "escape" and MotionWS._drag_clip_kf ~= nil then
+        local d = MotionWS._drag_clip_kf
+        if d.key_ref then
+            d.key_ref.frame = d.orig_frame
+            if d.orig_value ~= nil then d.key_ref.value = d.orig_value end
+            if d.ktr then sort_clip_keyframes(d.ktr) end
+            MotionWS._sel_clip_kf = { clip_id = d.clip_id, param = d.param, frame = d.orig_frame }
+            if d.dispatch then d.dispatch("nle.commit_live") end
+        end
+        MotionWS._drag_clip_kf = nil
+        return true
+    end
     if key == "escape" and MotionWS._drag_key ~= nil then
         MotionWS._drag_key = nil
         return true

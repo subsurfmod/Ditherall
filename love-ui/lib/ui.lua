@@ -117,17 +117,36 @@ function UI.dump_qa_controls()
     return UI.qa_controls
 end
 
-function UI.apply_theme(name, high_contrast)
+local ACCENT_PRESETS = {
+    emerald = { 0.16, 0.84, 0.56, 1.0 },
+    cyan    = { 0.18, 0.80, 0.92, 1.0 },
+    amber   = { 0.96, 0.68, 0.22, 1.0 },
+    violet  = { 0.66, 0.44, 0.98, 1.0 },
+    rose    = { 0.94, 0.34, 0.52, 1.0 },
+    cobalt  = { 0.30, 0.58, 0.98, 1.0 },
+}
+
+function UI.apply_theme(name, high_contrast, accent_preset)
     local src = UI.themes[name] or UI.themes.dark
     UI.current_theme_name = UI.themes[name] and name or "dark"
     for k, v in pairs(src) do
         UI.theme[k] = { v[1], v[2], v[3], v[4] }
+    end
+    local ap = accent_preset and ACCENT_PRESETS[accent_preset]
+    if ap then
+        UI.theme.accent = { ap[1], ap[2], ap[3], 1.0 }
+        UI.theme.accent_bg = { ap[1] * 0.22, ap[2] * 0.22, ap[3] * 0.22, 0.85 }
+        UI.theme.kf_active = { ap[1], ap[2], ap[3], 1.0 }
     end
     if high_contrast then
         UI.theme.border_dotted = { UI.theme.border_solid[1], UI.theme.border_solid[2], UI.theme.border_solid[3], 0.75 }
     end
 end
 UI.apply_theme("dark", false)
+UI.invert_scroll_v = false
+UI.invert_scroll_h = false
+UI.slider_sensitivity = 1.0
+UI.fine_drag_multiplier = 0.15
 
 UI.mx = 0
 UI.my = 0
@@ -324,7 +343,11 @@ function UI.begin_frame()
     UI._visible_inputs = {}
     UI._focus_at_frame_start = UI.focused_input_id
     UI._pressed_raw = UI.pressed
+    UI._r_pressed_raw = UI.r_pressed
     UI._text_box_clicked = false
+    UI._select_at_frame_start = UI._open_select_id
+    UI._select_drawn_this_frame = false
+    UI._select_hit_this_frame = false
     if QA_INTROSPECT then
         UI.qa_controls = {}
     end
@@ -414,6 +437,14 @@ function UI.end_frame()
     then
         UI.focused_input_id = nil
     end
+    -- Clicking anywhere outside an open select_list (left or right click), or switching away from it, closes it!
+    if UI._open_select_id ~= nil and UI._open_select_id == UI._select_at_frame_start then
+        if not UI._select_drawn_this_frame then
+            UI._open_select_id = nil
+        elseif (UI._pressed_raw or UI._r_pressed_raw) and not UI._select_hit_this_frame then
+            UI._open_select_id = nil
+        end
+    end
     UI.prune_hidden_focus()
     apply_desired_cursor()
     if UI.released then
@@ -494,6 +525,8 @@ function UI.register_scroll_region(id, x, y, w, h, z, on_wheel)
 end
 
 function UI.dispatch_wheel(dx, dy)
+    if UI.invert_scroll_v then dy = -(dy or 0) end
+    if UI.invert_scroll_h then dx = -(dx or 0) end
     local matches = {}
     local mx, my = UI.mx, UI.my
     for i = 1, #UI._scroll_regions do
@@ -728,6 +761,14 @@ function UI.button(id, label, x, y, w, h, opts)
         end
     end
 
+    local is_inverted = (variant == "primary") or (variant == "secondary" and opts.active)
+    if opts.progress and opts.progress > 0 then
+        local frac = math.max(0, math.min(1, opts.progress))
+        local ac = UI.theme.accent or UI.theme.primary_bg
+        love.graphics.setColor(ac[1], ac[2], ac[3], is_inverted and 0.28 or 0.24)
+        love.graphics.rectangle("fill", x + 1, y + 1, math.floor((w - 2) * frac), math.max(1, h - 2))
+    end
+
     local f = opts.font or UI.fonts.md
     local has_shortcut = false
     local kw, kh = 0, 0
@@ -737,22 +778,50 @@ function UI.button(id, label, x, y, w, h, opts)
         has_shortcut = (kw + 14 <= w)
     end
 
+    local raw_text = tostring(label or "")
+    local is_centered = (opts.align == "center" and not has_shortcut)
+    local pad_x = (w <= 36) and 2 or (is_centered and 6 or 14)
+    local avail_w = has_shortcut and (w - kw - 22) or (w - pad_x)
+
+    -- Never needlessly truncate button labels: relax padding first, then step down font size cleanly.
+    if f:getWidth(raw_text) > avail_w then
+        local tight_avail = has_shortcut and (w - kw - 14) or (w - 4)
+        if f:getWidth(raw_text) <= tight_avail then
+            pad_x = 4
+            avail_w = tight_avail
+        else
+            local step_fonts = (f == UI.fonts.lg or f == UI.fonts.md) and { UI.fonts.sm, UI.fonts.xs }
+                or ((f == UI.fonts.sm) and { UI.fonts.xs } or {})
+            for _, sf in ipairs(step_fonts) do
+                if sf:getWidth(raw_text) <= tight_avail then
+                    f = sf
+                    pad_x = 4
+                    avail_w = tight_avail
+                    break
+                end
+            end
+        end
+    end
+
     love.graphics.setFont(f)
-    local is_inverted = (variant == "primary") or (variant == "secondary" and opts.active)
     UI.set_color(disabled and UI.theme.text_muted or (is_inverted and UI.theme.primary_text or UI.theme.text))
     local th = f:getHeight()
     local ty = math.floor(y + (h - th) * 0.5) + (is_down and 1 or 0)
 
-    local is_centered = (opts.align == "center" and not has_shortcut)
-    local pad_x = (w <= 36) and 2 or (is_centered and 6 or 14)
-    local avail_w = has_shortcut and (w - kw - 22) or (w - pad_x)
-    local disp = UI.truncate(f, tostring(label or ""), math.max(0, avail_w))
+    local disp = opts.allow_truncate and UI.truncate(f, raw_text, math.max(0, avail_w)) or raw_text
+    local clipped = (not opts.allow_truncate) and (f:getWidth(disp) > math.max(0, w - 2))
+    if clipped then
+        UI.push_clip(x + 1, y, math.max(1, w - 2), h)
+    end
     if is_centered then
         local tw = f:getWidth(disp)
         love.graphics.print(disp, math.floor(x + (w - tw) * 0.5), ty)
     else
-        local lx = (w <= 36) and (x + 2) or (x + 9)
+        local lx = (pad_x <= 4 or w <= 36) and (x + 3) or (x + 9)
         love.graphics.print(disp, lx, ty)
+    end
+    if clipped then
+        UI.pop_clip()
     end
 
     if has_shortcut then
@@ -1388,13 +1457,15 @@ function UI.dropdown(id, label, options, current_val, x, y, w, opts)
     return out, changed, total_h
 end
 
--- Clean expandable vertical select list (bordered header + full-width option rows, ideal for Resolution / Framing / Shapes)
+-- Clean expandable vertical select list (bordered header + scrollable full-width option rows)
 UI._open_select_id = nil
+UI._select_scroll = {}
 function UI.select_list(id, label, options, current_val, x, y, w, opts)
     opts = opts or {}
     local disabled = opts.disabled == true
     local h = opts.h or (UI.compact_spacing and 24 or 26)
     local row_h = opts.row_h or 23
+    local max_list_h = opts.max_h or 240
     local orig_y = y
     local top_pad = 0
     local f = opts.font or UI.fonts.xs
@@ -1407,10 +1478,11 @@ function UI.select_list(id, label, options, current_val, x, y, w, opts)
     end
     local rx, ry, rw, rh = math.floor(x), math.floor(y), math.floor(w), math.floor(h)
     local cur_lbl = tostring(current_val or "")
-    for _, opt in ipairs(options or {}) do
+    local cur_idx = 1
+    for i, opt in ipairs(options or {}) do
         local ov = type(opt) == "table" and opt.value or opt
         local ol = type(opt) == "table" and (opt.label or tostring(ov)) or tostring(opt)
-        if ov == current_val then cur_lbl = ol; break end
+        if ov == current_val then cur_lbl = ol; cur_idx = i; break end
     end
     local is_open = (not disabled) and (UI._open_select_id == id)
     if UI._esc_pressed and is_open then
@@ -1429,6 +1501,13 @@ function UI.select_list(id, label, options, current_val, x, y, w, opts)
     if (not disabled) and UI.released and UI.press_id == id and hov_hdr then
         UI._open_select_id = is_open and nil or id
         is_open = (UI._open_select_id == id)
+        if is_open and options and #options > 0 then
+            local content_h = #options * row_h + 2
+            local view_h = math.min(content_h, max_list_h)
+            local max_sc = math.max(0, content_h - view_h)
+            local target_y = (cur_idx - 1) * row_h - math.floor((view_h - row_h) * 0.5)
+            UI._select_scroll[id] = math.max(0, math.min(max_sc, target_y))
+        end
     end
 
     UI.set_color(is_open and UI.theme.surface_active or (hov_hdr and UI.theme.surface_hi or UI.theme.surface))
@@ -1449,50 +1528,95 @@ function UI.select_list(id, label, options, current_val, x, y, w, opts)
     local changed = false
     local list_h = 0
     if is_open and options and #options > 0 then
+        UI._select_drawn_this_frame = true
         local ly = ry + rh + 2
-        local total_list_h = #options * row_h + 2
+        local content_h = #options * row_h + 2
+        local view_h = math.min(content_h, max_list_h)
+        local max_scroll = math.max(0, content_h - view_h)
+        local scroll = math.max(0, math.min(max_scroll, UI._select_scroll[id] or 0))
+        UI._select_scroll[id] = scroll
+
+        local in_list = UI.in_rect(rx, ly, rw, view_h)
+        if in_hdr or in_list then
+            UI._select_hit_this_frame = true
+        end
+
+        -- High-priority scroll region (z = 220) so wheel scrolls the dropdown instead of the outer sidebar!
+        local srx, sry, srw, srh = rx, ly, rw, view_h
+        if UI.clip_rect then
+            local nx = math.max(UI.clip_rect.x, srx)
+            local ny = math.max(UI.clip_rect.y, sry)
+            local nr = math.min(UI.clip_rect.x + UI.clip_rect.w, srx + srw)
+            local nb = math.min(UI.clip_rect.y + UI.clip_rect.h, sry + srh)
+            srx, sry, srw, srh = nx, ny, math.max(0, nr - nx), math.max(0, nb - ny)
+        end
+        if srw > 0 and srh > 0 then
+            UI.register_scroll_region("select_list_" .. tostring(id), srx, sry, srw, srh, 220, function(wdy)
+                local cur = UI._select_scroll[id] or 0
+                UI._select_scroll[id] = math.max(0, math.min(max_scroll, cur - wdy * (row_h * 2)))
+                return true
+            end)
+        end
+
         UI.set_color(UI.theme.bg)
-        love.graphics.rectangle("fill", rx, ly, rw, total_list_h)
-        UI.solid_rect_outline(rx, ly, rw, total_list_h, UI.theme.border_solid)
+        love.graphics.rectangle("fill", rx, ly, rw, view_h)
+        UI.solid_rect_outline(rx, ly, rw, view_h, UI.theme.border_solid)
+
+        local sb_pad = (max_scroll > 1) and 8 or 0
+        local row_w = math.max(1, rw - 2 - sb_pad)
+        local in_rows = UI.in_rect(rx + 1, ly + 1, row_w, math.max(0, view_h - 2))
+
+        UI.push_clip(rx + 1, ly + 1, math.max(0, rw - 2), math.max(0, view_h - 2))
         for i, opt in ipairs(options) do
-            local ov = type(opt) == "table" and opt.value or opt
-            local ol = type(opt) == "table" and (opt.label or tostring(ov)) or tostring(opt)
-            local sub = type(opt) == "table" and opt.sub or nil
-            local oy = ly + 1 + (i - 1) * row_h
-            local oid = id .. "_opt_" .. tostring(i)
-            local is_act = (ov == current_val)
-            local ohov = UI.in_rect(rx + 1, oy, rw - 2, row_h) and UI.active_id == nil and (UI.press_id == nil or UI.press_id == oid)
-            if ohov then
-                UI.hot_id = oid
-                UI.set_cursor("hand", 3)
-            end
-            if ohov and UI.pressed then UI.press_id = oid end
-            if ohov and UI.released and UI.press_id == oid then
-                if ov ~= current_val then
-                    out = ov
-                    changed = true
+            local oy = math.floor(ly + 1 + (i - 1) * row_h - scroll)
+            if oy + row_h >= ly and oy <= ly + view_h then
+                local ov = type(opt) == "table" and opt.value or opt
+                local ol = type(opt) == "table" and (opt.label or tostring(ov)) or tostring(opt)
+                local sub = type(opt) == "table" and opt.sub or nil
+                local oid = id .. "_opt_" .. tostring(i)
+                local is_act = (ov == current_val)
+                local ohov = in_rows and UI.in_rect(rx + 1, oy, row_w, row_h) and UI.active_id == nil and (UI.press_id == nil or UI.press_id == oid)
+                if ohov then
+                    UI.hot_id = oid
+                    UI.set_cursor("hand", 3)
                 end
-                UI._open_select_id = nil
-            end
-            if is_act then
-                UI.set_color(UI.theme.surface_active)
-                love.graphics.rectangle("fill", rx + 1, oy, rw - 2, row_h)
-            elseif ohov then
-                UI.set_color(UI.theme.surface_hi)
-                love.graphics.rectangle("fill", rx + 1, oy, rw - 2, row_h)
-            end
-            local rty = math.floor(oy + (row_h - f:getHeight()) * 0.5)
-            local prefix = is_act and "[*] " or "    "
-            UI.set_color(is_act and (UI.theme.accent or UI.theme.text) or UI.theme.text)
-            local sub_disp = (sub and sub ~= "" and rw >= 120) and UI.truncate(f, sub, math.max(0, math.floor(rw * 0.42))) or nil
-            local sub_w = (sub_disp and sub_disp ~= "") and (f:getWidth(sub_disp) + 10) or 0
-            love.graphics.print(UI.truncate(f, prefix .. ol, math.max(0, rw - 14 - sub_w)), rx + 6, rty)
-            if sub_disp and sub_disp ~= "" then
-                UI.set_color(UI.theme.text_muted)
-                love.graphics.print(sub_disp, rx + rw - f:getWidth(sub_disp) - 8, rty)
+                if ohov and UI.pressed then UI.press_id = oid end
+                if ohov and UI.released and UI.press_id == oid then
+                    if ov ~= current_val then
+                        out = ov
+                        changed = true
+                    end
+                    UI._open_select_id = nil
+                end
+                if is_act then
+                    UI.set_color(UI.theme.surface_active)
+                    love.graphics.rectangle("fill", rx + 1, oy, row_w, row_h)
+                elseif ohov then
+                    UI.set_color(UI.theme.surface_hi)
+                    love.graphics.rectangle("fill", rx + 1, oy, row_w, row_h)
+                end
+                local rty = math.floor(oy + (row_h - f:getHeight()) * 0.5)
+                local prefix = is_act and "[*] " or "    "
+                UI.set_color(is_act and (UI.theme.accent or UI.theme.text) or UI.theme.text)
+                local sub_disp = (sub and sub ~= "" and row_w >= 120) and UI.truncate(f, sub, math.max(0, math.floor(row_w * 0.42))) or nil
+                local sub_w = (sub_disp and sub_disp ~= "") and (f:getWidth(sub_disp) + 10) or 0
+                love.graphics.print(UI.truncate(f, prefix .. ol, math.max(0, row_w - 12 - sub_w)), rx + 6, rty)
+                if sub_disp and sub_disp ~= "" then
+                    UI.set_color(UI.theme.text_muted)
+                    love.graphics.print(sub_disp, rx + 1 + row_w - f:getWidth(sub_disp) - 6, rty)
+                end
             end
         end
-        list_h = total_list_h + 2
+        UI.pop_clip()
+
+        if max_scroll > 1 then
+            local ns, sb_chg = UI.draw_scrollbar(id .. "_sb", rx, ly, rw, view_h, scroll, content_h)
+            if sb_chg then
+                UI._select_scroll[id] = ns
+            end
+        end
+
+        list_h = view_h + 2
     end
     local total_h = top_pad + rh + list_h + 4
     if QA_INTROSPECT then
@@ -1649,6 +1773,26 @@ function UI.utf8_pop(str)
         i = i - 1
     end
     return str:sub(1, i - 1)
+end
+
+function UI.button_width(label, font, pad)
+    local f = font or UI.fonts.xs
+    return math.ceil(f:getWidth(tostring(label or ""))) + (pad or 14)
+end
+
+-- Pick the first full, untruncated candidate label that fits inside `max_w` (never adds ellipsis to UI actions)
+function UI.fit_label(font, max_w, ...)
+    local f = font or UI.fonts.xs
+    local n = select("#", ...)
+    local last = ""
+    for i = 1, n do
+        local cand = tostring(select(i, ...) or "")
+        last = cand
+        if f:getWidth(cand) <= max_w then
+            return cand
+        end
+    end
+    return last
 end
 
 function UI.truncate(font, str, max_w)

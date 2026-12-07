@@ -63,8 +63,8 @@ pub fn estimate_block_flow(
     let gw = w.div_ceil(bs).max(1);
     let gh = h.div_ceil(bs).max(1);
 
-    let prev_f: Vec<[f32; 3]> = prev_rgba[..n].iter().map(|&p| feat_rgb(p)).collect();
-    let cur_f: Vec<[f32; 3]> = cur_rgba[..n].iter().map(|&p| feat_rgb(p)).collect();
+    let prev_f: Vec<[f32; 3]> = prev_rgba[..n].par_iter().map(|&p| feat_rgb(p)).collect();
+    let cur_f: Vec<[f32; 3]> = cur_rgba[..n].par_iter().map(|&p| feat_rgb(p)).collect();
     let wi = w as i32;
     let hi = h as i32;
 
@@ -407,138 +407,184 @@ fn run_motion_step(
     };
 
     let mut out = cur_input.to_vec();
+    let wi = w as usize;
+
+    // Partition block rows into strictly disjoint horizontal bands for safe parallel execution
+    let mut bands: Vec<(
+        u32,
+        u32,
+        u32,
+        &mut [[f32; 4]],
+        Option<(&mut [[f32; 2]], &mut [f32], &mut [[f32; 2]], &mut [u32])>,
+    )> = Vec::with_capacity(p.rows as usize);
+
+    let mut rest_out = out.as_mut_slice();
+    let mut rest_dbg = debug_out.map(|(f, dm, dp, ri)| {
+        (
+            f.as_mut_slice(),
+            dm.as_mut_slice(),
+            dp.as_mut_slice(),
+            ri.as_mut_slice(),
+        )
+    });
+    let mut cur_y = 0u32;
 
     for by in 0..p.rows {
         let (y0, y1) = block_span(by, p.rows, h);
         if y1 <= y0 {
             continue;
         }
-        for bx in 0..p.cols {
-            let (x0, x1) = block_span(bx, p.cols, w);
-            if x1 <= x0 {
-                continue;
-            }
-            let bid = by * p.cols + bx;
-            let r_sel = unit_f32(mix_hash(&[mod_seed, vec_epoch, bid, 0x4D44_5345]));
-            let selected = p.coverage >= 0.9999 || (p.coverage > 0.0 && r_sel < p.coverage);
+        let skip = ((y0 - cur_y) as usize) * wi;
+        let take = ((y1 - y0) as usize) * wi;
+        let (_, o1) = rest_out.split_at_mut(skip);
+        let (s_out, o2) = o1.split_at_mut(take);
+        rest_out = o2;
 
-            // Sample block-center estimated flow (if in motion_vector mode)
-            let (v_base, conf) = if let Some((gw, gh, ref fgrid)) = flow_ref {
-                if *gw > 0 && *gh > 0 {
-                    let cx = (x0 + x1) / 2;
-                    let cy = (y0 + y1) / 2;
-                    let gx = (cx / p.flow_bs).min(*gw - 1);
-                    let gy = (cy / p.flow_bs).min(*gh - 1);
-                    let [fx, fy, fc] = fgrid[(gy * *gw + gx) as usize];
-                    ([fx, fy], fc)
-                } else {
-                    ([0.0, 0.0], 0.0)
+        let dbg_band = if let Some((rf, rdm, rdp, rri)) = rest_dbg.take() {
+            let (_, f1) = rf.split_at_mut(skip);
+            let (sf, f2) = f1.split_at_mut(take);
+            let (_, dm1) = rdm.split_at_mut(skip);
+            let (sdm, dm2) = dm1.split_at_mut(take);
+            let (_, dp1) = rdp.split_at_mut(skip);
+            let (sdp, dp2) = dp1.split_at_mut(take);
+            let (_, ri1) = rri.split_at_mut(skip);
+            let (sri, ri2) = ri1.split_at_mut(take);
+            rest_dbg = Some((f2, dm2, dp2, ri2));
+            Some((sf, sdm, sdp, sri))
+        } else {
+            None
+        };
+        cur_y = y1;
+        bands.push((by, y0, y1, s_out, dbg_band));
+    }
+
+    bands
+        .into_par_iter()
+        .for_each(|(by, y0, y1, s_out, mut dbg_band)| {
+            for bx in 0..p.cols {
+                let (x0, x1) = block_span(bx, p.cols, w);
+                if x1 <= x0 {
+                    continue;
                 }
-            } else {
-                ([0.0, 0.0], 1.0)
-            };
+                let bid = by * p.cols + bx;
+                let r_sel = unit_f32(mix_hash(&[mod_seed, vec_epoch, bid, 0x4D44_5345]));
+                let selected = p.coverage >= 0.9999 || (p.coverage > 0.0 && r_sel < p.coverage);
 
-            // Explicit occlusion / low-confidence fallback in motion_vector mode (`GLT-038`)
-            let conf_ok = !is_mv_mode || conf >= p.confidence_thresh;
-
-            // Deterministic corruption vector `v' = quantize_vector(gain * rotate(v, angle) + corruption_vector(region, t))`
-            let corr_x =
-                signed_f32(mix_hash(&[mod_seed, vec_epoch, bid, 0x4D56_5831])) * p.jitter_px;
-            let corr_y =
-                signed_f32(mix_hash(&[mod_seed, vec_epoch, bid, 0x4D56_5932])) * p.jitter_px;
-
-            let rot_x = v_base[0] * cos_a - v_base[1] * sin_a;
-            let rot_y = v_base[0] * sin_a + v_base[1] * cos_a;
-            let mut vx_p = p.vector_gain * rot_x + corr_x;
-            let mut vy_p = p.vector_gain * rot_y + corr_y;
-
-            if p.quant_px > 0.001 {
-                let q = p.quant_px.max(0.5);
-                vx_p = (vx_p / q).round() * q;
-                vy_p = (vy_p / q).round() * q;
-            }
-
-            if !selected || !conf_ok {
-                if let Some((ref mut flow_dbg, _, _, ref mut reg_ids)) = debug_out {
-                    let dbg_v = if is_mv_mode && conf_ok {
-                        v_base
+                let (v_base, conf) = if let Some((gw, gh, ref fgrid)) = flow_ref {
+                    if *gw > 0 && *gh > 0 {
+                        let cx = (x0 + x1) / 2;
+                        let cy = (y0 + y1) / 2;
+                        let gx = (cx / p.flow_bs).min(*gw - 1);
+                        let gy = (cy / p.flow_bs).min(*gh - 1);
+                        let [fx, fy, fc] = fgrid[(gy * *gw + gx) as usize];
+                        ([fx, fy], fc)
                     } else {
-                        [0.0, 0.0]
-                    };
-                    for y in y0..y1 {
-                        let row = (y as usize) * (w as usize);
-                        for x in x0..x1 {
-                            let i = row + x as usize;
-                            reg_ids[i] = bid;
-                            flow_dbg[i] = dbg_v;
+                        ([0.0, 0.0], 0.0)
+                    }
+                } else {
+                    ([0.0, 0.0], 1.0)
+                };
+
+                let conf_ok = !is_mv_mode || conf >= p.confidence_thresh;
+
+                let corr_x =
+                    signed_f32(mix_hash(&[mod_seed, vec_epoch, bid, 0x4D56_5831])) * p.jitter_px;
+                let corr_y =
+                    signed_f32(mix_hash(&[mod_seed, vec_epoch, bid, 0x4D56_5932])) * p.jitter_px;
+
+                let rot_x = v_base[0] * cos_a - v_base[1] * sin_a;
+                let rot_y = v_base[0] * sin_a + v_base[1] * cos_a;
+                let mut vx_p = p.vector_gain * rot_x + corr_x;
+                let mut vy_p = p.vector_gain * rot_y + corr_y;
+
+                if p.quant_px > 0.001 {
+                    let q = p.quant_px.max(0.5);
+                    vx_p = (vx_p / q).round() * q;
+                    vy_p = (vy_p / q).round() * q;
+                }
+
+                if !selected || !conf_ok {
+                    if let Some((ref mut flow_dbg, _, _, ref mut reg_ids)) = dbg_band {
+                        let dbg_v = if is_mv_mode && conf_ok {
+                            v_base
+                        } else {
+                            [0.0, 0.0]
+                        };
+                        for y in y0..y1 {
+                            let lrow = ((y - y0) as usize) * wi;
+                            for x in x0..x1 {
+                                let li = lrow + x as usize;
+                                reg_ids[li] = bid;
+                                flow_dbg[li] = dbg_v;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let m = p.amount;
+                let inv_m = 1.0 - m;
+                let v_ref = if is_mv_mode { v_base } else { [0.0, 0.0] };
+
+                for y in y0..y1 {
+                    let row = (y as usize) * wi;
+                    let lrow = ((y - y0) as usize) * wi;
+                    for x in x0..x1 {
+                        let i = row + x as usize;
+                        let li = lrow + x as usize;
+                        let cur = cur_input[i];
+
+                        let pred = sample_rgba_f32(
+                            prev_processed,
+                            w,
+                            h,
+                            x as f32 - vx_p,
+                            y as f32 - vy_p,
+                            p.filter,
+                            p.edge,
+                        );
+                        let prev_ref = sample_rgba_f32(
+                            prev_input,
+                            w,
+                            h,
+                            x as f32 - v_ref[0],
+                            y as f32 - v_ref[1],
+                            p.filter,
+                            p.edge,
+                        );
+
+                        let mut damaged = [0.0f32; 4];
+                        for ch in 0..3 {
+                            let resid = cur[ch] - prev_ref[ch];
+                            damaged[ch] =
+                                (pred[ch] * p.retention + p.residual_gain * resid).max(0.0);
+                        }
+                        damaged[3] = (pred[3] * p.retention + cur[3] * (1.0 - p.retention))
+                            .clamp(0.0, 1.0);
+
+                        s_out[li] = [
+                            inv_m * cur[0] + m * damaged[0],
+                            inv_m * cur[1] + m * damaged[1],
+                            inv_m * cur[2] + m * damaged[2],
+                            inv_m * cur[3] + m * damaged[3],
+                        ];
+
+                        if let Some((
+                            ref mut flow_dbg,
+                            ref mut dmg_mask,
+                            ref mut disp,
+                            ref mut reg_ids,
+                        )) = dbg_band
+                        {
+                            reg_ids[li] = bid;
+                            flow_dbg[li] = [vx_p, vy_p];
+                            disp[li] = [vx_p, vy_p];
+                            dmg_mask[li] = dmg_mask[li].max(m);
                         }
                     }
                 }
-                continue;
             }
-
-            let m = p.amount;
-            let inv_m = 1.0 - m;
-            let v_ref = if is_mv_mode { v_base } else { [0.0, 0.0] };
-
-            for y in y0..y1 {
-                let row = (y as usize) * (w as usize);
-                for x in x0..x1 {
-                    let i = row + x as usize;
-                    let cur = cur_input[i];
-
-                    // Gather prediction from previous processed frame at `p - v'`
-                    let pred = sample_rgba_f32(
-                        prev_processed,
-                        w,
-                        h,
-                        x as f32 - vx_p,
-                        y as f32 - vy_p,
-                        p.filter,
-                        p.edge,
-                    );
-                    // Residual `resid = cur - sample(prev_input, p - v_ref)` in scene-linear premul space
-                    let prev_ref = sample_rgba_f32(
-                        prev_input,
-                        w,
-                        h,
-                        x as f32 - v_ref[0],
-                        y as f32 - v_ref[1],
-                        p.filter,
-                        p.edge,
-                    );
-
-                    let mut damaged = [0.0f32; 4];
-                    for ch in 0..3 {
-                        let resid = cur[ch] - prev_ref[ch];
-                        damaged[ch] = (pred[ch] * p.retention + p.residual_gain * resid).max(0.0);
-                    }
-                    damaged[3] = (pred[3] * p.retention + cur[3] * (1.0 - p.retention))
-                        .clamp(0.0, 1.0);
-
-                    out[i] = [
-                        inv_m * cur[0] + m * damaged[0],
-                        inv_m * cur[1] + m * damaged[1],
-                        inv_m * cur[2] + m * damaged[2],
-                        inv_m * cur[3] + m * damaged[3],
-                    ];
-
-                    if let Some((
-                        ref mut flow_dbg,
-                        ref mut dmg_mask,
-                        ref mut disp,
-                        ref mut reg_ids,
-                    )) = debug_out
-                    {
-                        reg_ids[i] = bid;
-                        flow_dbg[i] = [vx_p, vy_p];
-                        disp[i] = [vx_p, vy_p];
-                        dmg_mask[i] = dmg_mask[i].max(m);
-                    }
-                }
-            }
-        }
-    }
+        });
 
     out
 }

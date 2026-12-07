@@ -131,7 +131,6 @@ pub fn apply_raster_damage(
 
     let orig = frame.rgba.clone();
     let wi = w as usize;
-    let hi = h as usize;
     let h_f = h.max(1) as f32;
 
     let hsync_amp_px = hsync_amp * px_scale;
@@ -173,14 +172,15 @@ pub fn apply_raster_damage(
     let seg_w = (w / 12).clamp(4, 64);
     let drop_seg_w = (w / 16).clamp(4, 96);
 
-    // Process scanlines in parallel
-    let rows_out: Vec<(Vec<[f32; 4]>, Vec<[f32; 2]>, Vec<f32>)> = (0..hi)
-        .into_par_iter()
-        .map(|y_us| {
+    // Process scanlines directly in-place in parallel (eliminates per-row Vec allocations & serial copy-back!)
+    frame
+        .rgba
+        .par_chunks_exact_mut(wi)
+        .zip(frame.displacement.par_chunks_exact_mut(wi))
+        .zip(frame.damage_mask.par_chunks_exact_mut(wi))
+        .enumerate()
+        .for_each(|(y_us, ((row_rgba, row_disp), row_dmg))| {
             let y = y_us as u32;
-            let mut row_rgba = vec![[0.0f32; 4]; wi];
-            let mut row_disp = vec![[0.0f32; 2]; wi];
-            let mut row_dmg = vec![0.0f32; wi];
 
             // --- 1. Exact Integer Row Addressing (repeat, skip, offset, roll, jitter, interlace parity) ---
             let mut iy = y as i32;
@@ -256,48 +256,46 @@ pub fn apply_raster_damage(
             let row_dropout_hit = dropout_cov > 1e-6
                 && unit_f32(mix_hash(&[mod_seed, epoch, y, 0x4452_4F50])) < (dropout_cov * 1.4).min(1.0);
 
-            // Sample spatial row into signed linear buffer (needed for causal ringing pass)
-            let mut sampled = vec![[0.0f32; 4]; wi];
-            for x in 0..wi {
-                let mut dx = dx_hsync + row_interlace_dx;
+            let use_filter = if clock_jitter_px.abs() > 1e-6 {
+                SampleFilter::Linear
+            } else {
+                filter
+            };
 
-                if pixel_jump_px.abs() > 1e-6 {
-                    let seg = (x as u32) / seg_w;
-                    if unit_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x504A_4D50])) < 0.35 {
-                        dx += signed_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x504A_5641]))
-                            * pixel_jump_px;
-                    }
-                }
-
-                if clock_jitter_px.abs() > 1e-6 {
-                    let cj = signed_f32(mix_hash(&[mod_seed, epoch, (x as u32) / 2, y, 0x434C_4B4A]))
-                        * clock_jitter_px;
-                    dx += cj;
-                }
-
-                row_disp[x] = [dx, dy_actual];
-
-                let px = match resolved_y {
-                    None => [0.0f32; 4],
-                    Some(uy) => {
-                        if dx.abs() <= 1e-6 {
-                            orig[(uy as usize) * wi + x]
-                        } else {
-                            let use_filter = if clock_jitter_px.abs() > 1e-6 {
-                                SampleFilter::Linear
-                            } else {
-                                filter
-                            };
-                            sample_rgba_f32(&orig, w, h, x as f32 + dx, uy as f32, use_filter, edge)
+            if has_ring && wi > 1 {
+                // Sample spatial row into scratch buffer when causal ringing needs neighbor taps
+                let mut sampled = vec![[0.0f32; 4]; wi];
+                let mut row_dx = vec![0.0f32; wi];
+                for x in 0..wi {
+                    let mut dx = dx_hsync + row_interlace_dx;
+                    if pixel_jump_px.abs() > 1e-6 {
+                        let seg = (x as u32) / seg_w;
+                        if unit_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x504A_4D50])) < 0.35 {
+                            dx += signed_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x504A_5641]))
+                                * pixel_jump_px;
                         }
                     }
-                };
-                sampled[x] = px;
-            }
+                    if clock_jitter_px.abs() > 1e-6 {
+                        let cj =
+                            signed_f32(mix_hash(&[mod_seed, epoch, (x as u32) / 2, y, 0x434C_4B4A]))
+                                * clock_jitter_px;
+                        dx += cj;
+                    }
+                    row_dx[x] = dx;
+                    row_disp[x][0] += dx * amount;
+                    row_disp[x][1] += dy_actual * amount;
+                    sampled[x] = match resolved_y {
+                        None => [0.0f32; 4],
+                        Some(uy) => {
+                            if dx.abs() <= 1e-6 {
+                                orig[(uy as usize) * wi + x]
+                            } else {
+                                sample_rgba_f32(&orig, w, h, x as f32 + dx, uy as f32, use_filter, edge)
+                            }
+                        }
+                    };
+                }
 
-            // --- 3. Directional Oscillatory Ringing Overshoot (zero DC, signed intermediates) ---
-            let mut ringed = sampled.clone();
-            if has_ring && wi > 1 {
                 let mut diffs = vec![[0.0f32; 3]; wi];
                 for x in 1..wi {
                     diffs[x] = [
@@ -306,6 +304,7 @@ pub fn apply_raster_damage(
                         sampled[x][2] - sampled[x - 1][2],
                     ];
                 }
+                let scale_r = ringing * 0.45;
                 for x in 0..wi {
                     let mut osc = [0.0f32; 3];
                     for (m, &wt) in ring_weights.iter().enumerate() {
@@ -316,87 +315,141 @@ pub fn apply_raster_damage(
                             osc[2] += d[2] * wt;
                         }
                     }
-                    let scale_r = ringing * 0.45;
-                    ringed[x][0] = sampled[x][0] + osc[0] * scale_r;
-                    ringed[x][1] = sampled[x][1] + osc[1] * scale_r;
-                    ringed[x][2] = sampled[x][2] + osc[2] * scale_r;
-                }
-            }
-
-            // --- 4. Chroma Phase Rotation, Crosstalk & Scanline Dropouts ---
-            for x in 0..wi {
-                let mut px = ringed[x];
-
-                if has_chroma {
-                    let (yv, cb, cr) = rgb_to_ycbcr(px[0], px[1], px[2]);
-                    let cb2 = cb * cos_c - cr * sin_c;
-                    let cr2 = cb * sin_c + cr * cos_c;
-                    let (r2, g2, b2) = ycbcr_to_rgb(yv, cb2, cr2);
-                    px[0] = r2;
-                    px[1] = g2;
-                    px[2] = b2;
-                }
-
-                if has_xtalk {
-                    let k = crosstalk * 0.35;
-                    let (r, g, b) = (px[0], px[1], px[2]);
-                    px[0] = r + k * (g - b);
-                    px[1] = g + k * (b - r);
-                    px[2] = b + k * (r - g);
-                }
-
-                let mut dropped = false;
-                if row_dropout_hit {
-                    let seg = (x as u32) / drop_seg_w;
-                    if unit_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x4452_5347])) < dropout_cov {
-                        px[0] = 0.0;
-                        px[1] = 0.0;
-                        px[2] = 0.0;
-                        dropped = true;
+                    let mut px = [
+                        sampled[x][0] + osc[0] * scale_r,
+                        sampled[x][1] + osc[1] * scale_r,
+                        sampled[x][2] + osc[2] * scale_r,
+                        sampled[x][3],
+                    ];
+                    if has_chroma {
+                        let (yv, cb, cr) = rgb_to_ycbcr(px[0], px[1], px[2]);
+                        let cb2 = cb * cos_c - cr * sin_c;
+                        let cr2 = cb * sin_c + cr * cos_c;
+                        let (r2, g2, b2) = ycbcr_to_rgb(yv, cb2, cr2);
+                        px[0] = r2;
+                        px[1] = g2;
+                        px[2] = b2;
                     }
-                }
-
-                let o = orig[y_us * wi + x];
-                let r_out = finite_or(px[0], o[0]).max(0.0);
-                let g_out = finite_or(px[1], o[1]).max(0.0);
-                let b_out = finite_or(px[2], o[2]).max(0.0);
-                let a_out = finite_or(px[3], o[3]).clamp(0.0, 1.0);
-
-                row_rgba[x] = [
-                    o[0] + (r_out - o[0]) * amount,
-                    o[1] + (g_out - o[1]) * amount,
-                    o[2] + (b_out - o[2]) * amount,
-                    o[3] + (a_out - o[3]) * amount,
-                ];
-
-                let changed = dropped
-                    || row_disp[x][0].abs() > 1e-4
-                    || row_disp[x][1].abs() > 1e-4
-                    || has_chroma
-                    || has_xtalk
-                    || (has_ring
-                        && ((r_out - sampled[x][0]).abs()
+                    if has_xtalk {
+                        let k = crosstalk * 0.35;
+                        let (r, g, b) = (px[0], px[1], px[2]);
+                        px[0] = r + k * (g - b);
+                        px[1] = g + k * (b - r);
+                        px[2] = b + k * (r - g);
+                    }
+                    let mut dropped = false;
+                    if row_dropout_hit {
+                        let seg = (x as u32) / drop_seg_w;
+                        if unit_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x4452_5347])) < dropout_cov
+                        {
+                            px[0] = 0.0;
+                            px[1] = 0.0;
+                            px[2] = 0.0;
+                            dropped = true;
+                        }
+                    }
+                    let o = orig[y_us * wi + x];
+                    let r_out = finite_or(px[0], o[0]).max(0.0);
+                    let g_out = finite_or(px[1], o[1]).max(0.0);
+                    let b_out = finite_or(px[2], o[2]).max(0.0);
+                    let a_out = finite_or(px[3], o[3]).clamp(0.0, 1.0);
+                    row_rgba[x] = [
+                        o[0] + (r_out - o[0]) * amount,
+                        o[1] + (g_out - o[1]) * amount,
+                        o[2] + (b_out - o[2]) * amount,
+                        o[3] + (a_out - o[3]) * amount,
+                    ];
+                    let changed = dropped
+                        || row_dx[x].abs() > 1e-4
+                        || dy_actual.abs() > 1e-4
+                        || has_chroma
+                        || has_xtalk
+                        || ((r_out - sampled[x][0]).abs()
                             + (g_out - sampled[x][1]).abs()
                             + (b_out - sampled[x][2]).abs())
-                            > 1e-4);
-                row_dmg[x] = if changed { amount } else { 0.0 };
+                            > 1e-4;
+                    if changed {
+                        row_dmg[x] = row_dmg[x].max(amount);
+                    }
+                }
+            } else {
+                // Zero-allocation single-pass fast path when ringing is disabled!
+                for x in 0..wi {
+                    let mut dx = dx_hsync + row_interlace_dx;
+                    if pixel_jump_px.abs() > 1e-6 {
+                        let seg = (x as u32) / seg_w;
+                        if unit_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x504A_4D50])) < 0.35 {
+                            dx += signed_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x504A_5641]))
+                                * pixel_jump_px;
+                        }
+                    }
+                    if clock_jitter_px.abs() > 1e-6 {
+                        let cj =
+                            signed_f32(mix_hash(&[mod_seed, epoch, (x as u32) / 2, y, 0x434C_4B4A]))
+                                * clock_jitter_px;
+                        dx += cj;
+                    }
+                    row_disp[x][0] += dx * amount;
+                    row_disp[x][1] += dy_actual * amount;
+                    let mut px = match resolved_y {
+                        None => [0.0f32; 4],
+                        Some(uy) => {
+                            if dx.abs() <= 1e-6 {
+                                orig[(uy as usize) * wi + x]
+                            } else {
+                                sample_rgba_f32(&orig, w, h, x as f32 + dx, uy as f32, use_filter, edge)
+                            }
+                        }
+                    };
+                    if has_chroma {
+                        let (yv, cb, cr) = rgb_to_ycbcr(px[0], px[1], px[2]);
+                        let cb2 = cb * cos_c - cr * sin_c;
+                        let cr2 = cb * sin_c + cr * cos_c;
+                        let (r2, g2, b2) = ycbcr_to_rgb(yv, cb2, cr2);
+                        px[0] = r2;
+                        px[1] = g2;
+                        px[2] = b2;
+                    }
+                    if has_xtalk {
+                        let k = crosstalk * 0.35;
+                        let (r, g, b) = (px[0], px[1], px[2]);
+                        px[0] = r + k * (g - b);
+                        px[1] = g + k * (b - r);
+                        px[2] = b + k * (r - g);
+                    }
+                    let mut dropped = false;
+                    if row_dropout_hit {
+                        let seg = (x as u32) / drop_seg_w;
+                        if unit_f32(mix_hash(&[mod_seed, epoch, y, seg, 0x4452_5347])) < dropout_cov
+                        {
+                            px[0] = 0.0;
+                            px[1] = 0.0;
+                            px[2] = 0.0;
+                            dropped = true;
+                        }
+                    }
+                    let o = orig[y_us * wi + x];
+                    let r_out = finite_or(px[0], o[0]).max(0.0);
+                    let g_out = finite_or(px[1], o[1]).max(0.0);
+                    let b_out = finite_or(px[2], o[2]).max(0.0);
+                    let a_out = finite_or(px[3], o[3]).clamp(0.0, 1.0);
+                    row_rgba[x] = [
+                        o[0] + (r_out - o[0]) * amount,
+                        o[1] + (g_out - o[1]) * amount,
+                        o[2] + (b_out - o[2]) * amount,
+                        o[3] + (a_out - o[3]) * amount,
+                    ];
+                    let changed = dropped
+                        || dx.abs() > 1e-4
+                        || dy_actual.abs() > 1e-4
+                        || has_chroma
+                        || has_xtalk;
+                    if changed {
+                        row_dmg[x] = row_dmg[x].max(amount);
+                    }
+                }
             }
-
-            (row_rgba, row_disp, row_dmg)
-        })
-        .collect();
-
-    for (y, (row_rgba, row_disp, row_dmg)) in rows_out.into_iter().enumerate() {
-        let off = y * wi;
-        frame.rgba[off..off + wi].copy_from_slice(&row_rgba);
-        for x in 0..wi {
-            frame.displacement[off + x][0] += row_disp[x][0] * amount;
-            frame.displacement[off + x][1] += row_disp[x][1] * amount;
-            if row_dmg[x] > 0.0 {
-                frame.damage_mask[off + x] = frame.damage_mask[off + x].max(row_dmg[x]);
-            }
-        }
-    }
+        });
 }
 
 /// Apply Virtual Display Failure: scene-linear virtual rescan (adapting `modular::fx_virtual_rescan`),
@@ -448,7 +501,6 @@ pub fn apply_display_failure(
 
     let orig = frame.rgba.clone();
     let wi = w as usize;
-    let hi = h as usize;
     let wf = w as f32;
     let hf = h as f32;
     let half_w = wf * 0.5;
@@ -483,12 +535,13 @@ pub fn apply_display_failure(
         }
     }
 
-    let rows_out: Vec<(Vec<[f32; 4]>, Vec<f32>)> = (0..hi)
-        .into_par_iter()
-        .map(|y_us| {
+    frame
+        .rgba
+        .par_chunks_exact_mut(wi)
+        .zip(frame.damage_mask.par_chunks_exact_mut(wi))
+        .enumerate()
+        .for_each(|(y_us, (row_rgba, row_dmg))| {
             let y = y_us as u32;
-            let mut row_rgba = vec![[0.0f32; 4]; wi];
-            let mut row_dmg = vec![0.0f32; wi];
 
             let v_norm = ((y as f32 + 0.5) / hf) * 2.0 - 1.0;
             let shutter_dx = if rolling_shutter.abs() > 1e-6 {
@@ -649,26 +702,14 @@ pub fn apply_display_failure(
                     o[2] + (b_out - o[2]) * amount,
                     o[3] + (a_out - o[3]) * amount,
                 ];
-                row_dmg[x_us] = if lcd_damaged || out_of_bezel || mask_depth > 1e-6 {
+                let dmg_v = if lcd_damaged || out_of_bezel || mask_depth > 1e-6 {
                     amount
                 } else {
                     amount * 0.5
                 };
+                row_dmg[x_us] = row_dmg[x_us].max(dmg_v);
             }
-
-            (row_rgba, row_dmg)
-        })
-        .collect();
-
-    for (y, (row_rgba, row_dmg)) in rows_out.into_iter().enumerate() {
-        let off = y * wi;
-        frame.rgba[off..off + wi].copy_from_slice(&row_rgba);
-        for x in 0..wi {
-            if row_dmg[x] > 0.0 {
-                frame.damage_mask[off + x] = frame.damage_mask[off + x].max(row_dmg[x]);
-            }
-        }
-    }
+        });
 }
 
 #[cfg(test)]

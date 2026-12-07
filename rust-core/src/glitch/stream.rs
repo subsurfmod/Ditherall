@@ -351,28 +351,38 @@ pub fn apply_pixel_stream(
     };
     let feather_px = to_px(module.param("feather", 0.0).clamp(0.0, 64.0));
 
-    let src_clean: Vec<[f32; 4]> = frame.rgba[..n_px].iter().map(|&p| sanitize_premul(p)).collect();
-    let luma: Vec<f32> = src_clean
-        .iter()
-        .map(|&p| luma709(unpremul_rgb(p)).clamp(0.0, 1.0))
+    let src_clean: Vec<[f32; 4]> = frame.rgba[..n_px]
+        .par_iter()
+        .map(|&p| sanitize_premul(p))
         .collect();
+    let need_luma = matches!(source_select, "bright_edge" | "motion" | "field")
+        && matches!(direction, "vertical" | "horizontal");
+    let luma: Vec<f32> = if need_luma {
+        src_clean
+            .par_iter()
+            .map(|&p| luma709(unpremul_rgb(p)).clamp(0.0, 1.0))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    // Optional feedback previous frame buffer (decoded cleanly to premul linear)
+    // Optional feedback previous frame buffer (decoded cleanly in parallel to premul linear)
     let prev_fb: Option<Vec<[f32; 4]>> = if feedback > 1e-6 {
         temporal_state.as_ref().and_then(|ts| {
             ts.prev_output.as_ref().and_then(|(_, bytes)| {
                 if bytes.len() == n_px * 4 {
-                    let mut v = Vec::with_capacity(n_px);
-                    for i in 0..n_px {
-                        let o = i * 4;
-                        let a = bytes[o + 3] as f32 / 255.0;
-                        v.push([
-                            srgb_u8_to_linear(bytes[o]) * a,
-                            srgb_u8_to_linear(bytes[o + 1]) * a,
-                            srgb_u8_to_linear(bytes[o + 2]) * a,
-                            a,
-                        ]);
-                    }
+                    let v: Vec<[f32; 4]> = bytes
+                        .par_chunks_exact(4)
+                        .map(|px| {
+                            let a = px[3] as f32 * (1.0 / 255.0);
+                            [
+                                srgb_u8_to_linear(px[0]) * a,
+                                srgb_u8_to_linear(px[1]) * a,
+                                srgb_u8_to_linear(px[2]) * a,
+                                a,
+                            ]
+                        })
+                        .collect();
                     Some(v)
                 } else {
                     None
@@ -518,21 +528,18 @@ pub fn apply_pixel_stream(
     let half_span = (0.5 * ((w.saturating_sub(1)) as f32 * dir_u.0.abs() + (h.saturating_sub(1)) as f32 * dir_u.1.abs())).max(0.5);
 
     let mut out_rgba = vec![[0.0f32; 4]; n_px];
-    let mut out_em = frame.emission.clone();
-    let mut out_sig = frame.signal.clone();
-    let mut out_dmg = frame.damage_mask.clone();
-    let mut out_disp = frame.displacement.clone();
 
     let orig_slice = &frame.rgba[..n_px];
     let flow_slice = &frame.flow_debug;
     let fb_ref = prev_fb.as_deref();
+    let wu = w as usize;
 
     out_rgba
-        .par_chunks_exact_mut(w as usize)
-        .zip(out_em.par_chunks_exact_mut(w as usize))
-        .zip(out_sig.par_chunks_exact_mut(w as usize))
-        .zip(out_dmg.par_chunks_exact_mut(w as usize))
-        .zip(out_disp.par_chunks_exact_mut(w as usize))
+        .par_chunks_exact_mut(wu)
+        .zip(frame.emission[..n_px].par_chunks_exact_mut(wu))
+        .zip(frame.signal[..n_px].par_chunks_exact_mut(wu))
+        .zip(frame.damage_mask[..n_px].par_chunks_exact_mut(wu))
+        .zip(frame.displacement[..n_px].par_chunks_exact_mut(wu))
         .enumerate()
         .for_each(|(y, ((((row_out, row_em), row_sig), row_dmg), row_disp))| {
             let yf = y as f32;
@@ -810,10 +817,6 @@ pub fn apply_pixel_stream(
         });
 
     frame.rgba = out_rgba;
-    frame.emission = out_em;
-    frame.signal = out_sig;
-    frame.damage_mask = out_dmg;
-    frame.displacement = out_disp;
 
     if feedback > 1e-6 {
         if let Some(ts) = temporal_state {
@@ -973,33 +976,176 @@ pub fn apply_pixel_sort(
     let flow_theta = angle_deg.to_radians();
     let flow_dir = (flow_theta.cos(), flow_theta.sin());
 
-    let src_rgba = frame.rgba.clone();
-    let src_em = frame.emission.clone();
-
-    // Compute per-pixel run selection mask (luma709 of unpremultiplied RGB) and sort key
+    // Compute per-pixel run selection mask (luma709 of unpremultiplied RGB) and sort key in parallel
+    let flow_ref = &frame.flow_debug;
     let mut in_threshold = vec![false; n_px];
     let mut keys = vec![0.0f32; n_px];
-    for i in 0..n_px {
-        let rgb = unpremul_rgb(src_rgba[i]);
-        let lum = finite(luma709(rgb), 0.0);
-        in_threshold[i] = lum >= thresh_min && lum <= thresh_max;
-        let k = match sort_key {
-            "hue" => rgb_to_hsv(rgb).0,
-            "saturation" => rgb_to_hsv(rgb).1,
-            "red" => rgb[0],
-            "green" => rgb[1],
-            "blue" => rgb[2],
-            "random" => unit_f32(mix_hash(&[mod_seed, epoch, i as u32, 0x5053_524E])),
-            "flow" => {
-                let fv = frame.flow_debug.get(i).copied().unwrap_or([0.0, 0.0]);
-                fv[0] * flow_dir.0 + fv[1] * flow_dir.1
-            }
-            // "luma" (default)
-            _ => lum,
-        };
-        keys[i] = finite(k, 0.0);
+    in_threshold
+        .par_iter_mut()
+        .zip(keys.par_iter_mut())
+        .zip(frame.rgba[..n_px].par_iter())
+        .enumerate()
+        .for_each(|(i, ((in_t, key_dst), &px))| {
+            let rgb = unpremul_rgb(px);
+            let lum = finite(luma709(rgb), 0.0);
+            *in_t = lum >= thresh_min && lum <= thresh_max;
+            let k = match sort_key {
+                "hue" => rgb_to_hsv(rgb).0,
+                "saturation" => rgb_to_hsv(rgb).1,
+                "red" => rgb[0],
+                "green" => rgb[1],
+                "blue" => rgb[2],
+                "random" => unit_f32(mix_hash(&[mod_seed, epoch, i as u32, 0x5053_524E])),
+                "flow" => {
+                    let fv = flow_ref.get(i).copied().unwrap_or([0.0, 0.0]);
+                    fv[0] * flow_dir.0 + fv[1] * flow_dir.1
+                }
+                _ => lum,
+            };
+            *key_dst = finite(k, 0.0);
+        });
+
+    // Zero-allocation in-place fast path for horizontal sorting (every row is contiguous & disjoint!)
+    if direction == "horizontal" {
+        let wu = w as usize;
+        frame.rgba[..n_px]
+            .par_chunks_exact_mut(wu)
+            .zip(frame.emission[..n_px].par_chunks_exact_mut(wu))
+            .zip(frame.damage_mask[..n_px].par_chunks_exact_mut(wu))
+            .enumerate()
+            .for_each(|(y, ((rgba_row, em_row), dmg_row))| {
+                let row_off = y * wu;
+                let row_thr = &in_threshold[row_off..row_off + wu];
+                let row_keys = &keys[row_off..row_off + wu];
+                let mut items: Vec<(f32, usize, [f32; 4], [f32; 3])> = Vec::new();
+                let mut smeared_rgba: Vec<[f32; 4]> = Vec::new();
+                let mut smeared_em: Vec<[f32; 3]> = Vec::new();
+
+                let mut pos = 0usize;
+                while pos < wu {
+                    if !row_thr[pos] {
+                        pos += 1;
+                        continue;
+                    }
+                    let seg_start = pos;
+                    while pos < wu && row_thr[pos] {
+                        pos += 1;
+                    }
+                    let seg_end = pos;
+
+                    let mut cur = seg_start;
+                    while cur < seg_end {
+                        let chunk_end = (cur + max_run).min(seg_end);
+                        let run_len = chunk_end - cur;
+                        if run_len < min_run {
+                            cur = chunk_end;
+                            continue;
+                        }
+
+                        if mode == "data_smear" {
+                            let keep = (1.0 - tail_decay * 0.35).clamp(0.45, 0.995);
+                            let reverse_dir = order == "descending" || order == "reverse";
+                            smeared_rgba.resize(run_len, [0.0f32; 4]);
+                            smeared_em.resize(run_len, [0.0f32; 3]);
+                            let mut acc_rgba = [0.0f32; 4];
+                            let mut acc_em = [0.0f32; 3];
+                            for step in 0..run_len {
+                                let k = if reverse_dir { run_len - 1 - step } else { step };
+                                let p = rgba_row[cur + k];
+                                let e = em_row[cur + k];
+                                if step == 0 {
+                                    acc_rgba = p;
+                                    acc_em = e;
+                                } else {
+                                    let b = 1.0 - keep;
+                                    for ch in 0..4 {
+                                        acc_rgba[ch] = acc_rgba[ch] * keep + p[ch] * b;
+                                    }
+                                    for ch in 0..3 {
+                                        acc_em[ch] = acc_em[ch] * keep + e[ch] * b;
+                                    }
+                                }
+                                smeared_rgba[k] = acc_rgba;
+                                smeared_em[k] = acc_em;
+                            }
+                            for k in 0..run_len {
+                                let x = cur + k;
+                                if amount >= 0.9999 {
+                                    rgba_row[x] = smeared_rgba[k];
+                                    em_row[x] = smeared_em[k];
+                                } else {
+                                    let orig = rgba_row[x];
+                                    let orig_e = em_row[x];
+                                    rgba_row[x] = [
+                                        orig[0] + (smeared_rgba[k][0] - orig[0]) * amount,
+                                        orig[1] + (smeared_rgba[k][1] - orig[1]) * amount,
+                                        orig[2] + (smeared_rgba[k][2] - orig[2]) * amount,
+                                        orig[3] + (smeared_rgba[k][3] - orig[3]) * amount,
+                                    ];
+                                    em_row[x] = [
+                                        orig_e[0] + (smeared_em[k][0] - orig_e[0]) * amount,
+                                        orig_e[1] + (smeared_em[k][1] - orig_e[1]) * amount,
+                                        orig_e[2] + (smeared_em[k][2] - orig_e[2]) * amount,
+                                    ];
+                                }
+                                dmg_row[x] = dmg_row[x].max(amount);
+                            }
+                        } else {
+                            items.clear();
+                            items.reserve(run_len);
+                            for k in 0..run_len {
+                                let x = cur + k;
+                                items.push((row_keys[x], k, rgba_row[x], em_row[x]));
+                            }
+                            match order {
+                                "descending" => {
+                                    items.sort_by(|a, b| {
+                                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                                    });
+                                }
+                                "reverse" => {
+                                    items.reverse();
+                                }
+                                _ => {
+                                    items.sort_by(|a, b| {
+                                        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+                                    });
+                                }
+                            }
+                            for k in 0..run_len {
+                                let x = cur + k;
+                                let (_, _, sorted_p, sorted_e) = items[k];
+                                if amount >= 0.9999 {
+                                    rgba_row[x] = sorted_p;
+                                    em_row[x] = sorted_e;
+                                } else {
+                                    let orig = rgba_row[x];
+                                    let orig_e = em_row[x];
+                                    rgba_row[x] = [
+                                        orig[0] + (sorted_p[0] - orig[0]) * amount,
+                                        orig[1] + (sorted_p[1] - orig[1]) * amount,
+                                        orig[2] + (sorted_p[2] - orig[2]) * amount,
+                                        orig[3] + (sorted_p[3] - orig[3]) * amount,
+                                    ];
+                                    em_row[x] = [
+                                        orig_e[0] + (sorted_e[0] - orig_e[0]) * amount,
+                                        orig_e[1] + (sorted_e[1] - orig_e[1]) * amount,
+                                        orig_e[2] + (sorted_e[2] - orig_e[2]) * amount,
+                                    ];
+                                }
+                                dmg_row[x] = dmg_row[x].max(amount);
+                            }
+                        }
+
+                        cur = chunk_end;
+                    }
+                }
+            });
+        return;
     }
 
+    let src_rgba = frame.rgba.clone();
+    let src_em = frame.emission.clone();
     let paths = build_sort_paths(w, h, direction, angle_deg);
 
     // Process each disjoint path in parallel into per-path writeback lists, then scatter cleanly

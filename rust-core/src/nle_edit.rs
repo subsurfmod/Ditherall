@@ -1633,6 +1633,13 @@ impl UndoHistory {
         }
     }
 
+    pub fn set_max_depth(&mut self, max_depth: usize) {
+        self.max_depth = max_depth.clamp(10, 500);
+        while self.undo_stack.len() > self.max_depth {
+            self.undo_stack.pop_front();
+        }
+    }
+
     pub fn push_before_edit(&mut self, label: impl Into<String>, config: &RenderConfig, nle: &NleProject) -> u64 {
         while self.undo_stack.len() >= self.max_depth {
             self.undo_stack.pop_front();

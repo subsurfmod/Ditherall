@@ -175,11 +175,11 @@ pub fn fft_2d(data: &[C64], w: usize, h: usize, inverse: bool) -> Vec<C64> {
         })
         .collect();
     let mut out = vec![C64::default(); w * h];
-    for y in 0..h {
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
         for x in 0..w {
-            out[y * w + x] = cols[x][y];
+            row[x] = cols[x][y];
         }
-    }
+    });
     out
 }
 
@@ -638,6 +638,28 @@ pub fn parse_kernel_csv(csv: &str) -> Option<(usize, usize, Vec<f32>)> {
     Some((kw, flat.len() / kw, flat))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConvBoundary {
+    Zero,
+    Wrap,
+    Mirror,
+    Clamp,
+}
+
+#[inline]
+fn conv_map_coord(v: i32, lim: i32, mode: ConvBoundary) -> Option<usize> {
+    match mode {
+        ConvBoundary::Zero => if v < 0 || v >= lim { None } else { Some(v as usize) },
+        ConvBoundary::Wrap => Some(v.rem_euclid(lim) as usize),
+        ConvBoundary::Mirror => {
+            let p = v.rem_euclid((lim * 2).max(2));
+            let m = if p >= lim { lim * 2 - 1 - p } else { p };
+            Some(m.clamp(0, lim - 1) as usize)
+        }
+        ConvBoundary::Clamp => Some(v.clamp(0, lim - 1) as usize),
+    }
+}
+
 /// True 2-D convolution `g(x,y) = sum K(i,j) f(x-i, y-j)` (when `correlate == false`, flips kernel per §5!).
 pub fn convolve_2d_rgba(
     src: &[u8],
@@ -669,55 +691,127 @@ pub fn convolve_2d_rgba(
     };
     let ax = (kw / 2) as i32;
     let ay = (kh / 2) as i32;
-
-    let sample_b = |x: i32, y: i32, c: usize| -> f32 {
-        let map = |v: i32, lim: i32| -> Option<usize> {
-            match boundary {
-                "zero" => if v < 0 || v >= lim { None } else { Some(v as usize) },
-                "wrap" => Some(v.rem_euclid(lim) as usize),
-                "mirror" => {
-                    let p = v.rem_euclid((lim * 2).max(2));
-                    let m = if p >= lim { lim * 2 - 1 - p } else { p };
-                    Some(m.clamp(0, lim - 1) as usize)
-                }
-                _ => Some(v.clamp(0, lim - 1) as usize),
-            }
-        };
-        match (map(x, wi as i32), map(y, hi as i32)) {
-            (Some(ux), Some(uy)) => src[(uy * wi + ux) * 4 + c] as f32 / 255.0,
-            _ => 0.0,
-        }
+    let bmode = match boundary {
+        "zero" => ConvBoundary::Zero,
+        "wrap" => ConvBoundary::Wrap,
+        "mirror" => ConvBoundary::Mirror,
+        _ => ConvBoundary::Clamp,
     };
+
+    // Pre-extract non-zero taps with correlate flip & 1/255 scaling baked in
+    let inv255 = 1.0f32 / 255.0;
+    let mut taps: Vec<(i32, i32, f32)> = Vec::with_capacity(kw * kh);
+    let mut max_left = 0usize;
+    let mut max_right = 0usize;
+    let mut max_up = 0usize;
+    let mut max_down = 0usize;
+    for ky in 0..kh {
+        let dy_raw = ky as i32 - ay;
+        let tdy = if correlate { dy_raw } else { -dy_raw };
+        for kx in 0..kw {
+            let wgt_raw = kslice[ky * kw + kx] * norm;
+            if wgt_raw.abs() < 1e-8 {
+                continue;
+            }
+            let dx_raw = kx as i32 - ax;
+            let tdx = if correlate { dx_raw } else { -dx_raw };
+            if tdx < 0 { max_left = max_left.max((-tdx) as usize); }
+            if tdx > 0 { max_right = max_right.max(tdx as usize); }
+            if tdy < 0 { max_up = max_up.max((-tdy) as usize); }
+            if tdy > 0 { max_down = max_down.max(tdy as usize); }
+            taps.push((tdx, tdy, wgt_raw * inv255));
+        }
+    }
+
+    let wi_i = wi as i32;
+    let hi_i = hi as i32;
+    let x_int_start = max_left.min(wi);
+    let x_int_end = wi.saturating_sub(max_right).max(x_int_start);
+
+    #[inline]
+    fn finish_ch(mut v: f32, abs_out: bool, gain: f32, bias: f32) -> u8 {
+        if abs_out {
+            v = v.abs();
+        }
+        v = finite_guard(v * gain + bias, 0.0);
+        (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    }
 
     let mut out = vec![0u8; wi * hi * 4];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..wi {
-            let mut acc = [0.0f32; 3];
-            for ky in 0..kh {
-                let dy = ky as i32 - ay;
-                let sy = if correlate { y as i32 + dy } else { y as i32 - dy };
-                for kx in 0..kw {
-                    let wgt = kernel[ky * kw + kx] * norm;
-                    if wgt.abs() < 1e-8 {
-                        continue;
-                    }
-                    let dx = kx as i32 - ax;
-                    let sx = if correlate { x as i32 + dx } else { x as i32 - dx };
-                    for c in 0..3 {
-                        acc[c] += wgt * sample_b(sx, sy, c);
-                    }
+        let yi = y as i32;
+        let row_src = &src[y * wi * 4..(y + 1) * wi * 4];
+        // Pre-resolve active row slices once per scanline (zero-boundary out-of-range taps omitted)
+        let mut row_taps: Vec<(&[u8], i32, f32)> = Vec::with_capacity(taps.len());
+        let y_interior = y >= max_up && y + max_down < hi;
+        for &(tdx, tdy, wgt) in &taps {
+            if y_interior {
+                let uy = (yi + tdy) as usize;
+                row_taps.push((&src[uy * wi * 4..(uy + 1) * wi * 4], tdx, wgt));
+            } else if let Some(uy) = conv_map_coord(yi + tdy, hi_i, bmode) {
+                row_taps.push((&src[uy * wi * 4..(uy + 1) * wi * 4], tdx, wgt));
+            }
+        }
+
+        // Left border
+        for x in 0..x_int_start {
+            let xi = x as i32;
+            let mut a0 = 0.0f32;
+            let mut a1 = 0.0f32;
+            let mut a2 = 0.0f32;
+            for &(srow, tdx, wgt) in &row_taps {
+                if let Some(ux) = conv_map_coord(xi + tdx, wi_i, bmode) {
+                    let so = ux * 4;
+                    a0 += wgt * srow[so] as f32;
+                    a1 += wgt * srow[so + 1] as f32;
+                    a2 += wgt * srow[so + 2] as f32;
                 }
             }
             let o = x * 4;
-            for c in 0..3 {
-                let mut v = acc[c];
-                if abs_out {
-                    v = v.abs();
-                }
-                v = finite_guard(v * gain + bias, 0.0);
-                row[o + c] = (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[o] = finish_ch(a0, abs_out, gain, bias);
+            row[o + 1] = finish_ch(a1, abs_out, gain, bias);
+            row[o + 2] = finish_ch(a2, abs_out, gain, bias);
+            row[o + 3] = row_src[o + 3];
+        }
+
+        // Fast branchless interior (zero boundary checks per tap!)
+        for x in x_int_start..x_int_end {
+            let xi = x as i32;
+            let mut a0 = 0.0f32;
+            let mut a1 = 0.0f32;
+            let mut a2 = 0.0f32;
+            for &(srow, tdx, wgt) in &row_taps {
+                let so = ((xi + tdx) as usize) * 4;
+                a0 += wgt * srow[so] as f32;
+                a1 += wgt * srow[so + 1] as f32;
+                a2 += wgt * srow[so + 2] as f32;
             }
-            row[o + 3] = src[(y * wi + x) * 4 + 3];
+            let o = x * 4;
+            row[o] = finish_ch(a0, abs_out, gain, bias);
+            row[o + 1] = finish_ch(a1, abs_out, gain, bias);
+            row[o + 2] = finish_ch(a2, abs_out, gain, bias);
+            row[o + 3] = row_src[o + 3];
+        }
+
+        // Right border
+        for x in x_int_end..wi {
+            let xi = x as i32;
+            let mut a0 = 0.0f32;
+            let mut a1 = 0.0f32;
+            let mut a2 = 0.0f32;
+            for &(srow, tdx, wgt) in &row_taps {
+                if let Some(ux) = conv_map_coord(xi + tdx, wi_i, bmode) {
+                    let so = ux * 4;
+                    a0 += wgt * srow[so] as f32;
+                    a1 += wgt * srow[so + 1] as f32;
+                    a2 += wgt * srow[so + 2] as f32;
+                }
+            }
+            let o = x * 4;
+            row[o] = finish_ch(a0, abs_out, gain, bias);
+            row[o + 1] = finish_ch(a1, abs_out, gain, bias);
+            row[o + 2] = finish_ch(a2, abs_out, gain, bias);
+            row[o + 3] = row_src[o + 3];
         }
     });
     out
@@ -755,8 +849,8 @@ pub fn fx_custom_kernel(
         }
     };
 
-    let mut cur = src_rgba.to_vec();
-    for _ in 0..passes {
+    let mut cur = convolve_2d_rgba(src_rgba, w, h, kw, kh, &kern, correlate, boundary, normalize, gain, bias, abs_out);
+    for _ in 1..passes {
         cur = convolve_2d_rgba(&cur, w, h, kw, kh, &kern, correlate, boundary, normalize, gain, bias, abs_out);
     }
     cur
@@ -919,15 +1013,21 @@ pub fn fx_transfer_function(
         return out;
     }
 
+    // 256-entry L1-resident LUT for all 8-bit point transfer functions (bit-identical, eliminates 6M powf/tanh calls!)
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let u = eval_pt(i as f32 / 255.0);
+        *slot = (u * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+        let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
         for x in 0..wi {
-            let si = (y * wi + x) * 4;
             let o = x * 4;
-            for c in 0..3 {
-                let u = eval_pt(src_rgba[si + c] as f32 / 255.0);
-                row[o + c] = (u * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
-            row[o + 3] = src_rgba[si + 3];
+            row[o] = lut[srow[o] as usize];
+            row[o + 1] = lut[srow[o + 1] as usize];
+            row[o + 2] = lut[srow[o + 2] as usize];
+            row[o + 3] = srow[o + 3];
         }
     });
     out
@@ -939,15 +1039,9 @@ pub fn fx_transfer_function(
 
 const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-pub fn haar_2d_forward(plane: &[f32], w: usize, h: usize, levels: usize) -> Vec<f32> {
-    if w == 0 || h == 0 || plane.len() < w.saturating_mul(h) {
-        return plane.to_vec();
-    }
-    let mut cur = plane.to_vec();
+fn haar_2d_forward_in_place(cur: &mut [f32], tmp: &mut [f32], w: usize, h: usize, levels: usize) {
     let mut cw = w;
     let mut ch = h;
-    let mut row_tmp = vec![0.0f32; w];
-    let mut col_tmp = vec![0.0f32; h];
     for _ in 0..levels {
         if cw < 2 || ch < 2 {
             break;
@@ -956,41 +1050,81 @@ pub fn haar_2d_forward(plane: &[f32], w: usize, h: usize, levels: usize) -> Vec<
         let eh = ch & !1;
         let hw = ew / 2;
         let hh = eh / 2;
-        // Horizontal pass on active rows
-        for y in 0..ch {
-            for x in 0..hw {
-                let a = cur[y * w + x * 2];
-                let b = cur[y * w + x * 2 + 1];
-                row_tmp[x] = (a + b) * INV_SQRT2;
-                row_tmp[hw + x] = (a - b) * INV_SQRT2;
-            }
-            for x in 0..ew {
-                cur[y * w + x] = row_tmp[x];
+        let use_par = cw * ch >= 32_768;
+
+        // Horizontal pass: cur -> tmp (stride-1 row-major)
+        if use_par {
+            tmp[..ch * w]
+                .par_chunks_exact_mut(w)
+                .enumerate()
+                .for_each(|(y, drow)| {
+                    let srow = &cur[y * w..y * w + cw];
+                    for x in 0..hw {
+                        let a = srow[x * 2];
+                        let b = srow[x * 2 + 1];
+                        drow[x] = (a + b) * INV_SQRT2;
+                        drow[hw + x] = (a - b) * INV_SQRT2;
+                    }
+                    if ew < cw {
+                        drow[ew] = srow[ew];
+                    }
+                });
+        } else {
+            for y in 0..ch {
+                let srow = &cur[y * w..y * w + cw];
+                let drow = &mut tmp[y * w..y * w + cw];
+                for x in 0..hw {
+                    let a = srow[x * 2];
+                    let b = srow[x * 2 + 1];
+                    drow[x] = (a + b) * INV_SQRT2;
+                    drow[hw + x] = (a - b) * INV_SQRT2;
+                }
+                if ew < cw {
+                    drow[ew] = srow[ew];
+                }
             }
         }
-        // Vertical pass on active columns
-        for x in 0..cw {
+
+        // Vertical pass: tmp -> cur (stride-1 row-major, zero column-stride cache thrashing!)
+        let (lo_block, hi_block) = cur[..eh * w].split_at_mut(hh * w);
+        if use_par {
+            lo_block
+                .par_chunks_exact_mut(w)
+                .zip(hi_block.par_chunks_exact_mut(w))
+                .enumerate()
+                .for_each(|(y, (lo_row, hi_row))| {
+                    let r0 = &tmp[(y * 2) * w..(y * 2) * w + cw];
+                    let r1 = &tmp[(y * 2 + 1) * w..(y * 2 + 1) * w + cw];
+                    for x in 0..cw {
+                        let a = r0[x];
+                        let b = r1[x];
+                        lo_row[x] = (a + b) * INV_SQRT2;
+                        hi_row[x] = (a - b) * INV_SQRT2;
+                    }
+                });
+        } else {
             for y in 0..hh {
-                let a = cur[(y * 2) * w + x];
-                let b = cur[(y * 2 + 1) * w + x];
-                col_tmp[y] = (a + b) * INV_SQRT2;
-                col_tmp[hh + y] = (a - b) * INV_SQRT2;
+                let r0 = &tmp[(y * 2) * w..(y * 2) * w + cw];
+                let r1 = &tmp[(y * 2 + 1) * w..(y * 2 + 1) * w + cw];
+                let lo_row = &mut lo_block[y * w..y * w + cw];
+                let hi_row = &mut hi_block[y * w..y * w + cw];
+                for x in 0..cw {
+                    let a = r0[x];
+                    let b = r1[x];
+                    lo_row[x] = (a + b) * INV_SQRT2;
+                    hi_row[x] = (a - b) * INV_SQRT2;
+                }
             }
-            for y in 0..eh {
-                cur[y * w + x] = col_tmp[y];
-            }
+        }
+        if eh < ch {
+            cur[eh * w..eh * w + cw].copy_from_slice(&tmp[eh * w..eh * w + cw]);
         }
         cw = hw;
         ch = hh;
     }
-    cur
 }
 
-pub fn haar_2d_inverse(coeffs: &[f32], w: usize, h: usize, levels: usize) -> Vec<f32> {
-    if w == 0 || h == 0 || coeffs.len() < w.saturating_mul(h) {
-        return coeffs.to_vec();
-    }
-    let mut cur = coeffs.to_vec();
+fn haar_2d_inverse_in_place(cur: &mut [f32], tmp: &mut [f32], w: usize, h: usize, levels: usize) {
     let mut dims = Vec::new();
     let (mut cw, mut ch) = (w, h);
     for _ in 0..levels {
@@ -1001,38 +1135,98 @@ pub fn haar_2d_inverse(coeffs: &[f32], w: usize, h: usize, levels: usize) -> Vec
         cw /= 2;
         ch /= 2;
     }
-    let mut row_tmp = vec![0.0f32; w];
-    let mut col_tmp = vec![0.0f32; h];
     for &(sw, sh) in dims.iter().rev() {
         let ew = sw & !1;
         let eh = sh & !1;
         let hw = ew / 2;
         let hh = eh / 2;
-        // Inverse vertical
-        for x in 0..sw {
+        let use_par = sw * sh >= 32_768;
+
+        // Inverse vertical: cur -> tmp (stride-1 row-major)
+        if use_par {
+            tmp[..eh * w]
+                .par_chunks_exact_mut(2 * w)
+                .enumerate()
+                .for_each(|(y, pair)| {
+                    let lo_row = &cur[y * w..y * w + sw];
+                    let hi_row = &cur[(hh + y) * w..(hh + y) * w + sw];
+                    let (dst0, dst1) = pair.split_at_mut(w);
+                    for x in 0..sw {
+                        let lo = lo_row[x];
+                        let hi = hi_row[x];
+                        dst0[x] = (lo + hi) * INV_SQRT2;
+                        dst1[x] = (lo - hi) * INV_SQRT2;
+                    }
+                });
+        } else {
             for y in 0..hh {
-                let lo = cur[y * w + x];
-                let hi = cur[(hh + y) * w + x];
-                col_tmp[y * 2] = (lo + hi) * INV_SQRT2;
-                col_tmp[y * 2 + 1] = (lo - hi) * INV_SQRT2;
-            }
-            for y in 0..eh {
-                cur[y * w + x] = col_tmp[y];
+                let lo_row = &cur[y * w..y * w + sw];
+                let hi_row = &cur[(hh + y) * w..(hh + y) * w + sw];
+                let (dst0, dst1) = tmp[(y * 2) * w..(y * 2 + 2) * w].split_at_mut(w);
+                for x in 0..sw {
+                    let lo = lo_row[x];
+                    let hi = hi_row[x];
+                    dst0[x] = (lo + hi) * INV_SQRT2;
+                    dst1[x] = (lo - hi) * INV_SQRT2;
+                }
             }
         }
-        // Inverse horizontal
-        for y in 0..sh {
-            for x in 0..hw {
-                let lo = cur[y * w + x];
-                let hi = cur[y * w + hw + x];
-                row_tmp[x * 2] = (lo + hi) * INV_SQRT2;
-                row_tmp[x * 2 + 1] = (lo - hi) * INV_SQRT2;
-            }
-            for x in 0..ew {
-                cur[y * w + x] = row_tmp[x];
+        if eh < sh {
+            tmp[eh * w..eh * w + sw].copy_from_slice(&cur[eh * w..eh * w + sw]);
+        }
+
+        // Inverse horizontal: tmp -> cur (stride-1 row-major)
+        if use_par {
+            cur[..sh * w]
+                .par_chunks_exact_mut(w)
+                .enumerate()
+                .for_each(|(y, drow)| {
+                    let srow = &tmp[y * w..y * w + sw];
+                    for x in 0..hw {
+                        let lo = srow[x];
+                        let hi = srow[hw + x];
+                        drow[x * 2] = (lo + hi) * INV_SQRT2;
+                        drow[x * 2 + 1] = (lo - hi) * INV_SQRT2;
+                    }
+                    if ew < sw {
+                        drow[ew] = srow[ew];
+                    }
+                });
+        } else {
+            for y in 0..sh {
+                let srow = &tmp[y * w..y * w + sw];
+                let drow = &mut cur[y * w..y * w + sw];
+                for x in 0..hw {
+                    let lo = srow[x];
+                    let hi = srow[hw + x];
+                    drow[x * 2] = (lo + hi) * INV_SQRT2;
+                    drow[x * 2 + 1] = (lo - hi) * INV_SQRT2;
+                }
+                if ew < sw {
+                    drow[ew] = srow[ew];
+                }
             }
         }
     }
+}
+
+pub fn haar_2d_forward(plane: &[f32], w: usize, h: usize, levels: usize) -> Vec<f32> {
+    if w == 0 || h == 0 || plane.len() < w.saturating_mul(h) {
+        return plane.to_vec();
+    }
+    let mut cur = plane[..w * h].to_vec();
+    let mut tmp = vec![0.0f32; w * h];
+    haar_2d_forward_in_place(&mut cur, &mut tmp, w, h, levels);
+    cur
+}
+
+pub fn haar_2d_inverse(coeffs: &[f32], w: usize, h: usize, levels: usize) -> Vec<f32> {
+    if w == 0 || h == 0 || coeffs.len() < w.saturating_mul(h) {
+        return coeffs.to_vec();
+    }
+    let mut cur = coeffs[..w * h].to_vec();
+    let mut tmp = vec![0.0f32; w * h];
+    haar_2d_inverse_in_place(&mut cur, &mut tmp, w, h, levels);
     cur
 }
 
@@ -1056,76 +1250,137 @@ pub fn fx_wavelet_processor(
     let hh_gain = nums.get("hh_gain").copied().unwrap_or(1.2);
     let soft_thresh = nums.get("soft_threshold").copied().unwrap_or(0.0).clamp(0.0, 0.5);
     let view = strs.get("output_view").map(|s| s.as_str()).unwrap_or("reconstructed");
+    let is_pyramid_vis = view == "pyramid_vis";
+    let is_detail_only = view == "detail_only";
 
-    let mut out = vec![0u8; n * 4];
-    let channels: Vec<Vec<f32>> = (0..3)
-        .into_par_iter()
-        .map(|c| {
-            let plane: Vec<f32> = (0..n).map(|i| src_rgba[i * 4 + c] as f32 / 255.0).collect();
-            let mut coef = haar_2d_forward(&plane, wi, hi, levels);
-            // Apply per-band gain & soft threshold ONLY across even-paired transformed subbands
-            let mut cw = wi;
-            let mut ch = hi;
-            let mut ll_w = wi;
-            let mut ll_h = hi;
-            let mut actual_levels = 0i32;
-            for _ in 0..levels {
-                if cw < 2 || ch < 2 { break; }
-                let ew = cw & !1;
-                let eh = ch & !1;
-                let hw = ew / 2;
-                let hh = eh / 2;
-                for y in 0..eh {
-                    for x in 0..ew {
-                        if x < hw && y < hh { continue; }
-                        let g = if x >= hw && y < hh { hl_gain } else if x < hw && y >= hh { lh_gain } else { hh_gain };
-                        let v = coef[y * wi + x];
-                        let shrunk = if soft_thresh > 1e-6 {
-                            v.signum() * (v.abs() - soft_thresh).max(0.0)
-                        } else {
-                            v
-                        };
-                        coef[y * wi + x] = shrunk * g;
-                    }
-                }
-                cw = hw; ch = hh; ll_w = hw; ll_h = hh;
-                actual_levels += 1;
+    // Extract all 3 RGB planes in ONE cache-friendly parallel pass over src_rgba
+    let inv255 = 1.0f32 / 255.0;
+    let mut ch0 = vec![0.0f32; n];
+    let mut ch1 = vec![0.0f32; n];
+    let mut ch2 = vec![0.0f32; n];
+    ch0.par_chunks_exact_mut(wi)
+        .zip(ch1.par_chunks_exact_mut(wi))
+        .zip(ch2.par_chunks_exact_mut(wi))
+        .enumerate()
+        .for_each(|(y, ((r0, r1), r2))| {
+            let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+            for x in 0..wi {
+                let o = x * 4;
+                r0[x] = srow[o] as f32 * inv255;
+                r1[x] = srow[o + 1] as f32 * inv255;
+                r2[x] = srow[o + 2] as f32 * inv255;
             }
-            for y in 0..ll_h {
-                for x in 0..ll_w {
-                    coef[y * wi + x] *= if view == "detail_only" { 0.0 } else { ll_gain };
-                }
+        });
+
+    // Process each plane in-place with ONE shared scratch buffer (full multi-core scaling + low RAM!)
+    let mut scratch = vec![0.0f32; n];
+    let do_soft = soft_thresh > 1e-6;
+    let eff_ll_gain = if is_detail_only { 0.0 } else { ll_gain };
+    for coef in [&mut ch0, &mut ch1, &mut ch2] {
+        haar_2d_forward_in_place(coef, &mut scratch, wi, hi, levels);
+
+        let mut cw = wi;
+        let mut ch = hi;
+        let mut ll_w = wi;
+        let mut ll_h = hi;
+        let mut actual_levels = 0i32;
+        for _ in 0..levels {
+            if cw < 2 || ch < 2 {
+                break;
             }
-            if view == "pyramid_vis" {
-                let scale = 1.0 / (2.0f32).powi(actual_levels);
-                for y in 0..hi {
-                    for x in 0..wi {
-                        if x < ll_w && y < ll_h {
-                            coef[y * wi + x] = (coef[y * wi + x] * scale).clamp(0.0, 1.0);
+            let ew = cw & !1;
+            let eh = ch & !1;
+            let hw = ew / 2;
+            let hh = eh / 2;
+            coef[..eh * wi]
+                .par_chunks_exact_mut(wi)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    if y < hh {
+                        // HL subband: x in hw..ew
+                        if do_soft {
+                            for v in &mut row[hw..ew] {
+                                *v = v.signum() * (v.abs() - soft_thresh).max(0.0) * hl_gain;
+                            }
                         } else {
-                            coef[y * wi + x] = (coef[y * wi + x] * 1.5 + 0.5).clamp(0.0, 1.0);
+                            for v in &mut row[hw..ew] {
+                                *v *= hl_gain;
+                            }
+                        }
+                    } else {
+                        // LH subband: x in 0..hw; HH subband: x in hw..ew
+                        if do_soft {
+                            for v in &mut row[0..hw] {
+                                *v = v.signum() * (v.abs() - soft_thresh).max(0.0) * lh_gain;
+                            }
+                            for v in &mut row[hw..ew] {
+                                *v = v.signum() * (v.abs() - soft_thresh).max(0.0) * hh_gain;
+                            }
+                        } else {
+                            for v in &mut row[0..hw] {
+                                *v *= lh_gain;
+                            }
+                            for v in &mut row[hw..ew] {
+                                *v *= hh_gain;
+                            }
                         }
                     }
-                }
-                coef
-            } else {
-                let mut rec = haar_2d_inverse(&coef, wi, hi, levels);
-                if view == "detail_only" {
-                    for v in &mut rec { *v = (*v + 0.5).clamp(0.0, 1.0); }
-                }
-                rec
-            }
-        })
-        .collect();
+                });
+            cw = hw;
+            ch = hh;
+            ll_w = hw;
+            ll_h = hh;
+            actual_levels += 1;
+        }
 
-    let ch0 = &channels[0];
-    let ch1 = &channels[1];
-    let ch2 = &channels[2];
-    out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
-        px[0] = (finite_guard(ch0[i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        px[1] = (finite_guard(ch1[i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        px[2] = (finite_guard(ch2[i], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        px[3] = src_rgba[i * 4 + 3];
+        if (eff_ll_gain - 1.0).abs() > 1e-6 {
+            for y in 0..ll_h {
+                for v in &mut coef[y * wi..y * wi + ll_w] {
+                    *v *= eff_ll_gain;
+                }
+            }
+        }
+
+        if is_pyramid_vis {
+            let scale = 1.0 / (2.0f32).powi(actual_levels);
+            coef.par_chunks_exact_mut(wi).enumerate().for_each(|(y, row)| {
+                if y < ll_h {
+                    for v in &mut row[0..ll_w] {
+                        *v = (*v * scale).clamp(0.0, 1.0);
+                    }
+                    for v in &mut row[ll_w..wi] {
+                        *v = (*v * 1.5 + 0.5).clamp(0.0, 1.0);
+                    }
+                } else {
+                    for v in row.iter_mut() {
+                        *v = (*v * 1.5 + 0.5).clamp(0.0, 1.0);
+                    }
+                }
+            });
+        } else {
+            haar_2d_inverse_in_place(coef, &mut scratch, wi, hi, levels);
+            if is_detail_only {
+                coef.par_iter_mut().for_each(|v| {
+                    *v = (*v + 0.5).clamp(0.0, 1.0);
+                });
+            }
+        }
+    }
+
+    let mut out = vec![0u8; n * 4];
+    out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+        let base = y * wi;
+        let r0 = &ch0[base..base + wi];
+        let r1 = &ch1[base..base + wi];
+        let r2 = &ch2[base..base + wi];
+        let srow = &src_rgba[base * 4..(base + wi) * 4];
+        for x in 0..wi {
+            let o = x * 4;
+            row[o] = (finite_guard(r0[x], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[o + 1] = (finite_guard(r1[x], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[o + 2] = (finite_guard(r2[x], 0.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            row[o + 3] = srow[o + 3];
+        }
     });
     out
 }
@@ -1135,120 +1390,253 @@ pub fn fx_wavelet_processor(
 // ============================================================================
 
 fn morph_minmax_pass(field: &[f32], w: usize, h: usize, radius: i32, dilate: bool) -> Vec<f32> {
+    let ru = radius.max(0) as usize;
+    if ru == 0 || w == 0 || h == 0 {
+        return field.to_vec();
+    }
     let mut tmp = vec![0.0f32; w * h];
     let mut out = vec![0.0f32; w * h];
-    // Separable box structuring element
-    tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let mut acc = if dilate { f32::NEG_INFINITY } else { f32::INFINITY };
-            for dx in -radius..=radius {
-                let sx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
-                let v = field[y * w + sx];
-                acc = if dilate { acc.max(v) } else { acc.min(v) };
+    let mid_end = w.saturating_sub(ru);
+    let left_end = ru.min(w);
+    let right_start = mid_end.max(left_end);
+
+    // Separable box structuring element: horizontal (branchless interior) + stride-1 row-major vertical!
+    if dilate {
+        tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+            let srow = &field[y * w..(y + 1) * w];
+            for x in 0..left_end {
+                let x0 = x.saturating_sub(ru);
+                let x1 = (x + ru).min(w - 1);
+                let mut m = srow[x0];
+                for &v in &srow[(x0 + 1)..=x1] {
+                    if v > m { m = v; }
+                }
+                row[x] = m;
             }
-            row[x] = acc;
-        }
-    });
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let mut acc = if dilate { f32::NEG_INFINITY } else { f32::INFINITY };
-            for dy in -radius..=radius {
-                let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
-                let v = tmp[sy * w + x];
-                acc = if dilate { acc.max(v) } else { acc.min(v) };
+            for x in left_end..mid_end {
+                let mut m = srow[x - ru];
+                for &v in &srow[(x - ru + 1)..=(x + ru)] {
+                    if v > m { m = v; }
+                }
+                row[x] = m;
             }
-            row[x] = acc;
-        }
-    });
+            for x in right_start..w {
+                let x0 = x.saturating_sub(ru);
+                let x1 = (x + ru).min(w - 1);
+                let mut m = srow[x0];
+                for &v in &srow[(x0 + 1)..=x1] {
+                    if v > m { m = v; }
+                }
+                row[x] = m;
+            }
+        });
+        out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+            let y0 = y.saturating_sub(ru);
+            let y1 = (y + ru).min(h - 1);
+            row.copy_from_slice(&tmp[y0 * w..(y0 + 1) * w]);
+            for sy in (y0 + 1)..=y1 {
+                let srow = &tmp[sy * w..(sy + 1) * w];
+                for x in 0..w {
+                    if srow[x] > row[x] {
+                        row[x] = srow[x];
+                    }
+                }
+            }
+        });
+    } else {
+        tmp.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+            let srow = &field[y * w..(y + 1) * w];
+            for x in 0..left_end {
+                let x0 = x.saturating_sub(ru);
+                let x1 = (x + ru).min(w - 1);
+                let mut m = srow[x0];
+                for &v in &srow[(x0 + 1)..=x1] {
+                    if v < m { m = v; }
+                }
+                row[x] = m;
+            }
+            for x in left_end..mid_end {
+                let mut m = srow[x - ru];
+                for &v in &srow[(x - ru + 1)..=(x + ru)] {
+                    if v < m { m = v; }
+                }
+                row[x] = m;
+            }
+            for x in right_start..w {
+                let x0 = x.saturating_sub(ru);
+                let x1 = (x + ru).min(w - 1);
+                let mut m = srow[x0];
+                for &v in &srow[(x0 + 1)..=x1] {
+                    if v < m { m = v; }
+                }
+                row[x] = m;
+            }
+        });
+        out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+            let y0 = y.saturating_sub(ru);
+            let y1 = (y + ru).min(h - 1);
+            row.copy_from_slice(&tmp[y0 * w..(y0 + 1) * w]);
+            for sy in (y0 + 1)..=y1 {
+                let srow = &tmp[sy * w..(sy + 1) * w];
+                for x in 0..w {
+                    if srow[x] < row[x] {
+                        row[x] = srow[x];
+                    }
+                }
+            }
+        });
+    }
     out
 }
 
 /// Real Canny Edge Detector with Gaussian smooth, non-maximum suppression & hysteresis connectivity (§9).
 fn run_canny(luma: &[f32], w: usize, h: usize, low_t: f32, high_t: f32) -> Vec<f32> {
     let n = w * h;
-    let at = |buf: &[f32], x: i32, y: i32| buf[(y.clamp(0, h as i32 - 1) as usize) * w + (x.clamp(0, w as i32 - 1) as usize)];
-    // 1. 3x3 Gaussian blur
+    // 1. Parallel 3x3 Gaussian blur
     let mut sm = vec![0.0f32; n];
-    for y in 0..h {
-        for x in 0..w {
-            let xi = x as i32;
-            let yi = y as i32;
-            sm[y * w + x] = (at(luma, xi - 1, yi - 1) + 2.0 * at(luma, xi, yi - 1) + at(luma, xi + 1, yi - 1)
-                + 2.0 * at(luma, xi - 1, yi) + 4.0 * at(luma, xi, yi) + 2.0 * at(luma, xi + 1, yi)
-                + at(luma, xi - 1, yi + 1) + 2.0 * at(luma, xi, yi + 1) + at(luma, xi + 1, yi + 1))
-                / 16.0;
-        }
-    }
-    // 2. Sobel magnitude & direction
-    let mut mag = vec![0.0f32; n];
-    let mut dir = vec![0u8; n];
-    for y in 0..h {
-        for x in 0..w {
-            let xi = x as i32;
-            let yi = y as i32;
-            let gx = -at(&sm, xi - 1, yi - 1) + at(&sm, xi + 1, yi - 1)
-                - 2.0 * at(&sm, xi - 1, yi) + 2.0 * at(&sm, xi + 1, yi)
-                - at(&sm, xi - 1, yi + 1) + at(&sm, xi + 1, yi + 1);
-            let gy = -at(&sm, xi - 1, yi - 1) - 2.0 * at(&sm, xi, yi - 1) - at(&sm, xi + 1, yi - 1)
-                + at(&sm, xi - 1, yi + 1) + 2.0 * at(&sm, xi, yi + 1) + at(&sm, xi + 1, yi + 1);
-            let m = gx.hypot(gy);
-            mag[y * w + x] = m;
-            let mut ang = gy.atan2(gx).to_degrees();
-            if ang < 0.0 { ang += 180.0; }
-            dir[y * w + x] = if ang < 22.5 || ang >= 157.5 { 0 }
-                else if ang < 67.5 { 1 }
-                else if ang < 112.5 { 2 }
-                else { 3 };
-        }
-    }
-    // 3. Non-maximum suppression
-    let mut nms = vec![0.0f32; n];
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            let i = y * w + x;
-            let m = mag[i];
-            let (m1, m2) = match dir[i] {
-                0 => (mag[i - 1], mag[i + 1]),
-                1 => (mag[(y - 1) * w + x + 1], mag[(y + 1) * w + x - 1]),
-                2 => (mag[(y - 1) * w + x], mag[(y + 1) * w + x]),
-                _ => (mag[(y - 1) * w + x - 1], mag[(y + 1) * w + x + 1]),
-            };
-            if m >= m1 && m >= m2 {
-                nms[i] = m;
+    sm.par_chunks_exact_mut(w).enumerate().for_each(|(y, dst)| {
+        let ru = &luma[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
+        let rc = &luma[y * w..(y + 1) * w];
+        let rd = &luma[(y + 1).min(h - 1) * w..((y + 1).min(h - 1) + 1) * w];
+        let inv16 = 1.0f32 / 16.0;
+        if w >= 3 {
+            dst[0] = (ru[0] * 3.0 + ru[1] + rc[0] * 6.0 + rc[1] * 2.0 + rd[0] * 3.0 + rd[1]) * inv16;
+            for x in 1..(w - 1) {
+                dst[x] = (ru[x - 1] + 2.0 * ru[x] + ru[x + 1]
+                    + 2.0 * rc[x - 1] + 4.0 * rc[x] + 2.0 * rc[x + 1]
+                    + rd[x - 1] + 2.0 * rd[x] + rd[x + 1])
+                    * inv16;
+            }
+            let l = w - 1;
+            dst[l] = (ru[l - 1] + ru[l] * 3.0 + rc[l - 1] * 2.0 + rc[l] * 6.0 + rd[l - 1] + rd[l] * 3.0) * inv16;
+        } else {
+            for x in 0..w {
+                let xl = x.saturating_sub(1);
+                let xr = (x + 1).min(w - 1);
+                dst[x] = (ru[xl] + 2.0 * ru[x] + ru[xr]
+                    + 2.0 * rc[xl] + 4.0 * rc[x] + 2.0 * rc[xr]
+                    + rd[xl] + 2.0 * rd[x] + rd[xr])
+                    * inv16;
             }
         }
+    });
+
+    // 2. Parallel Sobel magnitude & exact trig-free quantized direction sector
+    let mut mag = vec![0.0f32; n];
+    let mut dir = vec![0u8; n];
+    #[inline]
+    fn canny_sector(gx: f32, gy: f32) -> u8 {
+        let ax = gx.abs();
+        let ay = gy.abs();
+        if ay <= ax * 0.41421356 {
+            0
+        } else if ay >= ax * 2.41421356 {
+            2
+        } else if (gx >= 0.0) == (gy >= 0.0) {
+            1
+        } else {
+            3
+        }
+    }
+    mag.par_chunks_exact_mut(w)
+        .zip(dir.par_chunks_exact_mut(w))
+        .enumerate()
+        .for_each(|(y, (mrow, drow))| {
+            let ru = &sm[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
+            let rc = &sm[y * w..(y + 1) * w];
+            let rd = &sm[(y + 1).min(h - 1) * w..((y + 1).min(h - 1) + 1) * w];
+            if w >= 3 {
+                {
+                    let gx = -ru[0] + ru[1] - 2.0 * rc[0] + 2.0 * rc[1] - rd[0] + rd[1];
+                    let gy = -3.0 * ru[0] - ru[1] + 3.0 * rd[0] + rd[1];
+                    mrow[0] = (gx * gx + gy * gy).sqrt();
+                    drow[0] = canny_sector(gx, gy);
+                }
+                for x in 1..(w - 1) {
+                    let gx = -ru[x - 1] + ru[x + 1] - 2.0 * rc[x - 1] + 2.0 * rc[x + 1] - rd[x - 1] + rd[x + 1];
+                    let gy = -ru[x - 1] - 2.0 * ru[x] - ru[x + 1] + rd[x - 1] + 2.0 * rd[x] + rd[x + 1];
+                    mrow[x] = (gx * gx + gy * gy).sqrt();
+                    drow[x] = canny_sector(gx, gy);
+                }
+                {
+                    let l = w - 1;
+                    let gx = -ru[l - 1] + ru[l] - 2.0 * rc[l - 1] + 2.0 * rc[l] - rd[l - 1] + rd[l];
+                    let gy = -ru[l - 1] - 3.0 * ru[l] + rd[l - 1] + 3.0 * rd[l];
+                    mrow[l] = (gx * gx + gy * gy).sqrt();
+                    drow[l] = canny_sector(gx, gy);
+                }
+            } else {
+                for x in 0..w {
+                    let xl = x.saturating_sub(1);
+                    let xr = (x + 1).min(w - 1);
+                    let gx = -ru[xl] + ru[xr] - 2.0 * rc[xl] + 2.0 * rc[xr] - rd[xl] + rd[xr];
+                    let gy = -ru[xl] - 2.0 * ru[x] - ru[xr] + rd[xl] + 2.0 * rd[x] + rd[xr];
+                    mrow[x] = (gx * gx + gy * gy).sqrt();
+                    drow[x] = canny_sector(gx, gy);
+                }
+            }
+        });
+
+    // 3. Parallel Non-maximum suppression
+    let mut nms = vec![0.0f32; n];
+    if h >= 3 && w >= 3 {
+        nms[w..(h - 1) * w]
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(yi, nrow)| {
+                let y = yi + 1;
+                let mu = &mag[(y - 1) * w..y * w];
+                let mc = &mag[y * w..(y + 1) * w];
+                let md = &mag[(y + 1) * w..(y + 2) * w];
+                let dc = &dir[y * w..(y + 1) * w];
+                for x in 1..(w - 1) {
+                    let m = mc[x];
+                    let (m1, m2) = match dc[x] {
+                        0 => (mc[x - 1], mc[x + 1]),
+                        1 => (mu[x + 1], md[x - 1]),
+                        2 => (mu[x], md[x]),
+                        _ => (mu[x - 1], md[x + 1]),
+                    };
+                    if m >= m1 && m >= m2 {
+                        nrow[x] = m;
+                    }
+                }
+            });
     }
     // 4. Double-threshold hysteresis connectivity BFS
     let lo = low_t.min(high_t);
     let hi = low_t.max(high_t);
     let mut state = vec![0u8; n]; // 0=none, 1=weak, 2=strong
-    let mut q = VecDeque::new();
-    for i in 0..n {
-        if nms[i] >= hi {
-            state[i] = 2;
-            q.push_back(i);
-        } else if nms[i] >= lo {
-            state[i] = 1;
+    let mut q: VecDeque<(usize, usize)> = VecDeque::new();
+    for y in 0..h {
+        let base = y * w;
+        for x in 0..w {
+            let v = nms[base + x];
+            if v >= hi {
+                state[base + x] = 2;
+                q.push_back((x, y));
+            } else if v >= lo {
+                state[base + x] = 1;
+            }
         }
     }
-    while let Some(idx) = q.pop_front() {
-        let x = idx % w;
-        let y = idx / w;
-        for dy in -1i32..=1 {
-            let yy = y as i32 + dy;
-            if yy < 0 || yy >= h as i32 { continue; }
-            for dx in -1i32..=1 {
-                let xx = x as i32 + dx;
-                if xx < 0 || xx >= w as i32 { continue; }
-                let ni = yy as usize * w + xx as usize;
+    while let Some((x, y)) = q.pop_front() {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let x0 = x.saturating_sub(1);
+        let x1 = (x + 1).min(w - 1);
+        for yy in y0..=y1 {
+            let base = yy * w;
+            for xx in x0..=x1 {
+                let ni = base + xx;
                 if state[ni] == 1 {
                     state[ni] = 2;
-                    q.push_back(ni);
+                    q.push_back((xx, yy));
                 }
             }
         }
     }
-    state.into_iter().map(|s| if s == 2 { 1.0 } else { 0.0 }).collect()
+    state.par_iter().map(|&s| if s == 2 { 1.0 } else { 0.0 }).collect()
 }
 
 pub fn fx_morphology_lab(
@@ -1271,22 +1659,28 @@ pub fn fx_morphology_lab(
     let percentile = nums.get("percentile").copied().unwrap_or(0.5).clamp(0.0, 1.0);
     let sdf_scale = nums.get("sdf_scale").copied().unwrap_or(24.0).clamp(2.0, 128.0);
 
-    let luma: Vec<f32> = (0..n)
-        .map(|i| (0.2126 * src_rgba[i * 4] as f32 + 0.7152 * src_rgba[i * 4 + 1] as f32 + 0.0722 * src_rgba[i * 4 + 2] as f32) / 255.0)
-        .collect();
+    let inv255 = 1.0f32 / 255.0;
+    let mut luma = vec![0.0f32; n];
+    luma.par_chunks_exact_mut(wi).enumerate().for_each(|(y, lrow)| {
+        let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+        for x in 0..wi {
+            let o = x * 4;
+            lrow[x] = (0.2126 * srow[o] as f32 + 0.7152 * srow[o + 1] as f32 + 0.0722 * srow[o + 2] as f32) * inv255;
+        }
+    });
 
     if mode == "direction_field" {
         let tangents = crate::artistic::compute_structure_tensor_tangents(src_rgba, w, h);
         let mut out = vec![0u8; n * 4];
-        for i in 0..n {
+        out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
             let [tx, ty] = tangents[i];
             let ang = (ty.atan2(tx) / std::f32::consts::PI).rem_euclid(1.0);
             let (r, g, b) = hsv_to_rgb(ang, 0.88, 0.25 + 0.75 * luma[i]);
-            out[i * 4] = (r * 255.0 + 0.5) as u8;
-            out[i * 4 + 1] = (g * 255.0 + 0.5) as u8;
-            out[i * 4 + 2] = (b * 255.0 + 0.5) as u8;
-            out[i * 4 + 3] = src_rgba[i * 4 + 3];
-        }
+            px[0] = (r * 255.0 + 0.5) as u8;
+            px[1] = (g * 255.0 + 0.5) as u8;
+            px[2] = (b * 255.0 + 0.5) as u8;
+            px[3] = src_rgba[i * 4 + 3];
+        });
         return out;
     }
 
@@ -1304,17 +1698,17 @@ pub fn fx_morphology_lab(
         "morph_gradient" => {
             let d = morph_minmax_pass(&luma, wi, hi, radius, true);
             let e = morph_minmax_pass(&luma, wi, hi, radius, false);
-            d.iter().zip(&e).map(|(a, b)| (a - b).clamp(0.0, 1.0)).collect()
+            d.par_iter().zip(e.par_iter()).map(|(&a, &b)| (a - b).clamp(0.0, 1.0)).collect()
         }
         "white_tophat" => {
             let e = morph_minmax_pass(&luma, wi, hi, radius, false);
             let o = morph_minmax_pass(&e, wi, hi, radius, true);
-            luma.iter().zip(&o).map(|(a, b)| (a - b).clamp(0.0, 1.0)).collect()
+            luma.par_iter().zip(o.par_iter()).map(|(&a, &b)| (a - b).clamp(0.0, 1.0)).collect()
         }
         "black_tophat" => {
             let d = morph_minmax_pass(&luma, wi, hi, radius, true);
             let c = morph_minmax_pass(&d, wi, hi, radius, false);
-            c.iter().zip(&luma).map(|(a, b)| (a - b).clamp(0.0, 1.0)).collect()
+            c.par_iter().zip(luma.par_iter()).map(|(&a, &b)| (a - b).clamp(0.0, 1.0)).collect()
         }
         "median_rank" => {
             let r = radius.min(4);
@@ -1325,14 +1719,15 @@ pub fn fx_morphology_lab(
                     win.clear();
                     for dy in -r..=r {
                         let sy = (y as i32 + dy).clamp(0, hi as i32 - 1) as usize;
+                        let srow = &luma[sy * wi..(sy + 1) * wi];
                         for dx in -r..=r {
                             let sx = (x as i32 + dx).clamp(0, wi as i32 - 1) as usize;
-                            win.push(luma[sy * wi + sx]);
+                            win.push(srow[sx]);
                         }
                     }
-                    win.sort_by(|a, b| a.total_cmp(b));
                     let k = ((win.len() - 1) as f32 * percentile).round() as usize;
-                    row[x] = win[k];
+                    let (_, nth, _) = win.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+                    row[x] = *nth;
                 }
             });
             out_f
@@ -1342,61 +1737,147 @@ pub fn fx_morphology_lab(
             // 2-pass Chamfer Signed Distance Field around luma >= thresh_hi!
             let compute_dist = |fg_is_high: bool| -> Vec<f32> {
                 let inf = (wi + hi) as f32;
-                let mut d = vec![inf; n];
-                for i in 0..n {
-                    let is_fg = if fg_is_high { luma[i] >= thresh_hi } else { luma[i] < thresh_hi };
-                    if is_fg { d[i] = 0.0; }
+                let mut d: Vec<f32> = luma
+                    .par_iter()
+                    .map(|&lv| {
+                        let is_fg = if fg_is_high { lv >= thresh_hi } else { lv < thresh_hi };
+                        if is_fg { 0.0 } else { inf }
+                    })
+                    .collect();
+                // Forward scan: row 0 then fast branchless interior rows
+                for x in 1..wi {
+                    let cand = d[x - 1] + 1.0;
+                    if cand < d[x] { d[x] = cand; }
                 }
-                for y in 0..hi {
-                    for x in 0..wi {
-                        let i = y * wi + x;
-                        let mut v = d[i];
-                        if x > 0 { v = v.min(d[i - 1] + 1.0); }
-                        if y > 0 { v = v.min(d[i - wi] + 1.0); }
-                        if x > 0 && y > 0 { v = v.min(d[i - wi - 1] + 1.414); }
-                        if x + 1 < wi && y > 0 { v = v.min(d[i - wi + 1] + 1.414); }
-                        d[i] = v;
+                for y in 1..hi {
+                    let row = y * wi;
+                    let prev = (y - 1) * wi;
+                    {
+                        let mut v = d[row].min(d[prev] + 1.0);
+                        if wi > 1 { v = v.min(d[prev + 1] + 1.414); }
+                        d[row] = v;
+                    }
+                    if wi >= 3 {
+                        for x in 1..(wi - 1) {
+                            let mut v = d[row + x];
+                            v = v.min(d[row + x - 1] + 1.0);
+                            v = v.min(d[prev + x] + 1.0);
+                            v = v.min(d[prev + x - 1] + 1.414);
+                            v = v.min(d[prev + x + 1] + 1.414);
+                            d[row + x] = v;
+                        }
+                    }
+                    if wi > 1 {
+                        let lx = wi - 1;
+                        let mut v = d[row + lx];
+                        v = v.min(d[row + lx - 1] + 1.0);
+                        v = v.min(d[prev + lx] + 1.0);
+                        v = v.min(d[prev + lx - 1] + 1.414);
+                        d[row + lx] = v;
                     }
                 }
-                for y in (0..hi).rev() {
-                    for x in (0..wi).rev() {
-                        let i = y * wi + x;
-                        let mut v = d[i];
-                        if x + 1 < wi { v = v.min(d[i + 1] + 1.0); }
-                        if y + 1 < hi { v = v.min(d[i + wi] + 1.0); }
-                        if x + 1 < wi && y + 1 < hi { v = v.min(d[i + wi + 1] + 1.414); }
-                        if x > 0 && y + 1 < hi { v = v.min(d[i + wi - 1] + 1.414); }
-                        d[i] = v;
+                // Backward scan: last row then fast branchless interior rows
+                let last_row = (hi - 1) * wi;
+                for x in (0..wi.saturating_sub(1)).rev() {
+                    let cand = d[last_row + x + 1] + 1.0;
+                    if cand < d[last_row + x] { d[last_row + x] = cand; }
+                }
+                for y in (0..hi.saturating_sub(1)).rev() {
+                    let row = y * wi;
+                    let next = (y + 1) * wi;
+                    {
+                        let lx = wi - 1;
+                        let mut v = d[row + lx].min(d[next + lx] + 1.0);
+                        if wi > 1 { v = v.min(d[next + lx - 1] + 1.414); }
+                        d[row + lx] = v;
+                    }
+                    if wi >= 3 {
+                        for x in (1..(wi - 1)).rev() {
+                            let mut v = d[row + x];
+                            v = v.min(d[row + x + 1] + 1.0);
+                            v = v.min(d[next + x] + 1.0);
+                            v = v.min(d[next + x + 1] + 1.414);
+                            v = v.min(d[next + x - 1] + 1.414);
+                            d[row + x] = v;
+                        }
+                    }
+                    if wi > 1 {
+                        let mut v = d[row];
+                        v = v.min(d[row + 1] + 1.0);
+                        v = v.min(d[next] + 1.0);
+                        v = v.min(d[next + 1] + 1.414);
+                        d[row] = v;
                     }
                 }
                 d
             };
-            let d_out = compute_dist(true);
-            let d_in = compute_dist(false);
+            let (d_out, d_in) = rayon::join(|| compute_dist(true), || compute_dist(false));
+            let inv_2s = 1.0 / (2.0 * sdf_scale);
             d_out
-                .iter()
-                .zip(&d_in)
-                .map(|(o, inn)| (0.5 + (inn - o) / (2.0 * sdf_scale)).clamp(0.0, 1.0))
+                .par_iter()
+                .zip(d_in.par_iter())
+                .map(|(&o, &inn)| (0.5 + (inn - o) * inv_2s).clamp(0.0, 1.0))
                 .collect()
         }
         _ => {
-            // "local_variance"
-            let r = radius.min(6);
+            // "local_variance": O(1) separable sliding box-sums for (luma, luma^2)
+            let r = radius.min(6) as usize;
+            let k_len = 2 * r + 1;
+            let inv_area = 1.0f32 / (k_len * k_len) as f32;
+            let mut h_sum = vec![[0.0f32; 2]; n];
+            h_sum.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
+                let srow = &luma[y * wi..(y + 1) * wi];
+                let mut s1 = 0.0f32;
+                let mut s2 = 0.0f32;
+                for dx in -(r as i32)..=(r as i32) {
+                    let sx = dx.clamp(0, wi as i32 - 1) as usize;
+                    let v = srow[sx];
+                    s1 += v;
+                    s2 += v * v;
+                }
+                dst[0] = [s1, s2];
+                for x in 1..wi {
+                    let add_x = (x + r).min(wi - 1);
+                    let sub_x = (x as i32 - 1 - r as i32).clamp(0, wi as i32 - 1) as usize;
+                    let va = srow[add_x];
+                    let vs = srow[sub_x];
+                    s1 += va - vs;
+                    s2 += va * va - vs * vs;
+                    dst[x] = [s1, s2];
+                }
+            });
             let mut out_f = vec![0.0f32; n];
-            out_f.par_chunks_exact_mut(wi).enumerate().for_each(|(y, row)| {
-                for x in 0..wi {
-                    let (mut s, mut s2, mut c) = (0.0f32, 0.0f32, 0.0f32);
-                    for dy in -r..=r {
-                        let sy = (y as i32 + dy).clamp(0, hi as i32 - 1) as usize;
-                        for dx in -r..=r {
-                            let sx = (x as i32 + dx).clamp(0, wi as i32 - 1) as usize;
-                            let v = luma[sy * wi + sx];
-                            s += v; s2 += v * v; c += 1.0;
+            const STRIP: usize = 64;
+            out_f.par_chunks_mut(STRIP * wi).enumerate().for_each(|(s_idx, chunk)| {
+                let y0 = s_idx * STRIP;
+                let sh = chunk.len() / wi;
+                let mut acc = vec![[0.0f32; 2]; wi];
+                for dy in -(r as i32)..=(r as i32) {
+                    let sy = (y0 as i32 + dy).clamp(0, hi as i32 - 1) as usize;
+                    let hr = &h_sum[sy * wi..(sy + 1) * wi];
+                    for x in 0..wi {
+                        acc[x][0] += hr[x][0];
+                        acc[x][1] += hr[x][1];
+                    }
+                }
+                for ly in 0..sh {
+                    let y = y0 + ly;
+                    if ly > 0 {
+                        let add_y = (y + r).min(hi - 1);
+                        let sub_y = (y as i32 - 1 - r as i32).clamp(0, hi as i32 - 1) as usize;
+                        let ha = &h_sum[add_y * wi..(add_y + 1) * wi];
+                        let hs = &h_sum[sub_y * wi..(sub_y + 1) * wi];
+                        for x in 0..wi {
+                            acc[x][0] += ha[x][0] - hs[x][0];
+                            acc[x][1] += ha[x][1] - hs[x][1];
                         }
                     }
-                    let m = s / c;
-                    let std = (s2 / c - m * m).max(0.0).sqrt();
-                    row[x] = (std * 3.5).clamp(0.0, 1.0);
+                    let drow = &mut chunk[ly * wi..(ly + 1) * wi];
+                    for x in 0..wi {
+                        let m = acc[x][0] * inv_area;
+                        let std = (acc[x][1] * inv_area - m * m).max(0.0).sqrt();
+                        drow[x] = (std * 3.5).clamp(0.0, 1.0);
+                    }
                 }
             });
             out_f
@@ -1404,13 +1885,13 @@ pub fn fx_morphology_lab(
     };
 
     let mut out = vec![0u8; n * 4];
-    for i in 0..n {
+    out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
         let v = (scalar[i] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        out[i * 4] = v;
-        out[i * 4 + 1] = v;
-        out[i * 4 + 2] = v;
-        out[i * 4 + 3] = src_rgba[i * 4 + 3];
-    }
+        px[0] = v;
+        px[1] = v;
+        px[2] = v;
+        px[3] = src_rgba[i * 4 + 3];
+    });
     out
 }
 
@@ -1442,12 +1923,15 @@ pub fn fx_histogram_lab(
         return src_rgba.to_vec();
     }
 
-    let luma_u8: Vec<u8> = (0..n)
-        .map(|i| {
-            (0.2126 * src_rgba[i * 4] as f32 + 0.7152 * src_rgba[i * 4 + 1] as f32 + 0.0722 * src_rgba[i * 4 + 2] as f32 + 0.5)
-                .clamp(0.0, 255.0) as u8
-        })
-        .collect();
+    let mut luma_u8 = vec![0u8; n];
+    luma_u8.par_chunks_exact_mut(wi).enumerate().for_each(|(y, lrow)| {
+        let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+        for x in 0..wi {
+            let o = x * 4;
+            lrow[x] = (0.2126 * srow[o] as f32 + 0.7152 * srow[o + 1] as f32 + 0.0722 * srow[o + 2] as f32 + 0.5)
+                .clamp(0.0, 255.0) as u8;
+        }
+    });
 
     let mut out = vec![0u8; n * 4];
     match mode {
@@ -1471,14 +1955,21 @@ pub fn fx_histogram_lab(
                 return src_rgba.to_vec();
             }
             let span = (hi_v - lo_v) as f32;
-            out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
-                let o = i * 4;
-                for c in 0..3 {
-                    let s = src_rgba[o + c] as f32;
-                    let mapped = ((s - lo_v as f32) / span * 255.0).clamp(0.0, 255.0);
-                    px[c] = (s + (mapped - s) * strength + 0.5) as u8;
+            let mut lut = [0u8; 256];
+            for (i, slot) in lut.iter_mut().enumerate() {
+                let s = i as f32;
+                let mapped = ((s - lo_v as f32) / span * 255.0).clamp(0.0, 255.0);
+                *slot = (s + (mapped - s) * strength + 0.5) as u8;
+            }
+            out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+                let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+                for x in 0..wi {
+                    let o = x * 4;
+                    row[o] = lut[srow[o] as usize];
+                    row[o + 1] = lut[srow[o + 1] as usize];
+                    row[o + 2] = lut[srow[o + 2] as usize];
+                    row[o + 3] = srow[o + 3];
                 }
-                px[3] = src_rgba[o + 3];
             });
         }
         "equalize" => {
@@ -1519,37 +2010,42 @@ pub fn fx_histogram_lab(
             let tw = (wi as f32 / tx as f32).max(1.0);
             let th = (hi as f32 / ty as f32).max(1.0);
             let mut tile_luts = vec![[0.0f32; 256]; tx * ty];
-            for gy in 0..ty {
+            tile_luts.par_iter_mut().enumerate().for_each(|(ti, lut)| {
+                let gy = ti / tx;
+                let gx = ti % tx;
                 let y0 = (gy as f32 * th) as usize;
                 let y1 = (((gy + 1) as f32 * th) as usize).min(hi);
-                for gx in 0..tx {
-                    let x0 = (gx as f32 * tw) as usize;
-                    let x1 = (((gx + 1) as f32 * tw) as usize).min(wi);
-                    let mut hist = [0.0f32; 256];
-                    let mut cnt = 0.0f32;
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            hist[luma_u8[y * wi + x] as usize] += 1.0;
-                            cnt += 1.0;
-                        }
+                let x0 = (gx as f32 * tw) as usize;
+                let x1 = (((gx + 1) as f32 * tw) as usize).min(wi);
+                let mut hist = [0u32; 256];
+                let mut cnt_u = 0u32;
+                for y in y0..y1 {
+                    let lrow = &luma_u8[y * wi + x0..y * wi + x1];
+                    for &lv in lrow {
+                        hist[lv as usize] += 1;
                     }
-                    let limit = (clip_limit * cnt / 256.0).max(1.0);
-                    let mut excess = 0.0f32;
-                    for hbin in &mut hist {
-                        if *hbin > limit {
-                            excess += *hbin - limit;
-                            *hbin = limit;
-                        }
-                    }
-                    let add_back = excess / 256.0;
-                    let mut acc = 0.0f32;
-                    let lut = &mut tile_luts[gy * tx + gx];
-                    for b in 0..256 {
-                        acc += hist[b] + add_back;
-                        lut[b] = (acc / cnt.max(1.0)).clamp(0.0, 1.0);
-                    }
+                    cnt_u += (x1 - x0) as u32;
                 }
-            }
+                let cnt = cnt_u as f32;
+                let limit = (clip_limit * cnt / 256.0).max(1.0);
+                let mut excess = 0.0f32;
+                let mut h_f = [0.0f32; 256];
+                for b in 0..256 {
+                    let mut v = hist[b] as f32;
+                    if v > limit {
+                        excess += v - limit;
+                        v = limit;
+                    }
+                    h_f[b] = v;
+                }
+                let add_back = excess / 256.0;
+                let mut acc = 0.0f32;
+                let inv_cnt = 1.0 / cnt.max(1.0);
+                for b in 0..256 {
+                    acc += h_f[b] + add_back;
+                    lut[b] = (acc * inv_cnt).clamp(0.0, 1.0);
+                }
+            });
             out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
                 let fy = ((y as f32 + 0.5) / th - 0.5).clamp(0.0, (ty - 1) as f32);
                 let gy0 = fy.floor() as usize;
@@ -1601,20 +2097,29 @@ pub fn dct2_basis(n: usize) -> Vec<f64> {
 pub fn dct2_block_forward(block: &[f64], basis: &[f64], n: usize) -> Vec<f64> {
     let mut tmp = vec![0.0f64; n * n];
     let mut out = vec![0.0f64; n * n];
-    // tmp = C * X
+    // tmp = C * X (ikj row-major order)
     for r in 0..n {
-        for c in 0..n {
-            let mut s = 0.0;
-            for k in 0..n { s += basis[r * n + k] * block[k * n + c]; }
-            tmp[r * n + c] = s;
+        let crow = &basis[r * n..r * n + n];
+        let trow = &mut tmp[r * n..r * n + n];
+        for k in 0..n {
+            let crk = crow[k];
+            let brow = &block[k * n..k * n + n];
+            for c in 0..n {
+                trow[c] += crk * brow[c];
+            }
         }
     }
     // out = tmp * C^T
     for r in 0..n {
+        let trow = &tmp[r * n..r * n + n];
+        let orow = &mut out[r * n..r * n + n];
         for c in 0..n {
+            let crow = &basis[c * n..c * n + n];
             let mut s = 0.0;
-            for k in 0..n { s += tmp[r * n + k] * basis[c * n + k]; }
-            out[r * n + c] = s;
+            for k in 0..n {
+                s += trow[k] * crow[k];
+            }
+            orow[c] = s;
         }
     }
     out
@@ -1623,20 +2128,28 @@ pub fn dct2_block_forward(block: &[f64], basis: &[f64], n: usize) -> Vec<f64> {
 pub fn dct2_block_inverse(coeffs: &[f64], basis: &[f64], n: usize) -> Vec<f64> {
     let mut tmp = vec![0.0f64; n * n];
     let mut out = vec![0.0f64; n * n];
-    // tmp = C^T * D
-    for r in 0..n {
-        for c in 0..n {
-            let mut s = 0.0;
-            for k in 0..n { s += basis[k * n + r] * coeffs[k * n + c]; }
-            tmp[r * n + c] = s;
+    // tmp = C^T * D (row-major accumulation)
+    for k in 0..n {
+        let bk = &basis[k * n..k * n + n];
+        let dk = &coeffs[k * n..k * n + n];
+        for r in 0..n {
+            let bkr = bk[r];
+            let trow = &mut tmp[r * n..r * n + n];
+            for c in 0..n {
+                trow[c] += bkr * dk[c];
+            }
         }
     }
-    // out = tmp * C
+    // out = tmp * C (ikj row-major order)
     for r in 0..n {
-        for c in 0..n {
-            let mut s = 0.0;
-            for k in 0..n { s += tmp[r * n + k] * basis[k * n + c]; }
-            out[r * n + c] = s;
+        let trow = &tmp[r * n..r * n + n];
+        let orow = &mut out[r * n..r * n + n];
+        for k in 0..n {
+            let trk = trow[k];
+            let crow = &basis[k * n..k * n + n];
+            for c in 0..n {
+                orow[c] += trk * crow[c];
+            }
         }
     }
     out
@@ -1662,145 +2175,265 @@ pub fn fx_dct_dpcm_lab(
         _ => 8,
     };
     let zigzag_keep = nums.get("zigzag_keep").copied().unwrap_or(20.0).round().clamp(1.0, (block_sz * block_sz) as f32) as usize;
-    let dc_gain = nums.get("dc_gain").copied().unwrap_or(1.0) as f64;
-    let ac_gain = nums.get("ac_gain").copied().unwrap_or(1.0) as f64;
-    let quant_step = nums.get("quant_step").copied().unwrap_or(0.0).clamp(0.0, 2.0) as f64;
+    let dc_gain = nums.get("dc_gain").copied().unwrap_or(1.0);
+    let ac_gain = nums.get("ac_gain").copied().unwrap_or(1.0);
+    let quant_step = nums.get("quant_step").copied().unwrap_or(0.0).clamp(0.0, 2.0);
     let scramble = nums.get("scramble_ac").copied().unwrap_or(0.0) >= 0.5;
     let seed = nums.get("seed").copied().unwrap_or(42.0) as u64;
 
     if mode == "dpcm_left" || mode == "dpcm_paeth" || mode == "dpcm_residual" {
         // Closed-loop causal DPCM (§11): exact identity when quant_step == 0!
+        let q = quant_step;
+        let inv_q = if q > 1e-6 { 1.0 / q } else { 0.0 };
+        let inv255 = 1.0f32 / 255.0;
+        let is_residual = mode == "dpcm_residual";
         let mut out = vec![0u8; n * 4];
-        let q = quant_step as f32;
-        for c in 0..3 {
-            let mut rec = vec![0.0f32; n];
-            for y in 0..hi {
+
+        if mode != "dpcm_paeth" {
+            // Left-predictor DPCM has zero vertical dependency: parallelize across ALL rows with zero scratch!
+            out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, drow)| {
+                let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+                let mut left = [0.5f32; 3];
                 for x in 0..wi {
-                    let i = y * wi + x;
-                    let src_v = src_rgba[i * 4 + c] as f32 / 255.0;
-                    let left = if x > 0 { rec[i - 1] } else { 0.5 };
-                    let up = if y > 0 { rec[i - wi] } else { left };
-                    let pred = if mode == "dpcm_paeth" && x > 0 && y > 0 {
-                        let ul = rec[i - wi - 1];
-                        let p = left + up - ul;
-                        let dl = (p - left).abs();
-                        let du = (p - up).abs();
-                        let dul = (p - ul).abs();
-                        if dl <= du && dl <= dul { left } else if du <= dul { up } else { ul }
-                    } else {
-                        left
-                    };
-                    let res = src_v - pred;
-                    let q_res = if q > 1e-6 { (res / q).round() * q } else { res };
-                    let r_val = (pred + q_res * ac_gain as f32).clamp(0.0, 1.0);
-                    rec[i] = r_val;
-                    let disp = if mode == "dpcm_residual" { (q_res * 2.0 + 0.5).clamp(0.0, 1.0) } else { r_val };
-                    out[i * 4 + c] = (disp * 255.0 + 0.5) as u8;
+                    let o = x * 4;
+                    for c in 0..3 {
+                        let src_v = srow[o + c] as f32 * inv255;
+                        let pred = left[c];
+                        let res = src_v - pred;
+                        let q_res = if q > 1e-6 { (res * inv_q).round() * q } else { res };
+                        let r_val = (pred + q_res * ac_gain).clamp(0.0, 1.0);
+                        left[c] = r_val;
+                        let disp = if is_residual { (q_res * 2.0 + 0.5).clamp(0.0, 1.0) } else { r_val };
+                        drow[o + c] = (disp * 255.0 + 0.5) as u8;
+                    }
+                    drow[o + 3] = srow[o + 3];
                 }
-            }
+            });
+            return out;
         }
-        for i in 0..n {
-            out[i * 4 + 3] = src_rgba[i * 4 + 3];
-        }
+
+        // Paeth predictor: parallelize the 3 independent RGB channels with a 2-row ring buffer!
+        let ch_bytes: Vec<Vec<u8>> = (0..3)
+            .into_par_iter()
+            .map(|c| {
+                let mut ch_out = vec![0u8; n];
+                let mut prev_row = vec![0.5f32; wi];
+                let mut cur_row = vec![0.0f32; wi];
+                for y in 0..hi {
+                    let base = y * wi;
+                    let srow = &src_rgba[base * 4..(base + wi) * 4];
+                    let crow = &mut ch_out[base..base + wi];
+                    for x in 0..wi {
+                        let src_v = srow[x * 4 + c] as f32 * inv255;
+                        let left = if x > 0 { cur_row[x - 1] } else { 0.5 };
+                        let pred = if x > 0 && y > 0 {
+                            let up = prev_row[x];
+                            let ul = prev_row[x - 1];
+                            let p = left + up - ul;
+                            let dl = (p - left).abs();
+                            let du = (p - up).abs();
+                            let dul = (p - ul).abs();
+                            if dl <= du && dl <= dul { left } else if du <= dul { up } else { ul }
+                        } else {
+                            left
+                        };
+                        let res = src_v - pred;
+                        let q_res = if q > 1e-6 { (res * inv_q).round() * q } else { res };
+                        let r_val = (pred + q_res * ac_gain).clamp(0.0, 1.0);
+                        cur_row[x] = r_val;
+                        crow[x] = (r_val * 255.0 + 0.5) as u8;
+                    }
+                    std::mem::swap(&mut prev_row, &mut cur_row);
+                }
+                ch_out
+            })
+            .collect();
+        let c0 = &ch_bytes[0];
+        let c1 = &ch_bytes[1];
+        let c2 = &ch_bytes[2];
+        out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+            px[0] = c0[i];
+            px[1] = c1[i];
+            px[2] = c2[i];
+            px[3] = src_rgba[i * 4 + 3];
+        });
         return out;
     }
 
     // 2-D Normalized DCT-II block coefficient processor with exact square zigzag scan order (BUG-007)
+    // Stack-allocated f32 4x4/8x8/16x16 blocks written directly into parallel output row-strips (zero per-block heap allocs!)
     let total_coeffs = block_sz * block_sz;
-    let mut zigzag_to_raster = Vec::with_capacity(total_coeffs);
-    for diag in 0..(2 * block_sz - 1) {
+    let mut zigzag_to_raster = [0usize; 256];
+    let mut zpos = 0usize;
+    for diag in 0usize..(2 * block_sz - 1) {
         let start = diag.saturating_sub(block_sz - 1);
         let end = diag.min(block_sz - 1);
         if diag % 2 == 0 {
             for lx in start..=end {
                 let ly = diag - lx;
-                zigzag_to_raster.push(ly * block_sz + lx);
+                zigzag_to_raster[zpos] = ly * block_sz + lx;
+                zpos += 1;
             }
         } else {
             for ly in start..=end {
                 let lx = diag - ly;
-                zigzag_to_raster.push(ly * block_sz + lx);
+                zigzag_to_raster[zpos] = ly * block_sz + lx;
+                zpos += 1;
             }
         }
     }
-    let mut raster_to_zigzag = vec![0usize; total_coeffs];
-    for (rank, &ridx) in zigzag_to_raster.iter().enumerate() {
-        raster_to_zigzag[ridx] = rank;
+    let mut coeff_scale = [0.0f32; 256];
+    for rank in 0..total_coeffs {
+        let ridx = zigzag_to_raster[rank];
+        coeff_scale[ridx] = if ridx == 0 {
+            dc_gain
+        } else if rank >= zigzag_keep {
+            0.0
+        } else {
+            ac_gain
+        };
     }
 
-    let basis = dct2_basis(block_sz);
+    let basis_f64 = dct2_basis(block_sz);
+    let mut basis = [0.0f32; 256];
+    for i in 0..total_coeffs {
+        basis[i] = basis_f64[i] as f32;
+    }
     let bx_cnt = (wi + block_sz - 1) / block_sz;
-    let by_cnt = (hi + block_sz - 1) / block_sz;
-    let mut out = vec![0u8; n * 4];
+    let do_quant = quant_step > 1e-6;
+    let inv_q = if do_quant { 1.0 / quant_step } else { 0.0 };
+    let inv255 = 1.0f32 / 255.0;
+    let kept = total_coeffs.min(zigzag_keep);
+    let kept_ac = (kept.saturating_sub(1)).max(1);
 
-    // Precompute block-row outputs in parallel
-    let rows_out: Vec<Vec<u8>> = (0..by_cnt)
-        .into_par_iter()
-        .map(|by| {
+    let mut out = vec![0u8; n * 4];
+    out.par_chunks_mut(block_sz * wi * 4)
+        .enumerate()
+        .for_each(|(by, strip)| {
             let y0 = by * block_sz;
-            let bh = (hi - y0).min(block_sz);
-            let mut strip = vec![0u8; bh * wi * 4];
-            let mut blk = vec![0.0f64; total_coeffs];
+            let bh = strip.len() / (wi * 4);
+            let mut blk = [0.0f32; 256];
+            let mut tmp = [0.0f32; 256];
+            let mut d = [0.0f32; 256];
+            let mut rec = [0.0f32; 256];
+
             for bx in 0..bx_cnt {
                 let x0 = bx * block_sz;
                 let bw = (wi - x0).min(block_sz);
+                let full_blk = bh == block_sz && bw == block_sz;
+
                 for c in 0..3 {
-                    for ly in 0..block_sz {
-                        let sy = (y0 + ly).min(hi - 1);
-                        for lx in 0..block_sz {
-                            let sx = (x0 + lx).min(wi - 1);
-                            blk[ly * block_sz + lx] = src_rgba[(sy * wi + sx) * 4 + c] as f64 / 255.0;
+                    if full_blk {
+                        for ly in 0..block_sz {
+                            let srow = &src_rgba[(y0 + ly) * wi * 4 + x0 * 4..];
+                            let brow = &mut blk[ly * block_sz..ly * block_sz + block_sz];
+                            for lx in 0..block_sz {
+                                brow[lx] = srow[lx * 4 + c] as f32 * inv255;
+                            }
+                        }
+                    } else {
+                        for ly in 0..block_sz {
+                            let sy = (y0 + ly).min(hi - 1);
+                            let srow = &src_rgba[sy * wi * 4..];
+                            let brow = &mut blk[ly * block_sz..ly * block_sz + block_sz];
+                            for lx in 0..block_sz {
+                                let sx = (x0 + lx).min(wi - 1);
+                                brow[lx] = srow[sx * 4 + c] as f32 * inv255;
+                            }
                         }
                     }
-                    let mut d = dct2_block_forward(&blk, &basis, block_sz);
-                    for idx in 0..total_coeffs {
-                        let rank = raster_to_zigzag[idx];
-                        if idx == 0 {
-                            d[idx] *= dc_gain;
-                        } else if rank >= zigzag_keep {
-                            d[idx] = 0.0;
-                        } else {
-                            d[idx] *= ac_gain;
-                        }
-                        if quant_step > 1e-6 {
-                            d[idx] = (d[idx] / quant_step).round() * quant_step;
+
+                    // Forward 2D DCT: tmp = C * blk, d = tmp * C^T
+                    tmp[..total_coeffs].fill(0.0);
+                    for r in 0..block_sz {
+                        let crow = &basis[r * block_sz..r * block_sz + block_sz];
+                        let trow = &mut tmp[r * block_sz..r * block_sz + block_sz];
+                        for k in 0..block_sz {
+                            let crk = crow[k];
+                            let brow = &blk[k * block_sz..k * block_sz + block_sz];
+                            for col in 0..block_sz {
+                                trow[col] += crk * brow[col];
+                            }
                         }
                     }
+                    for r in 0..block_sz {
+                        let trow = &tmp[r * block_sz..r * block_sz + block_sz];
+                        let drow = &mut d[r * block_sz..r * block_sz + block_sz];
+                        for col in 0..block_sz {
+                            let crow = &basis[col * block_sz..col * block_sz + block_sz];
+                            let mut s = 0.0f32;
+                            for k in 0..block_sz {
+                                s += trow[k] * crow[k];
+                            }
+                            drow[col] = s;
+                        }
+                    }
+
+                    // Zigzag mask + DC/AC gain + optional quantization
+                    if do_quant {
+                        for idx in 0..total_coeffs {
+                            let v = d[idx] * coeff_scale[idx];
+                            d[idx] = (v * inv_q).round() * quant_step;
+                        }
+                    } else {
+                        for idx in 0..total_coeffs {
+                            d[idx] *= coeff_scale[idx];
+                        }
+                    }
+
                     if scramble && total_coeffs > 2 {
-                        let kept = total_coeffs.min(zigzag_keep);
                         let mut hsh = seed ^ (bx as u64).wrapping_mul(0x9E37_79B9) ^ (by as u64).wrapping_mul(0xBF58_476D);
                         for k in 1..kept {
                             hsh ^= hsh >> 30;
                             hsh = hsh.wrapping_mul(0x94D0_49BB_1331_11EB);
-                            let j = 1 + (hsh as usize % (kept - 1).max(1));
+                            let j = 1 + (hsh as usize % kept_ac);
                             d.swap(zigzag_to_raster[k], zigzag_to_raster[j]);
                         }
                     }
-                    let rec = dct2_block_inverse(&d, &basis, block_sz);
+
+                    // Inverse 2D DCT: tmp = C^T * d, rec = tmp * C
+                    tmp[..total_coeffs].fill(0.0);
+                    for k in 0..block_sz {
+                        let bk = &basis[k * block_sz..k * block_sz + block_sz];
+                        let dk = &d[k * block_sz..k * block_sz + block_sz];
+                        for r in 0..block_sz {
+                            let bkr = bk[r];
+                            let trow = &mut tmp[r * block_sz..r * block_sz + block_sz];
+                            for col in 0..block_sz {
+                                trow[col] += bkr * dk[col];
+                            }
+                        }
+                    }
+                    rec[..total_coeffs].fill(0.0);
+                    for r in 0..block_sz {
+                        let trow = &tmp[r * block_sz..r * block_sz + block_sz];
+                        let rrow = &mut rec[r * block_sz..r * block_sz + block_sz];
+                        for k in 0..block_sz {
+                            let trk = trow[k];
+                            let crow = &basis[k * block_sz..k * block_sz + block_sz];
+                            for col in 0..block_sz {
+                                rrow[col] += trk * crow[col];
+                            }
+                        }
+                    }
+
                     for ly in 0..bh {
+                        let drow = &mut strip[ly * wi * 4 + x0 * 4..];
+                        let rrow = &rec[ly * block_sz..ly * block_sz + bw];
                         for lx in 0..bw {
-                            let di = (ly * wi + (x0 + lx)) * 4;
-                            strip[di + c] = (rec[ly * block_sz + lx] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            drow[lx * 4 + c] = (rrow[lx] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                         }
                     }
                 }
                 for ly in 0..bh {
-                    let sy = y0 + ly;
+                    let srow = &src_rgba[(y0 + ly) * wi * 4 + x0 * 4..];
+                    let drow = &mut strip[ly * wi * 4 + x0 * 4..];
                     for lx in 0..bw {
-                        let sx = x0 + lx;
-                        strip[(ly * wi + sx) * 4 + 3] = src_rgba[(sy * wi + sx) * 4 + 3];
+                        drow[lx * 4 + 3] = srow[lx * 4 + 3];
                     }
                 }
             }
-            strip
-        })
-        .collect();
-
-    for (by, strip) in rows_out.iter().enumerate() {
-        let y0 = by * block_sz;
-        let off = y0 * wi * 4;
-        out[off..off + strip.len()].copy_from_slice(strip);
-    }
+        });
     out
 }
 
@@ -2246,21 +2879,33 @@ pub fn apply_custom_causal_diffusion(
         return Err("Custom diffusion kernel weight sum must be positive".into());
     }
     let norm_taps: Vec<(i32, i32, f32)> = taps.iter().map(|&(dx, dy, wt)| (dx, dy, wt / wsum)).collect();
-    let mut work: Vec<[f32; 3]> = src_rgba[..n * 4]
-        .chunks_exact(4)
-        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-        .collect();
+    let mut work: Vec<[f32; 3]> = vec![[0.0; 3]; n];
+    work.par_iter_mut()
+        .zip(src_rgba[..n * 4].par_chunks_exact(4))
+        .for_each(|(dst, p)| {
+            *dst = [p[0] as f32, p[1] as f32, p[2] as f32];
+        });
     let mut out = vec![0u8; n * 4];
+    let fast_lut = palette.lut_table();
+    let srgb_u8 = &palette.srgb_u8;
+    let scale31 = 31.0f32 / 255.0;
     for y in 0..hi {
         let rev = serpentine && (y % 2 == 1);
         for xi in 0..wi {
             let x = if rev { wi - 1 - xi } else { xi };
             let i = y * wi + x;
             let orig = work[i];
-            let r = (orig[0] * (1.0 / 255.0)).clamp(0.0, 1.0);
-            let g = (orig[1] * (1.0 / 255.0)).clamp(0.0, 1.0);
-            let b = (orig[2] * (1.0 / 255.0)).clamp(0.0, 1.0);
-            let (q, _) = palette.nearest_color([r, g, b]);
+            let q = if let Some(lut) = fast_lut {
+                let r5 = ((orig[0].clamp(0.0, 255.0) * scale31 + 0.5) as usize) & 31;
+                let g5 = ((orig[1].clamp(0.0, 255.0) * scale31 + 0.5) as usize) & 31;
+                let b5 = ((orig[2].clamp(0.0, 255.0) * scale31 + 0.5) as usize) & 31;
+                srgb_u8[lut[(r5 << 10) | (g5 << 5) | b5] as usize]
+            } else {
+                let r = (orig[0] * (1.0 / 255.0)).clamp(0.0, 1.0);
+                let g = (orig[1] * (1.0 / 255.0)).clamp(0.0, 1.0);
+                let b = (orig[2] * (1.0 / 255.0)).clamp(0.0, 1.0);
+                palette.nearest_color([r, g, b]).0
+            };
             out[i * 4] = q[0];
             out[i * 4 + 1] = q[1];
             out[i * 4 + 2] = q[2];

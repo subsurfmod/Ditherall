@@ -175,9 +175,30 @@ end
 
 local MISSING_MSG = "No Linux file dialog found (install zenity or kdialog, or drag-and-drop files onto window)"
 
+-- Expand lowercase extension globs (e.g. "*.gif") to include uppercase ("*.gif *.GIF") for case-sensitive Linux file dialogs
+local function expand_case_patterns(patterns)
+    if not patterns then return "*" end
+    local out, seen = {}, {}
+    for tok in tostring(patterns):gmatch("%S+") do
+        if not seen[tok] then
+            seen[tok] = true
+            out[#out + 1] = tok
+        end
+        local ext = tok:match("^%*%.([a-z0-9]+)$")
+        if ext then
+            local up = "*." .. ext:upper()
+            if not seen[up] then
+                seen[up] = true
+                out[#out + 1] = up
+            end
+        end
+    end
+    return table.concat(out, " ")
+end
+
 local function build_kdialog_filter(filter_label, patterns)
     if not filter_label or not patterns then return "*" end
-    return patterns .. "|" .. filter_label .. "\n*|All files"
+    return expand_case_patterns(patterns) .. "|" .. filter_label .. "\n*|All files"
 end
 
 function Dialogs.open_file(title, filter_label, patterns)
@@ -197,7 +218,7 @@ function Dialogs.open_file(title, filter_label, patterns)
     if backend == "zenity" or backend == "yad" or backend == "qarma" then
         local filter_arg = ""
         if filter_label and patterns then
-            filter_arg = " --file-filter=" .. shell_quote(filter_label .. " | " .. patterns) .. " --file-filter='All files | *'"
+            filter_arg = " --file-filter=" .. shell_quote(filter_label .. " | " .. expand_case_patterns(patterns)) .. " --file-filter='All files | *'"
         end
         return run_dialog_cmd(backend .. " --file-selection --title=" .. t .. filter_arg)
     elseif backend == "kdialog" then

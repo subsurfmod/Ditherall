@@ -4,6 +4,7 @@
 //! and Custom Matrix Validation (Roadmap SYN-019..SYN-027, Acceptance R18–R19, R23–R28).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -35,62 +36,141 @@ fn luma_at(src: &[u8], w: usize, h: usize, x: i32, y: i32) -> f32 {
     (0.2126 * src[i] as f32 + 0.7152 * src[i + 1] as f32 + 0.0722 * src[i + 2] as f32) * (1.0 / 255.0)
 }
 
-/// Compute smoothed structure-tensor tangent field `(tx, ty)` per pixel (SYN-019 / R23).
-pub fn compute_structure_tensor_tangents(src_rgba: &[u8], w: u32, h: u32) -> Vec<[f32; 2]> {
+fn compute_luma_and_tangents(src_rgba: &[u8], w: u32, h: u32) -> (Vec<f32>, Vec<[f32; 2]>) {
     let wi = w as usize;
     let hi = h as usize;
     let n = wi * hi;
-    if n == 0 {
-        return Vec::new();
+    if n == 0 || src_rgba.len() < n * 4 {
+        return (Vec::new(), Vec::new());
     }
-    let mut gxx = vec![0.0f32; n];
-    let mut gyy = vec![0.0f32; n];
-    let mut gxy = vec![0.0f32; n];
-
-    for y in 0..hi {
+    let inv255 = 1.0f32 / 255.0;
+    let mut luma = vec![0.0f32; n];
+    luma.par_chunks_exact_mut(wi).enumerate().for_each(|(y, lrow)| {
+        let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
         for x in 0..wi {
-            let ix = luma_at(src_rgba, wi, hi, x as i32 + 1, y as i32)
-                - luma_at(src_rgba, wi, hi, x as i32 - 1, y as i32);
-            let iy = luma_at(src_rgba, wi, hi, x as i32, y as i32 + 1)
-                - luma_at(src_rgba, wi, hi, x as i32, y as i32 - 1);
-            let i = y * wi + x;
-            gxx[i] = ix * ix;
-            gyy[i] = iy * iy;
-            gxy[i] = ix * iy;
-        }
-    }
-
-    // 3x3 box smooth of tensor components
-    let mut tangents = vec![[1.0f32, 0.0f32]; n];
-    tangents.par_chunks_exact_mut(wi).enumerate().for_each(|(y, row)| {
-        for x in 0..wi {
-            let mut sxx = 0.0f32;
-            let mut syy = 0.0f32;
-            let mut sxy = 0.0f32;
-            for dy in -1i32..=1 {
-                let cy = (y as i32 + dy).clamp(0, hi as i32 - 1) as usize;
-                for dx in -1i32..=1 {
-                    let cx = (x as i32 + dx).clamp(0, wi as i32 - 1) as usize;
-                    let k = cy * wi + cx;
-                    sxx += gxx[k];
-                    syy += gyy[k];
-                    sxy += gxy[k];
-                }
-            }
-            // Eigenvector corresponding to smallest eigenvalue (tangent along edges!)
-            let diff = sxx - syy;
-            let disc = (diff * diff + 4.0 * sxy * sxy).sqrt();
-            let (tx, ty) = if disc < 1e-7 {
-                (1.0, 0.0)
-            } else {
-                // Principal gradient angle theta = 0.5 * atan2(2*sxy, sxx - syy); tangent = theta + pi/2
-                let theta = 0.5 * (2.0 * sxy).atan2(diff) + std::f32::consts::FRAC_PI_2;
-                (theta.cos(), theta.sin())
-            };
-            row[x] = [tx, ty];
+            let o = x * 4;
+            lrow[x] = (0.2126 * srow[o] as f32 + 0.7152 * srow[o + 1] as f32 + 0.0722 * srow[o + 2] as f32) * inv255;
         }
     });
-    tangents
+
+    // Pack [gxx, gyy, gxy] in a single contiguous AoS buffer for L1/L2 locality in the 3x3 smooth pass
+    let mut tensor = vec![[0.0f32; 3]; n];
+    tensor.par_chunks_exact_mut(wi).enumerate().for_each(|(y, trow)| {
+        let row_c = &luma[y * wi..(y + 1) * wi];
+        let row_u = &luma[y.saturating_sub(1) * wi..(y.saturating_sub(1) + 1) * wi];
+        let row_d = &luma[(y + 1).min(hi - 1) * wi..((y + 1).min(hi - 1) + 1) * wi];
+        if wi >= 3 {
+            let ix0 = row_c[1] - row_c[0];
+            let iy0 = row_d[0] - row_u[0];
+            trow[0] = [ix0 * ix0, iy0 * iy0, ix0 * iy0];
+            for x in 1..(wi - 1) {
+                let ix = row_c[x + 1] - row_c[x - 1];
+                let iy = row_d[x] - row_u[x];
+                trow[x] = [ix * ix, iy * iy, ix * iy];
+            }
+            let last = wi - 1;
+            let ixl = row_c[last] - row_c[last - 1];
+            let iyl = row_d[last] - row_u[last];
+            trow[last] = [ixl * ixl, iyl * iyl, ixl * iyl];
+        } else {
+            for x in 0..wi {
+                let ix = row_c[(x + 1).min(wi - 1)] - row_c[x.saturating_sub(1)];
+                let iy = row_d[x] - row_u[x];
+                trow[x] = [ix * ix, iy * iy, ix * iy];
+            }
+        }
+    });
+
+    #[inline]
+    fn eigen_tangent(sxx: f32, syy: f32, sxy: f32) -> [f32; 2] {
+        let diff = sxx - syy;
+        let disc = (diff * diff + 4.0 * sxy * sxy).sqrt();
+        if disc < 1e-7 {
+            [1.0, 0.0]
+        } else {
+            // Exact algebraic equivalent of (cos(theta), sin(theta)) for
+            // theta = 0.5 * atan2(2*sxy, sxx - syy) + pi/2 without trig!
+            let inv_2d = 0.5 / disc;
+            let ty = ((disc + diff) * inv_2d).max(0.0).sqrt();
+            let tx_abs = ((disc - diff) * inv_2d).max(0.0).sqrt();
+            let tx = if sxy < 0.0 { tx_abs } else { -tx_abs };
+            [tx, ty]
+        }
+    }
+
+    // 3x3 box smooth of tensor components + exact tangent eigenvector
+    let mut tangents = vec![[1.0f32, 0.0f32]; n];
+    tangents.par_chunks_exact_mut(wi).enumerate().for_each(|(y, row)| {
+        let ru = &tensor[y.saturating_sub(1) * wi..(y.saturating_sub(1) + 1) * wi];
+        let rc = &tensor[y * wi..(y + 1) * wi];
+        let rd = &tensor[(y + 1).min(hi - 1) * wi..((y + 1).min(hi - 1) + 1) * wi];
+        if wi >= 3 {
+            // Left border x = 0
+            {
+                let mut sxx = 0.0f32;
+                let mut syy = 0.0f32;
+                let mut sxy = 0.0f32;
+                for r in [ru, rc, rd] {
+                    for &cx in &[0usize, 0usize, 1usize] {
+                        sxx += r[cx][0];
+                        syy += r[cx][1];
+                        sxy += r[cx][2];
+                    }
+                }
+                row[0] = eigen_tangent(sxx, syy, sxy);
+            }
+            // Fast branchless interior x = 1..wi-1
+            for x in 1..(wi - 1) {
+                let sxx = ru[x - 1][0] + ru[x][0] + ru[x + 1][0]
+                    + rc[x - 1][0] + rc[x][0] + rc[x + 1][0]
+                    + rd[x - 1][0] + rd[x][0] + rd[x + 1][0];
+                let syy = ru[x - 1][1] + ru[x][1] + ru[x + 1][1]
+                    + rc[x - 1][1] + rc[x][1] + rc[x + 1][1]
+                    + rd[x - 1][1] + rd[x][1] + rd[x + 1][1];
+                let sxy = ru[x - 1][2] + ru[x][2] + ru[x + 1][2]
+                    + rc[x - 1][2] + rc[x][2] + rc[x + 1][2]
+                    + rd[x - 1][2] + rd[x][2] + rd[x + 1][2];
+                row[x] = eigen_tangent(sxx, syy, sxy);
+            }
+            // Right border x = wi - 1
+            {
+                let last = wi - 1;
+                let mut sxx = 0.0f32;
+                let mut syy = 0.0f32;
+                let mut sxy = 0.0f32;
+                for r in [ru, rc, rd] {
+                    for &cx in &[last - 1, last, last] {
+                        sxx += r[cx][0];
+                        syy += r[cx][1];
+                        sxy += r[cx][2];
+                    }
+                }
+                row[last] = eigen_tangent(sxx, syy, sxy);
+            }
+        } else {
+            for x in 0..wi {
+                let xl = x.saturating_sub(1);
+                let xr = (x + 1).min(wi - 1);
+                let mut sxx = 0.0f32;
+                let mut syy = 0.0f32;
+                let mut sxy = 0.0f32;
+                for r in [ru, rc, rd] {
+                    for &cx in &[xl, x, xr] {
+                        sxx += r[cx][0];
+                        syy += r[cx][1];
+                        sxy += r[cx][2];
+                    }
+                }
+                row[x] = eigen_tangent(sxx, syy, sxy);
+            }
+        }
+    });
+    (luma, tangents)
+}
+
+/// Compute smoothed structure-tensor tangent field `(tx, ty)` per pixel (SYN-019 / R23).
+pub fn compute_structure_tensor_tangents(src_rgba: &[u8], w: u32, h: u32) -> Vec<[f32; 2]> {
+    compute_luma_and_tangents(src_rgba, w, h).1
 }
 
 /// Extract deterministic RK2 streamlines along image structure tensor (SYN-019 / R23).
@@ -108,31 +188,42 @@ pub fn extract_flow_engraving_polylines(
     if wi < 2 || hi < 2 || src_rgba.len() < wi * hi * 4 {
         return Vec::new();
     }
-    let tangents = compute_structure_tensor_tangents(src_rgba, w, h);
+    let (luma, tangents) = compute_luma_and_tangents(src_rgba, w, h);
     let sp = spacing.clamp(3.0, 48.0);
     let cell = (sp * 0.65).max(2.0);
+    let inv_cell = 1.0 / cell;
     let gw = ((w as f32 / cell).ceil() as usize).max(1);
     let gh = ((h as f32 / cell).ceil() as usize).max(1);
     let mut occupied = vec![false; gw * gh];
     let mut lines = Vec::new();
 
+    let wi_m1_i = wi as i32 - 1;
+    let hi_m1_i = hi as i32 - 1;
     let sample_dir = |fx: f32, fy: f32, ortho: bool| -> [f32; 2] {
-        let ix = (fx.round() as i32).clamp(0, wi as i32 - 1) as usize;
-        let iy = (fy.round() as i32).clamp(0, hi as i32 - 1) as usize;
+        let ix = (fx.round() as i32).clamp(0, wi_m1_i) as usize;
+        let iy = (fy.round() as i32).clamp(0, hi_m1_i) as usize;
         let [tx, ty] = tangents[iy * wi + ix];
         if ortho { [-ty, tx] } else { [tx, ty] }
+    };
+    let sample_luma = |fx: f32, fy: f32| -> f32 {
+        let ix = (fx as i32).clamp(0, wi_m1_i) as usize;
+        let iy = (fy as i32).clamp(0, hi_m1_i) as usize;
+        luma[iy * wi + ix]
     };
 
     let mut trace_pass = |ortho: bool, luma_thresh: f32| {
         occupied.fill(false);
         let step_px = (sp * 0.45).clamp(1.5, 6.0);
+        let half_step = step_px * 0.5;
+        let max_x = (w - 1) as f32;
+        let max_y = (h - 1) as f32;
         let mut sy = sp * 0.5;
         while sy < h as f32 {
             let mut sx = sp * 0.5;
             while sx < w as f32 {
-                let gx = ((sx / cell) as usize).min(gw - 1);
-                let gy = ((sy / cell) as usize).min(gh - 1);
-                let l0 = luma_at(src_rgba, wi, hi, sx as i32, sy as i32);
+                let gx = ((sx * inv_cell) as usize).min(gw - 1);
+                let gy = ((sy * inv_cell) as usize).min(gh - 1);
+                let l0 = sample_luma(sx, sy);
                 if !occupied[gy * gw + gx] && l0 <= luma_thresh {
                     let mut pts = Vec::with_capacity(max_steps + 1);
                     let mut cx = sx;
@@ -147,23 +238,23 @@ pub fn extract_flow_engraving_polylines(
                             d1 = [-d1[0], -d1[1]];
                         }
                         // RK2 midpoint
-                        let mx = cx + d1[0] * step_px * 0.5;
-                        let my = cy + d1[1] * step_px * 0.5;
+                        let mx = cx + d1[0] * half_step;
+                        let my = cy + d1[1] * half_step;
                         let mut d2 = sample_dir(mx, my, ortho);
                         if d2[0] * d1[0] + d2[1] * d1[1] < 0.0 {
                             d2 = [-d2[0], -d2[1]];
                         }
                         let nx = cx + d2[0] * step_px;
                         let ny = cy + d2[1] * step_px;
-                        if nx < 0.0 || ny < 0.0 || nx >= (w - 1) as f32 || ny >= (h - 1) as f32 {
+                        if nx < 0.0 || ny < 0.0 || nx >= max_x || ny >= max_y {
                             break;
                         }
-                        let ngx = ((nx / cell) as usize).min(gw - 1);
-                        let ngy = ((ny / cell) as usize).min(gh - 1);
+                        let ngx = ((nx * inv_cell) as usize).min(gw - 1);
+                        let ngy = ((ny * inv_cell) as usize).min(gh - 1);
                         if (ngx != gx || ngy != gy) && occupied[ngy * gw + ngx] {
                             break;
                         }
-                        let ln = luma_at(src_rgba, wi, hi, nx as i32, ny as i32);
+                        let ln = sample_luma(nx, ny);
                         if ln > luma_thresh + 0.12 {
                             break;
                         }
@@ -213,55 +304,123 @@ fn rasterize_polylines(
         px[2] = bg[2];
         px[3] = alpha_src.get(i * 4 + 3).copied().unwrap_or(255);
     });
-    for pl in lines {
+    if lines.is_empty() || wi == 0 || hi == 0 {
+        return out;
+    }
+
+    // Bin polylines into horizontal bands preserving exact ascending order within every band
+    const BAND_H: usize = 64;
+    let num_bands = (hi + BAND_H - 1) / BAND_H;
+    let mut band_bins: Vec<Vec<u32>> = vec![Vec::new(); num_bands];
+    let hi_m1_i = hi as i32 - 1;
+    for (pi, pl) in lines.iter().enumerate() {
+        if pl.points.len() < 2 {
+            continue;
+        }
         let r_px = (pl.stroke_width * 0.5).max(0.5);
         let rad_i = r_px.ceil() as i32;
-        let r_max = r_px + 0.6;
-        let r_max2 = r_max * r_max;
-        let mut first_seg = true;
-        for seg in pl.points.windows(2) {
-            let (x0, y0) = (seg[0][0], seg[0][1]);
-            let (x1, y1) = (seg[1][0], seg[1][1]);
-            let dist = (x1 - x0).hypot(y1 - y0);
-            let steps = (dist * 1.25).ceil().max(1.0) as usize;
-            let s_start = if first_seg { 0 } else { 1 };
-            first_seg = false;
-            let inv_steps = 1.0 / steps as f32;
-            for s in s_start..=steps {
-                let t = s as f32 * inv_steps;
-                let px = x0 + (x1 - x0) * t;
-                let py = y0 + (y1 - y0) * t;
-                let ix = px.round() as i32;
-                let iy = py.round() as i32;
-                for dy in -rad_i..=rad_i {
-                    let yy = iy + dy;
-                    if yy < 0 || yy >= hi as i32 {
+        let mut y_min = f32::INFINITY;
+        let mut y_max = f32::NEG_INFINITY;
+        for pt in &pl.points {
+            if pt[1] < y_min { y_min = pt[1]; }
+            if pt[1] > y_max { y_max = pt[1]; }
+        }
+        let iy0 = (y_min.round() as i32 - rad_i).max(0);
+        let iy1 = (y_max.round() as i32 + rad_i).min(hi_m1_i);
+        if iy0 <= iy1 {
+            let b0 = iy0 as usize / BAND_H;
+            let b1 = iy1 as usize / BAND_H;
+            let pid = pi as u32;
+            for bin in &mut band_bins[b0..=b1] {
+                bin.push(pid);
+            }
+        }
+    }
+
+    let wi_i = wi as i32;
+    let band_bytes = BAND_H * wi * 4;
+    out.par_chunks_mut(band_bytes).enumerate().for_each(|(b, band_out)| {
+        let bin = &band_bins[b];
+        if bin.is_empty() {
+            return;
+        }
+        let band_y0 = b * BAND_H;
+        let band_y1 = (band_y0 + BAND_H).min(hi) - 1;
+        let by0_i = band_y0 as i32;
+        let by1_i = band_y1 as i32;
+        let mut stamp: Vec<(i32, i32, f32)> = Vec::with_capacity(49);
+
+        for &pid in bin {
+            let pl = &lines[pid as usize];
+            let r_px = (pl.stroke_width * 0.5).max(0.5);
+            let rad_i = r_px.ceil() as i32;
+            let r_max = r_px + 0.6;
+            let r_max2 = r_max * r_max;
+
+            // Precompute circular stamp taps ONCE per polyline (eliminates ~30M sqrt calls!)
+            stamp.clear();
+            for dy in -rad_i..=rad_i {
+                let dy2 = (dy * dy) as f32;
+                for dx in -rad_i..=rad_i {
+                    let d2 = (dx * dx) as f32 + dy2;
+                    if d2 >= r_max2 {
                         continue;
                     }
-                    let dy2 = (dy * dy) as f32;
-                    for dx in -rad_i..=rad_i {
+                    let cov = (r_max - d2.sqrt()).clamp(0.0, 1.0);
+                    if cov > 0.01 {
+                        stamp.push((dx, dy, cov));
+                    }
+                }
+            }
+            if stamp.is_empty() {
+                continue;
+            }
+            let ink0 = pl.color[0] as f32;
+            let ink1 = pl.color[1] as f32;
+            let ink2 = pl.color[2] as f32;
+
+            for (seg_idx, seg) in pl.points.windows(2).enumerate() {
+                let (x0, y0) = (seg[0][0], seg[0][1]);
+                let (x1, y1) = (seg[1][0], seg[1][1]);
+                let seg_y0 = y0.min(y1).round() as i32 - rad_i;
+                let seg_y1 = y0.max(y1).round() as i32 + rad_i;
+                if seg_y1 < by0_i || seg_y0 > by1_i {
+                    continue;
+                }
+                let ddx_s = x1 - x0;
+                let ddy_s = y1 - y0;
+                let dist = (ddx_s * ddx_s + ddy_s * ddy_s).sqrt();
+                let steps = (dist * 1.25).ceil().max(1.0) as usize;
+                let s_start = if seg_idx == 0 { 0 } else { 1 };
+                let inv_steps = 1.0 / steps as f32;
+                for s in s_start..=steps {
+                    let t = s as f32 * inv_steps;
+                    let ix = (x0 + ddx_s * t).round() as i32;
+                    let iy = (y0 + ddy_s * t).round() as i32;
+                    if iy + rad_i < by0_i || iy - rad_i > by1_i {
+                        continue;
+                    }
+                    for &(dx, dy, cov) in &stamp {
+                        let yy = iy + dy;
+                        if yy < by0_i || yy > by1_i {
+                            continue;
+                        }
                         let xx = ix + dx;
-                        if xx < 0 || xx >= wi as i32 {
+                        if xx < 0 || xx >= wi_i {
                             continue;
                         }
-                        let d2 = (dx * dx) as f32 + dy2;
-                        if d2 >= r_max2 {
-                            continue;
-                        }
-                        let cov = (r_max - d2.sqrt()).clamp(0.0, 1.0);
-                        if cov > 0.01 {
-                            let o = (yy as usize * wi + xx as usize) * 4;
-                            for c in 0..3 {
-                                let cur = out[o + c] as f32;
-                                let ink = pl.color[c] as f32;
-                                out[o + c] = (cur + (ink - cur) * cov + 0.5).clamp(0.0, 255.0) as u8;
-                            }
-                        }
+                        let o = ((yy as usize - band_y0) * wi + xx as usize) * 4;
+                        let c0 = band_out[o] as f32;
+                        let c1 = band_out[o + 1] as f32;
+                        let c2 = band_out[o + 2] as f32;
+                        band_out[o] = (c0 + (ink0 - c0) * cov + 0.5).clamp(0.0, 255.0) as u8;
+                        band_out[o + 1] = (c1 + (ink1 - c1) * cov + 0.5).clamp(0.0, 255.0) as u8;
+                        band_out[o + 2] = (c2 + (ink2 - c2) * cov + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 }
             }
         }
-    }
+    });
     out
 }
 
@@ -383,53 +542,69 @@ pub fn fx_topographic_contours(
     let band_fill = nums.get("band_fill").copied().unwrap_or(0.65).clamp(0.0, 1.0);
     let palette = strs.get("palette").map(|s| s.as_str()).unwrap_or("cartographic");
 
+    let inv255 = 1.0f32 / 255.0;
+    let mut luma_plane = vec![0.0f32; n];
+    luma_plane.par_chunks_exact_mut(wi).enumerate().for_each(|(y, lrow)| {
+        let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+        for x in 0..wi {
+            let o = x * 4;
+            lrow[x] = (0.2126 * srow[o] as f32 + 0.7152 * srow[o + 1] as f32 + 0.0722 * srow[o + 2] as f32) * inv255;
+        }
+    });
+
+    let pal_kind: u8 = match palette {
+        "neon_radar" => 1,
+        "hypsometric" => 2,
+        "noir_lines" => 3,
+        _ => 0,
+    };
+    let inv_lw = 1.0 / (line_width * 8.0);
+    let inv_levels = 1.0 / levels;
+    let inv_bf = 1.0 - band_fill;
+
     let mut out = vec![0u8; n * 4];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+        let lc = &luma_plane[y * wi..(y + 1) * wi];
+        let lu = &luma_plane[y.saturating_sub(1) * wi..(y.saturating_sub(1) + 1) * wi];
+        let ld = &luma_plane[(y + 1).min(hi - 1) * wi..((y + 1).min(hi - 1) + 1) * wi];
+        let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
         for x in 0..wi {
-            let si = (y * wi + x) * 4;
-            let luma = (0.2126 * src_rgba[si] as f32
-                + 0.7152 * src_rgba[si + 1] as f32
-                + 0.0722 * src_rgba[si + 2] as f32)
-                / 255.0;
-            // Gradient magnitude for constant-thickness screen-space isolines
-            let gx = luma_at(src_rgba, wi, hi, x as i32 + 1, y as i32)
-                - luma_at(src_rgba, wi, hi, x as i32 - 1, y as i32);
-            let gy = luma_at(src_rgba, wi, hi, x as i32, y as i32 + 1)
-                - luma_at(src_rgba, wi, hi, x as i32, y as i32 - 1);
-            let gmag = gx.hypot(gy).max(0.008);
+            let luma = lc[x];
+            let gx = lc[(x + 1).min(wi - 1)] - lc[x.saturating_sub(1)];
+            let gy = ld[x] - lu[x];
+            let gmag = (gx * gx + gy * gy).sqrt().max(0.008);
             let scaled = luma * levels;
             let frac = (scaled - scaled.round()).abs();
             let dist_px = frac / (gmag * levels).max(0.05);
-            let is_line = (1.0 - (dist_px / (line_width * 8.0)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let band = (scaled.floor() / levels).clamp(0.0, 1.0);
+            let is_line = (1.0 - (dist_px * inv_lw).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let band = (scaled.floor() * inv_levels).clamp(0.0, 1.0);
 
-            let (bg, ink) = match palette {
-                "neon_radar" => (
+            let (bg, ink) = match pal_kind {
+                1 => (
                     [10.0 + band * 18.0, 22.0 + band * 64.0, 26.0 + band * 54.0],
                     [72.0, 248.0, 210.0],
                 ),
-                "hypsometric" => (
+                2 => (
                     [32.0 + band * 195.0, 68.0 + (1.0 - (band - 0.5).abs() * 2.0) * 120.0, 96.0 + (1.0 - band) * 110.0],
                     [28.0, 24.0, 22.0],
                 ),
-                "noir_lines" => (
+                3 => (
                     [14.0 + band * 32.0, 14.0 + band * 32.0, 18.0 + band * 38.0],
                     [242.0, 240.0, 232.0],
                 ),
                 _ => (
-                    // "cartographic" parchment & terracotta ink
                     [236.0 - (1.0 - band) * 34.0, 228.0 - (1.0 - band) * 38.0, 206.0 - (1.0 - band) * 44.0],
                     [78.0, 44.0, 32.0],
                 ),
             };
             let o = x * 4;
             for c in 0..3 {
-                let src_c = src_rgba[si + c] as f32;
-                let base_c = src_c * (1.0 - band_fill) + bg[c] * band_fill;
+                let src_c = srow[o + c] as f32;
+                let base_c = src_c * inv_bf + bg[c] * band_fill;
                 let final_c = base_c + (ink[c] - base_c) * is_line;
                 row[o + c] = (final_c + 0.5).clamp(0.0, 255.0) as u8;
             }
-            row[o + 3] = src_rgba[si + 3];
+            row[o + 3] = srow[o + 3];
         }
     });
     out
@@ -634,45 +809,107 @@ pub fn fx_artistic_mosaic(
         }
         "anisotropic_kuwahara" => {
             // 4-quadrant Kuwahara oil-paint edge-preserving filter (SYN-023)
-            let rad = (detail / 4.0).round().clamp(2.0, 7.0) as i32;
+            // O(1)-per-pixel separable sliding box-sums computed per 32-row strip (low memory, exact border clamping)
+            let rad = (detail / 4.0).round().clamp(2.0, 7.0) as usize;
+            let k_len = rad + 1;
+            let inv_area = 1.0f32 / (k_len * k_len) as f32;
+            let kw = wi + rad;
+            const STRIP_H: usize = 32;
             let mut out = vec![0u8; n * 4];
-            out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
-                for x in 0..wi {
-                    let quads = [(-rad, 0, -rad, 0), (0, rad, -rad, 0), (-rad, 0, 0, rad), (0, rad, 0, rad)];
-                    let mut best_var = f32::INFINITY;
-                    let mut best_rgb = [0.0f32; 3];
-                    for (x0, x1, y0, y1) in quads {
-                        let mut sr = 0.0f32;
-                        let mut sg = 0.0f32;
-                        let mut sb = 0.0f32;
-                        let mut sl = 0.0f32;
-                        let mut sl2 = 0.0f32;
-                        let mut c = 0.0f32;
-                        for dy in y0..=y1 {
-                            let yy = (y as i32 + dy).clamp(0, hi as i32 - 1) as usize;
-                            for dx in x0..=x1 {
-                                let xx = (x as i32 + dx).clamp(0, wi as i32 - 1) as usize;
-                                let i = (yy * wi + xx) * 4;
-                                let r = src_rgba[i] as f32;
-                                let g = src_rgba[i + 1] as f32;
-                                let b = src_rgba[i + 2] as f32;
-                                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                                sr += r; sg += g; sb += b; sl += l; sl2 += l * l; c += 1.0;
+            out.par_chunks_mut(STRIP_H * wi * 4).enumerate().for_each(|(strip_idx, strip_out)| {
+                let y0 = strip_idx * STRIP_H;
+                let sh = strip_out.len() / (wi * 4);
+                let h_rows = sh + 2 * rad;
+                let mut hsum = vec![[0.0f32; 5]; h_rows * kw];
+                let mut row_feat = vec![[0.0f32; 5]; wi];
+
+                for hr in 0..h_rows {
+                    let sy = (y0 as i32 + hr as i32 - rad as i32).clamp(0, hi as i32 - 1) as usize;
+                    let srow = &src_rgba[sy * wi * 4..(sy + 1) * wi * 4];
+                    for x in 0..wi {
+                        let o = x * 4;
+                        let r = srow[o] as f32;
+                        let g = srow[o + 1] as f32;
+                        let b = srow[o + 2] as f32;
+                        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        row_feat[x] = [r, g, b, l, l * l];
+                    }
+                    let dst = &mut hsum[hr * kw..(hr + 1) * kw];
+                    // Initial window k = 0: covers [-rad..=0] clamped -> (rad + 1) * row_feat[0]
+                    let f0 = row_feat[0];
+                    let scale0 = k_len as f32;
+                    let mut acc = [f0[0] * scale0, f0[1] * scale0, f0[2] * scale0, f0[3] * scale0, f0[4] * scale0];
+                    dst[0] = acc;
+                    for k in 1..kw {
+                        let x_add = k.min(wi - 1);
+                        let x_sub = (k as i32 - k_len as i32).clamp(0, wi as i32 - 1) as usize;
+                        let fa = row_feat[x_add];
+                        let fs = row_feat[x_sub];
+                        acc[0] += fa[0] - fs[0];
+                        acc[1] += fa[1] - fs[1];
+                        acc[2] += fa[2] - fs[2];
+                        acc[3] += fa[3] - fs[3];
+                        acc[4] += fa[4] - fs[4];
+                        dst[k] = acc;
+                    }
+                }
+
+                let v_rows = sh + rad;
+                let mut vsum = vec![[0.0f32; 5]; v_rows * kw];
+                // Row m = 0: sum hsum[0..k_len]
+                for hr in 0..k_len {
+                    let hr_row = &hsum[hr * kw..(hr + 1) * kw];
+                    for k in 0..kw {
+                        vsum[k][0] += hr_row[k][0];
+                        vsum[k][1] += hr_row[k][1];
+                        vsum[k][2] += hr_row[k][2];
+                        vsum[k][3] += hr_row[k][3];
+                        vsum[k][4] += hr_row[k][4];
+                    }
+                }
+                for m in 1..v_rows {
+                    let prev_off = (m - 1) * kw;
+                    let cur_off = m * kw;
+                    let add_row = &hsum[(m + rad) * kw..(m + rad + 1) * kw];
+                    let sub_row = &hsum[(m - 1) * kw..m * kw];
+                    for k in 0..kw {
+                        let p = vsum[prev_off + k];
+                        let a = add_row[k];
+                        let s = sub_row[k];
+                        vsum[cur_off + k] = [
+                            p[0] + a[0] - s[0],
+                            p[1] + a[1] - s[1],
+                            p[2] + a[2] - s[2],
+                            p[3] + a[3] - s[3],
+                            p[4] + a[4] - s[4],
+                        ];
+                    }
+                }
+
+                for ly in 0..sh {
+                    let y = y0 + ly;
+                    let row = &mut strip_out[ly * wi * 4..(ly + 1) * wi * 4];
+                    let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+                    let vt = &vsum[ly * kw..(ly + 1) * kw];
+                    let vb = &vsum[(ly + rad) * kw..(ly + rad + 1) * kw];
+                    for x in 0..wi {
+                        let qs = [vt[x], vt[x + rad], vb[x], vb[x + rad]];
+                        let mut best_var = f32::INFINITY;
+                        let mut best_rgb = [0.0f32; 3];
+                        for q in qs {
+                            let ml = q[3] * inv_area;
+                            let var = (q[4] * inv_area - ml * ml).max(0.0);
+                            if var < best_var {
+                                best_var = var;
+                                best_rgb = [q[0] * inv_area, q[1] * inv_area, q[2] * inv_area];
                             }
                         }
-                        let inv = 1.0 / c.max(1.0);
-                        let ml = sl * inv;
-                        let var = (sl2 * inv - ml * ml).max(0.0);
-                        if var < best_var {
-                            best_var = var;
-                            best_rgb = [sr * inv, sg * inv, sb * inv];
-                        }
+                        let o = x * 4;
+                        row[o] = best_rgb[0].clamp(0.0, 255.0) as u8;
+                        row[o + 1] = best_rgb[1].clamp(0.0, 255.0) as u8;
+                        row[o + 2] = best_rgb[2].clamp(0.0, 255.0) as u8;
+                        row[o + 3] = srow[o + 3];
                     }
-                    let o = x * 4;
-                    row[o] = best_rgb[0].clamp(0.0, 255.0) as u8;
-                    row[o + 1] = best_rgb[1].clamp(0.0, 255.0) as u8;
-                    row[o + 2] = best_rgb[2].clamp(0.0, 255.0) as u8;
-                    row[o + 3] = src_rgba[(y * wi + x) * 4 + 3];
                 }
             });
             out
@@ -737,12 +974,14 @@ pub fn fx_artistic_mosaic(
             // "flow_particles" (SYN-024): advect glowing particles along structure tensor streamlines
             let tangents = compute_structure_tensor_tangents(src_rgba, w, h);
             let mut out = vec![0u8; n * 4];
-            for i in 0..n {
-                out[i * 4] = (src_rgba[i * 4] as f32 * 0.22) as u8;
-                out[i * 4 + 1] = (src_rgba[i * 4 + 1] as f32 * 0.22) as u8;
-                out[i * 4 + 2] = (src_rgba[i * 4 + 2] as f32 * 0.22) as u8;
-                out[i * 4 + 3] = src_rgba[i * 4 + 3];
-            }
+            out.par_chunks_exact_mut(4)
+                .zip(src_rgba.par_chunks_exact(4))
+                .for_each(|(dst, src_px)| {
+                    dst[0] = (src_px[0] as f32 * 0.22) as u8;
+                    dst[1] = (src_px[1] as f32 * 0.22) as u8;
+                    dst[2] = (src_px[2] as f32 * 0.22) as u8;
+                    dst[3] = src_px[3];
+                });
             let step_grid = (finite_guard(detail, 8.0).round().clamp(4.0, 24.0) as usize).max(4);
             let trail_len = (8.0 + finite_guard(outline, 0.3).clamp(0.0, 1.0) * 24.0) as usize;
             for sy in (0..hi).step_by(step_grid) {
@@ -801,6 +1040,46 @@ pub fn riso_palette_inks(preset: &str) -> Vec<RisoInk> {
     }
 }
 
+fn riso_sin_lut() -> &'static [f32; 4096] {
+    static LUT: OnceLock<[f32; 4096]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 4096];
+        let step = std::f64::consts::TAU / 4096.0;
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = (i as f64 * step).sin() as f32;
+        }
+        t
+    })
+}
+
+#[derive(Clone, Copy)]
+enum RisoInkKind {
+    Yellow,
+    Black,
+    Blue,
+    Magenta,
+}
+
+#[inline]
+fn riso_ink_kind(name: &str) -> RisoInkKind {
+    match name {
+        "sunflower" | "yellow" => RisoInkKind::Yellow,
+        "black" => RisoInkKind::Black,
+        "teal" | "medium_blue" | "federal_blue" => RisoInkKind::Blue,
+        _ => RisoInkKind::Magenta,
+    }
+}
+
+#[inline]
+fn riso_density(kind: RisoInkKind, r: f32, g: f32, b: f32) -> f32 {
+    match kind {
+        RisoInkKind::Yellow => (1.0 - b * 0.85 - g * 0.15).clamp(0.0, 1.0),
+        RisoInkKind::Black => (1.0 - (0.2126 * r + 0.7152 * g + 0.0722 * b)).clamp(0.0, 1.0),
+        RisoInkKind::Blue => (1.0 - r * 0.78 - g * 0.22).clamp(0.0, 1.0),
+        RisoInkKind::Magenta => (1.0 - g * 0.72 - b * 0.28).clamp(0.0, 1.0),
+    }
+}
+
 /// Separate an RGBA image into per-ink grayscale coverage plates `[0..255]` (SYN-027 / SYN-036).
 pub fn separate_riso_plates(src_rgba: &[u8], w: u32, h: u32, preset: &str, screen_px: f32) -> Vec<(String, Vec<u8>)> {
     let wi = w as usize;
@@ -810,32 +1089,37 @@ pub fn separate_riso_plates(src_rgba: &[u8], w: u32, h: u32, preset: &str, scree
         return Vec::new();
     }
     let inks = riso_palette_inks(preset);
-    let freq = std::f32::consts::TAU / finite_guard(screen_px, 6.0).clamp(2.5, 24.0);
+    let sp = finite_guard(screen_px, 6.0).clamp(2.5, 24.0) as f64;
+    let phase_scale = 4294967296.0f64 / sp;
+    let sin_lut = riso_sin_lut();
+    let inv255 = 1.0f32 / 255.0;
+
     inks.into_iter()
         .map(|ink| {
-            let rad = ink.angle_deg.to_radians();
+            let rad = (ink.angle_deg as f64).to_radians();
             let (ca, sa) = (rad.cos(), rad.sin());
+            let du_x = (ca * phase_scale).round() as i64 as u32;
+            let du_y = (-sa * phase_scale).round() as i64 as u32;
+            let dv_x = (sa * phase_scale).round() as i64 as u32;
+            let dv_y = (ca * phase_scale).round() as i64 as u32;
+            let kind = riso_ink_kind(ink.name);
             let mut plate = vec![0u8; wi * hi * 4];
             plate.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+                let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+                let mut u_acc = (y as u32).wrapping_mul(du_y);
+                let mut v_acc = (y as u32).wrapping_mul(dv_y);
                 for x in 0..wi {
-                    let si = (y * wi + x) * 4;
-                    let r = src_rgba[si] as f32 / 255.0;
-                    let g = src_rgba[si + 1] as f32 / 255.0;
-                    let b = src_rgba[si + 2] as f32 / 255.0;
-                    // Ink density via true optical absorption matching each ink's color (fixes sunflower/black swap!)
-                    let density = match ink.name {
-                        "sunflower" | "yellow" => (1.0 - b * 0.85 - g * 0.15).clamp(0.0, 1.0),
-                        "black" => (1.0 - (0.2126 * r + 0.7152 * g + 0.0722 * b)).clamp(0.0, 1.0),
-                        "teal" | "medium_blue" | "federal_blue" => (1.0 - r * 0.78 - g * 0.22).clamp(0.0, 1.0),
-                        _ => (1.0 - g * 0.72 - b * 0.28).clamp(0.0, 1.0), // fluorescent_pink / magenta
-                    };
-                    let u = x as f32 * ca - y as f32 * sa;
-                    let v = x as f32 * sa + y as f32 * ca;
-                    let dot = 0.5 + 0.25 * (u * freq).sin() + 0.25 * (v * freq).sin();
+                    let o = x * 4;
+                    let r = srow[o] as f32 * inv255;
+                    let g = srow[o + 1] as f32 * inv255;
+                    let b = srow[o + 2] as f32 * inv255;
+                    let density = riso_density(kind, r, g, b);
+                    let dot = 0.5 + 0.25 * sin_lut[(u_acc >> 20) as usize] + 0.25 * sin_lut[(v_acc >> 20) as usize];
                     let cov = if density > dot * 0.92 { density } else { density * 0.25 };
                     let gray = ((1.0 - cov) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    let o = x * 4;
                     row[o] = gray; row[o + 1] = gray; row[o + 2] = gray; row[o + 3] = 255;
+                    u_acc = u_acc.wrapping_add(du_x);
+                    v_acc = v_acc.wrapping_add(dv_x);
                 }
             });
             (ink.name.to_string(), plate)
@@ -865,32 +1149,100 @@ pub fn fx_risograph_print(
     let reg_marks = nums.get("reg_marks").copied().unwrap_or(0.0) >= 0.5;
 
     let inks = riso_palette_inks(preset);
-    let plates = separate_riso_plates(src_rgba, w, h, preset, screen_px);
+    let phase_scale = 4294967296.0f64 / finite_guard(screen_px, 6.0).clamp(2.5, 24.0) as f64;
+    let sin_lut = riso_sin_lut();
+    let inv255 = 1.0f32 / 255.0;
 
+    #[derive(Clone, Copy)]
+    struct PlateSpec {
+        kind: RisoInkKind,
+        inv_rgb: [f32; 3],
+        dx: i32,
+        dy: i32,
+        du_x: u32,
+        du_y: u32,
+        dv_x: u32,
+        dv_y: u32,
+    }
+
+    let specs: Vec<PlateSpec> = inks
+        .iter()
+        .enumerate()
+        .map(|(pi, ink)| {
+            let rad = (ink.angle_deg as f64).to_radians();
+            let (ca, sa) = (rad.cos(), rad.sin());
+            let dx = if pi == 0 {
+                0
+            } else if pi == 1 {
+                misreg_px.round() as i32
+            } else {
+                -(misreg_px.round() as i32)
+            };
+            let dy = if pi == 1 {
+                -(misreg_px * 0.5).round() as i32
+            } else if pi == 2 {
+                (misreg_px * 0.7).round() as i32
+            } else {
+                0
+            };
+            PlateSpec {
+                kind: riso_ink_kind(ink.name),
+                inv_rgb: [1.0 - ink.rgb[0], 1.0 - ink.rgb[1], 1.0 - ink.rgb[2]],
+                dx,
+                dy,
+                du_x: (ca * phase_scale).round() as i64 as u32,
+                du_y: (-sa * phase_scale).round() as i64 as u32,
+                dv_x: (sa * phase_scale).round() as i64 as u32,
+                dv_y: (ca * phase_scale).round() as i64 as u32,
+            }
+        })
+        .collect();
+
+    let wi_m1_i = wi as i32 - 1;
+    let hi_m1_i = hi as i32 - 1;
+    let grain_scale = grain * 0.22;
+
+    // Fused single-pass Risograph simulation: computes misregistered halftone ink coverage directly
+    // without allocating 3 full-resolution intermediate plate buffers or calling sin() per pixel!
     let mut out = vec![0u8; n * 4];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+        let y_hash = (y as u64).wrapping_mul(0xBF58_476D);
+        let alpha_row = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+        let mut plate_rows: [(usize, &[u8]); 4] = [(0, alpha_row); 4];
+        let n_plates = specs.len().min(4);
+        for pi in 0..n_plates {
+            let sy = (y as i32 + specs[pi].dy).clamp(0, hi_m1_i) as usize;
+            plate_rows[pi] = (sy, &src_rgba[sy * wi * 4..(sy + 1) * wi * 4]);
+        }
+
         for x in 0..wi {
             // Warm uncoated cream risograph stock
-            let mut hsh = ((x as u64).wrapping_mul(0x9E37_79B9)) ^ ((y as u64).wrapping_mul(0xBF58_476D));
+            let mut hsh = ((x as u64).wrapping_mul(0x9E37_79B9)) ^ y_hash;
             hsh ^= hsh >> 29;
             hsh = hsh.wrapping_mul(0x94D0_49BB_1331_11EB);
-            let tooth = (((hsh >> 40) as f32 / 16777215.0) - 0.5) * grain * 0.22;
+            let tooth = (((hsh >> 40) as f32 * (1.0 / 16777215.0)) - 0.5) * grain_scale;
             let mut r = (0.96 + tooth).clamp(0.0, 1.0);
             let mut g = (0.94 + tooth).clamp(0.0, 1.0);
             let mut b = (0.89 + tooth).clamp(0.0, 1.0);
 
-            for (pi, (_, pbuf)) in plates.iter().enumerate() {
-                let dx = if pi == 0 { 0 } else if pi == 1 { misreg_px.round() as i32 } else { -(misreg_px.round() as i32) };
-                let dy = if pi == 1 { -(misreg_px * 0.5).round() as i32 } else if pi == 2 { (misreg_px * 0.7).round() as i32 } else { 0 };
-                let sx = (x as i32 + dx).clamp(0, wi as i32 - 1) as usize;
-                let sy = (y as i32 + dy).clamp(0, hi as i32 - 1) as usize;
-                let cov = (1.0 - pbuf[(sy * wi + sx) * 4] as f32 / 255.0) * ink_density;
-                let cov = cov.clamp(0.0, 1.0);
+            for pi in 0..n_plates {
+                let p = specs[pi];
+                let (sy, prow) = plate_rows[pi];
+                let sx = (x as i32 + p.dx).clamp(0, wi_m1_i) as usize;
+                let so = sx * 4;
+                let sr = prow[so] as f32 * inv255;
+                let sg = prow[so + 1] as f32 * inv255;
+                let sb = prow[so + 2] as f32 * inv255;
+                let density = riso_density(p.kind, sr, sg, sb);
+                let u_acc = (sx as u32).wrapping_mul(p.du_x).wrapping_add((sy as u32).wrapping_mul(p.du_y));
+                let v_acc = (sx as u32).wrapping_mul(p.dv_x).wrapping_add((sy as u32).wrapping_mul(p.dv_y));
+                let dot = 0.5 + 0.25 * sin_lut[(u_acc >> 20) as usize] + 0.25 * sin_lut[(v_acc >> 20) as usize];
+                let plate_cov = if density > dot * 0.92 { density } else { density * 0.25 };
+                let cov = (plate_cov * ink_density).clamp(0.0, 1.0);
                 // Beer-Lambert / subtractive overprint multiply
-                let ink = inks[pi].rgb;
-                r *= 1.0 - cov * (1.0 - ink[0]);
-                g *= 1.0 - cov * (1.0 - ink[1]);
-                b *= 1.0 - cov * (1.0 - ink[2]);
+                r *= 1.0 - cov * p.inv_rgb[0];
+                g *= 1.0 - cov * p.inv_rgb[1];
+                b *= 1.0 - cov * p.inv_rgb[2];
             }
 
             if reg_marks {
@@ -911,7 +1263,7 @@ pub fn fx_risograph_print(
             row[o] = (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             row[o + 1] = (g * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             row[o + 2] = (b * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            row[o + 3] = src_rgba[(y * wi + x) * 4 + 3];
+            row[o + 3] = alpha_row[o + 3];
         }
     });
     out

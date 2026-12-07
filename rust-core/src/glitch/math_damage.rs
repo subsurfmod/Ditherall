@@ -14,9 +14,7 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use crate::dsp::{
-    dct2_basis, dct2_block_forward, dct2_block_inverse, enforce_hermitian_symmetry, fft_1d, C64,
-};
+use crate::dsp::{dct2_basis, enforce_hermitian_symmetry, fft_1d, C64};
 use crate::gpu_fft::fft_2d_gpu_or_cpu;
 
 use super::{
@@ -182,86 +180,170 @@ fn apply_dpcm_compression(
     }
 
     let orig = frame.rgba.clone();
-    let mut out_rgb = vec![[0.0f32; 3]; w * h];
+    let ch_planes: Vec<Vec<f32>> = (0..3usize)
+        .into_par_iter()
+        .map(|ch| {
+            let mut out_ch = vec![0.0f32; w * h];
+            let mut enc_prev = vec![0.0f64; w];
+            let mut enc_cur = vec![0.0f64; w];
+            let mut dec_prev = vec![0.0f64; w];
+            let mut dec_cur = vec![0.0f64; w];
 
-    for ch in 0..3usize {
-        let mut enc_prev = vec![0.0f64; w];
-        let mut enc_cur = vec![0.0f64; w];
-        let mut dec_prev = vec![0.0f64; w];
-        let mut dec_cur = vec![0.0f64; w];
+            for y in 0..h {
+                let is_reset = y == 0
+                    || (reset_rows > 0 && y % reset_rows == 0)
+                    || (y > 0 && !row_active[y - 1]);
+                let row = y * w;
 
-        for y in 0..h {
-            let is_reset = y == 0
-                || (reset_rows > 0 && y % reset_rows == 0)
-                || (y > 0 && !row_active[y - 1]);
+                if !row_active[y] {
+                    for x in 0..w {
+                        let v = orig[row + x][ch] as f64;
+                        enc_cur[x] = v;
+                        dec_cur[x] = v;
+                        out_ch[row + x] = v as f32;
+                    }
+                } else {
+                    for x in 0..w {
+                        let src_v = orig[row + x][ch] as f64;
+                        let pe = eval_dpcm_predictor(enc_pred, &enc_cur, &enc_prev, x, is_reset);
+                        let raw_res = src_v - pe;
+                        let q_res = if quant > 1e-7 {
+                            (raw_res / quant).round() * quant
+                        } else {
+                            raw_res
+                        };
+                        let cor_res = q_res * res_gain;
 
-            if !row_active[y] {
-                for x in 0..w {
-                    let v = orig[y * w + x][ch] as f64;
-                    enc_cur[x] = v;
-                    dec_cur[x] = v;
-                    out_rgb[y * w + x][ch] = v as f32;
+                        let enc_v = pe + q_res;
+                        enc_cur[x] = if is_neutral {
+                            enc_v
+                        } else {
+                            enc_v.clamp(-16.0, 64.0)
+                        };
+
+                        let pd = eval_dpcm_predictor(recon_pred, &dec_cur, &dec_prev, x, is_reset);
+                        let dec_v = pd + cor_res;
+                        let dec_safe = if is_neutral {
+                            dec_v
+                        } else {
+                            dec_v.clamp(-16.0, 64.0)
+                        };
+                        dec_cur[x] = dec_safe;
+
+                        out_ch[row + x] = if is_neutral {
+                            dec_safe as f32
+                        } else {
+                            dec_safe.max(0.0) as f32
+                        };
+                    }
                 }
-            } else {
-                for x in 0..w {
-                    let src_v = orig[y * w + x][ch] as f64;
-                    let pe = eval_dpcm_predictor(enc_pred, &enc_cur, &enc_prev, x, is_reset);
-                    let raw_res = src_v - pe;
-                    let q_res = if quant > 1e-7 {
-                        (raw_res / quant).round() * quant
-                    } else {
-                        raw_res
-                    };
-                    let cor_res = q_res * res_gain;
+                std::mem::swap(&mut enc_prev, &mut enc_cur);
+                std::mem::swap(&mut dec_prev, &mut dec_cur);
+            }
+            out_ch
+        })
+        .collect();
 
-                    let enc_v = pe + q_res;
-                    enc_cur[x] = if is_neutral {
-                        enc_v
-                    } else {
-                        enc_v.clamp(-16.0, 64.0)
-                    };
-
-                    let pd = eval_dpcm_predictor(recon_pred, &dec_cur, &dec_prev, x, is_reset);
-                    let dec_v = pd + cor_res;
-                    let dec_safe = if is_neutral {
-                        dec_v
-                    } else {
-                        dec_v.clamp(-16.0, 64.0)
-                    };
-                    dec_cur[x] = dec_safe;
-
-                    out_rgb[y * w + x][ch] = if is_neutral {
-                        dec_safe as f32
-                    } else {
-                        dec_safe.max(0.0) as f32
-                    };
+    let (ch0, ch1, ch2) = (&ch_planes[0], &ch_planes[1], &ch_planes[2]);
+    frame
+        .rgba
+        .par_chunks_exact_mut(w)
+        .zip(frame.damage_mask.par_chunks_exact_mut(w))
+        .enumerate()
+        .for_each(|(y, (rgba_row, dmg_row))| {
+            if !row_active[y] {
+                return;
+            }
+            let row = y * w;
+            for x in 0..w {
+                let i = row + x;
+                let o = orig[i];
+                let r = finite_or(ch0[i], o[0]);
+                let g = finite_or(ch1[i], o[1]);
+                let b = finite_or(ch2[i], o[2]);
+                rgba_row[x] = [
+                    o[0] + (r - o[0]) * amount,
+                    o[1] + (g - o[1]) * amount,
+                    o[2] + (b - o[2]) * amount,
+                    o[3],
+                ];
+                if !is_neutral {
+                    dmg_row[x] = dmg_row[x].max(amount);
                 }
             }
-            std::mem::swap(&mut enc_prev, &mut enc_cur);
-            std::mem::swap(&mut dec_prev, &mut dec_cur);
+        });
+}
+
+/// Allocation-free 2-D forward DCT-II (`out = C * block * C^T`) into caller scratch buffers.
+#[inline]
+fn dct2_forward_into(block: &[f64], basis: &[f64], n: usize, tmp: &mut [f64], out: &mut [f64]) {
+    let nn = n * n;
+    for v in &mut tmp[..nn] {
+        *v = 0.0;
+    }
+    // tmp = C * block (cache-friendly r-k-c loop)
+    for r in 0..n {
+        let brow = &basis[r * n..(r + 1) * n];
+        let trow = &mut tmp[r * n..(r + 1) * n];
+        for k in 0..n {
+            let b_rk = brow[k];
+            let src_k = &block[k * n..(k + 1) * n];
+            for c in 0..n {
+                trow[c] += b_rk * src_k[c];
+            }
         }
     }
-
-    for y in 0..h {
-        if !row_active[y] {
-            continue;
-        }
-        let row = y * w;
-        for x in 0..w {
-            let i = row + x;
-            let o = orig[i];
-            let r = finite_or(out_rgb[i][0], o[0]);
-            let g = finite_or(out_rgb[i][1], o[1]);
-            let b = finite_or(out_rgb[i][2], o[2]);
-            frame.rgba[i] = [
-                o[0] + (r - o[0]) * amount,
-                o[1] + (g - o[1]) * amount,
-                o[2] + (b - o[2]) * amount,
-                o[3],
-            ];
-            if !is_neutral {
-                frame.damage_mask[i] = frame.damage_mask[i].max(amount);
+    // out = tmp * C^T (contiguous dot products)
+    for r in 0..n {
+        let trow = &tmp[r * n..(r + 1) * n];
+        let orow = &mut out[r * n..(r + 1) * n];
+        for c in 0..n {
+            let brow = &basis[c * n..(c + 1) * n];
+            let mut s = 0.0;
+            for k in 0..n {
+                s += trow[k] * brow[k];
             }
+            orow[c] = s;
+        }
+    }
+}
+
+/// Allocation-free 2-D inverse DCT-II (`out = C^T * coeffs * C`) into caller scratch buffers.
+#[inline]
+fn dct2_inverse_into(
+    coeffs: &[f64],
+    basis_t: &[f64],
+    n: usize,
+    tmp: &mut [f64],
+    out: &mut [f64],
+) {
+    let nn = n * n;
+    for v in &mut tmp[..nn] {
+        *v = 0.0;
+    }
+    // tmp = C^T * coeffs (cache-friendly r-k-c loop)
+    for r in 0..n {
+        let btrow = &basis_t[r * n..(r + 1) * n];
+        let trow = &mut tmp[r * n..(r + 1) * n];
+        for k in 0..n {
+            let b_kr = btrow[k];
+            let crow = &coeffs[k * n..(k + 1) * n];
+            for c in 0..n {
+                trow[c] += b_kr * crow[c];
+            }
+        }
+    }
+    // out = tmp * C (contiguous dot products with basis_t rows)
+    for r in 0..n {
+        let trow = &tmp[r * n..(r + 1) * n];
+        let orow = &mut out[r * n..(r + 1) * n];
+        for c in 0..n {
+            let btrow = &basis_t[c * n..(c + 1) * n];
+            let mut s = 0.0;
+            for k in 0..n {
+                s += trow[k] * btrow[k];
+            }
+            orow[c] = s;
         }
     }
 }
@@ -329,83 +411,52 @@ pub fn apply_compression(
     let by_cnt = hi.div_ceil(block_sz);
     let total_coeffs = block_sz * block_sz;
     let basis = dct2_basis(block_sz);
+    let mut basis_t = vec![0.0f64; total_coeffs];
+    for r in 0..block_sz {
+        for c in 0..block_sz {
+            basis_t[c * block_sz + r] = basis[r * block_sz + c];
+        }
+    }
     let (zigzag_to_raster, raster_to_zigzag) = build_zigzag_tables(block_sz);
-    let orig = frame.rgba.clone();
+    // Precompute per-coefficient gain table once per frame
+    let ac_span = (total_coeffs.saturating_sub(1)).max(1) as f32;
+    let mut coeff_gain = vec![1.0f64; total_coeffs];
+    coeff_gain[0] = dc_gain;
+    for idx in 1..total_coeffs {
+        let frac = raster_to_zigzag[idx] as f32 / ac_span;
+        coeff_gain[idx] = if frac <= 0.3334 {
+            ac_low_gain
+        } else if frac <= 0.6667 {
+            ac_mid_gain
+        } else {
+            ac_high_gain
+        };
+    }
 
-    let extract_block_planes = |bx: usize, by: usize| -> [[Vec<f64>; 1]; 3] {
-        let x0 = (bx * block_sz) as i32;
-        let y0 = (by * block_sz) as i32;
-        let mut p0 = vec![0.0f64; total_coeffs];
-        let mut p1 = vec![0.0f64; total_coeffs];
-        let mut p2 = vec![0.0f64; total_coeffs];
-        for ly in 0..block_sz {
-            let sy = resolve_coord(y0 + ly as i32, h, edge);
-            for lx in 0..block_sz {
-                let sx = resolve_coord(x0 + lx as i32, w, edge);
-                let px = match (sx, sy) {
-                    (Some(ux), Some(uy)) => orig[(uy * w + ux) as usize],
-                    _ => [0.0; 4],
-                };
-                let i = ly * block_sz + lx;
-                if use_ycbcr {
-                    let (y_v, cb, cr) = rgb_to_ycbcr(px[0] as f64, px[1] as f64, px[2] as f64);
-                    p0[i] = y_v;
-                    p1[i] = cb;
-                    p2[i] = cr;
-                } else {
-                    p0[i] = px[0] as f64;
-                    p1[i] = px[1] as f64;
-                    p2[i] = px[2] as f64;
-                }
-            }
-        }
-        // Optional chroma subsampling (4:2:2 horizontal 2x1 or 4:2:0 2x2) in YCbCr domain
-        if use_ycbcr && (chroma_mode == "422" || chroma_mode == "420") {
-            let step_y = if chroma_mode == "420" { 2 } else { 1 };
-            for plane in [&mut p1, &mut p2] {
-                let mut y = 0;
-                while y < block_sz {
-                    let y_end = (y + step_y).min(block_sz);
-                    let mut x = 0;
-                    while x < block_sz {
-                        let x_end = (x + 2).min(block_sz);
-                        let mut sum = 0.0f64;
-                        let mut cnt = 0.0f64;
-                        for yy in y..y_end {
-                            for xx in x..x_end {
-                                sum += plane[yy * block_sz + xx];
-                                cnt += 1.0;
-                            }
-                        }
-                        let avg = sum / cnt.max(1.0);
-                        for yy in y..y_end {
-                            for xx in x..x_end {
-                                plane[yy * block_sz + xx] = avg;
-                            }
-                        }
-                        x += 2;
-                    }
-                    y += step_y;
-                }
-            }
-        }
-        [[p0], [p1], [p2]]
+    let need_orig = block_swap > 1e-6 || (wi % block_sz != 0) || (hi % block_sz != 0);
+    let orig_opt: Option<Vec<[f32; 4]>> = if need_orig {
+        Some(frame.rgba.clone())
+    } else {
+        None
     };
+    let strip_elems = block_sz * wi;
 
-    // Process block rows in parallel into strips
-    let strips: Vec<(usize, Vec<([f32; 4], f32, u32)>)> = (0..by_cnt)
-        .into_par_iter()
-        .map(|by| {
+    // Process block rows in parallel directly in-place with zero per-block heap allocations
+    frame
+        .rgba
+        .par_chunks_mut(strip_elems)
+        .zip(frame.damage_mask.par_chunks_mut(strip_elems))
+        .zip(frame.region_ids.par_chunks_mut(strip_elems))
+        .enumerate()
+        .for_each(|(by, ((rgba_strip, dmg_strip), rid_strip))| {
             let y0 = by * block_sz;
             let bh = (hi - y0).min(block_sz);
-            let mut strip = vec![([0.0f32; 4], 0.0f32, super::INVALID_REGION_ID); bh * wi];
-            for ly in 0..bh {
-                let src_row = (y0 + ly) * wi;
-                let dst_row = ly * wi;
-                for x in 0..wi {
-                    strip[dst_row + x].0 = orig[src_row + x];
-                }
-            }
+
+            // Stack scratch buffers (block_sz <= 32 => total_coeffs <= 1024)
+            let mut planes = [[0.0f64; 1024]; 3];
+            let mut rec_planes = [[0.0f64; 1024]; 3];
+            let mut coeffs = [0.0f64; 1024];
+            let mut dct_tmp = [0.0f64; 1024];
 
             for bx in 0..bx_cnt {
                 let x0 = bx * block_sz;
@@ -444,29 +495,99 @@ pub fn apply_compression(
                     (bx, by)
                 };
 
-                let planes = extract_block_planes(sbx, sby);
+                // Extract source block into stack planes
+                if let Some(orig) = orig_opt.as_deref() {
+                    let sx0 = (sbx * block_sz) as i32;
+                    let sy0 = (sby * block_sz) as i32;
+                    for ly in 0..block_sz {
+                        let sy = resolve_coord(sy0 + ly as i32, h, edge);
+                        for lx in 0..block_sz {
+                            let sx = resolve_coord(sx0 + lx as i32, w, edge);
+                            let px = match (sx, sy) {
+                                (Some(ux), Some(uy)) => orig[(uy * w + ux) as usize],
+                                _ => [0.0; 4],
+                            };
+                            let i = ly * block_sz + lx;
+                            if use_ycbcr {
+                                let (y_v, cb, cr) =
+                                    rgb_to_ycbcr(px[0] as f64, px[1] as f64, px[2] as f64);
+                                planes[0][i] = y_v;
+                                planes[1][i] = cb;
+                                planes[2][i] = cr;
+                            } else {
+                                planes[0][i] = px[0] as f64;
+                                planes[1][i] = px[1] as f64;
+                                planes[2][i] = px[2] as f64;
+                            }
+                        }
+                    }
+                } else {
+                    for ly in 0..block_sz {
+                        let row = ly * wi + x0;
+                        for lx in 0..block_sz {
+                            let px = rgba_strip[row + lx];
+                            let i = ly * block_sz + lx;
+                            if use_ycbcr {
+                                let (y_v, cb, cr) =
+                                    rgb_to_ycbcr(px[0] as f64, px[1] as f64, px[2] as f64);
+                                planes[0][i] = y_v;
+                                planes[1][i] = cb;
+                                planes[2][i] = cr;
+                            } else {
+                                planes[0][i] = px[0] as f64;
+                                planes[1][i] = px[1] as f64;
+                                planes[2][i] = px[2] as f64;
+                            }
+                        }
+                    }
+                }
+
+                // Optional chroma subsampling (4:2:2 horizontal 2x1 or 4:2:0 2x2) in YCbCr domain
+                if use_ycbcr && (chroma_mode == "422" || chroma_mode == "420") {
+                    let step_y = if chroma_mode == "420" { 2 } else { 1 };
+                    for ch in 1..=2 {
+                        let plane = &mut planes[ch][..total_coeffs];
+                        let mut y = 0;
+                        while y < block_sz {
+                            let y_end = (y + step_y).min(block_sz);
+                            let mut x = 0;
+                            while x < block_sz {
+                                let x_end = (x + 2).min(block_sz);
+                                let mut sum = 0.0f64;
+                                let mut cnt = 0.0f64;
+                                for yy in y..y_end {
+                                    for xx in x..x_end {
+                                        sum += plane[yy * block_sz + xx];
+                                        cnt += 1.0;
+                                    }
+                                }
+                                let avg = sum / cnt.max(1.0);
+                                for yy in y..y_end {
+                                    for xx in x..x_end {
+                                        plane[yy * block_sz + xx] = avg;
+                                    }
+                                }
+                                x += 2;
+                            }
+                            y += step_y;
+                        }
+                    }
+                }
+
                 let blk_seed = mix_hash(&[mod_seed, epoch, bx as u32, by as u32, 0x4443_5443]);
-                let mut rec_planes: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
                 for ch in 0..3usize {
-                    let mut coeffs = dct2_block_forward(&planes[ch][0], &basis, block_sz);
+                    dct2_forward_into(
+                        &planes[ch][..total_coeffs],
+                        &basis,
+                        block_sz,
+                        &mut dct_tmp[..total_coeffs],
+                        &mut coeffs[..total_coeffs],
+                    );
                     if !is_neutral {
-                        let ac_span = (total_coeffs.saturating_sub(1)).max(1) as f32;
                         for idx in 0..total_coeffs {
-                            let rank = raster_to_zigzag[idx];
-                            if idx == 0 {
-                                coeffs[idx] *= dc_gain;
-                            } else {
-                                let frac = rank as f32 / ac_span;
-                                let band_g = if frac <= 0.3334 {
-                                    ac_low_gain
-                                } else if frac <= 0.6667 {
-                                    ac_mid_gain
-                                } else {
-                                    ac_high_gain
-                                };
-                                coeffs[idx] *= band_g;
-
+                            coeffs[idx] *= coeff_gain[idx];
+                            if idx > 0 {
                                 if ac_drop_prob > 1e-6
                                     && unit_f32(mix_hash(&[blk_seed, idx as u32, ch as u32, 1]))
                                         < ac_drop_prob
@@ -499,13 +620,18 @@ pub fn apply_compression(
                             }
                         }
                     }
-                    rec_planes[ch] = dct2_block_inverse(&coeffs, &basis, block_sz);
+                    dct2_inverse_into(
+                        &coeffs[..total_coeffs],
+                        &basis_t,
+                        block_sz,
+                        &mut dct_tmp[..total_coeffs],
+                        &mut rec_planes[ch][..total_coeffs],
+                    );
                 }
 
                 // Crop cleanly back to valid (bw, bh) inside exact image extent (w, h)
                 for ly in 0..bh {
-                    let dst_row = ly * wi;
-                    let src_row = (y0 + ly) * wi;
+                    let dst_row = ly * wi + x0;
                     for lx in 0..bw {
                         let bi = ly * block_sz + lx;
                         let (r_d, g_d, b_d) = if use_ycbcr {
@@ -513,7 +639,7 @@ pub fn apply_compression(
                         } else {
                             (rec_planes[0][bi], rec_planes[1][bi], rec_planes[2][bi])
                         };
-                        let o = orig[src_row + x0 + lx];
+                        let o = rgba_strip[dst_row + lx];
                         let rf = if is_neutral {
                             finite_or(r_d as f32, o[0])
                         } else {
@@ -529,38 +655,20 @@ pub fn apply_compression(
                         } else {
                             finite_or(b_d as f32, o[2]).max(0.0)
                         };
-                        let out_px = [
+                        rgba_strip[dst_row + lx] = [
                             o[0] + (rf - o[0]) * amount,
                             o[1] + (gf - o[1]) * amount,
                             o[2] + (bf - o[2]) * amount,
                             o[3],
                         ];
-                        let dmg = if is_neutral { 0.0 } else { amount };
-                        strip[dst_row + x0 + lx] = (out_px, dmg, rid);
+                        if !is_neutral {
+                            dmg_strip[dst_row + lx] = dmg_strip[dst_row + lx].max(amount);
+                        }
+                        rid_strip[dst_row + lx] = rid;
                     }
                 }
             }
-            (y0, strip)
-        })
-        .collect();
-
-    for (y0, strip) in strips {
-        let bh = strip.len() / wi;
-        for ly in 0..bh {
-            let row = (y0 + ly) * wi;
-            let srow = ly * wi;
-            for x in 0..wi {
-                let (px, dmg, rid) = strip[srow + x];
-                frame.rgba[row + x] = px;
-                if dmg > 0.0 {
-                    frame.damage_mask[row + x] = frame.damage_mask[row + x].max(dmg);
-                }
-                if rid != super::INVALID_REGION_ID {
-                    frame.region_ids[row + x] = rid;
-                }
-            }
-        }
-    }
+        });
 }
 
 /// Apply explicit integer bit-plane operation (`8`/`10`/`16`-bit wide `u32`, `GLT-034`, §13.1).
@@ -718,7 +826,6 @@ pub fn apply_bit_damage(
         _ => None,
     };
 
-    let orig = frame.rgba.clone();
     let n_px = (w as usize) * (h as usize);
 
     // Resolve optional delayed history plane for `displace`
@@ -739,25 +846,41 @@ pub fn apply_bit_damage(
     } else {
         None
     };
-    let disp_src: &[[f32; 4]] = delayed_buf.unwrap_or(&orig);
 
-    // For `scale_peak` HDR mode, measure peak linear RGB across active channels
+    // Only clone `frame.rgba` when spatial displace needs same-frame neighbor reads
+    let orig_clone: Option<Vec<[f32; 4]>> = if op == "displace" && delayed_buf.is_none() {
+        Some(frame.rgba.clone())
+    } else {
+        None
+    };
+    let disp_src: Option<&[[f32; 4]]> = if op == "displace" {
+        delayed_buf.or(orig_clone.as_deref())
+    } else {
+        None
+    };
+
+    // For `scale_peak` HDR mode, measure peak linear RGB across active channels in parallel
     let scale_peak = if hdr_mode == "scale_peak" {
-        let mut peak = 1.0f32;
-        for px in &orig {
-            let a = px[3];
-            if a > 1e-5 {
-                for ch in 0..3 {
-                    if ((channel_mask >> ch) & 1) != 0 {
-                        let straight = px[ch] / a;
-                        if straight.is_finite() && straight > peak {
-                            peak = straight;
+        frame
+            .rgba
+            .par_iter()
+            .map(|px| {
+                let mut peak = 1.0f32;
+                let a = px[3];
+                if a > 1e-5 {
+                    let inv_a = 1.0 / a;
+                    for ch in 0..3 {
+                        if ((channel_mask >> ch) & 1) != 0 {
+                            let straight = px[ch] * inv_a;
+                            if straight.is_finite() && straight > peak {
+                                peak = straight;
+                            }
                         }
                     }
                 }
-            }
-        }
-        peak
+                peak
+            })
+            .reduce(|| 1.0f32, f32::max)
     } else {
         1.0
     };
@@ -797,24 +920,28 @@ pub fn apply_bit_damage(
     };
 
     let wi = w as usize;
-    let hi = h as usize;
+    let is_displace = op == "displace";
 
-    let rows: Vec<(Vec<[f32; 4]>, Vec<f32>)> = (0..hi)
-        .into_par_iter()
-        .map(|y| {
-            let mut out_row = vec![[0.0f32; 4]; wi];
-            let mut dmg_row = vec![0.0f32; wi];
+    frame
+        .rgba
+        .par_chunks_exact_mut(wi)
+        .zip(frame.damage_mask.par_chunks_exact_mut(wi))
+        .enumerate()
+        .for_each(|(y, (rgba_row, dmg_row))| {
             let by = (y as u32) / bh;
-            let row_off = y * wi;
+            let mut last_bx = u32::MAX;
+            let mut bx_sel = true;
 
             for x in 0..wi {
-                let o = orig[row_off + x];
+                let o = rgba_row[x];
                 let bx = (x as u32) / bw;
-                let selected = coverage >= 0.9999
-                    || unit_f32(mix_hash(&[mod_seed, epoch, bx, by, 0x4249_5444])) < coverage;
+                if bx != last_bx {
+                    last_bx = bx;
+                    bx_sel = coverage >= 0.9999
+                        || unit_f32(mix_hash(&[mod_seed, epoch, bx, by, 0x4249_5444])) < coverage;
+                }
                 // Untouched pixels or transparent pixels bypass float-to-int conversion completely!
-                if !selected || o[3] <= 1e-5 {
-                    out_row[x] = o;
+                if !bx_sel || o[3] <= 1e-5 {
                     continue;
                 }
 
@@ -822,11 +949,11 @@ pub fn apply_bit_damage(
                 let inv_a = 1.0 / a;
 
                 // Nearest-integer displaced sample for `op == "displace"`
-                let dpx = if op == "displace" {
+                let dpx = if is_displace {
                     let sx = resolve_coord(x as i32 + displace_x, w, edge);
                     let sy = resolve_coord(y as i32 + displace_y, h, edge);
-                    match (sx, sy) {
-                        (Some(ux), Some(uy)) => disp_src[(uy as usize) * wi + ux as usize],
+                    match (sx, sy, disp_src) {
+                        (Some(ux), Some(uy), Some(ds)) => ds[(uy as usize) * wi + ux as usize],
                         _ => [0.0; 4],
                     }
                 } else {
@@ -842,7 +969,7 @@ pub fn apply_bit_damage(
                     }
                     let straight = o[ch] * inv_a;
                     let (q, residual) = encode_val(straight);
-                    let q_disp = if op == "displace" {
+                    let q_disp = if is_displace {
                         let ds = if dpx[3] > 1e-5 { dpx[ch] * da_inv } else { 0.0 };
                         encode_val(ds).0
                     } else {
@@ -855,20 +982,438 @@ pub fn apply_bit_damage(
                     let premul_out = finite_or(straight_out * a, o[ch]);
                     res_px[ch] = o[ch] + (premul_out - o[ch]) * amount;
                 }
-                out_row[x] = res_px;
-                dmg_row[x] = amount;
+                rgba_row[x] = res_px;
+                dmg_row[x] = dmg_row[x].max(amount);
             }
-            (out_row, dmg_row)
-        })
-        .collect();
+        });
+}
 
-    for (y, (out_row, dmg_row)) in rows.into_iter().enumerate() {
-        let row_off = y * wi;
-        frame.rgba[row_off..row_off + wi].copy_from_slice(&out_row);
-        for x in 0..wi {
-            if dmg_row[x] > 0.0 {
-                frame.damage_mask[row_off + x] = frame.damage_mask[row_off + x].max(dmg_row[x]);
+#[derive(Clone, Copy, Default)]
+struct C32 {
+    re: f32,
+    im: f32,
+}
+
+impl C32 {
+    #[inline]
+    fn new(re: f32, im: f32) -> Self {
+        Self { re, im }
+    }
+    #[inline]
+    fn conj(self) -> Self {
+        Self {
+            re: self.re,
+            im: -self.im,
+        }
+    }
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        Self {
+            re: self.re * o.re - self.im * o.im,
+            im: self.re * o.im + self.im * o.re,
+        }
+    }
+    #[inline]
+    fn scale(self, s: f32) -> Self {
+        Self {
+            re: self.re * s,
+            im: self.im * s,
+        }
+    }
+}
+
+/// Precomputed radix-2 1-D FFT plan in `f32` (zero allocations per transform, L1-cache resident).
+struct Radix2Plan32 {
+    n: usize,
+    bitrev: Vec<usize>,
+    fwd_tw: Vec<C32>,
+    inv_tw: Vec<C32>,
+    inv_n: f32,
+}
+
+impl Radix2Plan32 {
+    fn new(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two());
+        let mut bitrev = vec![0usize; n];
+        if n > 1 {
+            let mut j = 0usize;
+            for i in 1..n {
+                let mut bit = n >> 1;
+                while j & bit != 0 {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j ^= bit;
+                bitrev[i] = j;
             }
+        }
+        let mut fwd_tw = Vec::with_capacity(n);
+        let mut inv_tw = Vec::with_capacity(n);
+        let mut len = 2usize;
+        while len <= n {
+            let half = len >> 1;
+            let step = std::f64::consts::TAU / len as f64;
+            for k in 0..half {
+                let (s, c) = (step * k as f64).sin_cos();
+                fwd_tw.push(C32::new(c as f32, (-s) as f32));
+                inv_tw.push(C32::new(c as f32, s as f32));
+            }
+            len <<= 1;
+        }
+        Self {
+            n,
+            bitrev,
+            fwd_tw,
+            inv_tw,
+            inv_n: 1.0 / n.max(1) as f32,
+        }
+    }
+
+    #[inline]
+    fn fft_1d(&self, buf: &mut [C32], inverse: bool) {
+        let n = self.n;
+        if n <= 1 {
+            return;
+        }
+        for i in 1..n {
+            let j = self.bitrev[i];
+            if i < j {
+                buf.swap(i, j);
+            }
+        }
+        let tws = if inverse { &self.inv_tw } else { &self.fwd_tw };
+        let mut len = 2usize;
+        let mut tw_off = 0usize;
+        while len <= n {
+            let half = len >> 1;
+            let stage_tw = &tws[tw_off..tw_off + half];
+            let mut i = 0usize;
+            while i < n {
+                for k in 0..half {
+                    let u = buf[i + k];
+                    let v = buf[i + k + half].mul(stage_tw[k]);
+                    buf[i + k] = C32::new(u.re + v.re, u.im + v.im);
+                    buf[i + k + half] = C32::new(u.re - v.re, u.im - v.im);
+                }
+                i += len;
+            }
+            tw_off += half;
+            len <<= 1;
+        }
+        if inverse {
+            let inv = self.inv_n;
+            for c in buf.iter_mut() {
+                c.re *= inv;
+                c.im *= inv;
+            }
+        }
+    }
+}
+
+/// Zero-allocation in-place 2-D radix-2 FFT via row FFTs + L1 transpose + contiguous column FFTs.
+#[inline]
+fn fft_2d_inplace_f32(
+    buf: &mut [C32],
+    scratch: &mut [C32],
+    plan_x: &Radix2Plan32,
+    plan_y: &Radix2Plan32,
+    inverse: bool,
+) {
+    let tw = plan_x.n;
+    let th = plan_y.n;
+    for y in 0..th {
+        plan_x.fft_1d(&mut buf[y * tw..(y + 1) * tw], inverse);
+    }
+    for y in 0..th {
+        let row = &buf[y * tw..(y + 1) * tw];
+        for x in 0..tw {
+            scratch[x * th + y] = row[x];
+        }
+    }
+    for x in 0..tw {
+        plan_y.fft_1d(&mut scratch[x * th..(x + 1) * th], inverse);
+    }
+    for x in 0..tw {
+        let col = &scratch[x * th..(x + 1) * th];
+        for y in 0..th {
+            buf[y * tw + x] = col[y];
+        }
+    }
+}
+
+/// Canonical conjugate-symmetric spectral bin pair (`idx < pair_idx`), precomputed once per frame.
+struct SpectralPair {
+    idx: u32,
+    pair_idx: u32,
+    cu: u32,
+    cv: u32,
+    gain: f32,
+    scramble: bool,
+}
+
+/// Self-conjugate (DC / real Nyquist) spectral bin (`idx == pair_idx`), precomputed once per frame.
+struct SpectralSelfBin {
+    idx: u32,
+    gain: f32,
+}
+
+/// Precomputed per-frame 2-D spectral corruption plan eliminating millions of redundant
+/// `hypot`/`atan2`/`rem_euclid` evaluations and post-pass Hermitian rescans across tiles.
+struct SpectralPlan {
+    pairs: Vec<SpectralPair>,
+    self_bins: Vec<SpectralSelfBin>,
+    phase_scramble: f32,
+    has_scramble: bool,
+}
+
+impl SpectralPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        fw: usize,
+        fh: usize,
+        mode: &str,
+        band_low: f64,
+        band_high: f64,
+        band_gain: f64,
+        sector_angle_rad: f64,
+        sector_half_rad: f64,
+        phase_scramble: f64,
+        notch_freq: f64,
+    ) -> Self {
+        let total = fw * fh;
+        let lo = band_low.min(band_high);
+        let hi = band_low.max(band_high);
+        let notch_bw = 0.06f64;
+        let mut raw_gain = vec![1.0f64; total];
+
+        if mode != "neutral" && mode != "phase_scramble" {
+            for v in 0..fh {
+                let sv = if v <= fh / 2 {
+                    v as f64
+                } else {
+                    v as f64 - fh as f64
+                };
+                let fv = sv / fh.max(1) as f64;
+                for u in 0..fw {
+                    if u == 0 && v == 0 {
+                        continue;
+                    }
+                    let su = if u <= fw / 2 {
+                        u as f64
+                    } else {
+                        u as f64 - fw as f64
+                    };
+                    let fu = su / fw.max(1) as f64;
+                    let r = (fu.hypot(fv) / std::f64::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+                    let idx = v * fw + u;
+                    match mode {
+                        "band_gain" => {
+                            if r >= lo && r <= hi {
+                                raw_gain[idx] = band_gain;
+                            }
+                        }
+                        "sector_gain" => {
+                            if r >= lo && r <= hi {
+                                let th = fv.atan2(fu);
+                                let mut da = (th - sector_angle_rad).rem_euclid(std::f64::consts::PI);
+                                if da > std::f64::consts::FRAC_PI_2 {
+                                    da = std::f64::consts::PI - da;
+                                }
+                                if da <= sector_half_rad {
+                                    raw_gain[idx] = band_gain;
+                                }
+                            }
+                        }
+                        "notch" => {
+                            let d = (r - notch_freq).abs();
+                            if d < notch_bw {
+                                let t = d / notch_bw;
+                                let atten = t * t * (3.0 - 2.0 * t);
+                                raw_gain[idx] = atten * band_gain.min(1.0);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let want_scramble = mode != "neutral" && phase_scramble > 1e-6;
+        let mut pairs = Vec::with_capacity(total / 2);
+        let mut self_bins = Vec::with_capacity(4);
+        let mut has_scramble = false;
+
+        for v in 0..fh {
+            let sv = if v <= fh / 2 {
+                v as f64
+            } else {
+                v as f64 - fh as f64
+            };
+            let fv = sv / fh.max(1) as f64;
+            let nv = (fh - v) % fh;
+            for u in 0..fw {
+                let nu = (fw - u) % fw;
+                let idx = v * fw + u;
+                let pair_idx = nv * fw + nu;
+                if idx > pair_idx {
+                    continue;
+                }
+                if idx == pair_idx {
+                    self_bins.push(SpectralSelfBin {
+                        idx: idx as u32,
+                        gain: raw_gain[idx] as f32,
+                    });
+                } else {
+                    let sym_gain = (0.5 * (raw_gain[idx] + raw_gain[pair_idx])) as f32;
+                    let scramble = if want_scramble {
+                        if mode == "phase_scramble" {
+                            true
+                        } else {
+                            let su = if u <= fw / 2 {
+                                u as f64
+                            } else {
+                                u as f64 - fw as f64
+                            };
+                            let fu = su / fw.max(1) as f64;
+                            let r = (fu.hypot(fv) / std::f64::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+                            r >= lo && r <= hi
+                        }
+                    } else {
+                        false
+                    };
+                    if scramble {
+                        has_scramble = true;
+                    }
+                    pairs.push(SpectralPair {
+                        idx: idx as u32,
+                        pair_idx: pair_idx as u32,
+                        cu: u as u32,
+                        cv: v as u32,
+                        gain: sym_gain,
+                        scramble,
+                    });
+                }
+            }
+        }
+
+        Self {
+            pairs,
+            self_bins,
+            phase_scramble: phase_scramble as f32,
+            has_scramble,
+        }
+    }
+
+    /// Corrupt a packed `R + i*G` complex 2-D spectrum in-place while enforcing exact Hermitian
+    /// symmetry for both real channels simultaneously!
+    #[inline]
+    fn corrupt_packed_rg_f32(&self, spec_rg: &mut [C32], seed_r: u32, seed_g: u32) {
+        for sb in &self.self_bins {
+            let idx = sb.idx as usize;
+            let z = spec_rg[idx];
+            spec_rg[idx] = C32::new(z.re * sb.gain, z.im * sb.gain);
+        }
+        if self.has_scramble {
+            let ps = self.phase_scramble;
+            for p in &self.pairs {
+                let idx = p.idx as usize;
+                let pidx = p.pair_idx as usize;
+                let a = spec_rg[idx];
+                let b = spec_rg[pidx];
+                let g = 0.5 * p.gain;
+                let mut rc = C32::new((a.re + b.re) * g, (a.im - b.im) * g);
+                let mut gc = C32::new((a.im + b.im) * g, (b.re - a.re) * g);
+                if p.scramble {
+                    let rnd_r = (unit_f32(mix_hash(&[seed_r, p.cu, p.cv, 0x5048_5343])) * 2.0 - 1.0)
+                        * std::f32::consts::PI;
+                    let (sr, cr) = (rnd_r * ps).sin_cos();
+                    rc = rc.mul(C32::new(cr, sr));
+
+                    let rnd_g = (unit_f32(mix_hash(&[seed_g, p.cu, p.cv, 0x5048_5343])) * 2.0 - 1.0)
+                        * std::f32::consts::PI;
+                    let (sg, cg) = (rnd_g * ps).sin_cos();
+                    gc = gc.mul(C32::new(cg, sg));
+                }
+                spec_rg[idx] = C32::new(rc.re - gc.im, rc.im + gc.re);
+                spec_rg[pidx] = C32::new(rc.re + gc.im, gc.re - rc.im);
+            }
+        } else {
+            for p in &self.pairs {
+                let idx = p.idx as usize;
+                let pidx = p.pair_idx as usize;
+                let a = spec_rg[idx];
+                let b = spec_rg[pidx];
+                let g = p.gain;
+                // When no phase scramble, R and G share identical symmetric real gain `g`,
+                // so Z' = g * (R + iG) = g * Z preserves exact Hermitian symmetry of both channels!
+                spec_rg[idx] = a.scale(g);
+                spec_rg[pidx] = b.scale(g);
+            }
+        }
+    }
+
+    /// Corrupt a single real channel's complex 2-D spectrum in-place with exact Hermitian symmetry.
+    #[inline]
+    fn corrupt_single_f32(&self, spec: &mut [C32], seed: u32) {
+        for sb in &self.self_bins {
+            let idx = sb.idx as usize;
+            spec[idx] = C32::new(spec[idx].re * sb.gain, 0.0);
+        }
+        if self.has_scramble {
+            let ps = self.phase_scramble;
+            for p in &self.pairs {
+                let idx = p.idx as usize;
+                let pidx = p.pair_idx as usize;
+                let a = spec[idx];
+                let b = spec[pidx];
+                let g = 0.5 * p.gain;
+                let mut c = C32::new((a.re + b.re) * g, (a.im - b.im) * g);
+                if p.scramble {
+                    let rnd = (unit_f32(mix_hash(&[seed, p.cu, p.cv, 0x5048_5343])) * 2.0 - 1.0)
+                        * std::f32::consts::PI;
+                    let (s, cs) = (rnd * ps).sin_cos();
+                    c = c.mul(C32::new(cs, s));
+                }
+                spec[idx] = c;
+                spec[pidx] = c.conj();
+            }
+        } else {
+            for p in &self.pairs {
+                let idx = p.idx as usize;
+                let pidx = p.pair_idx as usize;
+                let a = spec[idx];
+                let b = spec[pidx];
+                let g = 0.5 * p.gain;
+                let c = C32::new((a.re + b.re) * g, (a.im - b.im) * g);
+                spec[idx] = c;
+                spec[pidx] = c.conj();
+            }
+        }
+    }
+
+    /// Apply precomputed plan to an `f64` spectrum (used for non-power-of-two fallback).
+    #[inline]
+    fn corrupt_single_f64(&self, spec: &mut [C64], seed: u32) {
+        for sb in &self.self_bins {
+            let idx = sb.idx as usize;
+            spec[idx] = C64::new(spec[idx].re * sb.gain as f64, 0.0);
+        }
+        let ps = self.phase_scramble as f64;
+        for p in &self.pairs {
+            let idx = p.idx as usize;
+            let pidx = p.pair_idx as usize;
+            let a = spec[idx];
+            let b = spec[pidx];
+            let g = 0.5 * p.gain as f64;
+            let mut c = C64::new((a.re + b.re) * g, (a.im - b.im) * g);
+            if self.has_scramble && p.scramble {
+                let rnd = (unit_f32(mix_hash(&[seed, p.cu, p.cv, 0x5048_5343])) as f64 * 2.0 - 1.0)
+                    * std::f64::consts::PI;
+                let (s, cs) = (rnd * ps).sin_cos();
+                c = c.mul(C64::new(cs, s));
+            }
+            spec[idx] = c;
+            spec[pidx] = c.conj();
         }
     }
 }
@@ -899,82 +1444,85 @@ fn corrupt_spectrum_2d(
     let hi = band_low.max(band_high);
     let notch_bw = 0.06f64;
 
-    for v in 0..fh {
-        let sv = if v <= fh / 2 {
-            v as f64
-        } else {
-            v as f64 - fh as f64
-        };
-        let fv = sv / fh.max(1) as f64;
-        let nv = (fh - v) % fh;
-
-        for u in 0..fw {
-            let su = if u <= fw / 2 {
-                u as f64
+    spec.par_chunks_exact_mut(fw)
+        .enumerate()
+        .for_each(|(v, row)| {
+            let sv = if v <= fh / 2 {
+                v as f64
             } else {
-                u as f64 - fw as f64
+                v as f64 - fh as f64
             };
-            let fu = su / fw.max(1) as f64;
-            let nu = (fw - u) % fw;
-            let idx = v * fw + u;
-            let is_dc = u == 0 && v == 0;
-            let is_self_conj = u == nu && v == nv;
+            let fv = sv / fh.max(1) as f64;
+            let nv = (fh - v) % fh;
 
-            // Normalized radial frequency in [0, 1] (0 at DC, 1 at corner Nyquist)
-            let r = (fu.hypot(fv) / std::f64::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+            for u in 0..fw {
+                let su = if u <= fw / 2 {
+                    u as f64
+                } else {
+                    u as f64 - fw as f64
+                };
+                let fu = su / fw.max(1) as f64;
+                let nu = (fw - u) % fw;
+                let idx = v * fw + u;
+                let is_dc = u == 0 && v == 0;
+                let is_self_conj = u == nu && v == nv;
 
-            match mode {
-                "band_gain" => {
-                    if !is_dc && r >= lo && r <= hi {
-                        spec[idx] = spec[idx].scale(band_gain);
-                    }
-                }
-                "sector_gain" => {
-                    if !is_dc && r >= lo && r <= hi {
-                        let th = fv.atan2(fu);
-                        let mut da = (th - sector_angle_rad).rem_euclid(std::f64::consts::PI);
-                        if da > std::f64::consts::FRAC_PI_2 {
-                            da = std::f64::consts::PI - da;
-                        }
-                        if da <= sector_half_rad {
-                            spec[idx] = spec[idx].scale(band_gain);
+                // Normalized radial frequency in [0, 1] (0 at DC, 1 at corner Nyquist)
+                let r = (fu.hypot(fv) / std::f64::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+
+                match mode {
+                    "band_gain" => {
+                        if !is_dc && r >= lo && r <= hi {
+                            row[u] = row[u].scale(band_gain);
                         }
                     }
-                }
-                "notch" => {
-                    if !is_dc {
-                        let d = (r - notch_freq).abs();
-                        if d < notch_bw {
-                            let t = d / notch_bw;
-                            let atten = t * t * (3.0 - 2.0 * t);
-                            spec[idx] = spec[idx].scale(atten * band_gain.min(1.0));
+                    "sector_gain" => {
+                        if !is_dc && r >= lo && r <= hi {
+                            let th = fv.atan2(fu);
+                            let mut da = (th - sector_angle_rad).rem_euclid(std::f64::consts::PI);
+                            if da > std::f64::consts::FRAC_PI_2 {
+                                da = std::f64::consts::PI - da;
+                            }
+                            if da <= sector_half_rad {
+                                row[u] = row[u].scale(band_gain);
+                            }
                         }
                     }
+                    "notch" => {
+                        if !is_dc {
+                            let d = (r - notch_freq).abs();
+                            if d < notch_bw {
+                                let t = d / notch_bw;
+                                let atten = t * t * (3.0 - 2.0 * t);
+                                row[u] = row[u].scale(atten * band_gain.min(1.0));
+                            }
+                        }
+                    }
+                    "phase_scramble" => {
+                        // Handled below using conjugate-symmetric canonical pairing
+                    }
+                    _ => {}
                 }
-                "phase_scramble" => {
-                    // Handled below using conjugate-symmetric canonical pairing
+
+                // Optional or primary conjugate-symmetric phase scrambling (skip DC & real Nyquist bins!)
+                if phase_scramble > 1e-6 && !is_dc && !is_self_conj {
+                    let in_band = mode == "phase_scramble" || (r >= lo && r <= hi);
+                    if in_band {
+                        let pair_idx = nv * fw + nu;
+                        let (cu, cv, sgn) = if idx <= pair_idx {
+                            (u as u32, v as u32, 1.0f64)
+                        } else {
+                            (nu as u32, nv as u32, -1.0f64)
+                        };
+                        let rnd = (unit_f32(mix_hash(&[seed, cu, cv, 0x5048_5343])) as f64 * 2.0
+                            - 1.0)
+                            * std::f64::consts::PI;
+                        let (s, c) = (sgn * rnd * phase_scramble).sin_cos();
+                        row[u] = row[u].mul(C64::new(c, s));
+                    }
                 }
-                _ => {}
             }
-
-            // Optional or primary conjugate-symmetric phase scrambling (skip DC & real Nyquist bins!)
-            if phase_scramble > 1e-6 && !is_dc && !is_self_conj {
-                let in_band = mode == "phase_scramble" || (r >= lo && r <= hi);
-                if in_band {
-                    let pair_idx = nv * fw + nu;
-                    let (cu, cv, sgn) = if idx <= pair_idx {
-                        (u as u32, v as u32, 1.0f64)
-                    } else {
-                        (nu as u32, nv as u32, -1.0f64)
-                    };
-                    let rnd = (unit_f32(mix_hash(&[seed, cu, cv, 0x5048_5343])) as f64 * 2.0 - 1.0)
-                        * std::f64::consts::PI;
-                    let dphi = sgn * rnd * phase_scramble;
-                    spec[idx] = spec[idx].mul(C64::new(dphi.cos(), dphi.sin()));
-                }
-            }
-        }
-    }
+        });
 
     // Guarantee exact Hermitian symmetry F(-u,-v) = conj(F(u,v)) and real DC / Nyquist bins
     enforce_hermitian_symmetry(spec, fw, fh);
@@ -1020,16 +1568,38 @@ pub fn apply_spectral_damage(
         raw_notch
     };
 
-    let orig = frame.rgba.clone();
     let n_px = w * h;
-    let mut rec_rgb = vec![[0.0f32; 3]; n_px];
-
     let spec_seed = mix_hash(&[mod_seed, epoch, 0x5350_4543]);
+    let is_neutral = mode == "neutral";
+
+    // Precompute compact 16x16 coverage selection grid once per frame
+    const COV_CELL: usize = 16;
+    let sel_w = w.div_ceil(COV_CELL);
+    let sel_h = h.div_ceil(COV_CELL);
+    let sel_grid: Option<Vec<bool>> = if coverage < 0.9999 {
+        let mut grid = vec![false; sel_w * sel_h];
+        for by in 0..sel_h {
+            let row = by * sel_w;
+            for bx in 0..sel_w {
+                grid[row + bx] =
+                    unit_f32(mix_hash(&[mod_seed, epoch, bx as u32, by as u32, 0x5350_4356]))
+                        < coverage;
+            }
+        }
+        Some(grid)
+    } else {
+        None
+    };
 
     if window == "none" {
         // Full-frame 2-D FFT across exact image dimensions `(w, h)`
+        let orig = frame.rgba.clone();
+        let mut rec_rgb = vec![[0.0f32; 3]; n_px];
         for ch in 0..3usize {
-            let spatial: Vec<C64> = orig.iter().map(|p| C64::new(p[ch] as f64, 0.0)).collect();
+            let spatial: Vec<C64> = orig
+                .par_iter()
+                .map(|p| C64::new(p[ch] as f64, 0.0))
+                .collect();
             let (mut spec, _) = fft_2d_gpu_or_cpu(&spatial, w, h, false);
             corrupt_spectrum_2d(
                 &mut spec,
@@ -1046,60 +1616,290 @@ pub fn apply_spectral_damage(
                 mix_hash(&[spec_seed, ch as u32]),
             );
             let (inv, _) = fft_2d_gpu_or_cpu(&spec, w, h, true);
-            for i in 0..n_px {
-                rec_rgb[i][ch] = inv[i].re as f32;
+            rec_rgb
+                .par_iter_mut()
+                .zip(inv.par_iter())
+                .for_each(|(dst, src)| {
+                    dst[ch] = src.re as f32;
+                });
+        }
+
+        frame
+            .rgba
+            .par_chunks_exact_mut(w)
+            .zip(frame.damage_mask.par_chunks_exact_mut(w))
+            .enumerate()
+            .for_each(|(y, (rgba_row, dmg_row))| {
+                let by = y / COV_CELL;
+                let row = y * w;
+                for x in 0..w {
+                    if let Some(grid) = sel_grid.as_deref() {
+                        if !grid[by * sel_w + (x / COV_CELL)] {
+                            continue;
+                        }
+                    }
+                    let i = row + x;
+                    let o = orig[i];
+                    let r = if is_neutral {
+                        finite_or(rec_rgb[i][0], o[0])
+                    } else {
+                        finite_or(rec_rgb[i][0], o[0]).max(0.0)
+                    };
+                    let g = if is_neutral {
+                        finite_or(rec_rgb[i][1], o[1])
+                    } else {
+                        finite_or(rec_rgb[i][1], o[1]).max(0.0)
+                    };
+                    let b = if is_neutral {
+                        finite_or(rec_rgb[i][2], o[2])
+                    } else {
+                        finite_or(rec_rgb[i][2], o[2]).max(0.0)
+                    };
+                    rgba_row[x] = [
+                        o[0] + (r - o[0]) * amount,
+                        o[1] + (g - o[1]) * amount,
+                        o[2] + (b - o[2]) * amount,
+                        o[3],
+                    ];
+                    if !is_neutral {
+                        dmg_row[x] = dmg_row[x].max(amount);
+                    }
+                }
+            });
+        return;
+    }
+
+    // Windowed Overlap-Add (`hann` or `rect`) with strictly positive normalized weights
+    // so both interior and border pixels reconstruct exact identity in neutral mode!
+    let use_hann = window != "rect";
+    let tile_cap = 64usize;
+    let tw = w.min(tile_cap);
+    let th = h.min(tile_cap);
+    let step_x = if use_hann { (tw / 2).max(1) } else { tw };
+    let step_y = if use_hann { (th / 2).max(1) } else { th };
+
+    // Strictly positive half-sample-shifted sine analysis/synthesis window:
+    // win_a(i) = sin(pi*(i+0.5)/N) > 0 everywhere, win_a*win_s = sin^2 (exact COLA Hann!)
+    let win_x: Vec<f32> = (0..tw)
+        .map(|i| {
+            if use_hann {
+                (std::f64::consts::PI * (i as f64 + 0.5) / tw as f64).sin() as f32
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let win_y: Vec<f32> = (0..th)
+        .map(|i| {
+            if use_hann {
+                (std::f64::consts::PI * (i as f64 + 0.5) / th as f64).sin() as f32
+            } else {
+                1.0
+            }
+        })
+        .collect();
+
+    let start_x = if use_hann && tw > 1 { -(tw as i32 / 2) } else { 0 };
+    let start_y = if use_hann && th > 1 { -(th as i32 / 2) } else { 0 };
+
+    let mut xs = Vec::new();
+    let mut tx = start_x;
+    while tx < w as i32 {
+        xs.push(tx);
+        tx += step_x as i32;
+    }
+    let mut ys = Vec::new();
+    let mut ty = start_y;
+    while ty < h as i32 {
+        ys.push(ty);
+        ty += step_y as i32;
+    }
+
+    // Separable normalization weights: wsum[y*w + x] == wsum_y[y] * wsum_x[x] (saves 16.6 MB!)
+    let mut wsum_x = vec![0.0f64; w];
+    for &tx0 in &xs {
+        for lx in 0..tw {
+            let gx = tx0 + lx as i32;
+            if gx >= 0 && gx < w as i32 {
+                let wx = win_x[lx] as f64;
+                wsum_x[gx as usize] += wx * wx;
             }
         }
+    }
+    let mut wsum_y = vec![0.0f64; h];
+    for &ty0 in &ys {
+        for ly in 0..th {
+            let gy = ty0 + ly as i32;
+            if gy >= 0 && gy < h as i32 {
+                let wy = win_y[ly] as f64;
+                wsum_y[gy as usize] += wy * wy;
+            }
+        }
+    }
+    let inv_wsum_x: Vec<f32> = wsum_x
+        .iter()
+        .map(|&v| if v > 1e-12 { (1.0 / v) as f32 } else { 1.0 })
+        .collect();
+    let inv_wsum_y: Vec<f32> = wsum_y
+        .iter()
+        .map(|&v| if v > 1e-12 { (1.0 / v) as f32 } else { 1.0 })
+        .collect();
+
+    // Precompute spectral corruption plan ONCE for all tiles & channels!
+    let spec_plan = SpectralPlan::new(
+        tw,
+        th,
+        mode,
+        band_low,
+        band_high,
+        band_gain,
+        sector_angle_rad,
+        sector_half_rad,
+        phase_scramble,
+        notch_freq,
+    );
+
+    let tile_has_selected = |tx0: i32, ty0: i32| -> bool {
+        let Some(grid) = sel_grid.as_deref() else {
+            return true;
+        };
+        let gx0 = tx0.max(0) as usize;
+        let gx1 = (tx0 + tw as i32).clamp(0, w as i32) as usize;
+        let gy0 = ty0.max(0) as usize;
+        let gy1 = (ty0 + th as i32).clamp(0, h as i32) as usize;
+        if gx0 >= gx1 || gy0 >= gy1 {
+            return false;
+        }
+        let bx0 = gx0 / COV_CELL;
+        let bx1 = (gx1 - 1) / COV_CELL;
+        let by0 = gy0 / COV_CELL;
+        let by1 = (gy1 - 1) / COV_CELL;
+        for by in by0..=by1 {
+            let row = by * sel_w;
+            for bx in bx0..=bx1 {
+                if grid[row + bx] {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let src_rgba: &[[f32; 4]] = &frame.rgba;
+    let mut acc = vec![[0.0f32; 3]; n_px];
+    let stride_y = if step_y >= th { 1 } else { th.div_ceil(step_y) };
+    let is_pow2 = tw.is_power_of_two() && th.is_power_of_two();
+
+    if is_pow2 {
+        // Fast zero-allocation in-place f32 radix-2 2-D FFT with R+iG complex packing
+        // (4 2-D FFTs per tile instead of 6, L1-cache resident, zero per-tile allocations!)
+        let plan_x = Radix2Plan32::new(tw);
+        let plan_y = Radix2Plan32::new(th);
+        let tile_len = tw * th;
+
+        for py in 0..stride_y {
+            // Partition `acc` into strictly disjoint vertical row-bands for safe parallel OLA!
+            let mut bands: Vec<(usize, i32, usize, &mut [[f32; 3]])> = Vec::new();
+            let mut rest = acc.as_mut_slice();
+            let mut cur_y = 0usize;
+            let mut ti_y = py;
+            while ti_y < ys.len() {
+                let ty0 = ys[ti_y];
+                let gy0 = ty0.max(0) as usize;
+                let gy1 = (ty0 + th as i32).clamp(0, h as i32) as usize;
+                if gy1 > gy0 {
+                    let skip = (gy0 - cur_y) * w;
+                    let (_, after_skip) = rest.split_at_mut(skip);
+                    let take = (gy1 - gy0) * w;
+                    let (band_slice, rem) = after_skip.split_at_mut(take);
+                    bands.push((ti_y, ty0, gy0, band_slice));
+                    rest = rem;
+                    cur_y = gy1;
+                }
+                ti_y += stride_y;
+            }
+
+            bands.into_par_iter().for_each(|(ti_y, ty0, gy0, band)| {
+                let mut buf_rg = vec![C32::default(); tile_len];
+                let mut buf_b = vec![C32::default(); tile_len];
+                let mut scratch = vec![C32::default(); tile_len];
+                let sy_lut: Vec<usize> = (0..th)
+                    .map(|ly| (ty0 + ly as i32).clamp(0, h as i32 - 1) as usize * w)
+                    .collect();
+
+                for (ti_x, &tx0) in xs.iter().enumerate() {
+                    if !tile_has_selected(tx0, ty0) {
+                        continue;
+                    }
+                    let tile_seed = mix_hash(&[spec_seed, ti_x as u32, ti_y as u32, 0x5449_4C45]);
+                    let seed_r = mix_hash(&[tile_seed, 0]);
+                    let seed_g = mix_hash(&[tile_seed, 1]);
+                    let seed_b = mix_hash(&[tile_seed, 2]);
+
+                    // Pack R + i*G into `buf_rg` and B into `buf_b` in one pass
+                    let sx_in_bounds = tx0 >= 0 && (tx0 as usize + tw) <= w;
+                    for ly in 0..th {
+                        let srow = sy_lut[ly];
+                        let wy = win_y[ly];
+                        let trow = ly * tw;
+                        if sx_in_bounds {
+                            let sx0 = tx0 as usize;
+                            let src_slice = &src_rgba[srow + sx0..srow + sx0 + tw];
+                            for lx in 0..tw {
+                                let wa = wy * win_x[lx];
+                                let px = src_slice[lx];
+                                buf_rg[trow + lx] = C32::new(px[0] * wa, px[1] * wa);
+                                buf_b[trow + lx] = C32::new(px[2] * wa, 0.0);
+                            }
+                        } else {
+                            for lx in 0..tw {
+                                let sx = (tx0 + lx as i32).clamp(0, w as i32 - 1) as usize;
+                                let wa = wy * win_x[lx];
+                                let px = src_rgba[srow + sx];
+                                buf_rg[trow + lx] = C32::new(px[0] * wa, px[1] * wa);
+                                buf_b[trow + lx] = C32::new(px[2] * wa, 0.0);
+                            }
+                        }
+                    }
+
+                    // Forward + corrupt + inverse for R+iG (2 FFTs for 2 channels)
+                    fft_2d_inplace_f32(&mut buf_rg, &mut scratch, &plan_x, &plan_y, false);
+                    spec_plan.corrupt_packed_rg_f32(&mut buf_rg, seed_r, seed_g);
+                    fft_2d_inplace_f32(&mut buf_rg, &mut scratch, &plan_x, &plan_y, true);
+
+                    // Forward + corrupt + inverse for B
+                    fft_2d_inplace_f32(&mut buf_b, &mut scratch, &plan_x, &plan_y, false);
+                    spec_plan.corrupt_single_f32(&mut buf_b, seed_b);
+                    fft_2d_inplace_f32(&mut buf_b, &mut scratch, &plan_x, &plan_y, true);
+
+                    // Direct overlap-add into disjoint row-band
+                    let lx_start = (-tx0).max(0) as usize;
+                    let lx_end = (w as i32 - tx0).clamp(0, tw as i32) as usize;
+                    for ly in 0..th {
+                        let gy_i = ty0 + ly as i32;
+                        if gy_i < 0 || gy_i >= h as i32 {
+                            continue;
+                        }
+                        let wy = win_y[ly];
+                        let band_row = (gy_i as usize - gy0) * w;
+                        let trow = ly * tw;
+                        for lx in lx_start..lx_end {
+                            let gx = (tx0 + lx as i32) as usize;
+                            let ws = wy * win_x[lx];
+                            let rg = buf_rg[trow + lx];
+                            let b = buf_b[trow + lx].re;
+                            let dst = &mut band[band_row + gx];
+                            dst[0] += rg.re * ws;
+                            dst[1] += rg.im * ws;
+                            dst[2] += b * ws;
+                        }
+                    }
+                }
+            });
+        }
     } else {
-        // Windowed Overlap-Add (`hann` or `rect`) with strictly positive normalized weights
-        // so both interior and border pixels reconstruct exact identity in neutral mode!
-        let use_hann = window != "rect";
-        let tile_cap = 64usize;
-        let tw = w.min(tile_cap);
-        let th = h.min(tile_cap);
-        let step_x = if use_hann { (tw / 2).max(1) } else { tw };
-        let step_y = if use_hann { (th / 2).max(1) } else { th };
-
-        // Strictly positive half-sample-shifted sine analysis/synthesis window:
-        // win_a(i) = sin(pi*(i+0.5)/N) > 0 everywhere, win_a*win_s = sin^2 (exact COLA Hann!)
-        let win_x: Vec<f64> = (0..tw)
-            .map(|i| {
-                if use_hann {
-                    (std::f64::consts::PI * (i as f64 + 0.5) / tw as f64).sin()
-                } else {
-                    1.0
-                }
-            })
-            .collect();
-        let win_y: Vec<f64> = (0..th)
-            .map(|i| {
-                if use_hann {
-                    (std::f64::consts::PI * (i as f64 + 0.5) / th as f64).sin()
-                } else {
-                    1.0
-                }
-            })
-            .collect();
-
-        let start_x = if use_hann && tw > 1 { -(tw as i32 / 2) } else { 0 };
-        let start_y = if use_hann && th > 1 { -(th as i32 / 2) } else { 0 };
-
-        let mut xs = Vec::new();
-        let mut tx = start_x;
-        while tx < w as i32 {
-            xs.push(tx);
-            tx += step_x as i32;
-        }
-        let mut ys = Vec::new();
-        let mut ty = start_y;
-        while ty < h as i32 {
-            ys.push(ty);
-            ty += step_y as i32;
-        }
-
-        // Local 2-D FFT on small <=64x64 tiles via `dsp::fft_1d`: avoids 1,600+ tiny synchronous
-        // Vulkan GPU submissions per frame (preventing Vulkan driver command-pool bloat & latency).
-        fn fft_2d_local(data: &[C64], tw: usize, th: usize, inverse: bool) -> Vec<C64> {
+        // Non-power-of-two fallback (only hit for tiny frames with w < 64 or h < 64 non-pow2)
+        fn fft_2d_local_f64(data: &[C64], tw: usize, th: usize, inverse: bool) -> Vec<C64> {
             let mut tmp = vec![C64::default(); tw * th];
             for y in 0..th {
                 let row = fft_1d(&data[y * tw..(y + 1) * tw], inverse);
@@ -1119,132 +1919,123 @@ pub fn apply_spectral_damage(
             out
         }
 
-        let mut tile_coords: Vec<(usize, usize, i32, i32)> = Vec::with_capacity(xs.len() * ys.len());
-        for (ti_y, &ty0) in ys.iter().enumerate() {
-            for (ti_x, &tx0) in xs.iter().enumerate() {
-                tile_coords.push((ti_x, ti_y, tx0, ty0));
+        for py in 0..stride_y {
+            let mut bands: Vec<(usize, i32, usize, &mut [[f32; 3]])> = Vec::new();
+            let mut rest = acc.as_mut_slice();
+            let mut cur_y = 0usize;
+            let mut ti_y = py;
+            while ti_y < ys.len() {
+                let ty0 = ys[ti_y];
+                let gy0 = ty0.max(0) as usize;
+                let gy1 = (ty0 + th as i32).clamp(0, h as i32) as usize;
+                if gy1 > gy0 {
+                    let skip = (gy0 - cur_y) * w;
+                    let (_, after_skip) = rest.split_at_mut(skip);
+                    let take = (gy1 - gy0) * w;
+                    let (band_slice, rem) = after_skip.split_at_mut(take);
+                    bands.push((ti_y, ty0, gy0, band_slice));
+                    rest = rem;
+                    cur_y = gy1;
+                }
+                ti_y += stride_y;
             }
-        }
 
-        let tile_results: Vec<(i32, i32, Vec<[f64; 3]>)> = tile_coords
-            .par_iter()
-            .map(|&(ti_x, ti_y, tx0, ty0)| {
-                let tile_seed = mix_hash(&[spec_seed, ti_x as u32, ti_y as u32, 0x5449_4C45]);
+            bands.into_par_iter().for_each(|(ti_y, ty0, gy0, band)| {
                 let mut tile_in = vec![C64::default(); tw * th];
                 let mut tile_rgb = vec![[0.0f64; 3]; tw * th];
-
-                for ch in 0..3usize {
-                    for ly in 0..th {
-                        let sy = (ty0 + ly as i32).clamp(0, h as i32 - 1) as usize;
-                        let wy = win_y[ly];
-                        for lx in 0..tw {
-                            let sx = (tx0 + lx as i32).clamp(0, w as i32 - 1) as usize;
-                            let wa = wy * win_x[lx];
-                            tile_in[ly * tw + lx] = C64::new(orig[sy * w + sx][ch] as f64 * wa, 0.0);
-                        }
-                    }
-
-                    let mut spec = fft_2d_local(&tile_in, tw, th, false);
-                    corrupt_spectrum_2d(
-                        &mut spec,
-                        tw,
-                        th,
-                        mode,
-                        band_low,
-                        band_high,
-                        band_gain,
-                        sector_angle_rad,
-                        sector_half_rad,
-                        phase_scramble,
-                        notch_freq,
-                        mix_hash(&[tile_seed, ch as u32]),
-                    );
-                    let inv = fft_2d_local(&spec, tw, th, true);
-                    for i in 0..(tw * th) {
-                        tile_rgb[i][ch] = inv[i].re;
-                    }
-                }
-                (tx0, ty0, tile_rgb)
-            })
-            .collect();
-
-        let mut acc = vec![[0.0f64; 3]; n_px];
-        let mut wsum = vec![0.0f64; n_px];
-        for (tx0, ty0, tile_rgb) in tile_results {
-            for ly in 0..th {
-                let gy = ty0 + ly as i32;
-                if gy < 0 || gy >= h as i32 {
-                    continue;
-                }
-                let wy = win_y[ly];
-                let row_off = (gy as usize) * w;
-                for lx in 0..tw {
-                    let gx = tx0 + lx as i32;
-                    if gx < 0 || gx >= w as i32 {
+                for (ti_x, &tx0) in xs.iter().enumerate() {
+                    if !tile_has_selected(tx0, ty0) {
                         continue;
                     }
-                    let ws = wy * win_x[lx];
-                    let di = row_off + gx as usize;
-                    let tr = tile_rgb[ly * tw + lx];
-                    acc[di][0] += tr[0] * ws;
-                    acc[di][1] += tr[1] * ws;
-                    acc[di][2] += tr[2] * ws;
-                    wsum[di] += ws * ws;
+                    let tile_seed = mix_hash(&[spec_seed, ti_x as u32, ti_y as u32, 0x5449_4C45]);
+                    for ch in 0..3usize {
+                        for ly in 0..th {
+                            let sy = (ty0 + ly as i32).clamp(0, h as i32 - 1) as usize;
+                            let wy = win_y[ly] as f64;
+                            for lx in 0..tw {
+                                let sx = (tx0 + lx as i32).clamp(0, w as i32 - 1) as usize;
+                                let wa = wy * win_x[lx] as f64;
+                                tile_in[ly * tw + lx] =
+                                    C64::new(src_rgba[sy * w + sx][ch] as f64 * wa, 0.0);
+                            }
+                        }
+                        let mut spec = fft_2d_local_f64(&tile_in, tw, th, false);
+                        spec_plan.corrupt_single_f64(&mut spec, mix_hash(&[tile_seed, ch as u32]));
+                        let inv = fft_2d_local_f64(&spec, tw, th, true);
+                        for i in 0..(tw * th) {
+                            tile_rgb[i][ch] = inv[i].re;
+                        }
+                    }
+                    for ly in 0..th {
+                        let gy_i = ty0 + ly as i32;
+                        if gy_i < 0 || gy_i >= h as i32 {
+                            continue;
+                        }
+                        let wy = win_y[ly] as f64;
+                        let band_row = (gy_i as usize - gy0) * w;
+                        for lx in 0..tw {
+                            let gx_i = tx0 + lx as i32;
+                            if gx_i < 0 || gx_i >= w as i32 {
+                                continue;
+                            }
+                            let ws = wy * win_x[lx] as f64;
+                            let tr = tile_rgb[ly * tw + lx];
+                            let dst = &mut band[band_row + gx_i as usize];
+                            dst[0] += (tr[0] * ws) as f32;
+                            dst[1] += (tr[1] * ws) as f32;
+                            dst[2] += (tr[2] * ws) as f32;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // Parallel normalize + final blend directly in-place (no `rec_rgb` or `orig` clone!)
+    frame
+        .rgba
+        .par_chunks_exact_mut(w)
+        .zip(frame.damage_mask.par_chunks_exact_mut(w))
+        .zip(acc.par_chunks_exact(w))
+        .enumerate()
+        .for_each(|(y, ((rgba_row, dmg_row), acc_row))| {
+            let by = y / COV_CELL;
+            let inv_wy = inv_wsum_y[y];
+            for x in 0..w {
+                if let Some(grid) = sel_grid.as_deref() {
+                    if !grid[by * sel_w + (x / COV_CELL)] {
+                        continue;
+                    }
+                }
+                let inv_w = inv_wy * inv_wsum_x[x];
+                let o = rgba_row[x];
+                let a_px = acc_row[x];
+                let r = if is_neutral {
+                    finite_or(a_px[0] * inv_w, o[0])
+                } else {
+                    finite_or(a_px[0] * inv_w, o[0]).max(0.0)
+                };
+                let g = if is_neutral {
+                    finite_or(a_px[1] * inv_w, o[1])
+                } else {
+                    finite_or(a_px[1] * inv_w, o[1]).max(0.0)
+                };
+                let b = if is_neutral {
+                    finite_or(a_px[2] * inv_w, o[2])
+                } else {
+                    finite_or(a_px[2] * inv_w, o[2]).max(0.0)
+                };
+                rgba_row[x] = [
+                    o[0] + (r - o[0]) * amount,
+                    o[1] + (g - o[1]) * amount,
+                    o[2] + (b - o[2]) * amount,
+                    o[3],
+                ];
+                if !is_neutral {
+                    dmg_row[x] = dmg_row[x].max(amount);
                 }
             }
-        }
-
-        for i in 0..n_px {
-            let inv_w = if wsum[i] > 1e-12 { 1.0 / wsum[i] } else { 1.0 };
-            rec_rgb[i] = [
-                (acc[i][0] * inv_w) as f32,
-                (acc[i][1] * inv_w) as f32,
-                (acc[i][2] * inv_w) as f32,
-            ];
-        }
-    }
-
-    let is_neutral = mode == "neutral";
-    let bw = 16usize;
-    let bh = 16usize;
-    for y in 0..h {
-        let by = (y / bh) as u32;
-        let row = y * w;
-        for x in 0..w {
-            let i = row + x;
-            let selected = coverage >= 0.9999
-                || unit_f32(mix_hash(&[mod_seed, epoch, (x / bw) as u32, by, 0x5350_4356]))
-                    < coverage;
-            if !selected {
-                continue;
-            }
-            let o = orig[i];
-            let r = if is_neutral {
-                finite_or(rec_rgb[i][0], o[0])
-            } else {
-                finite_or(rec_rgb[i][0], o[0]).max(0.0)
-            };
-            let g = if is_neutral {
-                finite_or(rec_rgb[i][1], o[1])
-            } else {
-                finite_or(rec_rgb[i][1], o[1]).max(0.0)
-            };
-            let b = if is_neutral {
-                finite_or(rec_rgb[i][2], o[2])
-            } else {
-                finite_or(rec_rgb[i][2], o[2]).max(0.0)
-            };
-            frame.rgba[i] = [
-                o[0] + (r - o[0]) * amount,
-                o[1] + (g - o[1]) * amount,
-                o[2] + (b - o[2]) * amount,
-                o[3],
-            ];
-            if !is_neutral {
-                frame.damage_mask[i] = frame.damage_mask[i].max(amount);
-            }
-        }
-    }
+        });
 }
 
 #[cfg(test)]

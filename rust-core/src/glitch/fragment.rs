@@ -679,11 +679,11 @@ pub fn apply_fragment(
         });
     }
 
-    // Sanitize premultiplied source pixels so zero-alpha sentinel RGB never leaks through
+    // Sanitize premultiplied source pixels in parallel so zero-alpha sentinel RGB never leaks through
     // unmodified regions, feathered blends, or bilinear gathers (`GLT-027`).
     let src: Vec<[f32; 4]> = frame
         .rgba
-        .iter()
+        .par_iter()
         .map(|&p| {
             let a = if p[3].is_finite() { p[3].clamp(0.0, 1.0) } else { 0.0 };
             if a <= 1e-5 {
@@ -703,26 +703,32 @@ pub fn apply_fragment(
         // ---- Move Fragment mode (ordered compositing, explicit gap fill, zero write races, `GLT-013`) ----
         let mut out = src.clone();
 
-        // Pass 1: apply gap fill to lifted selected source regions
+        // Pass 1: apply gap fill to lifted selected source regions in parallel
         if fill_mode != "source" {
-            for y in 0..h {
-                let row = (y * w) as usize;
-                for x in 0..w {
-                    let idx = row + x as usize;
-                    let rid = region_map.ids[idx];
-                    if rid == INVALID_REGION_ID || specs[rid as usize].is_none() {
-                        continue;
+            let wu = w as usize;
+            out.par_chunks_exact_mut(wu)
+                .zip(frame.damage_mask.par_chunks_exact_mut(wu))
+                .enumerate()
+                .for_each(|(y_u, (out_row, dmg_row))| {
+                    let y = y_u as u32;
+                    let row = y_u * wu;
+                    for x in 0..w {
+                        let xu = x as usize;
+                        let idx = row + xu;
+                        let rid = region_map.ids[idx];
+                        if rid == INVALID_REGION_ID || specs[rid as usize].is_none() {
+                            continue;
+                        }
+                        let fw = region_map.feather_weight(x, y, feather_px);
+                        let w_eff = (amount * fw).clamp(0.0, 1.0);
+                        if w_eff <= 0.0 {
+                            continue;
+                        }
+                        let gap = eval_gap_fill(fill_mode, src[idx], x, y, mod_seed, epoch, &palette);
+                        out_row[xu] = lerp_rgba(src[idx], gap, w_eff);
+                        dmg_row[xu] = dmg_row[xu].max(w_eff);
                     }
-                    let fw = region_map.feather_weight(x, y, feather_px);
-                    let w_eff = (amount * fw).clamp(0.0, 1.0);
-                    if w_eff <= 0.0 {
-                        continue;
-                    }
-                    let gap = eval_gap_fill(fill_mode, src[idx], x, y, mod_seed, epoch, &palette);
-                    out[idx] = lerp_rgba(src[idx], gap, w_eff);
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                }
-            }
+                });
         }
 
         // Pass 2: assemble deterministic z-ordered draw list (including duplicate copies)
@@ -1059,6 +1065,26 @@ fn find_nearest_healthy_region<'a>(
     best.map(|(r, _)| r)
 }
 
+/// Mutable view over a horizontal band of rows `[band_y0 .. band_y0 + band_h)` inside `GlitchFrame`
+/// so disjoint block rows in `apply_block_damage` can execute safely in parallel via Rayon!
+struct BlockBandMut<'a> {
+    w: u32,
+    h: u32,
+    band_y0: u32,
+    out: &'a mut [[f32; 4]],
+    region_ids: &'a mut [u32],
+    damage_mask: &'a mut [f32],
+    displacement: &'a mut [[f32; 2]],
+    block_state: &'a mut [u8],
+}
+
+impl<'a> BlockBandMut<'a> {
+    #[inline]
+    fn local_idx(&self, x: u32, y: u32) -> usize {
+        ((y - self.band_y0) as usize) * (self.w as usize) + (x as usize)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_single_block(
     bx0: u32,
@@ -1069,17 +1095,14 @@ fn execute_single_block(
     block_seed: u32,
     op: BlockOp,
     src: &[[f32; 4]],
-    out: &mut [[f32; 4]],
-    frame: &mut GlitchFrame,
+    band: &mut BlockBandMut<'_>,
     region_map: &RegionMap,
     healthy_indices: &[usize],
-    module: &GlitchModuleInstance,
     mod_seed: u32,
     epoch: u32,
     clock_f: i64,
     history: Option<&HashMap<i64, Vec<[f32; 4]>>>,
-    warned_freeze: &mut bool,
-    warnings: &mut Vec<String>,
+    hit_freeze_no_hist: &mut bool,
     shift_px: f32,
     sev: f32,
     amount: f32,
@@ -1090,11 +1113,11 @@ fn execute_single_block(
     dropout_fill: &str,
     conceal_mode: &str,
     palette: &[[f32; 3]],
-    dct_basis_4: &mut Option<Vec<f64>>,
-    dct_basis_8: &mut Option<Vec<f64>>,
+    dct_basis_4: &[f64],
+    dct_basis_8: &[f64],
 ) {
-    let w = frame.width;
-    let h = frame.height;
+    let w = band.w;
+    let h = band.h;
     let n_px = (w as usize) * (h as usize);
     if bw == 0 || bh == 0 || bx0 >= w || by0 >= h {
         return;
@@ -1130,13 +1153,14 @@ fn execute_single_block(
                 let row = (y * w) as usize;
                 for x in bx0..bx1 {
                     let idx = row + x as usize;
+                    let lidx = band.local_idx(x, y);
                     let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
                     let s = sample_rgba_f32(src, w, h, x as f32 - dx, y as f32 - dy, filter, edge);
-                    out[idx] = lerp_rgba(src[idx], s, w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.displacement[idx] = [dx, dy];
-                    frame.block_state[idx] = 1;
+                    band.out[lidx] = lerp_rgba(src[idx], s, w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.displacement[lidx] = [dx, dy];
+                    band.block_state[lidx] = 1;
                 }
             }
         }
@@ -1191,12 +1215,13 @@ fn execute_single_block(
                     let lx = x - bx0;
                     let sx = (donor_x0 + lx.min(donor_w.saturating_sub(1))).min(w - 1);
                     let idx = row + x as usize;
+                    let lidx = band.local_idx(x, y);
                     let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
-                    out[idx] = lerp_rgba(src[idx], src[srow + sx as usize], w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.displacement[idx] = [disp_x, disp_y];
-                    frame.block_state[idx] = 1;
+                    band.out[lidx] = lerp_rgba(src[idx], src[srow + sx as usize], w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.displacement[lidx] = [disp_x, disp_y];
+                    band.block_state[lidx] = 1;
                 }
             }
         }
@@ -1211,17 +1236,14 @@ fn execute_single_block(
                     block_seed,
                     BlockOp::Conceal,
                     src,
-                    out,
-                    frame,
+                    band,
                     region_map,
                     healthy_indices,
-                    module,
                     mod_seed,
                     epoch,
                     clock_f,
                     history,
-                    warned_freeze,
-                    warnings,
+                    hit_freeze_no_hist,
                     shift_px,
                     sev,
                     amount,
@@ -1241,12 +1263,13 @@ fn execute_single_block(
                 let row = (y * w) as usize;
                 for x in bx0..bx1 {
                     let idx = row + x as usize;
+                    let lidx = band.local_idx(x, y);
                     let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
                     let fill = eval_gap_fill(dropout_fill, src[idx], x, y, mod_seed, epoch, palette);
-                    out[idx] = lerp_rgba(src[idx], fill, w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.block_state[idx] = 1;
+                    band.out[lidx] = lerp_rgba(src[idx], fill, w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.block_state[lidx] = 1;
                 }
             }
         }
@@ -1288,11 +1311,12 @@ fn execute_single_block(
                     let nr = (y_orig + cr).max(0.0) * a;
                     let nb = (y_orig + cb).max(0.0) * a;
                     let ng = (y_orig - k_cr * cr - k_cb * cb).max(0.0) * a;
-                    out[idx] = lerp_rgba(orig, [nr, ng, nb, a], w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.displacement[idx] = [cdx, cdy];
-                    frame.block_state[idx] = 1;
+                    let lidx = band.local_idx(x, y);
+                    band.out[lidx] = lerp_rgba(orig, [nr, ng, nb, a], w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.displacement[lidx] = [cdx, cdy];
+                    band.block_state[lidx] = 1;
                 }
             }
         }
@@ -1300,23 +1324,20 @@ fn execute_single_block(
             let delay = 1 + (hash32(mix_hash(&[block_seed, 31])) % 6) as i64;
             let target_f = clock_f - delay;
             let hist_buf = history.and_then(|hm| lookup_history_frame(hm, target_f, n_px));
-            if hist_buf.is_none() && !*warned_freeze {
-                *warned_freeze = true;
-                warnings.push(format!(
-                    "BlockDamage module '{}' selected freeze op without available history; applying hold-boundary policy",
-                    module.id
-                ));
+            if hist_buf.is_none() {
+                *hit_freeze_no_hist = true;
             }
             for y in by0..by1 {
                 let row = (y * w) as usize;
                 for x in bx0..bx1 {
                     let idx = row + x as usize;
+                    let lidx = band.local_idx(x, y);
                     let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
                     let frozen = hist_buf.map(|b| b[idx]).unwrap_or(src[idx]);
-                    out[idx] = lerp_rgba(src[idx], frozen, w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.block_state[idx] = if hist_buf.is_some() { 1 } else { 2 };
+                    band.out[lidx] = lerp_rgba(src[idx], frozen, w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.block_state[lidx] = if hist_buf.is_some() { 1 } else { 2 };
                 }
             }
         }
@@ -1325,12 +1346,13 @@ fn execute_single_block(
                 let row = (y * w) as usize;
                 for x in bx0..bx1 {
                     let idx = row + x as usize;
+                    let lidx = band.local_idx(x, y);
                     let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
                     let inv_c = invert_premul_linear(src[idx], sev);
-                    out[idx] = lerp_rgba(src[idx], inv_c, w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.block_state[idx] = 1;
+                    band.out[lidx] = lerp_rgba(src[idx], inv_c, w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.block_state[lidx] = 1;
                 }
             }
         }
@@ -1350,7 +1372,6 @@ fn execute_single_block(
                     let mut qrgb = [0.0f32; 3];
                     for ch in 0..3 {
                         let v = (orig[ch] * inv_a).max(0.0);
-                        // Preserve HDR excess above 1.0 while quantizing [0, 1] in perceptual space
                         let base = v.min(1.0);
                         let excess = (v - 1.0).max(0.0);
                         let enc = base.powf(1.0 / 2.2);
@@ -1358,15 +1379,15 @@ fn execute_single_block(
                         let dec = q.powf(2.2) + excess;
                         qrgb[ch] = (v + (dec - v) * sev) * a;
                     }
-                    out[idx] = lerp_rgba(orig, [qrgb[0], qrgb[1], qrgb[2], a], w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.block_state[idx] = 1;
+                    let lidx = band.local_idx(x, y);
+                    band.out[lidx] = lerp_rgba(orig, [qrgb[0], qrgb[1], qrgb[2], a], w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.block_state[lidx] = 1;
                 }
             }
         }
         BlockOp::Noise => {
-            // Seeded within-block structured electronic noise (constant block bias + sub-row structure)
             let blk_bias = signed_f32(mix_hash(&[block_seed, 41])) * 0.20 * sev;
             let amp = 0.35 * sev;
             let tint = sample_palette_linear(palette, unit_f32(mix_hash(&[block_seed, 42])));
@@ -1388,10 +1409,11 @@ fn execute_single_block(
                     let nr = (orig[0] + n_val * (0.5 + 0.5 * tint[0]) * a).max(0.0);
                     let ng = (orig[1] + n_val * (0.5 + 0.5 * tint[1]) * a).max(0.0);
                     let nb = (orig[2] + n_val * (0.5 + 0.5 * tint[2]) * a).max(0.0);
-                    out[idx] = lerp_rgba(orig, [nr, ng, nb, a], w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.block_state[idx] = 1;
+                    let lidx = band.local_idx(x, y);
+                    band.out[lidx] = lerp_rgba(orig, [nr, ng, nb, a], w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.block_state[lidx] = 1;
                 }
             }
         }
@@ -1409,32 +1431,28 @@ fn execute_single_block(
                 let qy = cy + (y as f32 - cy) / scale_f;
                 for x in bx0..bx1 {
                     let idx = row + x as usize;
+                    let lidx = band.local_idx(x, y);
                     let qx = cx + (x as f32 - cx) / scale_f;
                     let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
                     let s = sample_rgba_f32(src, w, h, qx, qy, filter, edge);
-                    out[idx] = lerp_rgba(src[idx], s, w_eff);
-                    frame.region_ids[idx] = block_id;
-                    frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                    frame.displacement[idx] = [x as f32 - qx, y as f32 - qy];
-                    frame.block_state[idx] = 1;
+                    band.out[lidx] = lerp_rgba(src[idx], s, w_eff);
+                    band.region_ids[lidx] = block_id;
+                    band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                    band.displacement[lidx] = [x as f32 - qx, y as f32 - qy];
+                    band.block_state[lidx] = 1;
                 }
             }
         }
         BlockOp::Dct => {
-            // Real 2D DCT-II coefficient corruption reusing `crate::dsp::dct2_*` (§6.1, §13.2)
             let n = if rw.min(rh) <= 4 { 4usize } else { 8usize };
-            let basis = if n == 4 {
-                dct_basis_4.get_or_insert_with(|| dct2_basis(4)).as_slice()
-            } else {
-                dct_basis_8.get_or_insert_with(|| dct2_basis(8)).as_slice()
-            };
+            let basis = if n == 4 { dct_basis_4 } else { dct_basis_8 };
 
             let q_step = (0.04 + 0.36 * sev) as f64;
             let drop_prob = (0.15 + 0.65 * sev).clamp(0.0, 0.95);
             let keep_diag = ((n as f32 * 2.0) * (1.0 - 0.65 * sev)).round().max(1.0) as usize;
             let sign_flip_prob = if sev > 0.55 { (sev - 0.55) * 0.45 } else { 0.0 };
 
-            let mut patch = vec![0.0f64; n * n];
+            let mut patch = [0.0f64; 64];
             let mut ty = 0u32;
             while ty < rh {
                 let mut tx = 0u32;
@@ -1455,11 +1473,10 @@ fn execute_single_block(
                             }
                         }
 
-                        let mut coeffs = dct2_block_forward(&patch, basis, n);
+                        let mut coeffs = dct2_block_forward(&patch[..n * n], basis, n);
                         for v in 0..n {
                             for u in 0..n {
                                 if u == 0 && v == 0 {
-                                    // Keep DC coherent with gentle quantization only at extreme severity
                                     if sev > 0.75 {
                                         let dc_q = q_step * 0.25;
                                         coeffs[0] = (coeffs[0] / dc_q).round() * dc_q;
@@ -1501,15 +1518,16 @@ fn execute_single_block(
                                 break;
                             }
                             let idx = row + x as usize;
+                            let lidx = band.local_idx(x, y);
                             let orig = src[idx];
                             let a = orig[3].clamp(0.0, 1.0);
                             let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
                             let rc = recon_rgb[py * n + px];
                             let res = [rc[0] * a, rc[1] * a, rc[2] * a, a];
-                            out[idx] = lerp_rgba(orig, res, w_eff);
-                            frame.region_ids[idx] = block_id;
-                            frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                            frame.block_state[idx] = 1;
+                            band.out[lidx] = lerp_rgba(orig, res, w_eff);
+                            band.region_ids[lidx] = block_id;
+                            band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                            band.block_state[lidx] = 1;
                         }
                     }
 
@@ -1519,7 +1537,6 @@ fn execute_single_block(
             }
         }
         BlockOp::Conceal => {
-            // Concealment strategies: previous_valid, nearest_neighbor, directional, none (`GLT-017`)
             let prev_hist = if conceal_mode == "previous_valid" || healthy_indices.is_empty() {
                 history.and_then(|hm| lookup_history_frame(hm, clock_f - 1, n_px))
             } else {
@@ -1532,11 +1549,12 @@ fn execute_single_block(
                         let row = (y * w) as usize;
                         for x in bx0..bx1 {
                             let idx = row + x as usize;
+                            let lidx = band.local_idx(x, y);
                             let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
-                            out[idx] = lerp_rgba(src[idx], hbuf[idx], w_eff);
-                            frame.region_ids[idx] = block_id;
-                            frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                            frame.block_state[idx] = 2;
+                            band.out[lidx] = lerp_rgba(src[idx], hbuf[idx], w_eff);
+                            band.region_ids[lidx] = block_id;
+                            band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                            band.block_state[lidx] = 2;
                         }
                     }
                     return;
@@ -1548,12 +1566,13 @@ fn execute_single_block(
                     let row = (y * w) as usize;
                     for x in bx0..bx1 {
                         let idx = row + x as usize;
+                        let lidx = band.local_idx(x, y);
                         let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
                         let fill = eval_gap_fill(dropout_fill, src[idx], x, y, mod_seed, epoch, palette);
-                        out[idx] = lerp_rgba(src[idx], fill, w_eff);
-                        frame.region_ids[idx] = block_id;
-                        frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                        frame.block_state[idx] = 2;
+                        band.out[lidx] = lerp_rgba(src[idx], fill, w_eff);
+                        band.region_ids[lidx] = block_id;
+                        band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                        band.block_state[lidx] = 2;
                     }
                 }
                 return;
@@ -1610,18 +1629,18 @@ fn execute_single_block(
                                 src[row + x as usize]
                             };
                             let idx = row + x as usize;
+                            let lidx = band.local_idx(x, y);
                             let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
-                            out[idx] = lerp_rgba(src[idx], c_px, w_eff);
-                            frame.region_ids[idx] = block_id;
-                            frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                            frame.block_state[idx] = 2;
+                            band.out[lidx] = lerp_rgba(src[idx], c_px, w_eff);
+                            band.region_ids[lidx] = block_id;
+                            band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                            band.block_state[lidx] = 2;
                         }
                     }
                     return;
                 }
             }
 
-            // Default: nearest valid healthy neighbor block, falling back to history or dropout fill (`GLT-017`)
             let cx = bx0 as f32 + rw as f32 * 0.5;
             let cy = by0 as f32 + rh as f32 * 0.5;
             if let Some(nb) = find_nearest_healthy_region(&region_map.regions, healthy_indices, cx, cy) {
@@ -1634,11 +1653,12 @@ fn execute_single_block(
                         let lx = x - bx0;
                         let sx = (nb.x0 + lx.min(nb.w.saturating_sub(1))).min(w - 1);
                         let idx = row + x as usize;
+                        let lidx = band.local_idx(x, y);
                         let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
-                        out[idx] = lerp_rgba(src[idx], src[srow + sx as usize], w_eff);
-                        frame.region_ids[idx] = block_id;
-                        frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                        frame.block_state[idx] = 2;
+                        band.out[lidx] = lerp_rgba(src[idx], src[srow + sx as usize], w_eff);
+                        band.region_ids[lidx] = block_id;
+                        band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                        band.block_state[lidx] = 2;
                     }
                 }
             } else if let Some(hbuf) = prev_hist {
@@ -1646,25 +1666,26 @@ fn execute_single_block(
                     let row = (y * w) as usize;
                     for x in bx0..bx1 {
                         let idx = row + x as usize;
+                        let lidx = band.local_idx(x, y);
                         let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
-                        out[idx] = lerp_rgba(src[idx], hbuf[idx], w_eff);
-                        frame.region_ids[idx] = block_id;
-                        frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                        frame.block_state[idx] = 2;
+                        band.out[lidx] = lerp_rgba(src[idx], hbuf[idx], w_eff);
+                        band.region_ids[lidx] = block_id;
+                        band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                        band.block_state[lidx] = 2;
                     }
                 }
             } else {
-                // All-damaged fallback without history
                 for y in by0..by1 {
                     let row = (y * w) as usize;
                     for x in bx0..bx1 {
                         let idx = row + x as usize;
+                        let lidx = band.local_idx(x, y);
                         let w_eff = (amount * feather_at(x, y)).clamp(0.0, 1.0);
                         let fill = eval_gap_fill(dropout_fill, src[idx], x, y, mod_seed, epoch, palette);
-                        out[idx] = lerp_rgba(src[idx], fill, w_eff);
-                        frame.region_ids[idx] = block_id;
-                        frame.damage_mask[idx] = frame.damage_mask[idx].max(w_eff);
-                        frame.block_state[idx] = 2;
+                        band.out[lidx] = lerp_rgba(src[idx], fill, w_eff);
+                        band.region_ids[lidx] = block_id;
+                        band.damage_mask[lidx] = band.damage_mask[lidx].max(w_eff);
+                        band.block_state[lidx] = 2;
                     }
                 }
             }
@@ -1774,11 +1795,11 @@ pub fn apply_block_damage(
         .map(|(i, _)| i)
         .collect();
 
-    // Sanitize premultiplied source pixels so zero-alpha sentinel RGB never leaks through
-    // unmodified regions, feathered blends, or bilinear gathers (`GLT-027`).
+    // Sanitize premultiplied source pixels in parallel (`GLT-027`) and update `frame.rgba` directly
+    // (eliminates a redundant 33 MB `out` clone!)
     let src: Vec<[f32; 4]> = frame
         .rgba
-        .iter()
+        .par_iter()
         .map(|&p| {
             let a = if p[3].is_finite() { p[3].clamp(0.0, 1.0) } else { 0.0 };
             if a <= 1e-5 {
@@ -1793,18 +1814,13 @@ pub fn apply_block_damage(
             }
         })
         .collect();
-    let mut out = src.clone();
-    let mut warned_freeze = false;
-    let mut dct_basis_4: Option<Vec<f64>> = None;
-    let mut dct_basis_8: Option<Vec<f64>> = None;
+    frame.rgba.copy_from_slice(&src);
 
-    for r in &region_map.regions {
-        if !r.selected || r.area_px == 0 || r.w == 0 || r.h == 0 {
-            continue;
-        }
+    let dct_basis_4 = dct2_basis(4);
+    let dct_basis_8 = dct2_basis(8);
+
+    let process_region = |r: &RegionInfo, band: &mut BlockBandMut<'_>, hit_freeze_no_hist: &mut bool| {
         let block_seed = mix_hash(&[mod_seed, epoch, r.id, 0x424C_4B44]);
-
-        // Optional nested subblock decomposition (e.g., Preset B: 48x24 macroblocks + 8x8 subblocks)
         let split_into_subblocks = sub_px >= 2
             && (r.w > sub_px || r.h > sub_px)
             && unit_f32(mix_hash(&[block_seed, 0x5355_4242])) < 0.50;
@@ -1818,7 +1834,6 @@ pub fn apply_block_damage(
                 while sx < r.w {
                     let sw = sub_px.min(r.w - sx);
                     let sub_seed = mix_hash(&[block_seed, sx, sy, 0x5342_4C4B]);
-                    // Keep ~75% of subblocks damaged and ~25% intact for authentic hierarchical codec texture
                     if unit_f32(mix_hash(&[sub_seed, 7])) < 0.78 {
                         if let Some(op_idx) =
                             select_weighted_index(&weights, mix_hash(&[sub_seed, 0x4F50_5342]))
@@ -1834,17 +1849,14 @@ pub fn apply_block_damage(
                                 sub_seed,
                                 op,
                                 &src,
-                                &mut out,
-                                frame,
+                                band,
                                 &region_map,
                                 &healthy_indices,
-                                module,
                                 mod_seed,
                                 epoch,
                                 clock_f,
                                 history,
-                                &mut warned_freeze,
-                                warnings,
+                                hit_freeze_no_hist,
                                 shift_px,
                                 sev,
                                 amount,
@@ -1855,8 +1867,8 @@ pub fn apply_block_damage(
                                 dropout_fill,
                                 conceal_mode,
                                 &palette,
-                                &mut dct_basis_4,
-                                &mut dct_basis_8,
+                                &dct_basis_4,
+                                &dct_basis_8,
                             );
                         }
                     }
@@ -1878,17 +1890,14 @@ pub fn apply_block_damage(
                 block_seed,
                 op,
                 &src,
-                &mut out,
-                frame,
+                band,
                 &region_map,
                 &healthy_indices,
-                module,
                 mod_seed,
                 epoch,
                 clock_f,
                 history,
-                &mut warned_freeze,
-                warnings,
+                hit_freeze_no_hist,
                 shift_px,
                 sev,
                 amount,
@@ -1899,11 +1908,115 @@ pub fn apply_block_damage(
                 dropout_fill,
                 conceal_mode,
                 &palette,
-                &mut dct_basis_4,
-                &mut dct_basis_8,
+                &dct_basis_4,
+                &dct_basis_8,
             );
         }
-    }
+    };
 
-    frame.rgba = out;
+    let any_freeze_no_hist = if matches!(
+        layout_kind,
+        RegionLayoutKind::RectGrid | RegionLayoutKind::CrossGrid | RegionLayoutKind::Horizontal
+    ) {
+        // Group selected regions into strictly disjoint horizontal row-bands for safe parallel execution
+        let mut row_groups: Vec<(u32, u32, Vec<&RegionInfo>)> = Vec::new();
+        for r in &region_map.regions {
+            if !r.selected || r.area_px == 0 || r.w == 0 || r.h == 0 {
+                continue;
+            }
+            let y0 = r.y0.min(h);
+            let y1 = (r.y0 + r.h).min(h);
+            if y1 <= y0 {
+                continue;
+            }
+            if let Some(last) = row_groups.last_mut() {
+                if last.0 == y0 && last.1 == y1 {
+                    last.2.push(r);
+                    continue;
+                }
+            }
+            row_groups.push((y0, y1, vec![r]));
+        }
+
+        let wu = w as usize;
+        let mut bands: Vec<(Vec<&RegionInfo>, BlockBandMut<'_>)> =
+            Vec::with_capacity(row_groups.len());
+        let mut rest_out = frame.rgba.as_mut_slice();
+        let mut rest_rid = frame.region_ids.as_mut_slice();
+        let mut rest_dmg = frame.damage_mask.as_mut_slice();
+        let mut rest_disp = frame.displacement.as_mut_slice();
+        let mut rest_bst = frame.block_state.as_mut_slice();
+        let mut cur_y = 0u32;
+
+        for (y0, y1, regs) in row_groups {
+            let skip = ((y0 - cur_y) as usize) * wu;
+            let take = ((y1 - y0) as usize) * wu;
+            let (_, o1) = rest_out.split_at_mut(skip);
+            let (s_out, o2) = o1.split_at_mut(take);
+            rest_out = o2;
+            let (_, r1) = rest_rid.split_at_mut(skip);
+            let (s_rid, r2) = r1.split_at_mut(take);
+            rest_rid = r2;
+            let (_, d1) = rest_dmg.split_at_mut(skip);
+            let (s_dmg, d2) = d1.split_at_mut(take);
+            rest_dmg = d2;
+            let (_, p1) = rest_disp.split_at_mut(skip);
+            let (s_disp, p2) = p1.split_at_mut(take);
+            rest_disp = p2;
+            let (_, b1) = rest_bst.split_at_mut(skip);
+            let (s_bst, b2) = b1.split_at_mut(take);
+            rest_bst = b2;
+            cur_y = y1;
+            bands.push((
+                regs,
+                BlockBandMut {
+                    w,
+                    h,
+                    band_y0: y0,
+                    out: s_out,
+                    region_ids: s_rid,
+                    damage_mask: s_dmg,
+                    displacement: s_disp,
+                    block_state: s_bst,
+                },
+            ));
+        }
+
+        bands
+            .into_par_iter()
+            .map(|(regs, mut band)| {
+                let mut hit = false;
+                for r in regs {
+                    process_region(r, &mut band, &mut hit);
+                }
+                hit
+            })
+            .reduce(|| false, |a, b| a || b)
+    } else {
+        let mut hit = false;
+        let mut full_band = BlockBandMut {
+            w,
+            h,
+            band_y0: 0,
+            out: frame.rgba.as_mut_slice(),
+            region_ids: frame.region_ids.as_mut_slice(),
+            damage_mask: frame.damage_mask.as_mut_slice(),
+            displacement: frame.displacement.as_mut_slice(),
+            block_state: frame.block_state.as_mut_slice(),
+        };
+        for r in &region_map.regions {
+            if !r.selected || r.area_px == 0 || r.w == 0 || r.h == 0 {
+                continue;
+            }
+            process_region(r, &mut full_band, &mut hit);
+        }
+        hit
+    };
+
+    if any_freeze_no_hist {
+        warnings.push(format!(
+            "BlockDamage module '{}' selected freeze op without available history; applying hold-boundary policy",
+            module.id
+        ));
+    }
 }

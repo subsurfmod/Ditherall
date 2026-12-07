@@ -52,6 +52,7 @@ local EFFECT_SEARCH_TAGS = {
     ChromaticAberration = "chromatic aberration rgb split lens fringe analog color bleed prism",
     GlitchSlice         = "glitch slice tear digital corrupt databend shift",
     AdvancedGlitch      = "glitch cyberpunk signal injection macroblock datamosh overload blackout disintegrate reveal hud corrupt fragment packet loss static desync spectral bit damage raster",
+    Blackwall           = "blackwall gateway cyberpunk 2077 canto songbird kiroshi prism crimson plasma fire neural breach silhouette corruption firewall spires magenta",
     VhsWarp             = "vhs analog color bleed tape tracking wobble static noise retro video",
     VhsOverlay          = "vhs overlay osd camcorder vcr timestamp date rec play timecode battery viewfinder retro tape",
     ScreenShake         = "screen shake camera skew shear wobble handheld earthquake impact rolling shutter motion blur tilt",
@@ -742,11 +743,13 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
                     end
                 end
             elseif sel_item.group == "motion" then
-                if UI.button("lib_det_mp", UI.truncate(UI.fonts.xs, "+ Apply Motion Recipe", math.max(0, iw - 20)), ix + 6, by, iw - 12, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
+                local mp_lbl = UI.fit_label(UI.fonts.xs, iw - 20, "+ Apply Motion Recipe", "+ Apply Recipe", "+ Apply")
+                if UI.button("lib_det_mp", mp_lbl, ix + 6, by, iw - 12, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
                     commit_item(sel_item, target, dispatch)
                 end
             else
-                if UI.button("lib_det_add", UI.truncate(UI.fonts.xs, "+ Add to Target", math.max(0, iw - 20)), ix + 6, by, iw - 12, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
+                local add_lbl = UI.fit_label(UI.fonts.xs, iw - 20, "+ Add to Target", "+ Add Effect", "+ Add")
+                if UI.button("lib_det_add", add_lbl, ix + 6, by, iw - 12, 22, { primary = true, disabled = not target_ok, tooltip = disable_tip, font = UI.fonts.xs, align = "center" }) then
                     commit_item(sel_item, target, dispatch)
                 end
             end

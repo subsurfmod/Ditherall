@@ -3,6 +3,7 @@
 -- Authoritative Rust Core via LuaJIT FFI (`libdither_core.so`) + `.dith` v3 atomic persistence & recovery.
 
 local Bridge      = require("lib.ffi_bridge")
+local AudioEngine = require("lib.audio_engine")
 local UI          = require("lib.ui")
 local Dialogs     = require("lib.dialogs")
 local json        = require("lib.json")
@@ -147,20 +148,43 @@ local function apply_prefs_live(prefs)
         if prefs.general.tooltip_delay ~= nil then
             UI.tooltip_delay = math.max(0.0, math.min(2.0, tonumber(prefs.general.tooltip_delay) or 0.45))
         end
+        state.toast_duration = math.max(1.0, math.min(10.0, tonumber(prefs.general.toast_duration_sec) or 3.0))
     end
     if prefs.appearance then
-        UI.apply_theme(prefs.appearance.theme or "dark", prefs.appearance.high_contrast == true)
-        if prefs.appearance.ui_scale then
-            UI.set_scale(prefs.appearance.ui_scale)
-        end
+        UI.apply_theme(prefs.appearance.theme or "dark", prefs.appearance.high_contrast == true, prefs.appearance.accent_preset or "theme")
+        local eff_scale = (tonumber(prefs.appearance.ui_scale) or 1.0) * (tonumber(prefs.appearance.font_scale) or 1.0)
+        UI.set_scale(eff_scale)
         UI.compact_spacing = (prefs.appearance.compact_spacing == true)
         UI.reduce_motion = (prefs.appearance.reduce_motion == true)
         if prefs.appearance.tooltip_delay ~= nil then
             UI.tooltip_delay = math.max(0.0, math.min(2.0, tonumber(prefs.appearance.tooltip_delay) or 0.45))
         end
+        if love.window and love.window.setVSync and prefs.appearance.vsync_mode then
+            local vs = (prefs.appearance.vsync_mode == "off" and 0) or (prefs.appearance.vsync_mode == "adaptive" and -1) or 1
+            pcall(love.window.setVSync, vs)
+        end
     end
     if prefs.tooltip_delay ~= nil then
         UI.tooltip_delay = math.max(0.0, math.min(2.0, tonumber(prefs.tooltip_delay) or 0.45))
+    end
+    if prefs.audio then
+        AudioEngine.configure(prefs.audio, false)
+        state.audio_info = AudioEngine.get_info()
+    end
+    if prefs.cache then
+        state.auto_cache = (prefs.cache.bg_cache_enabled ~= false)
+        state.cache_idle_delay = math.max(0.1, (tonumber(prefs.cache.bg_cache_idle_ms) or 450) / 1000.0)
+    end
+    if prefs.shortcuts then
+        UI.invert_scroll_v = (prefs.shortcuts.invert_scroll_v == true)
+        UI.invert_scroll_h = (prefs.shortcuts.invert_scroll_h == true)
+        UI.slider_sensitivity = tonumber(prefs.shortcuts.slider_sensitivity) or 1.0
+        UI.fine_drag_multiplier = tonumber(prefs.shortcuts.fine_drag_multiplier) or 0.15
+    end
+    if prefs.export then
+        if prefs.export.default_crf then Deliver.crf = tonumber(prefs.export.default_crf) or Deliver.crf end
+        if prefs.export.default_image_quality then Deliver.img_quality = tonumber(prefs.export.default_image_quality) or Deliver.img_quality end
+        if prefs.export.hardware_encoder then Deliver.precomp_hw = prefs.export.hardware_encoder end
     end
     if prefs.animation then
         state.default_interp = prefs.animation.default_easing or prefs.animation.default_interp or "EaseInOut"
@@ -169,13 +193,11 @@ local function apply_prefs_live(prefs)
     end
     if prefs.playback then
         local q = prefs.playback.preview_quality or "auto"
-        local cap = tonumber(prefs.playback.preview_max_width)
-        if not cap then
-            if q == "full" then cap = 1920
-            elseif q == "half" then cap = 640
-            elseif q == "quarter" then cap = 360
-            else cap = 960 end
-        end
+        local cap = tonumber(prefs.playback.drag_proxy_max_w) or tonumber(prefs.playback.preview_max_width)
+        if q == "full" then cap = 1920
+        elseif q == "half" then cap = 640
+        elseif q == "quarter" then cap = 360
+        elseif not cap then cap = 960 end
         state.preview_max_width = cap
         if state.bridge and state.bridge.set_preview_cap then
             state.bridge:set_preview_cap(cap)
@@ -183,6 +205,9 @@ local function apply_prefs_live(prefs)
         if state.bridge and state.bridge.get_gpu_info then
             state.gpu_info = state.bridge:get_gpu_info()
         end
+    end
+    if state.bridge and state.bridge.get_cache_stats then
+        state.cache_stats = state.bridge:get_cache_stats()
     end
 end
 
@@ -251,33 +276,53 @@ local function resolve_canonical_target(nle, target)
             breadcrumb = target.breadcrumb or "Sequence > Master FX",
         }
     elseif sc == "track" then
-        for _, tr in ipairs(nle.tracks or {}) do
-            if tr.id == oid then
-                tr.effects = tr.effects or {}
-                return {
-                    primary_effects = tr.effects,
-                    scope = "track",
-                    owner_id = tr.id,
-                    breadcrumb = target.breadcrumb or ("Sequence > Track " .. tostring(tr.name or tr.id)),
-                }
+        local function find_tr_rec(tlist)
+            for _, tr in ipairs(tlist or {}) do
+                if tr.id == oid then return tr end
+                for _, cl in ipairs(tr.clips or {}) do
+                    if type(cl.nested_tracks) == "table" and #cl.nested_tracks > 0 then
+                        local hit = find_tr_rec(cl.nested_tracks)
+                        if hit then return hit end
+                    end
+                end
             end
+            return nil
+        end
+        local tr = find_tr_rec(nle.tracks)
+        if tr then
+            tr.effects = tr.effects or {}
+            return {
+                primary_effects = tr.effects,
+                scope = "track",
+                owner_id = tr.id,
+                breadcrumb = target.breadcrumb or ("Sequence > Track " .. tostring(tr.name or tr.id)),
+            }
         end
         return nil, "Target track (id=" .. tostring(oid) .. ") no longer exists."
     elseif sc == "clip" or sc == "video_clip" then
         local cid = tonumber(target.clip_id) or oid
-        for _, tr in ipairs(nle.tracks or {}) do
-            for _, cl in ipairs(tr.clips or {}) do
-                if cl.id == cid then
-                    cl.effects = cl.effects or {}
-                    return {
-                        primary_effects = cl.effects,
-                        scope = "clip",
-                        owner_id = cl.id,
-                        clip_id = cl.id,
-                        breadcrumb = target.breadcrumb or ("Sequence > " .. tostring(tr.name or "V1") .. " > " .. tostring(cl.name or "Clip")),
-                    }
+        local function find_cl_rec(tlist)
+            for _, tr in ipairs(tlist or {}) do
+                for _, cl in ipairs(tr.clips or {}) do
+                    if cl.id == cid then return cl, tr end
+                    if type(cl.nested_tracks) == "table" and #cl.nested_tracks > 0 then
+                        local hcl, htr = find_cl_rec(cl.nested_tracks)
+                        if hcl then return hcl, htr end
+                    end
                 end
             end
+            return nil, nil
+        end
+        local cl, tr = find_cl_rec(nle.tracks)
+        if cl then
+            cl.effects = cl.effects or {}
+            return {
+                primary_effects = cl.effects,
+                scope = "clip",
+                owner_id = cl.id,
+                clip_id = cl.id,
+                breadcrumb = target.breadcrumb or ("Sequence > " .. tostring(tr and tr.name or "V1") .. " > " .. tostring(cl.name or "Clip")),
+            }
         end
         return nil, "Target clip (id=" .. tostring(cid) .. ") no longer exists."
     elseif sc == "image_legacy" then
@@ -412,7 +457,7 @@ local function commit_nle_live(label)
     end
 end
 
-local function switch_workspace(ws)
+local function switch_workspace(ws, skip_auto_sync)
     -- ANI-01 / A25: Route legacy "motion" workspace or "video_anim" seamlessly into Video's integrated Animation dock!
     if ws == "motion" or ws == "video_anim" then
         VideoWS.bottom_tab = "drivers"
@@ -438,9 +483,96 @@ local function switch_workspace(ws)
     if ws == "image" or ws == "video" then
         state.last_editor_tab = ws
     end
+    local prev_ws = state.workspace_tab
     state.workspace_tab = ws
     state.playing = false
     if state.bridge then
+        local cur_f = (state.status and state.status.current_frame) or 0
+        if (not skip_auto_sync) and ws == "image" and prev_ws == "video" and state.nle then
+            -- Two-way sync VIDEO -> IMAGE: open the selected (or playhead/first) timeline clip's linked composition!
+            local focus_clip = nil
+            for _, tr in ipairs(state.nle.tracks or {}) do
+                for _, cl in ipairs(tr.clips or {}) do
+                    if cl.id == KTimeline.selected_clip_id then focus_clip = cl; break end
+                end
+                if focus_clip then break end
+            end
+            if not focus_clip then
+                for _, tr in ipairs(state.nle.tracks or {}) do
+                    for _, cl in ipairs(tr.clips or {}) do
+                        local dur = math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
+                        local st_f = cl.timeline_start or 0
+                        if cur_f >= st_f and cur_f < st_f + dur then focus_clip = cl; break end
+                    end
+                    if focus_clip then break end
+                end
+            end
+            if not focus_clip then
+                for _, tr in ipairs(state.nle.tracks or {}) do
+                    if tr.clips and tr.clips[1] then focus_clip = tr.clips[1]; break end
+                end
+            end
+            if focus_clip then
+                if focus_clip.source_comp_id and focus_clip.source_comp_id ~= "" then
+                    local cid = focus_clip.source_comp_id
+                    state.bridge:composition_command({
+                        op = "select_comp",
+                        comp_id = cid,
+                        clip_id = focus_clip.id,
+                        frame = cur_f,
+                    })
+                    ImageWS.closed_comp_ids[cid] = nil
+                    local ref = state.selected_fx_ref
+                    if ref and ref.comp_id == cid then
+                        if ref.scope == "comp_master" or ref.scope == "image_master" then
+                            ImageWS.selected_layer_id = "master"
+                        elseif (ref.scope == "comp_layer" or ref.scope == "image_layer") and ref.owner_id and ref.owner_id > 0 then
+                            ImageWS.selected_layer_id = ref.owner_id
+                        else
+                            ImageWS.selected_layer_id = nil
+                        end
+                    else
+                        ImageWS.selected_layer_id = nil
+                    end
+                elseif focus_clip.path and focus_clip.path ~= ""
+                    and not tostring(focus_clip.name or ""):match("%(Original%)$")
+                    and not tostring(focus_clip.name or ""):match("%(Snapshot%)$")
+                then
+                    local lres = state.bridge:composition_command({
+                        op = "link_clip_to_comp",
+                        clip_id = focus_clip.id,
+                        frame = cur_f,
+                    })
+                    if lres and lres.ok and lres.comp_id then
+                        ImageWS.closed_comp_ids[lres.comp_id] = nil
+                        ImageWS.selected_layer_id = nil
+                    end
+                end
+            end
+        elseif (not skip_auto_sync) and ws == "video" and prev_ws == "image" and state.nle then
+            -- Two-way sync IMAGE -> VIDEO: auto-select the timeline clip linked to the active Image composition!
+            local active_cid = (state.nle.image_doc and state.nle.image_doc.comp_id) or state.nle.active_comp_id
+            if active_cid and active_cid ~= "" then
+                for ti, tr in ipairs(state.nle.tracks or {}) do
+                    local matched = false
+                    for _, cl in ipairs(tr.clips or {}) do
+                        if cl.source_comp_id == active_cid then
+                            KTimeline.selected_clip_id = cl.id
+                            KTimeline.selected_track_idx = ti
+                            KTimeline.selected_scope = "clip"
+                            Inspector.source_expanded = true
+                            if state.selected_fx_ref then
+                                state.selected_fx_ref.comp_id = active_cid
+                                state.selected_fx_ref.clip_id = cl.id
+                            end
+                            matched = true
+                            break
+                        end
+                    end
+                    if matched then break end
+                end
+            end
+        end
         if ws == "video" then
             state.bridge:set_workspace_mode(true)
         elseif ws == "image" then
@@ -619,13 +751,15 @@ local function do_open_project_path(path)
     if not path or path == "" then return end
     local res = state.bridge:load_project_dith(path)
     if res and res.ok then
+        ImageWS.closed_comp_ids = {}
         ImageWS.selected_layer_id = nil
         KTimeline.selected_clip_id = nil
+        VideoWS.source_item = nil
         state.selected_fx_id = nil
         state.selected_fx_ref = nil
         refresh_state(false)
         refresh_home_lists()
-        switch_workspace(res.workspace_tab or "image")
+        switch_workspace(res.workspace_tab or "image", true)
         local note = "Opened " .. (res.title or path)
         if res.migrated_from_version then
             note = note .. " (migrated from v" .. tostring(res.migrated_from_version) .. " — save as .dith)"
@@ -667,8 +801,10 @@ dispatch = function(action, payload)
             end
             local res = state.bridge:new_project_from_template(req)
             if res and res.ok then
+                ImageWS.closed_comp_ids = {}
                 ImageWS.selected_layer_id = nil
                 KTimeline.selected_clip_id = res.clip_id or nil
+                VideoWS.source_item = nil
                 KTimeline.selected_scope = "clip"
                 state.selected_fx_id = nil
                 state.selected_anim_prop = nil
@@ -678,7 +814,7 @@ dispatch = function(action, payload)
                     state.nle.loop_work_area = (state.prefs.animation.loop_preview_default ~= false)
                     state.bridge:set_nle(state.nle)
                 end
-                switch_workspace(res.workspace or "image")
+                switch_workspace(res.workspace or "image", true)
                 notify("Created " .. tostring(res.title or "Project"))
             else
                 notify("Create failed: " .. tostring(res and res.error), true)
@@ -700,6 +836,35 @@ dispatch = function(action, payload)
         do_save_project(true, nil)
     elseif action == "project.save_then" then
         do_save_project(false, payload)
+    elseif action == "project.close" then
+        local has_proj = state.status and (state.status.has_user_media or (state.status.project_path and state.status.project_path ~= ""))
+        if not has_proj and not is_dirty then
+            switch_workspace("home")
+        else
+            local proj_title = (state.status and state.status.title and state.status.title ~= "") and state.status.title or "Untitled"
+            Modals.request_dirty_guard(is_dirty, "You have unsaved changes in \"" .. proj_title .. "\".", function()
+                state.playing = false
+                state.buffering_play = false
+                if state.bridge then
+                    state.bridge:clear_preview_cache()
+                    state.bridge:new_project_from_template({ template = "close" })
+                end
+                ImageWS.closed_comp_ids = {}
+                ImageWS.selected_layer_id = nil
+                ImageWS.comp_overflow_open = false
+                KTimeline.selected_clip_id = nil
+                VideoWS.source_item = nil
+                state.selected_fx_id = nil
+                state.selected_fx_ref = nil
+                state.selected_anim_prop = nil
+                state.cross_tab_assets = {}
+                ImageWS.reset_view()
+                refresh_state(false)
+                refresh_home_lists()
+                switch_workspace("home")
+                notify("Closed " .. proj_title)
+            end)
+        end
     elseif action == "project.collect" then
         local dir, err = Dialogs.select_directory("Choose Destination Folder for Collected Project")
         if err then UI.show_error_dialog("Collect Files Failed", err, { retry_action = "project.collect" })
@@ -717,9 +882,10 @@ dispatch = function(action, payload)
     elseif action == "recovery.restore" and payload then
         local res = state.bridge:recover_session(payload.latest_snapshot_path)
         if res and res.ok then
+            ImageWS.closed_comp_ids = {}
             refresh_state(false)
             refresh_home_lists()
-            switch_workspace(res.workspace_tab or "image")
+            switch_workspace(res.workspace_tab or "image", true)
             notify("Recovered unsaved session: " .. tostring(res.title or "Untitled") .. " (save as .dith!)")
         else
             UI.show_error_dialog("Recovery Failed", tostring(res and res.error or "Unable to restore session snapshot."), { retry_action = "recovery.restore", retry_payload = payload })
@@ -737,10 +903,39 @@ dispatch = function(action, payload)
 
     -- Media Open / Import / Relink (FU-08 / FU-T21: full readable copyable error dialog on failure!)
     elseif action == "media.open_image" then
-        local path, err = Dialogs.open_file("Open Image", "Images", "*.png *.jpg *.jpeg *.webp *.bmp *.hdr *.exr")
+        local path, err = Dialogs.open_file("Open Image / GIF", "Images & GIFs", "*.png *.jpg *.jpeg *.gif *.webp *.bmp *.hdr *.exr")
         if err then UI.show_error_dialog("Import Failed", err, { retry_action = "media.open_image" })
         elseif path then
-            if state.bridge:load_image(path) then
+            -- Animated GIFs belong in the Video Editor timeline so they actually play frame-by-frame!
+            if Dialogs.is_video_path(path) then
+                local has_clips = false
+                for _, tr in ipairs((state.nle and state.nle.tracks) or {}) do
+                    if tr.clips and #tr.clips > 0 then has_clips = true; break end
+                end
+                local ok_gif = false
+                if not has_clips then
+                    ok_gif = state.bridge:load_video(path, state.preview_max_width)
+                else
+                    local end_f = (state.status and state.status.nle_total_frames) or 0
+                    ok_gif = state.bridge:nle_add_clip(0, path, end_f) > 0
+                end
+                if ok_gif then
+                    refresh_state(false)
+                    local tr1 = state.nle and state.nle.tracks and state.nle.tracks[1]
+                    if tr1 and tr1.clips and #tr1.clips > 0 then
+                        KTimeline.selected_clip_id = tr1.clips[#tr1.clips].id
+                        KTimeline.selected_track_idx = 1
+                        KTimeline.selected_scope = "clip"
+                    end
+                    local fname = path:match("([^/\\]+)$") or path
+                    record_cross_tab_asset(fname, path, "video", (state.status and state.status.title) or "Video Tab", (state.status and state.status.active_comp_id) or "")
+                    switch_workspace("video")
+                    notify("Opened animated GIF in Video Editor: " .. fname)
+                else
+                    refresh_state(true)
+                    UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to open GIF: " .. tostring(path))), { retry_action = "media.open_image" })
+                end
+            elseif state.bridge:load_image(path) then
                 ImageWS.selected_layer_id = nil
                 state.selected_fx_id = nil
                 state.selected_fx_ref = nil
@@ -755,7 +950,7 @@ dispatch = function(action, payload)
                 if cid then ImageWS.closed_comp_ids[cid] = nil end
                 local fname = path:match("([^/\\]+)$") or path
                 record_cross_tab_asset(fname, path, "image", (state.status and state.status.title) or fname, cid or "")
-                switch_workspace("image")
+                switch_workspace("image", true)
                 notify("Opened " .. fname)
             else
                 refresh_state(true)
@@ -766,32 +961,58 @@ dispatch = function(action, payload)
         local path, err = Dialogs.open_file("Import Video / Image to Timeline", "Media", "*.mp4 *.mkv *.mov *.webm *.avi *.gif *.png *.jpg *.jpeg *.webp")
         if err then UI.show_error_dialog("Import Failed", err, { retry_action = "media.import_video" })
         elseif path then
+            local active_pc = nil
+            if state.workspace_tab == "video" and KTimeline.get_active_precomp and state.nle then
+                local _, pc = KTimeline.get_active_precomp(state.nle)
+                active_pc = pc
+            end
+            if active_pc then
+                dispatch("nle.append_clip_path", path)
+                local fname = path:match("([^/\\]+)$") or path
+                record_cross_tab_asset(fname, path, Dialogs.is_video_path(path) and "video" or "image", (state.status and state.status.title) or "Pre-Comp", (state.status and state.status.active_comp_id) or "")
+                notify("Imported " .. fname .. " into " .. tostring(active_pc.name or "Pre-Comp"))
+                return { ok = true }
+            end
             local has_clips = false
             for _, tr in ipairs((state.nle and state.nle.tracks) or {}) do
                 if tr.clips and #tr.clips > 0 then has_clips = true; break end
             end
             local ok_add
             local added_clip_id = nil
+            local target_ti = math.max(1, math.min(#((state.nle and state.nle.tracks) or {}), KTimeline.selected_track_idx or 1))
+            local target_tr = state.nle and state.nle.tracks and state.nle.tracks[target_ti]
+            if target_tr and target_tr.locked then target_ti = 1; target_tr = state.nle.tracks[1] end
             if not has_clips and Dialogs.is_video_path(path) then
                 ok_add = state.bridge:load_video(path, state.preview_max_width)
             else
-                local end_f = (state.status and has_clips and state.status.nle_total_frames) or 0
-                added_clip_id = state.bridge:nle_add_clip(0, path, end_f)
+                local end_f = 0
+                if target_tr and target_tr.clips then
+                    for _, cl in ipairs(target_tr.clips) do
+                        local e = (cl.timeline_start or 0) + math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
+                        if e > end_f then end_f = e end
+                    end
+                else
+                    end_f = (state.status and has_clips and state.status.nle_total_frames) or 0
+                end
+                added_clip_id = state.bridge:nle_add_clip(math.max(0, target_ti - 1), path, end_f)
                 ok_add = added_clip_id > 0
             end
             if ok_add then
                 refresh_state(false)
+                local dst_tr = state.nle and state.nle.tracks and (state.nle.tracks[target_ti] or state.nle.tracks[1])
+                local new_cid = added_clip_id or (dst_tr and dst_tr.clips and #dst_tr.clips > 0 and dst_tr.clips[#dst_tr.clips].id) or nil
+                if new_cid then
+                    KTimeline.selected_clip_id = new_cid
+                    KTimeline.selected_track_idx = target_ti
+                    KTimeline.selected_scope = "clip"
+                end
                 local fname = path:match("([^/\\]+)$") or path
                 record_cross_tab_asset(fname, path, Dialogs.is_video_path(path) and "video" or "image", (state.status and state.status.title) or "Video Tab", (state.status and state.status.active_comp_id) or "")
                 -- Honor `editor.link_audio_on_import == false` preference cleanly
                 if state.prefs and state.prefs.editor and state.prefs.editor.link_audio_on_import == false then
-                    local tr1 = state.nle and state.nle.tracks and state.nle.tracks[1]
-                    if tr1 and tr1.clips and #tr1.clips > 0 then
-                        local cid = added_clip_id or tr1.clips[#tr1.clips].id
-                        if cid then
-                            state.bridge:nle_command({ op = "unlink", track_id = tr1.id, clip_id = cid })
-                            refresh_state(false)
-                        end
+                    if dst_tr and new_cid then
+                        state.bridge:nle_command({ op = "unlink", track_id = dst_tr.id, clip_id = new_cid })
+                        refresh_state(false)
                     end
                 end
                 switch_workspace("video")
@@ -802,7 +1023,7 @@ dispatch = function(action, payload)
             end
         end
     elseif action == "media.import_bin" then
-        local path, err = Dialogs.open_file("Import Asset to Project Bin", "Media", "*.png *.jpg *.jpeg *.webp *.mp4 *.mkv *.mov *.webm *.wav *.mp3 *.flac")
+        local path, err = Dialogs.open_file("Import Asset to Project Bin", "Media", "*.png *.jpg *.jpeg *.gif *.webp *.mp4 *.mkv *.mov *.webm *.avi *.m4v *.flv *.wav *.mp3 *.flac")
         if err then UI.show_error_dialog("Import Failed", err, { retry_action = "media.import_bin" })
         elseif path then
             local res = state.bridge:composition_command({ op = "import_bin_asset", path = path })
@@ -820,10 +1041,32 @@ dispatch = function(action, payload)
         local fname = path:match("([^/\\]+)$") or path
         if payload.target == "video" then
             state.bridge:composition_command({ op = "import_bin_asset", path = path })
-            local end_f = (state.status and state.status.nle_total_frames) or 0
-            local cid_new = state.bridge:nle_add_clip(0, path, end_f)
-            refresh_state(false)
-            notify((cid_new and cid_new > 0) and ("Cross-imported '" .. fname .. "' to Video timeline") or ("Added '" .. fname .. "' to Project Bin"))
+            local active_pc = nil
+            if KTimeline.get_active_precomp and state.nle then
+                local _, pc = KTimeline.get_active_precomp(state.nle)
+                active_pc = pc
+            end
+            if active_pc then
+                dispatch("nle.append_clip_path", path)
+                notify("Cross-imported '" .. fname .. "' into " .. tostring(active_pc.name or "Pre-Comp"))
+            else
+                local tracks = (state.nle and state.nle.tracks) or {}
+                local target_ti = math.max(1, math.min(#tracks, KTimeline.selected_track_idx or 1))
+                local target_tr = tracks[target_ti]
+                if target_tr and target_tr.locked then target_ti = 1; target_tr = tracks[1] end
+                local end_f = 0
+                for _, cl in ipairs((target_tr and target_tr.clips) or {}) do
+                    local e = (cl.timeline_start or 0) + math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
+                    if e > end_f then end_f = e end
+                end
+                local cid_new = state.bridge:nle_add_clip(math.max(0, target_ti - 1), path, end_f)
+                refresh_state(false)
+                if cid_new and cid_new > 0 then
+                    KTimeline.set_single_selection(cid_new, target_ti)
+                    KTimeline.selected_scope = "clip"
+                end
+                notify((cid_new and cid_new > 0) and ("Cross-imported '" .. fname .. "' to V" .. tostring(target_ti)) or ("Added '" .. fname .. "' to Project Bin"))
+            end
         else
             local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = "media", path = path })
             if res and res.ok then
@@ -835,6 +1078,60 @@ dispatch = function(action, payload)
                 refresh_state(false)
                 notify("Imported '" .. fname .. "' into Project Bin")
             end
+        end
+    elseif action == "stage.open_dialog" then
+        local nle = state.nle
+        local st = state.status or {}
+        local doc = nle and nle.image_doc
+        local cur_w, cur_h
+        if state.workspace_tab == "image" and doc and doc.canvas_width and doc.canvas_width > 0 then
+            cur_w, cur_h = doc.canvas_width, doc.canvas_height
+        else
+            cur_w = (nle and nle.width and nle.width > 0 and nle.width) or st.out_w or 1920
+            cur_h = (nle and nle.height and nle.height > 0 and nle.height) or st.out_h or 1080
+        end
+        -- Resolve native media dimensions (from selected/first clip or primary asset) for Match Media preset
+        local med_w, med_h = nil, nil
+        if nle then
+            for _, tr in ipairs(nle.tracks or {}) do
+                for _, cl in ipairs(tr.clips or {}) do
+                    if cl.id == KTimeline.selected_clip_id and cl.source_width and cl.source_width > 0 then
+                        med_w, med_h = cl.source_width, cl.source_height
+                        break
+                    end
+                    if not med_w and cl.source_width and cl.source_width > 0 and cl.clip_kind ~= "text" then
+                        med_w, med_h = cl.source_width, cl.source_height
+                    end
+                end
+            end
+            if not med_w and nle.assets and nle.assets[1] and nle.assets[1].width and nle.assets[1].width > 0 then
+                med_w, med_h = nle.assets[1].width, nle.assets[1].height
+            end
+        end
+        Modals.open_stage_size(cur_w, cur_h, med_w, med_h)
+    elseif action == "stage.resize" and type(payload) == "table" then
+        local req_w = math.floor(tonumber(payload.width) or 0)
+        local req_h = math.floor(tonumber(payload.height) or 0)
+        local keep = (payload.keep_media_size ~= false)
+        local cid = (state.nle and state.nle.image_doc and state.nle.image_doc.comp_id) or (state.nle and state.nle.active_comp_id) or ""
+        local res = state.bridge:composition_command({
+            op = "resize_stage",
+            width = req_w,
+            height = req_h,
+            keep_media_size = keep,
+            comp_id = cid,
+        })
+        if res and res.ok then
+            -- Refresh Video viewport preview cap to match the new stage width cleanly
+            local div = math.max(1, math.min(4, math.floor(tonumber(VideoWS.res_div) or 2)))
+            local cap_w = math.max(240, math.min(4096, math.floor((res.width or req_w) / div + 0.5)))
+            state.preview_max_width = state.bridge:set_preview_cap(cap_w)
+            ImageWS.fit_mode = true
+            VideoWS.fit_mode = true
+            refresh_state(false)
+            notify(string.format("Stage resized to %dx%d (%s)", res.width or req_w, res.height or req_h, keep and "media kept 1:1" or "media fit to stage"))
+        else
+            notify(tostring(res and res.error or "Failed to resize stage"), true)
         end
     elseif action == "video.set_viewport_res" and payload then
         local div = math.max(1, math.min(4, math.floor(tonumber(payload) or 2)))
@@ -863,12 +1160,23 @@ dispatch = function(action, payload)
         end
 
     -- Image Layers & Shared Compositions (All 9 Layer Types: image, text, shape, solid, gradient, generator, adjustment, group, null)
+    -- When in Video Editor mode (`state.workspace_tab == "video"`), route Layer menu & `+ Layer` picker to Video timeline clips!
     elseif action == "layer.add_kind" or action == "layer.add_image" or action == "layer.add_text"
         or action == "layer.add_shape" or action == "layer.add_solid" or action == "layer.add_gradient"
         or action == "layer.add_generator" or action == "layer.add_adjustment" or action == "layer.add_group"
         or action == "layer.add_null"
     then
         local kind = payload or action:gsub("^layer%.add_", "")
+        if state.workspace_tab == "video" then
+            if kind == "image" or kind == "media" then
+                return dispatch("media.import_video")
+            elseif kind == "group" then
+                dispatch("nle.add_track")
+                return { ok = true }
+            else
+                return dispatch("nle.add_layer_clip", kind)
+            end
+        end
         if kind == "image" or kind == "media" then
             local path, err = Dialogs.open_file("Add Image Layer", "Images", "*.png *.jpg *.jpeg *.webp *.bmp *.hdr *.exr")
             if err then
@@ -949,6 +1257,9 @@ dispatch = function(action, payload)
             refresh_state(false)
         end
     elseif action == "layer.precompose" then
+        if state.workspace_tab == "video" then
+            return dispatch("nle.precompose_selected")
+        end
         local lid = ImageWS.selected_layer_id
         if type(lid) == "number" then
             local res = state.bridge:composition_command({ op = "precompose", layer_ids = { lid }, name = "Pre-Comp" })
@@ -962,12 +1273,38 @@ dispatch = function(action, payload)
             notify("Select an image layer to precompose", true)
         end
     elseif action == "comp.select" or action == "comp.edit_source" then
-        local res = state.bridge:composition_command({ op = "select_comp", comp_id = payload })
+        local cid = (type(payload) == "table") and payload.comp_id or payload
+        local clip_id = (type(payload) == "table") and payload.clip_id or nil
+        local cur_f = (state.status and state.status.current_frame) or 0
+        local res = state.bridge:composition_command({ op = "select_comp", comp_id = cid, clip_id = clip_id, frame = cur_f })
         if res and res.ok then
-            if payload then ImageWS.closed_comp_ids[payload] = nil end
-            ImageWS.selected_layer_id = nil
+            if cid then ImageWS.closed_comp_ids[cid] = nil end
+            local ref = state.selected_fx_ref
+            if action == "comp.edit_source" and ref and ref.comp_id == cid then
+                if ref.scope == "comp_master" or ref.scope == "image_master" then
+                    ImageWS.selected_layer_id = "master"
+                elseif (ref.scope == "comp_layer" or ref.scope == "image_layer") and ref.owner_id and ref.owner_id > 0 then
+                    ImageWS.selected_layer_id = ref.owner_id
+                else
+                    ImageWS.selected_layer_id = nil
+                end
+            else
+                ImageWS.selected_layer_id = nil
+            end
             refresh_state(false)
-            switch_workspace("image")
+            switch_workspace("image", true)
+        end
+    elseif action == "comp.link_clip" and payload then
+        local clip_id = (type(payload) == "table") and payload.clip_id or payload
+        local cur_f = (state.status and state.status.current_frame) or 0
+        local res = state.bridge:composition_command({ op = "link_clip_to_comp", clip_id = clip_id, frame = cur_f })
+        if res and res.ok then
+            if res.comp_id then ImageWS.closed_comp_ids[res.comp_id] = nil end
+            Inspector.source_expanded = true
+            refresh_state(false)
+            notify("Linked clip two-way with Image Editor")
+        else
+            notify(tostring(res and res.error or "Could not link clip"), true)
         end
     elseif action == "comp.handoff_execute" or action == "comp.add_editable" or action == "comp.add_original"
         or action == "comp.add_snapshot" or action == "comp.add_mode" or action == "comp.animate_artwork"
@@ -990,7 +1327,8 @@ dispatch = function(action, payload)
             and ((state.prefs and state.prefs.animation and state.prefs.animation.default_loop_seconds) or state.default_loop_seconds or 5.0)
             or ((state.prefs and state.prefs.editor and state.prefs.editor.default_still_seconds) or 5.0)
         local dur_frames = math.max(2, math.floor(tonumber(opts.duration_frames) or ((tonumber(opts.duration_seconds) or default_secs) * fps_f + 0.5)))
-        local track_idx = math.max(0, math.floor(tonumber(opts.track_idx) or 0))
+        local default_ti = math.max(0, (KTimeline.selected_track_idx or 1) - 1)
+        local track_idx = math.max(0, math.floor(tonumber(opts.track_idx) or default_ti))
         local destination = opts.destination or (is_animate and "playhead" or "append")
 
         -- Preserve user's currently selected source FX reference BEFORE switching workspaces (FU-01, FU-07)
@@ -1068,14 +1406,17 @@ dispatch = function(action, payload)
                 err_handoff = tostring(ares and ares.error or "Failed to animate artwork")
             end
         else
+            local active_tracks, active_pc, pc_off = (state.nle and state.nle.tracks) or {}, nil, 0
+            if KTimeline.get_active_precomp and state.nle then
+                active_tracks, active_pc, pc_off = KTimeline.get_active_precomp(state.nle)
+            end
             local start_f = 0
             if destination == "playhead" then
-                start_f = math.max(0, math.floor((state.status and state.status.current_frame) or 0))
+                start_f = math.max(0, math.floor(((state.status and state.status.current_frame) or 0) - (pc_off or 0)))
             else
-                -- Append to end of target track (or sequence end if empty)
-                local tracks = (state.nle and state.nle.tracks) or {}
-                local target_tr = tracks[track_idx + 1]
-                local scan_tracks = target_tr and { target_tr } or tracks
+                -- Append to end of target track (or sequence/precomp end if empty)
+                local target_tr = active_tracks[track_idx + 1]
+                local scan_tracks = target_tr and { target_tr } or active_tracks
                 for _, tr in ipairs(scan_tracks) do
                     for _, cl in ipairs(tr.clips or {}) do
                         local e = (cl.timeline_start or 0) + math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
@@ -1084,68 +1425,113 @@ dispatch = function(action, payload)
                 end
             end
 
-            -- Ensure destination track exists
-            local cur_tracks = (state.nle and state.nle.tracks and #state.nle.tracks) or 1
-            while cur_tracks <= track_idx do
-                state.bridge:nle_add_track()
-                cur_tracks = cur_tracks + 1
-            end
-
-            local res = state.bridge:composition_command({
-                op = "add_to_sequence",
-                comp_id = cid,
-                source_mode = mode,
-                track_idx = track_idx,
-                timeline_start = start_f,
-                duration_frames = dur_frames,
-            })
-            if res and res.ok then
-                ok_handoff = true
-                selected_clip_id = res.clip_id
-                resolved_comp_id = res.comp_id or cid
-                if is_animate then
-                    state.bridge:composition_command({
-                        op = "animate_artwork",
-                        comp_id = resolved_comp_id,
-                        fps_num = fps_num,
-                        fps_den = fps_den,
-                        duration_frames = dur_frames,
-                        add_to_sequence = false,
-                    })
+            if active_pc then
+                while #active_tracks <= track_idx do
+                    dispatch("nle.command", { op = "add_track", precomp_clip_id = active_pc.id })
+                    active_tracks, active_pc, pc_off = KTimeline.get_active_precomp(state.nle)
                 end
-                -- Honor exact requested duration_frames even if shorter than 5*fps default
-                refresh_state(false)
-                if state.nle and selected_clip_id then
-                    local adjusted = false
-                    for _, tr in ipairs(state.nle.tracks or {}) do
-                        for _, cl in ipairs(tr.clips or {}) do
-                            if cl.id == selected_clip_id then
-                                local cur_dur = (cl.out_frame or 0) - (cl.in_frame or 0)
-                                if cur_dur ~= dur_frames then
-                                    cl.out_frame = (cl.in_frame or 0) + dur_frames
-                                    adjusted = true
-                                end
-                                break
-                            end
-                        end
-                    end
-                    if is_animate then
-                        state.nle.work_in = start_f
-                        state.nle.work_out = start_f + dur_frames
-                        if state.prefs and state.prefs.animation and state.prefs.animation.loop_preview_default ~= nil then
-                            state.nle.loop_work_area = (state.prefs.animation.loop_preview_default ~= false)
-                        else
-                            state.nle.loop_work_area = true
-                        end
-                        adjusted = true
-                    end
-                    if adjusted then
-                        state.bridge:set_nle(state.nle)
-                        state.bridge:render()
-                    end
+                local dst_tr = active_tracks[track_idx + 1] or active_tracks[1]
+                local comp_rec = find_comp_in_nle(state.nle, cid) or (state.nle and state.nle.image_doc)
+                local cw_c = (comp_rec and comp_rec.canvas_width and comp_rec.canvas_width > 0) and comp_rec.canvas_width or (state.nle and state.nle.width or 1920)
+                local ch_c = (comp_rec and comp_rec.canvas_height and comp_rec.canvas_height > 0) and comp_rec.canvas_height or (state.nle and state.nle.height or 1080)
+                local comp_clip = {
+                    id = 0,
+                    name = (comp_rec and comp_rec.name) or "Composition",
+                    path = "",
+                    is_image = false,
+                    clip_kind = "composition",
+                    source_comp_id = (comp_rec and comp_rec.comp_id) or cid,
+                    source_width = cw_c,
+                    source_height = ch_c,
+                    source_fps = (fps_num and fps_den and fps_den > 0) and (fps_num / fps_den) or 30.0,
+                    source_frames = math.max(1, dur_frames),
+                    timeline_start = start_f,
+                    in_frame = 0,
+                    out_frame = math.max(1, dur_frames),
+                    speed = 1.0,
+                    opacity = 1.0,
+                    blend_mode = "Normal",
+                    effects = {},
+                }
+                local res = dispatch("nle.command", {
+                    op = "overwrite",
+                    precomp_clip_id = active_pc.id,
+                    track_id = dst_tr.id,
+                    frame = start_f,
+                    clip = comp_clip,
+                })
+                if res and res.ok then
+                    ok_handoff = true
+                    local aff = res.affected_clip_ids or res.affected_ids
+                    selected_clip_id = aff and aff[1] or nil
+                    resolved_comp_id = comp_clip.source_comp_id
+                else
+                    err_handoff = tostring(res and (res.message or res.error) or "Failed to send artwork to Pre-Comp")
                 end
             else
-                err_handoff = tostring(res and res.error or "Failed to send artwork to video timeline")
+                -- Ensure destination track exists
+                local cur_tracks = (state.nle and state.nle.tracks and #state.nle.tracks) or 1
+                while cur_tracks <= track_idx do
+                    state.bridge:nle_add_track()
+                    cur_tracks = cur_tracks + 1
+                end
+
+                local res = state.bridge:composition_command({
+                    op = "add_to_sequence",
+                    comp_id = cid,
+                    source_mode = mode,
+                    track_idx = track_idx,
+                    timeline_start = start_f,
+                    duration_frames = dur_frames,
+                })
+                if res and res.ok then
+                    ok_handoff = true
+                    selected_clip_id = res.clip_id
+                    resolved_comp_id = res.comp_id or cid
+                    if is_animate then
+                        state.bridge:composition_command({
+                            op = "animate_artwork",
+                            comp_id = resolved_comp_id,
+                            fps_num = fps_num,
+                            fps_den = fps_den,
+                            duration_frames = dur_frames,
+                            add_to_sequence = false,
+                        })
+                    end
+                    -- Honor exact requested duration_frames even if shorter than 5*fps default
+                    refresh_state(false)
+                    if state.nle and selected_clip_id then
+                        local adjusted = false
+                        for _, tr in ipairs(state.nle.tracks or {}) do
+                            for _, cl in ipairs(tr.clips or {}) do
+                                if cl.id == selected_clip_id then
+                                    local cur_dur = (cl.out_frame or 0) - (cl.in_frame or 0)
+                                    if cur_dur ~= dur_frames then
+                                        cl.out_frame = (cl.in_frame or 0) + dur_frames
+                                        adjusted = true
+                                    end
+                                    break
+                                end
+                            end
+                        end
+                        if is_animate then
+                            state.nle.work_in = start_f
+                            state.nle.work_out = start_f + dur_frames
+                            if state.prefs and state.prefs.animation and state.prefs.animation.loop_preview_default ~= nil then
+                                state.nle.loop_work_area = (state.prefs.animation.loop_preview_default ~= false)
+                            else
+                                state.nle.loop_work_area = true
+                            end
+                            adjusted = true
+                        end
+                        if adjusted then
+                            state.bridge:set_nle(state.nle)
+                            state.bridge:render()
+                        end
+                    end
+                else
+                    err_handoff = tostring(res and res.error or "Failed to send artwork to video timeline")
+                end
             end
         end
 
@@ -1159,7 +1545,7 @@ dispatch = function(action, payload)
                 VideoWS.bottom_tab = "drivers"
             end
             refresh_state(false)
-            switch_workspace("video")
+            switch_workspace("video", true)
             if preserved_ref and mode == "editable" then
                 preserved_ref.comp_id = preserved_ref.comp_id or (resolved_comp_id ~= "" and resolved_comp_id or nil)
                 preserved_ref.clip_id = selected_clip_id
@@ -1340,6 +1726,7 @@ dispatch = function(action, payload)
             owner_id = payload.owner_id or 0,
             effect_id = payload.effect_id,
             preset_id = payload.preset_id,
+            continuous = (payload.keep_timing ~= true),
         })
         if res and res.ok then
             refresh_state(false)
@@ -1818,6 +2205,14 @@ dispatch = function(action, payload)
             end
         end
     elseif action == "nle.command" and payload then
+        local active_pc = nil
+        if KTimeline.get_active_precomp and state.nle then
+            local _, pc = KTimeline.get_active_precomp(state.nle)
+            active_pc = pc
+        end
+        if active_pc and not payload.precomp_clip_id then
+            payload.precomp_clip_id = active_pc.id
+        end
         local res = state.bridge:nle_command(payload)
         if res and res.ok then
             state.nle = state.bridge:get_nle() or state.nle
@@ -1838,43 +2233,1038 @@ dispatch = function(action, payload)
         end
         return res
     elseif action == "nle.add_track" then
-        state.bridge:nle_add_track()
-        refresh_state(false)
-    elseif action == "nle.append_clip_path" and payload then
-        local end_f = 0
-        for _, tr in ipairs((state.nle and state.nle.tracks) or {}) do
-            for _, cl in ipairs(tr.clips or {}) do
-                local e = (cl.timeline_start or 0) + math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
-                if e > end_f then end_f = e end
-            end
+        local active_pc = nil
+        if KTimeline.get_active_precomp and state.nle then
+            local _, pc = KTimeline.get_active_precomp(state.nle)
+            active_pc = pc
         end
-        local id = state.bridge:nle_add_clip(0, payload, end_f)
-        if id > 0 then
-            KTimeline.selected_clip_id = id
-            KTimeline.selected_scope = "clip"
+        if active_pc then
+            dispatch("nle.command", { op = "add_track", precomp_clip_id = active_pc.id })
+        else
+            state.bridge:nle_add_track()
             refresh_state(false)
         end
+    elseif action == "nle.add_layer_clip" or action == "nle.add_text_clip" or action == "nle.add_adjustment_clip"
+        or action == "nle.add_solid_clip" or action == "nle.add_generator_clip"
+        or action == "nle.add_shape_clip" or action == "nle.add_gradient_clip"
+    then
+        local kind = payload
+        if not kind or kind == "" then
+            kind = action:gsub("^nle%.add_", ""):gsub("_clip$", "")
+        end
+        if state.nle then
+            local tracks, active_pc, pc_off = (KTimeline.get_active_precomp and KTimeline.get_active_precomp(state.nle)) or (state.nle.tracks or {}), nil, 0
+            if KTimeline.get_active_precomp then
+                tracks, active_pc, pc_off = KTimeline.get_active_precomp(state.nle)
+            end
+            local ph = math.max(0, math.floor(((state.status and state.status.current_frame) or 0) - (pc_off or 0)))
+            local fps = (state.nle and state.nle.fps and state.nle.fps > 0) and state.nle.fps or 30.0
+            local def_secs = (state.prefs and state.prefs.editor and state.prefs.editor.default_still_seconds) or 5.0
+            local dur = math.max(15, math.floor(def_secs * fps + 0.5))
+            local total_f = active_pc and math.max(1, (active_pc.out_frame or 150) - (active_pc.in_frame or 0)) or ((state.status and state.status.nle_total_frames) or 0)
+            if total_f > ph + 5 and dur > (total_f - ph) then
+                dur = math.max(15, total_f - ph)
+            end
+
+            -- Honor the user's currently selected unlocked track FIRST!
+            -- Only if the selected track is locked or already has a clip at playhead `ph`,
+            -- pick the next free track ABOVE it (or create a new track) instead of jumping to a random lower track.
+            local function track_has_clip_at(tr, f)
+                for _, cl in ipairs((tr and tr.clips) or {}) do
+                    local cd = math.max(1, math.floor(((cl.out_frame or 1) - (cl.in_frame or 0)) / math.max(0.05, cl.speed or 1.0)))
+                    local cs = cl.timeline_start or 0
+                    if f >= cs and f < cs + cd then return true end
+                end
+                return false
+            end
+            local sel_ti = math.max(1, math.min(math.max(1, #tracks), KTimeline.selected_track_idx or 1))
+            local target_ti = nil
+            if tracks[sel_ti] and (not tracks[sel_ti].locked) and (not track_has_clip_at(tracks[sel_ti], ph)) then
+                target_ti = sel_ti
+            else
+                for ti = sel_ti + 1, #tracks do
+                    if (not tracks[ti].locked) and (not track_has_clip_at(tracks[ti], ph)) then
+                        target_ti = ti
+                        break
+                    end
+                end
+            end
+            if not target_ti then
+                target_ti = #tracks + 1
+                while #tracks < target_ti do
+                    if active_pc then
+                        dispatch("nle.command", { op = "add_track", precomp_clip_id = active_pc.id })
+                        tracks, active_pc, pc_off = KTimeline.get_active_precomp(state.nle)
+                    else
+                        state.bridge:nle_add_track()
+                        refresh_state(false)
+                        tracks = (state.nle and state.nle.tracks) or {}
+                    end
+                end
+            end
+
+            if KTimeline.get_active_precomp then
+                tracks, active_pc, pc_off = KTimeline.get_active_precomp(state.nle)
+            else
+                tracks = (state.nle and state.nle.tracks) or {}
+            end
+            local tr = tracks[target_ti] or tracks[1]
+            if tr then
+                local cw = (state.nle and state.nle.width and state.nle.width > 0) and state.nle.width or 1280
+                local ch = (state.nle and state.nle.height and state.nle.height > 0) and state.nle.height or 720
+                local clip = {
+                    id = 0,
+                    name = "Clip",
+                    path = "",
+                    is_image = true,
+                    clip_kind = kind,
+                    source_width = cw,
+                    source_height = ch,
+                    source_fps = fps,
+                    source_frames = 10000000,
+                    timeline_start = ph,
+                    in_frame = 0,
+                    out_frame = dur,
+                    speed = 1.0,
+                    opacity = 1.0,
+                    blend_mode = "Normal",
+                    effects = {},
+                }
+
+                if kind == "text" then
+                    local auto_sz = math.max(36, math.min(240, math.floor(ch * 0.11 + 0.5)))
+                    clip.name = "TITLE"
+                    clip.text = "TITLE"
+                    clip.text_font = ""
+                    clip.text_size = auto_sz
+                    clip.text_color = { 245, 245, 250, 255 }
+                    clip.text_align = "center"
+                    clip.text_tracking = 2.0
+                    clip.text_outline = 3.0
+                    clip.text_outline_color = { 10, 12, 18, 255 }
+                    clip.text_shadow = 4.0
+                    clip.text_bg_color = { 0, 0, 0, 0 }
+                elseif kind == "adjustment" then
+                    clip.name = "Adjustment Layer"
+                    clip.color = { 156, 98, 240 }
+                elseif kind == "solid" then
+                    clip.name = "Solid Matte"
+                    clip.solid_color = { 36, 44, 62, 255 }
+                elseif kind == "generator" then
+                    clip.name = "Generator"
+                    clip.generator_kind = "plasma"
+                elseif kind == "null" then
+                    clip.name = "Null Object"
+                    clip.clip_kind = "null"
+                    clip.color = { 238, 168, 48 }
+                elseif kind == "shape" or kind == "gradient" then
+                    local cid = string.format("comp-%s-%d-%d", kind, os.time(), math.random(1000, 9999))
+                    local layer_content = (kind == "shape")
+                        and {
+                            type = "shape",
+                            shape = "rect",
+                            fill = { 240, 240, 250, 255 },
+                            stroke = { 40, 230, 200, 255 },
+                            stroke_px = 0.0,
+                            corner_radius = 0.14,
+                            width_frac = 0.45,
+                            height_frac = 0.45,
+                        }
+                        or {
+                            type = "gradient",
+                            angle_deg = 135.0,
+                            radial = false,
+                            stops = {
+                                { id = 1, position = 0.0, color = { 28, 12, 62, 255 } },
+                                { id = 2, position = 0.5, color = { 40, 210, 195, 255 } },
+                                { id = 3, position = 1.0, color = { 250, 185, 70, 255 } },
+                            },
+                        }
+                    local cname = (kind == "shape") and "Shape Layer" or "Gradient Fill"
+                    local new_comp = {
+                        comp_id = cid,
+                        name = cname,
+                        canvas_width = cw,
+                        canvas_height = ch,
+                        layers = {
+                            {
+                                id = 1,
+                                name = cname,
+                                visible = true,
+                                opacity = 1.0,
+                                blend_mode = "Normal",
+                                content = layer_content,
+                                effects = {},
+                            },
+                        },
+                        master_fx = {},
+                    }
+                    state.nle.compositions = state.nle.compositions or {}
+                    state.nle.compositions[#state.nle.compositions + 1] = new_comp
+                    commit_nle_live("Create " .. cname .. " Comp")
+                    clip.clip_kind = "composition"
+                    clip.name = cname
+                    clip.source_comp_id = cid
+                else
+                    notify("Unsupported Video layer kind: " .. tostring(kind), true)
+                    return { ok = false, error = "unsupported kind" }
+                end
+
+                local res = state.bridge:nle_command({
+                    op = "overwrite",
+                    precomp_clip_id = active_pc and active_pc.id or nil,
+                    track_id = tr.id,
+                    frame = ph,
+                    clip = clip,
+                })
+                if res and res.ok then
+                    refresh_state(false)
+                    local updated_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle and state.nle.tracks or {})
+                    local new_tr = updated_tracks[target_ti]
+                    local new_cl = nil
+                    if new_tr then
+                        for _, cl in ipairs(new_tr.clips or {}) do
+                            if cl.timeline_start == ph and cl.clip_kind == clip.clip_kind then
+                                new_cl = cl
+                            end
+                        end
+                    end
+                    if new_cl then
+                        KTimeline.set_single_selection(new_cl.id, target_ti)
+                        KTimeline.selected_scope = "clip"
+                    end
+                    if kind == "adjustment" then
+                        Inspector.tab = "fx"
+                        Inspector.scroll = 0
+                        notify("Added Adjustment Layer on V" .. tostring(target_ti) .. " — add effects in FX Stack")
+                    else
+                        Inspector.tab = "props"
+                        Inspector.scroll = 0
+                        if kind == "text" then
+                            UI.focused_input_id = "clip_text_edit"
+                        end
+                        notify("Added " .. clip.name .. " on V" .. tostring(target_ti))
+                    end
+                else
+                    notify(tostring(res and res.message or ("Could not add " .. tostring(kind) .. " clip")), true)
+                end
+                return res
+            end
+        end
+    elseif action == "nle.append_clip_path" and payload then
+        local tracks, active_pc = (KTimeline.get_active_precomp and state.nle) and KTimeline.get_active_precomp(state.nle) or (state.nle and state.nle.tracks or {}), nil
+        if KTimeline.get_active_precomp and state.nle then
+            tracks, active_pc = KTimeline.get_active_precomp(state.nle)
+        end
+        local sel_ti = math.max(1, math.min(math.max(1, #tracks), KTimeline.selected_track_idx or 1))
+        local dst_tr = tracks[sel_ti] or tracks[1]
+        if dst_tr and dst_tr.locked then
+            for i, tr in ipairs(tracks) do
+                if not tr.locked then sel_ti = i; dst_tr = tr; break end
+            end
+        end
+        local end_f = 0
+        for _, cl in ipairs((dst_tr and dst_tr.clips) or {}) do
+            local e = (cl.timeline_start or 0) + math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
+            if e > end_f then end_f = e end
+        end
+        if active_pc then
+            local res = dispatch("nle.command", {
+                op = "add_media_path",
+                precomp_clip_id = active_pc.id,
+                track_id = dst_tr and dst_tr.id or 0,
+                track_idx = math.max(0, sel_ti - 1),
+                frame = end_f,
+                path = payload,
+            })
+            local aff = res and (res.created_ids or res.affected_clip_ids or res.affected_ids)
+            if res and res.ok and aff and aff[1] then
+                KTimeline.set_single_selection(aff[1], sel_ti)
+                KTimeline.selected_scope = "clip"
+            end
+        else
+            local id = state.bridge:nle_add_clip(math.max(0, sel_ti - 1), payload, end_f)
+            if id > 0 then
+                KTimeline.set_single_selection(id, sel_ti)
+                KTimeline.selected_scope = "clip"
+                refresh_state(false)
+            end
+        end
     elseif action == "nle.split" then
-        local tr = (state.nle and state.nle.tracks or {})[KTimeline.selected_track_idx]
+        local tracks, active_pc, pc_off = (KTimeline.get_active_precomp and state.nle) and KTimeline.get_active_precomp(state.nle) or (state.nle and state.nle.tracks or {}), nil, 0
+        if KTimeline.get_active_precomp and state.nle then
+            tracks, active_pc, pc_off = KTimeline.get_active_precomp(state.nle)
+        end
+        local tr = tracks[KTimeline.selected_track_idx]
         if tr and KTimeline.selected_clip_id then
-            dispatch("nle.command", { op = "split", track_id = tr.id, clip_id = KTimeline.selected_clip_id, frame = state.status and state.status.current_frame or 0 })
+            local lf = math.max(0, math.floor(((state.status and state.status.current_frame) or 0) - (pc_off or 0)))
+            dispatch("nle.command", { op = "split", precomp_clip_id = active_pc and active_pc.id or nil, track_id = tr.id, clip_id = KTimeline.selected_clip_id, frame = lf })
+        end
+    elseif action == "nle.duplicate_selected" then
+        if not state.nle or not state.nle.tracks then return end
+        local sel_list = (type(payload) == "table" and #payload > 0) and payload or KTimeline.get_selected_clip_ids()
+        if #sel_list == 0 then
+            notify("Select one or more clips on the timeline first (Shift/Ctrl+Click for multiple)", true)
+            return
+        end
+        local sel_set = {}
+        for _, cid in ipairs(sel_list) do sel_set[cid] = true end
+
+        -- Find max existing ID across tracks, clips, nested tracks & effects so every cloned ID is strictly unique
+        local max_id = state.nle.next_id or 100
+        local function scan_effects(fx_list)
+            for _, fx in ipairs(fx_list or {}) do
+                if (fx.id or 0) > max_id then max_id = fx.id end
+            end
+        end
+        local function scan_tracks(tlist)
+            for _, t in ipairs(tlist or {}) do
+                if (t.id or 0) > max_id then max_id = t.id end
+                scan_effects(t.effects)
+                for _, c in ipairs(t.clips or {}) do
+                    if (c.id or 0) > max_id then max_id = c.id end
+                    scan_effects(c.effects)
+                    if type(c.nested_tracks) == "table" and #c.nested_tracks > 0 then
+                        scan_tracks(c.nested_tracks)
+                    end
+                end
+            end
+        end
+        scan_tracks(state.nle.tracks)
+        scan_effects(state.nle.effect_layers)
+
+        local function alloc_id()
+            max_id = max_id + 1
+            state.nle.next_id = max_id
+            return max_id
+        end
+
+        local function clip_span_end(cl)
+            local spd = math.max(0.1, cl.speed or 1.0)
+            local src_len = math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
+            local dur = math.max(1, math.floor(src_len / spd + 0.5))
+            return (cl.timeline_start or 0) + dur
+        end
+
+        local active_tracks, active_pc = (KTimeline.get_active_precomp and KTimeline.get_active_precomp(state.nle)) or state.nle.tracks, nil
+        if KTimeline.get_active_precomp then active_tracks, active_pc = KTimeline.get_active_precomp(state.nle) end
+        local min_start = math.huge
+        local max_end = 0
+        local picked = {}
+        for ti, tr in ipairs(active_tracks) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if sel_set[cl.id] then
+                    local st = cl.timeline_start or 0
+                    local en = clip_span_end(cl)
+                    if st < min_start then min_start = st end
+                    if en > max_end then max_end = en end
+                    picked[#picked + 1] = { ti = ti, tr = tr, cl = cl }
+                end
+            end
+        end
+        if #picked == 0 or min_start == math.huge then
+            notify("No selected clips found to duplicate", true)
+            return
+        end
+
+        local shift = math.max(1, max_end - min_start)
+        local function reid_effects(fx_list)
+            for _, fx in ipairs(fx_list or {}) do
+                fx.id = alloc_id()
+            end
+        end
+        local function reid_nested_tracks(tlist)
+            for _, nt in ipairs(tlist or {}) do
+                nt.id = alloc_id()
+                reid_effects(nt.effects)
+                for _, nc in ipairs(nt.clips or {}) do
+                    nc.id = alloc_id()
+                    nc.sync_group = nil
+                    reid_effects(nc.effects)
+                    if type(nc.nested_tracks) == "table" and #nc.nested_tracks > 0 then
+                        reid_nested_tracks(nc.nested_tracks)
+                    end
+                end
+            end
+        end
+
+        local new_sel_ids = {}
+        local first_new_id = nil
+        local first_ti = picked[1].ti
+        for _, item in ipairs(picked) do
+            local copy = json.deep_copy(item.cl)
+            copy.id = alloc_id()
+            copy.sync_group = nil
+            copy.timeline_start = (copy.timeline_start or 0) + shift
+            reid_effects(copy.effects)
+            if type(copy.keyframes) == "table" then
+                for _, kf_trk in ipairs(copy.keyframes) do
+                    for _, k in ipairs(kf_trk.keyframes or {}) do
+                        k.frame = (k.frame or 0) + shift
+                    end
+                end
+            end
+            if type(copy.nested_tracks) == "table" and #copy.nested_tracks > 0 then
+                reid_nested_tracks(copy.nested_tracks)
+            end
+            item.tr.clips = item.tr.clips or {}
+            item.tr.clips[#item.tr.clips + 1] = copy
+            table.sort(item.tr.clips, function(a, b) return (a.timeline_start or 0) < (b.timeline_start or 0) end)
+            new_sel_ids[copy.id] = true
+            if not first_new_id then first_new_id = copy.id end
+        end
+
+        if active_pc then
+            local new_max = 0
+            for _, tr in ipairs(active_tracks) do
+                for _, cl in ipairs(tr.clips or {}) do
+                    local en = clip_span_end(cl)
+                    if en > new_max then new_max = en end
+                end
+            end
+            local min_out = (active_pc.in_frame or 0) + new_max
+            if min_out > (active_pc.out_frame or 0) then active_pc.out_frame = min_out end
+            if min_out > (active_pc.source_frames or 0) then active_pc.source_frames = min_out end
+        end
+        commit_nle_live("Duplicate " .. tostring(#picked) .. " Clip(s)")
+        KTimeline.selected_clip_id = first_new_id
+        KTimeline.selected_clip_ids = new_sel_ids
+        KTimeline.selected_track_idx = first_ti
+        KTimeline.selected_scope = "clip"
+        notify("Duplicated " .. tostring(#picked) .. " clip(s) right after (+" .. tostring(shift) .. "f)")
+    elseif action == "nle.precompose_selected" then
+        if not state.nle or not state.nle.tracks then return end
+        local sel_list = (type(payload) == "table" and #payload > 0) and payload or KTimeline.get_selected_clip_ids()
+        if #sel_list == 0 then
+            notify("Shift/Ctrl+Click timeline clips to select them, then Precompose", true)
+            return
+        end
+        local sel_set = {}
+        for _, cid in ipairs(sel_list) do sel_set[cid] = true end
+
+        local min_start = math.huge
+        local max_end = 0
+        local lowest_ti = nil
+        local moved_count = 0
+        local nested_tracks = {}
+
+        local function alloc_id()
+            local mx = state.nle.next_id or 100
+            for _, t in ipairs(state.nle.tracks or {}) do
+                if (t.id or 0) > mx then mx = t.id end
+                for _, c in ipairs(t.clips or {}) do
+                    if (c.id or 0) > mx then mx = c.id end
+                end
+            end
+            state.nle.next_id = mx + 1
+            return state.nle.next_id
+        end
+
+        local function clip_span_end(cl)
+            local spd = math.max(0.1, cl.speed or 1.0)
+            local src_len = math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
+            local dur = math.max(1, math.floor(src_len / spd + 0.5))
+            return (cl.timeline_start or 0) + dur
+        end
+
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or state.nle.tracks
+        local per_track = {}
+        for ti, tr in ipairs(active_tracks) do
+            local picked = {}
+            for _, cl in ipairs(tr.clips or {}) do
+                if sel_set[cl.id] then
+                    picked[#picked + 1] = cl
+                    local st = cl.timeline_start or 0
+                    local en = clip_span_end(cl)
+                    if st < min_start then min_start = st end
+                    if en > max_end then max_end = en end
+                    if not lowest_ti then lowest_ti = ti end
+                    moved_count = moved_count + 1
+                end
+            end
+            if #picked > 0 then
+                per_track[#per_track + 1] = { ti = ti, tr = tr, clips = picked }
+            end
+        end
+
+        if moved_count == 0 or not lowest_ti or min_start == math.huge then
+            notify("No matching clips found to precompose", true)
+            return
+        end
+
+        -- Shift clips into Pre-Comp local time [0, max_end - min_start) and remove from outer tracks
+        for _, entry in ipairs(per_track) do
+            local tr = entry.tr
+            local kept = {}
+            for _, cl in ipairs(tr.clips or {}) do
+                if not sel_set[cl.id] then kept[#kept + 1] = cl end
+            end
+            tr.clips = kept
+
+            local inner_clips = {}
+            for _, cl in ipairs(entry.clips) do
+                cl.timeline_start = math.max(0, (cl.timeline_start or 0) - min_start)
+                if type(cl.keyframes) == "table" then
+                    for _, kf_trk in ipairs(cl.keyframes) do
+                        for _, k in ipairs(kf_trk.keyframes or {}) do
+                            k.frame = math.max(0, (k.frame or 0) - min_start)
+                        end
+                    end
+                end
+                inner_clips[#inner_clips + 1] = cl
+            end
+            table.sort(inner_clips, function(a, b) return (a.timeline_start or 0) < (b.timeline_start or 0) end)
+
+            nested_tracks[#nested_tracks + 1] = {
+                id = alloc_id(),
+                name = tr.name or ("Inner V" .. tostring(#nested_tracks + 1)),
+                visible = tr.visible ~= false,
+                muted = tr.muted == true,
+                solo = tr.solo == true,
+                locked = false,
+                opacity = tr.opacity or 1.0,
+                blend_mode = tr.blend_mode or "Normal",
+                clips = inner_clips,
+                effects = tr.effects or {},
+            }
+        end
+
+        local pc_dur = math.max(1, max_end - min_start)
+        local pc_id = alloc_id()
+        local precomp_clip = {
+            id = pc_id,
+            name = "Pre-Comp (" .. tostring(moved_count) .. ")",
+            path = "",
+            is_image = false,
+            clip_kind = "precomp",
+            source_width = state.nle.width or 1920,
+            source_height = state.nle.height or 1080,
+            source_fps = (state.nle.fps_num and state.nle.fps_den and state.nle.fps_den > 0) and (state.nle.fps_num / state.nle.fps_den) or 30.0,
+            source_frames = pc_dur,
+            timeline_start = min_start,
+            in_frame = 0,
+            out_frame = pc_dur,
+            speed = 1.0,
+            opacity = 1.0,
+            blend_mode = "Normal",
+            effects = {},
+            keyframes = {},
+            nested_tracks = nested_tracks,
+            color = { 40, 210, 195 },
+        }
+
+        local dst_tr = active_tracks[lowest_ti]
+        dst_tr.clips = dst_tr.clips or {}
+        dst_tr.clips[#dst_tr.clips + 1] = precomp_clip
+        table.sort(dst_tr.clips, function(a, b) return (a.timeline_start or 0) < (b.timeline_start or 0) end)
+
+        commit_nle_live("Precompose " .. tostring(moved_count) .. " Clips")
+        KTimeline.set_single_selection(pc_id, lowest_ti)
+        KTimeline.selected_scope = "clip"
+        notify("Created isolated Pre-Comp (" .. tostring(moved_count) .. " clips on " .. tostring(#nested_tracks) .. " track(s))")
+    elseif action == "nle.unpack_precomp" then
+        if not state.nle or not state.nle.tracks then return end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or state.nle.tracks
+        local cid = (type(payload) == "table" and payload.clip_id) or KTimeline.selected_clip_id
+        local found_ti, found_ci, found_clip = nil, nil, nil
+        for ti, tr in ipairs(active_tracks) do
+            for ci, cl in ipairs(tr.clips or {}) do
+                if cl.id == cid then found_ti, found_ci, found_clip = ti, ci, cl; break end
+            end
+            if found_clip then break end
+        end
+        if not found_clip or type(found_clip.nested_tracks) ~= "table" or #found_clip.nested_tracks == 0 then
+            notify("Selected clip is not a Pre-Comp", true)
+            return
+        end
+        local base_start = found_clip.timeline_start or 0
+        table.remove(active_tracks[found_ti].clips, found_ci)
+
+        local unpacked_ids = {}
+        local first_id = nil
+        local max_tid = state.nle.next_id or 100
+        for _, t in ipairs(active_tracks) do if (t.id or 0) > max_tid then max_tid = t.id end end
+
+        for ni, ntr in ipairs(found_clip.nested_tracks) do
+            local dst_ti = found_ti + ni - 1
+            while #active_tracks < dst_ti do
+                max_tid = max_tid + 1
+                state.nle.next_id = max_tid
+                active_tracks[#active_tracks + 1] = {
+                    id = max_tid,
+                    name = "V" .. tostring(#active_tracks + 1),
+                    visible = true,
+                    muted = false,
+                    solo = false,
+                    locked = false,
+                    opacity = 1.0,
+                    blend_mode = "Normal",
+                    clips = {},
+                    effects = {},
+                }
+            end
+            local dst_tr = active_tracks[dst_ti]
+            dst_tr.clips = dst_tr.clips or {}
+            for _, cl in ipairs(ntr.clips or {}) do
+                cl.timeline_start = (cl.timeline_start or 0) + base_start
+                if type(cl.keyframes) == "table" then
+                    for _, kf_trk in ipairs(cl.keyframes) do
+                        for _, k in ipairs(kf_trk.keyframes or {}) do
+                            k.frame = (k.frame or 0) + base_start
+                        end
+                    end
+                end
+                dst_tr.clips[#dst_tr.clips + 1] = cl
+                unpacked_ids[cl.id] = true
+                if not first_id then first_id = cl.id end
+            end
+            table.sort(dst_tr.clips, function(a, b) return (a.timeline_start or 0) < (b.timeline_start or 0) end)
+        end
+
+        commit_nle_live("Unpack Pre-Comp")
+        KTimeline.selected_clip_id = first_id
+        KTimeline.selected_clip_ids = unpacked_ids
+        KTimeline.selected_track_idx = found_ti
+        KTimeline.selected_scope = "clip"
+        notify("Unpacked Pre-Comp back onto timeline tracks")
+    elseif action == "nle.enter_precomp" then
+        if not state.nle then return end
+        local cid = (type(payload) == "table" and payload.clip_id) or payload or KTimeline.selected_clip_id
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle.tracks or {})
+        local found = nil
+        for _, tr in ipairs(active_tracks) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if cl.id == cid and (cl.clip_kind == "precomp" or (type(cl.nested_tracks) == "table" and #cl.nested_tracks > 0)) then
+                    found = cl; break
+                end
+            end
+            if found then break end
+        end
+        if found then
+            found.nested_tracks = found.nested_tracks or {}
+            KTimeline.precomp_stack = KTimeline.precomp_stack or {}
+            KTimeline.precomp_stack[#KTimeline.precomp_stack + 1] = { clip_id = found.id, name = found.name or "Pre-Comp" }
+            local first_cl = found.nested_tracks[1] and found.nested_tracks[1].clips and found.nested_tracks[1].clips[1]
+            KTimeline.set_single_selection(first_cl and first_cl.id or nil, 1)
+            KTimeline.selected_scope = first_cl and "clip" or "track"
+            notify("Opened Pre-Comp: " .. tostring(found.name or "Pre-Comp"))
+        end
+    elseif action == "nle.exit_precomp" then
+        KTimeline.precomp_stack = KTimeline.precomp_stack or {}
+        local target_len = math.max(0, math.floor(tonumber(payload) or 0))
+        while #KTimeline.precomp_stack > target_len do
+            table.remove(KTimeline.precomp_stack)
+        end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle and state.nle.tracks or {})
+        local first_cl = active_tracks[1] and active_tracks[1].clips and active_tracks[1].clips[1]
+        KTimeline.set_single_selection(first_cl and first_cl.id or nil, 1)
+        KTimeline.selected_scope = first_cl and "clip" or "master"
+    elseif action == "nle.select_all" then
+        if not state.nle then return end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle.tracks or {})
+        local ids = {}
+        local first_id, first_ti = nil, 1
+        local count = 0
+        for ti, tr in ipairs(active_tracks) do
+            for _, cl in ipairs(tr.clips or {}) do
+                ids[cl.id] = true
+                count = count + 1
+                if not first_id then first_id = cl.id; first_ti = ti end
+            end
+        end
+        if count > 0 then
+            KTimeline.selected_clip_id = first_id
+            KTimeline.selected_clip_ids = ids
+            KTimeline.selected_track_idx = first_ti
+            KTimeline.selected_scope = "clip"
+            notify("Selected all " .. tostring(count) .. " clip(s)")
+        end
+    elseif action == "nle.toggle_enable" then
+        if not state.nle then return end
+        local sel_ids = KTimeline.get_selected_clip_ids()
+        if #sel_ids == 0 then return end
+        local sel_set = {}
+        for _, cid in ipairs(sel_ids) do sel_set[cid] = true end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle.tracks or {})
+        local toggled = 0
+        for _, tr in ipairs(active_tracks) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if sel_set[cl.id] then
+                    cl.enabled = (cl.enabled == false) and true or false
+                    toggled = toggled + 1
+                end
+            end
+        end
+        if toggled > 0 then
+            commit_nle_live("Toggle Clip Enable")
+            notify("Toggled " .. tostring(toggled) .. " clip(s)")
+        end
+    elseif action == "nle.copy_clips" or action == "nle.cut_clips" then
+        if not state.nle then return end
+        local sel_ids = KTimeline.get_selected_clip_ids()
+        if #sel_ids == 0 then
+            notify("Select clip(s) to " .. (action == "nle.cut_clips" and "cut" or "copy"), true)
+            return
+        end
+        local sel_set = {}
+        for _, cid in ipairs(sel_ids) do sel_set[cid] = true end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle.tracks or {})
+        local min_start = math.huge
+        local min_ti = math.huge
+        local items = {}
+        for ti, tr in ipairs(active_tracks) do
+            local kept = {}
+            for _, cl in ipairs(tr.clips or {}) do
+                if sel_set[cl.id] then
+                    local st = cl.timeline_start or 0
+                    if st < min_start then min_start = st end
+                    if ti < min_ti then min_ti = ti end
+                    items[#items + 1] = { ti = ti, clip = json.deep_copy(cl) }
+                else
+                    kept[#kept + 1] = cl
+                end
+            end
+            if action == "nle.cut_clips" then
+                tr.clips = kept
+            end
+        end
+        if #items > 0 then
+            state._clip_clipboard = { min_start = min_start, min_ti = min_ti, items = items }
+            if action == "nle.cut_clips" then
+                KTimeline.set_single_selection(nil, KTimeline.selected_track_idx)
+                commit_nle_live("Cut " .. tostring(#items) .. " Clip(s)")
+                notify("Cut " .. tostring(#items) .. " clip(s)")
+            else
+                notify("Copied " .. tostring(#items) .. " clip(s)")
+            end
+        end
+    elseif action == "nle.paste_clips" then
+        local cb = state._clip_clipboard
+        if not state.nle or not cb or not cb.items or #cb.items == 0 then
+            notify("Clip clipboard is empty", true)
+            return
+        end
+        local active_tracks, active_pc, pc_off = (KTimeline.get_active_precomp and KTimeline.get_active_precomp(state.nle)) or (state.nle.tracks or {}), nil, 0
+        if KTimeline.get_active_precomp then active_tracks, active_pc, pc_off = KTimeline.get_active_precomp(state.nle) end
+        local ph = math.max(0, math.floor(((state.status and state.status.current_frame) or 0) - (pc_off or 0) + 0.5))
+        local max_id = state.nle.next_id or 100
+        local function scan_rec(tlist)
+            for _, t in ipairs(tlist or {}) do
+                if (t.id or 0) > max_id then max_id = t.id end
+                for _, fx in ipairs(t.effects or {}) do if (fx.id or 0) > max_id then max_id = fx.id end end
+                for _, c in ipairs(t.clips or {}) do
+                    if (c.id or 0) > max_id then max_id = c.id end
+                    for _, fx in ipairs(c.effects or {}) do if (fx.id or 0) > max_id then max_id = fx.id end end
+                    if type(c.nested_tracks) == "table" and #c.nested_tracks > 0 then scan_rec(c.nested_tracks) end
+                end
+            end
+        end
+        scan_rec(state.nle.tracks)
+        local function alloc_id() max_id = max_id + 1; state.nle.next_id = max_id; return max_id end
+        local function reid_clip(c)
+            c.id = alloc_id(); c.sync_group = nil
+            for _, fx in ipairs(c.effects or {}) do fx.id = alloc_id() end
+            for _, nt in ipairs(c.nested_tracks or {}) do
+                nt.id = alloc_id()
+                for _, fx in ipairs(nt.effects or {}) do fx.id = alloc_id() end
+                for _, nc in ipairs(nt.clips or {}) do reid_clip(nc) end
+            end
+        end
+        local base_ti = math.max(1, KTimeline.selected_track_idx or 1)
+        local new_sel, first_id = {}, nil
+        for _, it in ipairs(cb.items) do
+            local dst_ti = math.max(1, base_ti + (it.ti - cb.min_ti))
+            while #active_tracks < dst_ti do
+                active_tracks[#active_tracks + 1] = {
+                    id = alloc_id(), name = "V" .. tostring(#active_tracks + 1),
+                    visible = true, muted = false, solo = false, locked = false,
+                    opacity = 1.0, blend_mode = "Normal", clips = {}, effects = {},
+                }
+            end
+            local copy = json.deep_copy(it.clip)
+            reid_clip(copy)
+            local delta = ph - cb.min_start
+            copy.timeline_start = math.max(0, (copy.timeline_start or 0) + delta)
+            for _, kf_trk in ipairs(copy.keyframes or {}) do
+                for _, k in ipairs(kf_trk.keyframes or {}) do
+                    k.frame = math.max(0, (k.frame or 0) + delta)
+                end
+            end
+            local tr = active_tracks[dst_ti]
+            tr.clips = tr.clips or {}
+            tr.clips[#tr.clips + 1] = copy
+            table.sort(tr.clips, function(a, b) return (a.timeline_start or 0) < (b.timeline_start or 0) end)
+            new_sel[copy.id] = true
+            if not first_id then first_id = copy.id end
+        end
+        if active_pc then
+            local max_e = 0
+            for _, tr in ipairs(active_tracks) do
+                for _, cl in ipairs(tr.clips or {}) do
+                    local spd = math.max(0.1, cl.speed or 1.0)
+                    local dur = math.max(1, math.floor(math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0)) / spd + 0.5))
+                    local en = (cl.timeline_start or 0) + dur
+                    if en > max_e then max_e = en end
+                end
+            end
+            local min_out = (active_pc.in_frame or 0) + max_e
+            if min_out > (active_pc.out_frame or 0) then active_pc.out_frame = min_out end
+            if min_out > (active_pc.source_frames or 0) then active_pc.source_frames = min_out end
+        end
+        commit_nle_live("Paste " .. tostring(#cb.items) .. " Clip(s)")
+        KTimeline.selected_clip_id = first_id
+        KTimeline.selected_clip_ids = new_sel
+        KTimeline.selected_scope = "clip"
+        notify("Pasted " .. tostring(#cb.items) .. " clip(s) at frame " .. tostring(ph))
+    elseif action == "nle.clone_for_drag" then
+        if not state.nle then return nil end
+        local sel_list = (type(payload) == "table" and payload.clip_ids and #payload.clip_ids > 0) and payload.clip_ids or KTimeline.get_selected_clip_ids()
+        if #sel_list == 0 then return nil end
+        local sel_set = {}
+        for _, cid in ipairs(sel_list) do sel_set[cid] = true end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle.tracks or {})
+        local max_id = state.nle.next_id or 100
+        local function scan_rec(tlist)
+            for _, t in ipairs(tlist or {}) do
+                if (t.id or 0) > max_id then max_id = t.id end
+                for _, c in ipairs(t.clips or {}) do
+                    if (c.id or 0) > max_id then max_id = c.id end
+                    for _, fx in ipairs(c.effects or {}) do if (fx.id or 0) > max_id then max_id = fx.id end end
+                    if type(c.nested_tracks) == "table" and #c.nested_tracks > 0 then scan_rec(c.nested_tracks) end
+                end
+            end
+        end
+        scan_rec(state.nle.tracks)
+        local function alloc_id() max_id = max_id + 1; state.nle.next_id = max_id; return max_id end
+        local function reid_clip(c)
+            c.id = alloc_id(); c.sync_group = nil
+            for _, fx in ipairs(c.effects or {}) do fx.id = alloc_id() end
+            for _, nt in ipairs(c.nested_tracks or {}) do
+                nt.id = alloc_id()
+                for _, nc in ipairs(nt.clips or {}) do reid_clip(nc) end
+            end
+        end
+        local new_ids_list, new_sel_set = {}, {}
+        local primary_new = nil
+        for _, tr in ipairs(active_tracks) do
+            local to_add = {}
+            for _, cl in ipairs(tr.clips or {}) do
+                if sel_set[cl.id] then
+                    local copy = json.deep_copy(cl)
+                    reid_clip(copy)
+                    to_add[#to_add + 1] = copy
+                    new_ids_list[#new_ids_list + 1] = copy.id
+                    new_sel_set[copy.id] = true
+                    if cl.id == KTimeline.selected_clip_id or not primary_new then
+                        primary_new = copy.id
+                    end
+                end
+            end
+            for _, nc in ipairs(to_add) do tr.clips[#tr.clips + 1] = nc end
+        end
+        if primary_new then
+            KTimeline.selected_clip_id = primary_new
+            KTimeline.selected_clip_ids = new_sel_set
+            return { primary_id = primary_new, clip_ids = new_ids_list }
+        end
+        return nil
+    elseif action == "nle.copy_fx" then
+        local tgt = active_fx_target()
+        if tgt and tgt.valid and type(tgt.effects) == "table" and #tgt.effects > 0 then
+            state._fx_clipboard = json.deep_copy(tgt.effects)
+            notify("Copied " .. tostring(#tgt.effects) .. " effect(s)")
+        else
+            notify("No effects on selected target to copy", true)
+        end
+    elseif action == "nle.paste_fx" then
+        if not state._fx_clipboard or #state._fx_clipboard == 0 then
+            notify("FX clipboard is empty", true)
+            return
+        end
+        local tgt = active_fx_target()
+        if not tgt or not tgt.valid or type(tgt.effects) ~= "table" then
+            notify("Select a clip, layer, or track to paste FX onto", true)
+            return
+        end
+        local max_id = (state.nle and state.nle.next_id) or 500
+        for _, fx in ipairs(state._fx_clipboard) do
+            max_id = max_id + 1
+            local cp = json.deep_copy(fx)
+            cp.id = max_id
+            tgt.effects[#tgt.effects + 1] = cp
+        end
+        if state.nle then state.nle.next_id = max_id end
+        commit_nle_live("Paste FX Stack")
+        notify("Pasted " .. tostring(#state._fx_clipboard) .. " effect(s)")
+    elseif action == "nle.move_to_playhead" or action == "nle.trim_to_playhead" then
+        if not state.nle then return end
+        local active_tracks, _, pc_off = (KTimeline.get_active_precomp and KTimeline.get_active_precomp(state.nle)) or (state.nle.tracks or {}), nil, 0
+        if KTimeline.get_active_precomp then active_tracks, _, pc_off = KTimeline.get_active_precomp(state.nle) end
+        local ph = math.max(0, math.floor(((state.status and state.status.current_frame) or 0) - (pc_off or 0) + 0.5))
+        local side = (payload == "out") and "out" or "in"
+        local sel_ids = KTimeline.get_selected_clip_ids()
+        if #sel_ids == 0 then return end
+        local sel_set = {}
+        for _, cid in ipairs(sel_ids) do sel_set[cid] = true end
+        local moved = 0
+        for _, tr in ipairs(active_tracks) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if sel_set[cl.id] then
+                    local spd = math.max(0.1, cl.speed or 1.0)
+                    local cur_st = cl.timeline_start or 0
+                    local dur = math.max(1, math.floor(math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0)) / spd + 0.5))
+                    if action == "nle.move_to_playhead" then
+                        local new_st = (side == "in") and ph or math.max(0, ph - dur)
+                        local d = new_st - cur_st
+                        cl.timeline_start = new_st
+                        for _, kf_trk in ipairs(cl.keyframes or {}) do
+                            for _, k in ipairs(kf_trk.keyframes or {}) do
+                                k.frame = math.max(0, (k.frame or 0) + d)
+                            end
+                        end
+                        moved = moved + 1
+                    else
+                        if side == "in" then
+                            local delta = ph - cur_st
+                            if delta > 0 and delta < dur then
+                                cl.timeline_start = ph
+                                cl.in_frame = (cl.in_frame or 0) + math.floor(delta * spd + 0.5)
+                                moved = moved + 1
+                            end
+                        else
+                            local new_dur = ph - cur_st
+                            if new_dur >= 1 then
+                                cl.out_frame = (cl.in_frame or 0) + math.max(1, math.floor(new_dur * spd + 0.5))
+                                moved = moved + 1
+                            end
+                        end
+                    end
+                end
+            end
+            table.sort(tr.clips or {}, function(a, b) return (a.timeline_start or 0) < (b.timeline_start or 0) end)
+        end
+        if moved > 0 then
+            commit_nle_live((action == "nle.trim_to_playhead" and "Trim" or "Move") .. " Clip " .. side:upper() .. " to Playhead")
+        end
+    elseif action == "nle.move_track" and type(payload) == "table" then
+        if not state.nle then return end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle.tracks or {})
+        local ti = tonumber(payload.track_idx)
+        local dir = tonumber(payload.dir) or 0
+        if ti and active_tracks[ti] then
+            local dst = ti + dir
+            if dst >= 1 and dst <= #active_tracks then
+                active_tracks[ti], active_tracks[dst] = active_tracks[dst], active_tracks[ti]
+                KTimeline.selected_track_idx = dst
+                commit_nle_live("Reorder Track")
+            end
+        end
+    elseif action == "nle.delete_track" and type(payload) == "table" then
+        if not state.nle then return end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle.tracks or {})
+        local ti = tonumber(payload.track_idx)
+        if ti and #active_tracks > 1 and active_tracks[ti] then
+            table.remove(active_tracks, ti)
+            KTimeline.selected_track_idx = math.max(1, math.min(#active_tracks, ti))
+            KTimeline.set_single_selection(nil, KTimeline.selected_track_idx)
+            commit_nle_live("Delete Track")
+        end
+    elseif action == "nle.add_marker" then
+        if not state.nle then return end
+        local ph = math.max(0, math.floor(((state.status and state.status.current_frame) or 0) + 0.5))
+        state.nle.markers = state.nle.markers or {}
+        local mid = (state.nle.next_id or 100) + 1
+        state.nle.next_id = mid
+        local lbl = (type(payload) == "table" and (payload.name or payload.label)) or ("M" .. tostring(#state.nle.markers + 1))
+        state.nle.markers[#state.nle.markers + 1] = {
+            id = mid,
+            frame = ph,
+            name = lbl,
+            color = { 250, 195, 65 },
+            duration = 0,
+        }
+        table.sort(state.nle.markers, function(a, b) return (a.frame or 0) < (b.frame or 0) end)
+        commit_nle_live("Add Marker")
+        notify("Added marker '" .. lbl .. "' at frame " .. tostring(ph))
+    elseif action == "nle.delete_marker" and payload then
+        if not state.nle or not state.nle.markers then return end
+        local kept = {}
+        for _, m in ipairs(state.nle.markers) do
+            if m.id ~= payload then kept[#kept + 1] = m end
+        end
+        state.nle.markers = kept
+        commit_nle_live("Delete Marker")
+    elseif action == "nle.fit_to_comp" then
+        if not state.nle then return end
+        local sel_ids = KTimeline.get_selected_clip_ids()
+        if #sel_ids == 0 then return end
+        local sel_set = {}
+        for _, cid in ipairs(sel_ids) do sel_set[cid] = true end
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle.tracks or {})
+        local changed_any = false
+        for _, tr in ipairs(active_tracks) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if sel_set[cl.id] then
+                    cl.pos_x, cl.pos_y = 0.0, 0.0
+                    cl.scale, cl.scale_x, cl.scale_y = 1.0, 1.0, 1.0
+                    cl.rotation_deg = 0.0
+                    cl.anchor_x, cl.anchor_y = 0.5, 0.5
+                    changed_any = true
+                end
+            end
+        end
+        if changed_any then
+            commit_nle_live("Fit Clip to Comp")
+            notify("Fit selected clip(s) to comp")
         end
     elseif action == "nle.delete" then
-        local tr = (state.nle and state.nle.tracks or {})[KTimeline.selected_track_idx]
-        if tr and KTimeline.selected_clip_id then
-            dispatch("nle.command", { op = payload and "ripple_delete" or "delete", track_id = tr.id, clip_id = KTimeline.selected_clip_id })
-            KTimeline.selected_clip_id = nil
+        local active_tracks, active_pc = (KTimeline.get_active_precomp and state.nle) and KTimeline.get_active_precomp(state.nle) or (state.nle and state.nle.tracks or {}), nil
+        if KTimeline.get_active_precomp and state.nle then active_tracks, active_pc = KTimeline.get_active_precomp(state.nle) end
+        local sel_ids = KTimeline.get_selected_clip_ids()
+        if #sel_ids > 1 and state.nle and active_tracks then
+            local del_set = {}
+            for _, cid in ipairs(sel_ids) do del_set[cid] = true end
+            for _, tr in ipairs(active_tracks) do
+                local kept = {}
+                for _, cl in ipairs(tr.clips or {}) do
+                    if not del_set[cl.id] then kept[#kept + 1] = cl end
+                end
+                tr.clips = kept
+            end
+            KTimeline.set_single_selection(nil, KTimeline.selected_track_idx)
+            commit_nle_live("Delete " .. tostring(#sel_ids) .. " Clips")
+        else
+            local tr = active_tracks[KTimeline.selected_track_idx]
+            if tr and KTimeline.selected_clip_id then
+                dispatch("nle.command", {
+                    op = payload and "ripple_delete" or "delete",
+                    precomp_clip_id = active_pc and active_pc.id or nil,
+                    track_id = tr.id,
+                    clip_id = KTimeline.selected_clip_id,
+                })
+                KTimeline.set_single_selection(nil, KTimeline.selected_track_idx)
+            end
         end
     elseif action == "nle.unlink" then
-        local tr = (state.nle and state.nle.tracks or {})[KTimeline.selected_track_idx]
+        local active_tracks, active_pc = (KTimeline.get_active_precomp and state.nle) and KTimeline.get_active_precomp(state.nle) or (state.nle and state.nle.tracks or {}), nil
+        if KTimeline.get_active_precomp and state.nle then active_tracks, active_pc = KTimeline.get_active_precomp(state.nle) end
+        local tr = active_tracks[KTimeline.selected_track_idx]
         if tr and KTimeline.selected_clip_id then
-            dispatch("nle.command", { op = "unlink", track_id = tr.id, clip_id = KTimeline.selected_clip_id })
+            dispatch("nle.command", { op = "unlink", precomp_clip_id = active_pc and active_pc.id or nil, track_id = tr.id, clip_id = KTimeline.selected_clip_id })
         end
     elseif action == "nle.three_point" and payload and payload.src then
         local src = payload.src
-        local tr = (state.nle and state.nle.tracks or {})[KTimeline.selected_track_idx] or (state.nle and state.nle.tracks and state.nle.tracks[1])
+        -- Audio-only assets go straight to an audio track via `add_media_path`!
+        if src.kind == "audio" or (src.path and Dialogs.is_audio_path and Dialogs.is_audio_path(src.path)) then
+            local ph = math.max(0, math.floor((state.status and state.status.current_frame) or 0))
+            dispatch("nle.command", { op = "add_media_path", track_id = 0, frame = ph, path = src.path or src.key })
+            return
+        end
+        local active_tracks, active_pc, pc_off = (KTimeline.get_active_precomp and state.nle) and KTimeline.get_active_precomp(state.nle) or (state.nle and state.nle.tracks or {}), nil, 0
+        if KTimeline.get_active_precomp and state.nle then active_tracks, active_pc, pc_off = KTimeline.get_active_precomp(state.nle) end
+        local tr = active_tracks[KTimeline.selected_track_idx] or active_tracks[1]
         if tr then
-            local ph = (state.status and state.status.current_frame) or 0
+            local ph = math.max(0, math.floor(((state.status and state.status.current_frame) or 0) - (pc_off or 0)))
             -- S04-007: Resolve authoritative native source_fps & source_frames from asset / comp metadata!
             local real_fps = tonumber(src.source_fps or src.fps)
             local real_frames = tonumber(src.source_frames or src.duration)
@@ -2007,6 +3397,10 @@ dispatch = function(action, payload)
         local f = math.max(0, math.floor(tonumber(payload) or 0))
         state.bridge:seek_video_frame(f)
         refresh_state(true)
+        if not state.playing and state.workspace_tab == "video" then
+            local fps = (state.status and state.status.nle_fps) or (state.nle and state.nle.fps) or 30
+            AudioEngine.scrub_frame(state.bridge, f, fps, state.prefs and state.prefs.audio)
+        end
     elseif action == "view.fit" then
         ImageWS.reset_view()
     elseif action == "view.zoom_100" then
@@ -2090,20 +3484,80 @@ dispatch = function(action, payload)
         ImageWS.selected_layer_id = nil
         ImageWS.reset_view()
         refresh_state(false)
-        switch_workspace("image")
+        switch_workspace("image", true)
         notify("Loaded Studio Sample Pattern")
 
     -- Preferences (PREF-01: never mutates open project!)
     elseif action == "prefs.open" then
         if state.bridge and state.bridge.get_gpu_info then
             local gi = state.bridge:get_gpu_info()
-            local want_gpu = not (state.prefs and state.prefs.playback and state.prefs.playback.render_backend == "software")
+            local want_gpu = not (state.prefs and state.prefs.gpu and state.prefs.gpu.render_backend == "software")
             if want_gpu and gi and gi.active_backend ~= "gpu" and state.bridge.rescan_gpu then
                 gi = state.bridge:rescan_gpu()
             end
             state.gpu_info = gi
         end
-        PrefsDialog.show(state.prefs)
+        AudioEngine.rescan()
+        if state.prefs and state.prefs.audio then
+            AudioEngine.configure(state.prefs.audio, false)
+        end
+        state.audio_info = AudioEngine.get_info()
+        if state.bridge and state.bridge.get_cache_stats then
+            state.cache_stats = state.bridge:get_cache_stats()
+        end
+        PrefsDialog.show(state.prefs, type(payload) == "string" and payload or nil)
+    elseif action == "prefs.rescan_audio" then
+        AudioEngine.rescan()
+        if type(payload) == "table" then
+            AudioEngine.configure(payload, true)
+        end
+        state.audio_info = AudioEngine.get_info()
+        notify(string.format("Audio (%s): %d output device(s) found", tostring(state.audio_info.active_driver or "none"), #(state.audio_info.output_devices or {})))
+    elseif action == "prefs.preview_audio" and type(payload) == "table" then
+        local ok = AudioEngine.configure(payload, true)
+        state.audio_info = AudioEngine.get_info()
+        if ok then
+            notify("Audio switched -> " .. tostring(state.audio_info.active_device))
+        else
+            notify("Audio error: " .. tostring(state.audio_info.last_error or "failed"), true)
+        end
+    elseif action == "prefs.test_audio" then
+        local ap = (type(payload) == "table") and payload or (state.prefs and state.prefs.audio) or {}
+        local ok, msg = AudioEngine.play_test_tone(state.bridge, ap)
+        state.audio_info = AudioEngine.get_info()
+        notify(msg or (ok and "Playing test tone" or "Audio test failed"), not ok)
+    elseif action == "prefs.purge_cache" then
+        local which = tostring(payload or "ram")
+        local r = state.bridge and state.bridge:purge_caches(which)
+        if state.bridge and state.bridge.get_cache_stats then
+            state.cache_stats = state.bridge:get_cache_stats()
+        end
+        if state.bridge then state.status = state.bridge:get_status() or state.status end
+        local mb = ((r and tonumber(r.freed_bytes)) or 0) / (1024 * 1024)
+        notify(string.format("Purged %s cache (freed %.1f MB)", which:upper(), mb))
+    elseif action == "prefs.export_json" then
+        local outp, err = Dialogs.save_file("Export Preferences JSON", "undithered_preferences.json", "JSON", "*.json")
+        if err then
+            notify(err, true)
+        elseif outp and state.bridge then
+            local r = state.bridge:export_preferences_to(outp)
+            if r and r.ok then notify("Exported preferences -> " .. outp)
+            else notify("Export failed: " .. tostring(r and r.error or "unknown"), true) end
+        end
+    elseif action == "prefs.import_json" then
+        local inp, err = Dialogs.open_file("Import Preferences JSON", "JSON", "*.json")
+        if err then
+            notify(err, true)
+        elseif inp and state.bridge then
+            local r = state.bridge:import_preferences_from(inp)
+            if r and r.ok and r.prefs then
+                apply_prefs_live(r.prefs)
+                if PrefsDialog.open then PrefsDialog.show(r.prefs, PrefsDialog.category) end
+                notify("Imported preferences from " .. (inp:match("([^/]+)$") or inp))
+            else
+                notify("Import failed: " .. tostring(r and r.error or "unknown"), true)
+            end
+        end
     elseif action == "prefs.rescan_gpu" then
         if state.bridge and state.bridge.rescan_gpu then
             state.gpu_info = state.bridge:rescan_gpu()
@@ -2114,13 +3568,13 @@ dispatch = function(action, payload)
             end
         end
     elseif action == "prefs.save" and payload then
-        local prev_be = state.prefs and state.prefs.playback and state.prefs.playback.render_backend
-        local prev_ad = state.prefs and state.prefs.playback and state.prefs.playback.gpu_adapter
+        local prev_be = state.prefs and state.prefs.gpu and state.prefs.gpu.render_backend
+        local prev_ad = state.prefs and state.prefs.gpu and state.prefs.gpu.gpu_adapter
         local res = state.bridge:set_preferences(payload)
         if res and res.ok then
             apply_prefs_live(res.prefs)
-            local new_be = res.prefs and res.prefs.playback and res.prefs.playback.render_backend
-            local new_ad = res.prefs and res.prefs.playback and res.prefs.playback.gpu_adapter
+            local new_be = res.prefs and res.prefs.gpu and res.prefs.gpu.render_backend
+            local new_ad = res.prefs and res.prefs.gpu and res.prefs.gpu.gpu_adapter
             if prev_be ~= new_be or prev_ad ~= new_ad then
                 if state.bridge and state.bridge.clear_preview_cache then state.bridge:clear_preview_cache() end
                 state.bridge:render()
@@ -2133,7 +3587,7 @@ dispatch = function(action, payload)
         local res = state.bridge:reset_preferences_category(payload or "all")
         if res and res.ok then
             apply_prefs_live(res.prefs)
-            PrefsDialog.show(res.prefs)
+            PrefsDialog.show(res.prefs, PrefsDialog.category)
             notify("Restored defaults for " .. tostring(payload))
         end
 
@@ -2152,7 +3606,19 @@ dispatch = function(action, payload)
                 end
             end
         end
-        Deliver.show(state)
+        local active_pc = nil
+        if state.workspace_tab == "video" and KTimeline.get_active_precomp and state.nle then
+            local _, pc = KTimeline.get_active_precomp(state.nle)
+            active_pc = pc
+        end
+        if active_pc and active_pc.id then
+            Deliver.open_precomp(active_pc.id)
+        else
+            Deliver.show(state)
+        end
+    elseif action == "delivery.open_precomp" then
+        Deliver.open_precomp(payload)
+        refresh_state(true)
     elseif action == "delivery.export_image" and payload then
         local ext = (payload.format == "jpeg" and "jpg") or (payload.format or "png")
         local def = ((state.status and state.status.title) or "export") .. "." .. ext
@@ -2193,9 +3659,119 @@ dispatch = function(action, payload)
                 UI.show_error_dialog("Export Failed", "Failed to enqueue render job for '" .. tostring(path) .. "'.", { retry_action = "delivery.enqueue_video", retry_payload = payload })
             end
         end
+    elseif action == "delivery.enqueue_precomps" and type(payload) == "table" and type(payload.items) == "table" and #payload.items > 0 then
+        local ext_map = { gif_loop = "gif", webp_loop = "webp", png_sequence = "png", pixel_perfect_master_ffv1 = "mkv", audio_wav_only = "wav" }
+        local ext = ext_map[payload.profile] or "mp4"
+        local is_png_seq = (payload.profile == "png_sequence")
+        local hw_enc = payload.hardware_encoder
+        if hw_enc == nil and state.prefs and state.prefs.export and state.prefs.export.hardware_encoder then
+            hw_enc = state.prefs.export.hardware_encoder
+        end
+        local function sanitize_stem(name, id)
+            local s = tostring(name or ""):gsub("[^%w%-%_]+", "_"):gsub("^_+", ""):gsub("_+$", "")
+            if s == "" then s = "precomp_" .. tostring(id or 0) end
+            return s
+        end
+
+        if #payload.items == 1 and not payload.batch then
+            local it = payload.items[1]
+            local stem = sanitize_stem(it.name, it.id)
+            local path, err
+            if is_png_seq then
+                local dir, derr = Dialogs.select_directory("Choose Output Folder for Pre-Comp PNG Sequence")
+                err = derr
+                if dir and dir ~= "" then
+                    path = dir:gsub("/+$", "") .. "/" .. stem .. "_png"
+                end
+            else
+                path, err = Dialogs.save_file("Export Isolated Pre-Comp", stem .. "." .. ext, ext:upper() .. " File", "*." .. ext)
+            end
+            if err then
+                UI.show_error_dialog("Export Failed", err, { retry_action = "delivery.enqueue_precomps", retry_payload = payload })
+            elseif path then
+                local jid = state.bridge:enqueue_export({
+                    source_mode = "precomp",
+                    precomp_clip_id = it.id,
+                    label = it.name or stem,
+                    output_path = path,
+                    profile = payload.profile or "web_h264",
+                    width = payload.width or 0,
+                    height = payload.height or 0,
+                    fit_mode = payload.fit_mode or "fit",
+                    sampling = payload.sampling or "smooth",
+                    crf = payload.crf or 18,
+                    start_frame = it.start_frame or 0,
+                    end_frame = it.end_frame or 0,
+                    fps = payload.fps or 0,
+                    keep_audio = payload.keep_audio == true,
+                    hardware_encoder = hw_enc,
+                })
+                if jid and jid > 0 then
+                    Deliver.selected_job_id = jid
+                    refresh_state(true)
+                    Deliver.last_export_msg = "Queued Pre-Comp Job #" .. tostring(jid) .. " -> " .. (path:match("([^/]+)$") or path)
+                    notify("Queued isolated Pre-Comp '" .. tostring(it.name or stem) .. "' (#" .. tostring(jid) .. ")")
+                else
+                    UI.show_error_dialog("Export Failed", "Failed to enqueue Pre-Comp render job for '" .. tostring(path) .. "'.", { retry_action = "delivery.enqueue_precomps", retry_payload = payload })
+                end
+            end
+        else
+            local dir, err = Dialogs.select_directory("Select Output Folder for Batch Pre-Comp Export")
+            if err then
+                UI.show_error_dialog("Batch Export Failed", err, { retry_action = "delivery.enqueue_precomps", retry_payload = payload })
+            elseif dir and dir ~= "" then
+                local clean_dir = dir:gsub("/+$", "")
+                local used_names = {}
+                local queued_ids = {}
+                local failed_names = {}
+                for _, it in ipairs(payload.items) do
+                    local base = sanitize_stem(it.name, it.id)
+                    local key = base:lower()
+                    local n = (used_names[key] or 0) + 1
+                    used_names[key] = n
+                    local unique_stem = (n == 1) and base or (base .. "_" .. tostring(n))
+                    local out_path = is_png_seq
+                        and (clean_dir .. "/" .. unique_stem .. "_png")
+                        or  (clean_dir .. "/" .. unique_stem .. "." .. ext)
+                    local jid = state.bridge:enqueue_export({
+                        source_mode = "precomp",
+                        precomp_clip_id = it.id,
+                        label = it.name or unique_stem,
+                        output_path = out_path,
+                        profile = payload.profile or "web_h264",
+                        width = payload.width or 0,
+                        height = payload.height or 0,
+                        fit_mode = payload.fit_mode or "fit",
+                        sampling = payload.sampling or "smooth",
+                        crf = payload.crf or 18,
+                        start_frame = it.start_frame or 0,
+                        end_frame = it.end_frame or 0,
+                        fps = payload.fps or 0,
+                        keep_audio = payload.keep_audio == true,
+                        hardware_encoder = hw_enc,
+                    })
+                    if jid and jid > 0 then
+                        queued_ids[#queued_ids + 1] = jid
+                    else
+                        failed_names[#failed_names + 1] = tostring(it.name or unique_stem)
+                    end
+                end
+                if #queued_ids > 0 then
+                    Deliver.selected_job_id = queued_ids[#queued_ids]
+                    refresh_state(true)
+                    Deliver.last_export_msg = string.format("Batch-queued %d isolated Pre-Comp job(s) -> %s", #queued_ids, clean_dir)
+                    notify(string.format("Queued %d isolated Pre-Comp render job(s)!", #queued_ids))
+                end
+                if #failed_names > 0 then
+                    UI.show_error_dialog("Batch Export Partial Failure", "Could not queue: " .. table.concat(failed_names, ", "))
+                end
+            end
+        end
     elseif action == "delivery.retry_job" and type(payload) == "table" then
         local req = {
             source_mode = payload.source_mode or ((payload.profile == "gif_loop" or payload.profile == "webp_loop") and "loop" or "sequence"),
+            precomp_clip_id = payload.precomp_clip_id,
+            label = payload.label,
             profile = payload.profile or "web_h264",
             output_path = payload.output_path,
             width = payload.width or 0,
@@ -2206,7 +3782,7 @@ dispatch = function(action, payload)
             end_frame = payload.end_frame or 150,
             fps = payload.fps or (select(3, resolve_sequence_fps_parts())),
             crf = Deliver.crf or 18,
-            keep_audio = Deliver.keep_audio ~= false,
+            keep_audio = (payload.source_mode == "precomp") and (Deliver.precomp_keep_audio == true) or (Deliver.keep_audio ~= false),
             hardware_encoder = state.prefs and state.prefs.export and state.prefs.export.hardware_encoder or "auto",
         }
         if not req.output_path or req.output_path == "" then
@@ -2358,8 +3934,9 @@ function love.update(dt)
         if state.toast_timer == 0 then state.toast_msg = nil end
     end
 
-    -- Active RAM Preview Frame Cache: buffers ahead in Video mode when idle or auto-buffering for full-FPS playback
-    if state.auto_cache and state.bridge and state.workspace_tab == "video" and state.status and state.status.is_video
+    -- Active RAM Preview Frame Cache: buffers ahead in Video mode when idle (configurable edit cooldown) or auto-buffering
+    local idle_for_cache = state.buffering_play or ((love.timer.getTime() - (state.last_edit_time or 0)) >= (state.cache_idle_delay or 0.45))
+    if state.auto_cache and idle_for_cache and state.bridge and state.workspace_tab == "video" and state.status and state.status.is_video
         and not state.playing and UI.active_id == nil and not KTimeline.drag
     then
         local wi = (state.nle and state.nle.work_in) or 0
@@ -2416,6 +3993,22 @@ function love.update(dt)
         end
     end
 
+    -- Real-time multi-track audio engine synced to Video playhead!
+    local cur_play_f = (state.status and state.status.current_frame) or 0
+    local cur_play_fps = (state.status and state.status.nle_fps) or (state.nle and state.nle.fps) or 30
+    AudioEngine.update(
+        dt,
+        state.bridge,
+        state.playing and (state.workspace_tab == "video"),
+        cur_play_f,
+        cur_play_fps,
+        state.shuttle_speed or 1.0,
+        state.prefs and state.prefs.audio
+    )
+    if PrefsDialog.open then
+        state.audio_info = AudioEngine.get_info()
+    end
+
     -- Poll snapshot render queue ONLY when at least one job is active or queued (zero idle JSON churn!)
     local has_active_job = false
     for _, j in ipairs(state.export_queue or {}) do
@@ -2425,7 +4018,18 @@ function love.update(dt)
         state.queue_poll_timer = state.queue_poll_timer + dt
         if state.queue_poll_timer >= 0.35 then
             state.queue_poll_timer = 0
-            if state.bridge then state.export_queue = state.bridge:get_export_queue() or {} end
+            if state.bridge then
+                state.export_queue = state.bridge:get_export_queue() or {}
+                local still_active = false
+                local any_done = false
+                for _, j in ipairs(state.export_queue) do
+                    if j.status == "queued" or j.status == "running" then still_active = true
+                    elseif j.status == "done" then any_done = true end
+                end
+                if not still_active and any_done and state.prefs and state.prefs.export and state.prefs.export.play_finish_chime ~= false then
+                    AudioEngine.play_chime(state.bridge, state.prefs.audio)
+                end
+            end
         end
     else
         state.queue_poll_timer = 0
@@ -2698,6 +4302,7 @@ function love.textinput(t)
     if Actions.handle_palette_text(t) then return end
     if PrefsDialog.handle_text(t) then return end
     if Labs.handle_text(t) then return end
+    if Modals.handle_text(t) then return end
     if Deliver.open or Modals.is_blocking() then return end
     if Welcome.handle_text(t) then return end
     if ImageWS.handle_text and ImageWS.handle_text(t) then return end
@@ -2709,6 +4314,14 @@ function love.textinput(t)
         local tgt = active_fx_target()
         if tgt and tgt.layer and not tgt.layer.locked and tgt.layer.content and tgt.layer.content.type == "text" then
             tgt.layer.content.text = UI.text_edit_insert("layer_text_edit", tgt.layer.content.text or "", t)
+            commit_nle_live(nil)
+        end
+    elseif UI.focused_input_id == "clip_text_edit" then
+        local tgt = active_fx_target()
+        if tgt and tgt.clip and tgt.clip.clip_kind == "text" then
+            local nt = UI.text_edit_insert("clip_text_edit", tgt.clip.text or "", t)
+            tgt.clip.text = nt
+            tgt.clip.name = (nt ~= "" and nt:sub(1, 24)) or "Text"
             commit_nle_live(nil)
         end
     elseif UI.focused_input_id == "fx_str_edit" and Inspector._active_str_edit then
@@ -2745,9 +4358,11 @@ function love.keypressed(key)
     if Popovers.handle_key(key) then return end
     if Actions.handle_palette_key(key, dispatch) then return end
     if Modals.is_blocking() then
+        if Modals.handle_key(key, dispatch) then return end
         if key == "escape" then
             Modals.dirty_guard = nil
             Modals.relink_open = false
+            Modals.stage_open = false
         end
         return
     end
@@ -2827,6 +4442,23 @@ function love.keypressed(key)
             UI.focused_input_id = nil
         end
         return
+    elseif UI.focused_input_id == "clip_text_edit" then
+        local tgt = active_fx_target()
+        if tgt and tgt.clip and tgt.clip.clip_kind == "text" then
+            local cur = tgt.clip.text or ""
+            local nt, _, submitted, cancelled = UI.text_edit_key("clip_text_edit", cur, key)
+            if nt ~= cur then
+                tgt.clip.text = nt
+                tgt.clip.name = (nt ~= "" and nt:sub(1, 24)) or "Text"
+                commit_nle_live(nil)
+            end
+            if submitted or cancelled then
+                UI.focused_input_id = nil
+            end
+        elseif key == "escape" or key == "return" then
+            UI.focused_input_id = nil
+        end
+        return
     elseif UI.focused_input_id and SchemaInsp._text_inputs and SchemaInsp._text_inputs[UI.focused_input_id] then
         local ed = SchemaInsp._text_inputs[UI.focused_input_id]
         if ed and ed.layer and ed.key then
@@ -2853,6 +4485,50 @@ function love.keypressed(key)
         return
     end
 
+    -- Custom user keybindings from Preferences > Shortcuts & Input
+    local custom_kb = state.prefs and state.prefs.shortcuts and state.prefs.shortcuts.custom_bindings
+    if type(custom_kb) == "table" and next(custom_kb) ~= nil then
+        local cparts = {}
+        if ctrl then cparts[#cparts + 1] = "ctrl" end
+        if shift then cparts[#cparts + 1] = "shift" end
+        if alt then cparts[#cparts + 1] = "alt" end
+        cparts[#cparts + 1] = tostring(key):lower()
+        local pressed_combo = table.concat(cparts, "+")
+        local custom_map = {
+            ["playback.toggle"]        = function() dispatch("playback.toggle") end,
+            ["playback.shuttle_rev"]   = function() dispatch("playback.shuttle", -1) end,
+            ["playback.shuttle_stop"]  = function() dispatch("playback.shuttle", 0) end,
+            ["playback.shuttle_fwd"]   = function() dispatch("playback.shuttle", 1) end,
+            ["playback.step_prev"]     = function() dispatch("playback.step", -1) end,
+            ["playback.step_next"]     = function() dispatch("playback.step", 1) end,
+            ["timeline.tool_select"]   = function() KTimeline.tool = "select" end,
+            ["timeline.tool_razor"]    = function() KTimeline.tool = "razor" end,
+            ["timeline.split"]         = function() dispatch("nle.split") end,
+            ["timeline.mark_in"]       = function() dispatch("nle.mark_in") end,
+            ["timeline.mark_out"]      = function() dispatch("nle.mark_out") end,
+            ["timeline.add_marker"]    = function() dispatch("nle.add_marker") end,
+            ["timeline.duplicate"]     = function() dispatch("nle.duplicate_selected") end,
+            ["timeline.precompose"]    = function() dispatch("layer.precompose") end,
+            ["timeline.toggle_enable"] = function() dispatch("nle.toggle_enable") end,
+            ["keyframes.easy_ease"]    = function() if MotionWS.apply_easy_ease then MotionWS.apply_easy_ease(state, dispatch) end end,
+            ["edit.undo"]              = function() dispatch("edit.undo") end,
+            ["edit.redo"]              = function() dispatch("edit.redo") end,
+            ["project.save"]           = function() dispatch("project.save") end,
+            ["delivery.open"]          = function() dispatch("delivery.open") end,
+            ["palette.open"]           = function() Actions.open_command_palette() end,
+            ["prefs.open"]             = function() dispatch("prefs.open") end,
+            ["view.fit"]               = function() dispatch("view.fit") end,
+            ["view.actual"]            = function() dispatch("view.zoom_100") end,
+            ["view.compare"]           = function() dispatch("view.compare") end,
+        }
+        for act_id, bound_combo in pairs(custom_kb) do
+            if bound_combo == pressed_combo and custom_map[act_id] then
+                custom_map[act_id]()
+                return
+            end
+        end
+    end
+
     -- Global shortcuts
     if ctrl and key == "k" then Actions.open_command_palette(); return end
     if ctrl and key == "," then dispatch("prefs.open"); return end
@@ -2863,7 +4539,62 @@ function love.keypressed(key)
     if ctrl and key == "o" then dispatch("project.open"); return end
     if ctrl and key == "i" then dispatch("media.import_video"); return end
     if ctrl and key == "n" then dispatch("project.new"); return end
+    if ctrl and key == "w" then dispatch("project.close"); return end
     if ctrl and shift and key == "c" then dispatch("layer.precompose"); return end
+    if ctrl and not shift and key == "d" and state.workspace_tab == "video" then dispatch("nle.duplicate_selected"); return end
+    if ctrl and shift and key == "d" and state.workspace_tab == "video" then dispatch("nle.split"); return end
+    if ctrl and not shift and not alt and key == "c" and state.workspace_tab == "video" then dispatch("nle.copy_clips"); return end
+    if ctrl and not shift and not alt and key == "x" and state.workspace_tab == "video" then dispatch("nle.cut_clips"); return end
+    if ctrl and not shift and not alt and key == "v" and state.workspace_tab == "video" then dispatch("nle.paste_clips"); return end
+    if ctrl and not shift and not alt and key == "a" and state.workspace_tab == "video" then dispatch("nle.select_all"); return end
+    if ctrl and alt and key == "f" and state.workspace_tab == "video" then dispatch("nle.fit_to_comp"); return end
+    if shift and not ctrl and not alt and key == "e" and state.workspace_tab == "video" then dispatch("nle.toggle_enable"); return end
+    if key == "f9" and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
+        if MotionWS.apply_easy_ease and MotionWS.apply_easy_ease(state, dispatch) then
+            notify("Applied Easy Ease (F9)")
+        end
+        return
+    end
+    if alt and not ctrl and (key == "left" or key == "right") and (state.workspace_tab == "video" or state.workspace_tab == "motion") then
+        if MotionWS.jump_keyframe then
+            MotionWS.jump_keyframe(state, dispatch, key == "left" and -1 or 1)
+        end
+        return
+    end
+    if state.workspace_tab == "video" and not ctrl and (key == "[" or key == "]") then
+        local side = (key == "[") and "in" or "out"
+        dispatch(alt and "nle.trim_to_playhead" or "nle.move_to_playhead", side)
+        return
+    end
+    if state.workspace_tab == "video" and not ctrl and not alt and key == "m" then
+        dispatch("nle.add_marker")
+        return
+    end
+    if state.workspace_tab == "video" and not ctrl and not alt and not shift and (key == "t" or key == "p" or key == "r" or key == "a") then
+        local sec_map = { t = "opacity", p = "position", r = "rotation", a = "anchor" }
+        Inspector.tab = "props"
+        Inspector._reveal_section = sec_map[key]
+        return
+    end
+    if state.workspace_tab == "video" and shift and not ctrl and not alt and (key == "left" or key == "right" or key == "up" or key == "down") then
+        local active_tracks = (KTimeline.get_active_tracks and KTimeline.get_active_tracks(state.nle)) or (state.nle and state.nle.tracks or {})
+        local sel_set = {}
+        for _, cid in ipairs(KTimeline.get_selected_clip_ids()) do sel_set[cid] = true end
+        local step = 0.01
+        local dx = (key == "left" and -step) or (key == "right" and step) or 0
+        local dy = (key == "up" and -step) or (key == "down" and step) or 0
+        local moved = false
+        for _, tr in ipairs(active_tracks) do
+            for _, cl in ipairs(tr.clips or {}) do
+                if sel_set[cl.id] and cl.clip_kind ~= "adjustment" then
+                    cl.pos_x = (cl.pos_x or 0) + dx
+                    cl.pos_y = (cl.pos_y or 0) + dy
+                    moved = true
+                end
+            end
+        end
+        if moved then commit_nle_live("Nudge Clip Position"); return end
+    end
     if (ctrl and shift and key == "z") or (ctrl and key == "y") then dispatch("edit.redo"); return end
     if ctrl and key == "z" then dispatch("edit.undo"); return end
 
@@ -2950,33 +4681,110 @@ function love.filedropped(file)
     if not path or path == "" then return end
     if Dialogs.is_project_path(path) then
         dispatch("project.open_path", path)
-    elseif Dialogs.is_video_path(path) then
+        return
+    end
+
+    local is_vid = Dialogs.is_video_path(path)
+    local is_img = Dialogs.is_image_path(path)
+    local is_aud = Dialogs.is_audio_path(path)
+    if not (is_vid or is_img or is_aud) then return end
+
+    local mx, my = love.mouse.getPosition()
+    local br = VideoWS._bin_dock_rect
+    local over_video_bin = (state.workspace_tab == "video")
+        and (VideoWS.left_tab == "bin")
+        and br
+        and (mx >= br.x and mx <= br.x + br.w and my >= br.y and my <= br.y + br.h)
+
+    -- Dropping any media onto the Video Project Bin imports into the active project's Bin (never opens a new project!)
+    if over_video_bin then
+        local res = state.bridge:composition_command({ op = "import_bin_asset", path = path })
+        if res and res.ok then
+            refresh_state(false)
+            local fname = path:match("([^/\\]+)$") or path
+            record_cross_tab_asset(fname, path, is_vid and "video" or (is_aud and "audio" or "media"), (state.status and state.status.title) or "Project Bin", (state.status and state.status.active_comp_id) or "")
+            notify("Added to Project Bin: " .. fname)
+        else
+            UI.show_error_dialog("Import Failed", tostring(res and res.error or ("Failed to import asset into Project Bin: " .. path)))
+        end
+        return
+    end
+
+    if is_aud then
+        local ph = (state.workspace_tab == "video" and state.status and state.status.current_frame) or 0
+        local res = dispatch("nle.command", { op = "add_media_path", track_id = 0, frame = ph, path = path })
+        if res and res.ok then
+            switch_workspace("video", true)
+            notify("Added audio clip: " .. (path:match("([^/\\]+)$") or path))
+        else
+            UI.show_error_dialog("Audio Import Failed", tostring((res and res.message) or ("Failed to import audio: " .. path)))
+        end
+        return
+    end
+
+    if is_vid then
+        local _, active_pc = (KTimeline.get_active_precomp and state.nle and state.workspace_tab == "video") and KTimeline.get_active_precomp(state.nle) or nil, nil
+        if KTimeline.get_active_precomp and state.nle and state.workspace_tab == "video" then
+            _, active_pc = KTimeline.get_active_precomp(state.nle)
+        end
+        if active_pc then
+            dispatch("nle.append_clip_path", path)
+            notify("Added " .. (path:match("([^/\\]+)$") or path) .. " to Pre-Comp")
+            return
+        end
         local has_clips = false
         for _, tr in ipairs((state.nle and state.nle.tracks) or {}) do
             if tr.clips and #tr.clips > 0 then has_clips = true; break end
         end
+        local keep_active_project = has_clips or (state.workspace_tab == "video" and state.status and state.status.has_user_media)
         local ok_add
-        if has_clips then
-            local end_f = (state.status and state.status.nle_total_frames) or 0
-            ok_add = state.bridge:nle_add_clip(0, path, end_f) > 0
+        local drop_ti = math.max(1, math.min(math.max(1, #((state.nle and state.nle.tracks) or {})), KTimeline.selected_track_idx or 1))
+        local drop_tr = state.nle and state.nle.tracks and state.nle.tracks[drop_ti]
+        if drop_tr and drop_tr.locked then drop_ti = 1; drop_tr = state.nle.tracks[1] end
+        if keep_active_project then
+            local end_f = 0
+            for _, cl in ipairs((drop_tr and drop_tr.clips) or {}) do
+                local e = (cl.timeline_start or 0) + math.max(1, (cl.out_frame or 1) - (cl.in_frame or 0))
+                if e > end_f then end_f = e end
+            end
+            ok_add = state.bridge:nle_add_clip(math.max(0, drop_ti - 1), path, end_f) > 0
         else
             ok_add = state.bridge:load_video(path, state.preview_max_width)
         end
         if ok_add then
             refresh_state(false)
-            switch_workspace("video")
-            notify((has_clips and "Added " or "Loaded ") .. (path:match("([^/]+)$") or path))
+            local dst_tr = state.nle and state.nle.tracks and (state.nle.tracks[drop_ti] or state.nle.tracks[1])
+            if dst_tr and dst_tr.clips and #dst_tr.clips > 0 then
+                KTimeline.selected_clip_id = dst_tr.clips[#dst_tr.clips].id
+                KTimeline.selected_track_idx = drop_ti
+                KTimeline.selected_scope = "clip"
+            end
+            switch_workspace("video", true)
+            notify((keep_active_project and "Added " or "Loaded ") .. (path:match("([^/]+)$") or path))
         else
             refresh_state(true)
             UI.show_error_dialog("Import Failed", tostring((state.status and state.status.last_error) or ("Failed to load video: " .. path)))
         end
-    elseif Dialogs.is_image_path(path) then
+    elseif is_img then
         if state.workspace_tab == "video" then
             dispatch("nle.append_clip_path", path)
+        elseif state.workspace_tab == "image" then
+            -- Add dropped image directly onto the existing Image stage as a new media layer (never replaces/creates a new stage!)
+            local res = state.bridge:composition_command({ op = "add_image_layer", layer_kind = "media", path = path })
+            if res and res.ok then
+                ImageWS.selected_layer_id = res.layer_id
+                refresh_state(false)
+                local fname = path:match("([^/\\]+)$") or path
+                record_cross_tab_asset(fname, path, "media", (state.status and state.status.title) or "Stage", (state.status and state.status.active_comp_id) or "")
+                notify("Added layer to stage: " .. fname)
+            else
+                refresh_state(true)
+                UI.show_error_dialog("Import Failed", tostring((res and res.error) or (state.status and state.status.last_error) or ("Failed to add image layer: " .. path)))
+            end
         else
             if state.bridge:load_image(path) then
                 ImageWS.selected_layer_id = nil; state.selected_fx_id = nil; state.selected_fx_ref = nil
-                ImageWS.reset_view(); refresh_state(false); switch_workspace("image")
+                ImageWS.reset_view(); refresh_state(false); switch_workspace("image", true)
                 notify("Opened " .. (path:match("([^/]+)$") or path))
             else
                 refresh_state(true)
@@ -2986,16 +4794,26 @@ function love.filedropped(file)
     end
 end
 
+function love.focus(focused)
+    AudioEngine.set_focus(focused, state.prefs and state.prefs.audio)
+    if (not focused) and state.playing and state.prefs and state.prefs.playback and state.prefs.playback.pause_on_focus_lost == true then
+        state.playing = false
+        AudioEngine.stop()
+    end
+end
+
 function love.quit()
     local confirm = (not state.prefs) or (not state.prefs.general) or (state.prefs.general.confirm_on_quit ~= false)
     if confirm and not state.allow_quit_now and state.status and state.status.dirty and state.status.has_user_media then
         Modals.request_dirty_guard(true, "You have unsaved changes in " .. (state.status.title or "Untitled") .. ".", function()
             state.allow_quit_now = true
+            AudioEngine.shutdown()
             if state.bridge then state.bridge:mark_clean_exit() end
             love.event.quit()
         end)
         return true -- abort close until user confirms Save / Discard!
     end
+    AudioEngine.shutdown()
     if state.bridge then
         state.bridge:mark_clean_exit()
         state.bridge:destroy()

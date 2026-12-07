@@ -4,6 +4,7 @@ pub mod animation;
 pub mod artistic;
 pub mod audio;
 pub mod authoring;
+pub mod blackwall;
 pub mod color;
 pub mod compositor;
 pub mod config;

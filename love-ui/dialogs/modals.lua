@@ -12,6 +12,96 @@ Modals.relink_open = false
 Modals.relink_items = {}
 Modals.relink_scroll = 0
 
+-- Stage / Canvas Size modal (supports 1:1 pixel preservation for videos & images)
+Modals.stage_open = false
+Modals.stage_w_str = "1920"
+Modals.stage_h_str = "1080"
+Modals.stage_cur_w = 1920
+Modals.stage_cur_h = 1080
+Modals.stage_media_w = nil
+Modals.stage_media_h = nil
+Modals.stage_keep_media = true
+Modals.stage_err = nil
+
+function Modals.open_stage_size(cur_w, cur_h, media_w, media_h)
+    local cw = math.max(64, math.floor(tonumber(cur_w) or 1920))
+    local ch = math.max(64, math.floor(tonumber(cur_h) or 1080))
+    Modals.stage_cur_w = cw
+    Modals.stage_cur_h = ch
+    Modals.stage_w_str = tostring(cw)
+    Modals.stage_h_str = tostring(ch)
+    Modals.stage_media_w = (media_w and media_w >= 64) and math.floor(media_w) or nil
+    Modals.stage_media_h = (media_h and media_h >= 64) and math.floor(media_h) or nil
+    Modals.stage_keep_media = true
+    Modals.stage_err = nil
+    Modals.stage_open = true
+    UI.focused_input_id = "stage_w_in"
+end
+
+local function submit_stage_size(dispatch)
+    local nw = math.floor(tonumber(Modals.stage_w_str) or 0)
+    local nh = math.floor(tonumber(Modals.stage_h_str) or 0)
+    if nw < 64 or nh < 64 or nw > 8192 or nh > 8192 then
+        Modals.stage_err = "Width and Height must be between 64 and 8192 px."
+        return
+    end
+    Modals.stage_err = nil
+    Modals.stage_open = false
+    UI.focused_input_id = nil
+    if dispatch then
+        dispatch("stage.resize", {
+            width = nw,
+            height = nh,
+            keep_media_size = Modals.stage_keep_media == true,
+        })
+    end
+end
+
+function Modals.handle_text(t)
+    if not Modals.stage_open then return false end
+    local digits = tostring(t or ""):gsub("[^0-9]", "")
+    if UI.focused_input_id == "stage_w_in" then
+        if digits ~= "" then
+            Modals.stage_w_str = UI.text_edit_insert("stage_w_in", Modals.stage_w_str, digits):sub(1, 5)
+            Modals.stage_err = nil
+        end
+        return true
+    elseif UI.focused_input_id == "stage_h_in" then
+        if digits ~= "" then
+            Modals.stage_h_str = UI.text_edit_insert("stage_h_in", Modals.stage_h_str, digits):sub(1, 5)
+            Modals.stage_err = nil
+        end
+        return true
+    end
+    return true
+end
+
+function Modals.handle_key(key, dispatch)
+    if not Modals.stage_open then return false end
+    if key == "escape" then
+        Modals.stage_open = false
+        UI.focused_input_id = nil
+        return true
+    elseif key == "tab" then
+        UI.focused_input_id = (UI.focused_input_id == "stage_w_in") and "stage_h_in" or "stage_w_in"
+        return true
+    elseif key == "return" or key == "kpenter" then
+        submit_stage_size(dispatch)
+        return true
+    elseif UI.focused_input_id == "stage_w_in" then
+        local nv = UI.text_edit_key("stage_w_in", Modals.stage_w_str, key)
+        Modals.stage_w_str = nv
+        Modals.stage_err = nil
+        return true
+    elseif UI.focused_input_id == "stage_h_in" then
+        local nv = UI.text_edit_key("stage_h_in", Modals.stage_h_str, key)
+        Modals.stage_h_str = nv
+        Modals.stage_err = nil
+        return true
+    end
+    return true
+end
+
 function Modals.request_dirty_guard(is_dirty, reason, on_proceed)
     if not is_dirty then
         if on_proceed then on_proceed() end
@@ -32,6 +122,10 @@ end
 function Modals.draw(W, H, state, dispatch)
     -- 1. Dirty Unsaved Changes Guard Modal
     if Modals.dirty_guard then
+        if UI._esc_pressed then
+            Modals.dirty_guard = nil
+            return true
+        end
         love.graphics.setColor(0, 0, 0, 0.62)
         love.graphics.rectangle("fill", 0, 0, W, H)
         UI.register_scroll_region("dg_backdrop", 0, 0, W, H, 160, function() return true end)
@@ -158,11 +252,128 @@ function Modals.draw(W, H, state, dispatch)
         return true
     end
 
+    -- 3. Stage / Canvas Size Modal (preserves media at 1:1 pixel dimensions when enabled!)
+    if Modals.stage_open then
+        love.graphics.setColor(0, 0, 0, 0.62)
+        love.graphics.rectangle("fill", 0, 0, W, H)
+        UI.register_scroll_region("stage_backdrop", 0, 0, W, H, 160, function() return true end)
+
+        local mw = math.min(480, math.max(340, W - 28))
+        local mh = 318
+        local mx = math.floor((W - mw) * 0.5)
+        local my = math.floor((H - mh) * 0.5)
+        local ix = mx + 16
+        local iw = mw - 32
+
+        UI.set_color(UI.theme.bg)
+        love.graphics.rectangle("fill", mx, my, mw, mh)
+        UI.solid_rect_outline(mx, my, mw, mh, UI.theme.accent or UI.theme.border_solid)
+
+        love.graphics.setFont(UI.fonts.md)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        love.graphics.print("STAGE / CANVAS SIZE", ix, my + 14)
+
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        local sub = string.format("Current stage: %dx%d", Modals.stage_cur_w or 0, Modals.stage_cur_h or 0)
+        if Modals.stage_media_w and Modals.stage_media_h then
+            sub = sub .. string.format("   ·   Native media: %dx%d", Modals.stage_media_w, Modals.stage_media_h)
+        end
+        love.graphics.print(UI.truncate(UI.fonts.xs, sub, iw), ix, my + 38)
+        UI.dotted_hline(mx + 12, my + 56, mw - 24)
+
+        -- Quick Stage Presets (2 clean rows, never truncated!)
+        local py = my + 66
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print("PRESETS", ix, py)
+        py = py + 16
+
+        local presets = {
+            { lbl = "1920x1080", w = 1920, h = 1080, tip = "16:9 Full HD" },
+            { lbl = "1080x1920", w = 1080, h = 1920, tip = "9:16 Vertical / Shorts" },
+            { lbl = "1080x1080", w = 1080, h = 1080, tip = "1:1 Square" },
+            { lbl = "1080x1350", w = 1080, h = 1350, tip = "4:5 Portrait" },
+            { lbl = "1280x720",  w = 1280, h = 720,  tip = "16:9 720p" },
+            { lbl = "3840x2160", w = 3840, h = 2160, tip = "16:9 4K UHD" },
+        }
+        if Modals.stage_media_w and Modals.stage_media_h then
+            presets[#presets + 1] = {
+                lbl = "Match Media",
+                w = Modals.stage_media_w,
+                h = Modals.stage_media_h,
+                tip = string.format("Match native media size (%dx%d)", Modals.stage_media_w, Modals.stage_media_h),
+            }
+        end
+        local cx_p = ix
+        for idx, pr in ipairs(presets) do
+            local bw = UI.button_width(pr.lbl, UI.fonts.xs, 12)
+            if cx_p > ix and cx_p + bw > ix + iw then
+                cx_p = ix
+                py = py + 24
+            end
+            local is_cur = (tonumber(Modals.stage_w_str) == pr.w and tonumber(Modals.stage_h_str) == pr.h)
+            if UI.button("stg_pre_" .. idx, pr.lbl, cx_p, py, bw, 20, { active = is_cur, ghost = not is_cur, font = UI.fonts.xs, align = "center", tooltip = pr.tip }) then
+                Modals.stage_w_str = tostring(pr.w)
+                Modals.stage_h_str = tostring(pr.h)
+                Modals.stage_err = nil
+            end
+            cx_p = cx_p + bw + 4
+        end
+        py = py + 32
+
+        -- Width x Height inputs + Swap button
+        local swap_w = UI.button_width("Swap", UI.fonts.xs, 14)
+        local in_w = math.floor((iw - swap_w - 28) * 0.5)
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print("Width (px)", ix, py)
+        love.graphics.print("Height (px)", ix + in_w + 20, py)
+        py = py + 15
+
+        UI.text_box("stage_w_in", Modals.stage_w_str, "1920", ix, py, in_w, 26, { font = UI.fonts.sm })
+        love.graphics.setFont(UI.fonts.sm)
+        UI.set_color(UI.theme.text_muted)
+        love.graphics.print("×", ix + in_w + 6, py + 5)
+        UI.text_box("stage_h_in", Modals.stage_h_str, "1080", ix + in_w + 20, py, in_w, 26, { font = UI.fonts.sm })
+        if UI.button("stage_swap", "Swap", ix + in_w * 2 + 28, py, swap_w, 26, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Swap width and height" }) then
+            Modals.stage_w_str, Modals.stage_h_str = Modals.stage_h_str, Modals.stage_w_str
+            Modals.stage_err = nil
+        end
+        py = py + 36
+
+        -- Keep Media 1:1 toggle
+        local km, kmch, kmh = UI.toggle("stage_keep_1to1", "Keep Media Size (1:1 pixels)", Modals.stage_keep_media == true, ix, py, iw)
+        if kmch then Modals.stage_keep_media = km end
+        py = py + kmh + 2
+
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(Modals.stage_err and UI.theme.danger or UI.theme.text_muted)
+        local hint = Modals.stage_err
+            or (Modals.stage_keep_media
+                and "Video & image clips keep their exact pixel dimensions centered on the new stage."
+                or "Video & image clips will scale to fit the new stage dimensions.")
+        love.graphics.printf(hint, ix, py, iw, "left")
+
+        -- Footer Cancel / Apply
+        local by = my + mh - 38
+        local can_w = UI.button_width("Cancel", UI.fonts.xs, 20)
+        local app_w = UI.button_width("Apply Stage Size", UI.fonts.xs, 22)
+        if UI.button("stage_cancel", "Cancel", ix, by, can_w, 26, { font = UI.fonts.xs, align = "center" }) then
+            Modals.stage_open = false
+            UI.focused_input_id = nil
+        end
+        if UI.button("stage_apply", "Apply Stage Size", mx + mw - app_w - 16, by, app_w, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
+            submit_stage_size(dispatch)
+        end
+        return true
+    end
+
     return false
 end
 
 function Modals.is_blocking()
-    return Modals.dirty_guard ~= nil or Modals.relink_open
+    return Modals.dirty_guard ~= nil or Modals.relink_open or Modals.stage_open
 end
 
 return Modals

@@ -1,6 +1,6 @@
 [package]
 name = "dither_core"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "High-performance Rust dithering, image editing, and video effects engine (with portions derived from Krita KisDitherMaths/KisDitherUtil/palettize) for Love2D Studio & CLI"
@@ -14,6 +14,7 @@ name = "dither-cli"
 path = "src/bin/dither_cli.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 bytemuck = { version = "1.21", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff"] }
 pollster = "0.4"

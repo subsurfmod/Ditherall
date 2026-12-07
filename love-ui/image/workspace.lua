@@ -776,8 +776,8 @@ local function draw_layers_panel(x, y, w, h, state, dispatch)
 
     -- UX-16 / FU-07: Bottom handoff button opens Handoff Dialog (shows mode, track, duration, actual sequence FPS)
     local by = y + h - 32
-    local send_lbl = (iw < 230) and "Send -> Video…" or "Send Editable Artwork -> Video"
-    if UI.button("img_send_vid", UI.truncate(UI.fonts.xs, send_lbl, iw - 10), ix, by, iw, 26, {
+    local send_lbl = UI.fit_label(UI.fonts.xs, iw - 10, "Send Editable Artwork -> Video", "Send to Video", "To Video")
+    if UI.button("img_send_vid", send_lbl, ix, by, iw, 26, {
         primary = true,
         font = UI.fonts.xs,
         align = "center",
@@ -796,7 +796,8 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
     local iw = w - pad * 2
     local cy = y + pad
 
-    if UI.button("bin_imp", UI.truncate(UI.fonts.xs, "+ Import Media to Bin…", math.max(24, iw - 10)), ix, cy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Import image, video, or audio into shared Project Bin" }) then
+    local imp_lbl = UI.fit_label(UI.fonts.xs, iw - 10, "+ Import Media to Bin", "+ Import Media", "+ Import")
+    if UI.button("bin_imp", imp_lbl, ix, cy, iw, 26, { primary = true, font = UI.fonts.xs, align = "center", tooltip = "Import image, video, or audio into shared Project Bin" }) then
         dispatch("media.import_bin")
     end
     cy = cy + 31
@@ -973,9 +974,10 @@ local function draw_assets_panel(x, y, w, h, state, dispatch)
 
     -- Collapsible "From Other Tabs" cross-import dropdown (closed by default!)
     ly = ly + 8
-    local ot_hdr = (ImageWS.other_tabs_open and "v " or "> ") .. string.format("From Other Tabs (%d)", #other_tab_items)
+    local ot_pfx = ImageWS.other_tabs_open and "v " or "> "
+    local ot_hdr = UI.fit_label(UI.fonts.xs, row_w - 10, ot_pfx .. string.format("From Other Tabs (%d)", #other_tab_items), ot_pfx .. string.format("Other Tabs (%d)", #other_tab_items))
     if ly + 24 >= list_y and ly <= list_y + list_h then
-        if UI.button("img_bin_ot_tog", UI.truncate(UI.fonts.xs, ot_hdr, math.max(20, row_w - 10)), ix, ly, row_w, 22, { active = ImageWS.other_tabs_open, ghost = not ImageWS.other_tabs_open, font = UI.fonts.xs, align = "left", tooltip = "Assets & videos from other open/recent project tabs (closed by default)" }) then
+        if UI.button("img_bin_ot_tog", ot_hdr, ix, ly, row_w, 22, { active = ImageWS.other_tabs_open, ghost = not ImageWS.other_tabs_open, font = UI.fonts.xs, align = "left", tooltip = "Assets & videos from other open/recent project tabs (closed by default)" }) then
             ImageWS.other_tabs_open = not ImageWS.other_tabs_open
         end
     end
@@ -1104,16 +1106,18 @@ local function draw_comp_overflow_dropdown(open_comps, closed_comps, active_id, 
                 dispatch("comp.select", comp.comp_id)
                 close_after = true
             end
-            if UI.button("cov_x_" .. tostring(comp.comp_id), "×", list_x + rw - close_w, ry + 3, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = (#open_comps <= 1) and "Close last tab & return to Home" or "Close tab (keeps composition in Bin & Video)" }) then
-                ImageWS.closed_comp_ids[comp.comp_id] = true
+            if UI.button("cov_x_" .. tostring(comp.comp_id), "×", list_x + rw - close_w, ry + 3, 20, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = (#open_comps <= 1) and "Close project (prompts to save unsaved changes)" or "Close tab (keeps composition in Bin & Video)" }) then
                 if #open_comps <= 1 then
                     close_after = true
-                    dispatch("project.home")
-                elseif act then
-                    for _, other in ipairs(open_comps) do
-                        if other.comp_id ~= comp.comp_id then
-                            dispatch("comp.select", other.comp_id)
-                            break
+                    dispatch("project.close")
+                else
+                    ImageWS.closed_comp_ids[comp.comp_id] = true
+                    if act then
+                        for _, other in ipairs(open_comps) do
+                            if other.comp_id ~= comp.comp_id then
+                                dispatch("comp.select", other.comp_id)
+                                break
+                            end
                         end
                     end
                 end
@@ -1290,11 +1294,12 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
             local tw = math.min(tab_widths[idx], math.max(46, tabs_end_x - tab_x))
             local main_w = math.max(26, tw - close_btn_w)
             local cname = comp.name or comp.comp_id
-            if UI.button("ctab_" .. tostring(comp.comp_id), UI.truncate(UI.fonts.xs, cname, main_w - 8), tab_x, y + 4, main_w, 22, {
+            if UI.button("ctab_" .. tostring(comp.comp_id), cname, tab_x, y + 4, main_w, 22, {
                 active = act,
                 ghost = not act,
                 font = UI.fonts.xs,
                 align = "center",
+                allow_truncate = true,
                 tooltip = cname,
             }) then
                 dispatch("comp.select", comp.comp_id)
@@ -1304,14 +1309,16 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
                 ghost = true,
                 font = UI.fonts.xs,
                 align = "center",
-                tooltip = (#open_comps <= 1) and "Close tab & return to Home" or "Close tab (keeps composition in Project Bin)",
+                tooltip = (#open_comps <= 1) and "Close project (prompts to save unsaved changes)" or "Close tab (keeps composition in Project Bin)",
             }) then
-                ImageWS.closed_comp_ids[comp.comp_id] = true
                 if #open_comps <= 1 then
-                    dispatch("project.home")
-                elseif act then
-                    local nxt = open_comps[idx + 1] or open_comps[idx - 1]
-                    if nxt then dispatch("comp.select", nxt.comp_id) end
+                    dispatch("project.close")
+                else
+                    ImageWS.closed_comp_ids[comp.comp_id] = true
+                    if act then
+                        local nxt = open_comps[idx + 1] or open_comps[idx - 1]
+                        if nxt then dispatch("comp.select", nxt.comp_id) end
+                    end
                 end
             end
             tab_x = tab_x + tw + 4
@@ -1378,13 +1385,13 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
         UI.set_color(UI.theme.text_dim)
         love.graphics.printf(empty_sub, bx + 10, by + 38, card_w - 20, "center")
         local b3w = math.max(50, math.floor((card_w - 28) / 3))
-        if UI.button("emp_open", UI.truncate(UI.fonts.xs, "Open…", b3w - 4), bx + 8, by + btn_y_off, b3w, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("emp_open", "Open", bx + 8, by + btn_y_off, b3w, 28, { primary = true, font = UI.fonts.xs, align = "center" }) then
             dispatch("media.open_image")
         end
-        if UI.button("emp_new", UI.truncate(UI.fonts.xs, "New", b3w - 4), bx + 14 + b3w, by + btn_y_off, b3w, 28, { font = UI.fonts.xs, align = "center" }) then
+        if UI.button("emp_new", "New", bx + 14 + b3w, by + btn_y_off, b3w, 28, { font = UI.fonts.xs, align = "center" }) then
             dispatch("project.create_template", { template = "blank" })
         end
-        if UI.button("emp_smp", UI.truncate(UI.fonts.xs, "Sample", b3w - 4), bx + 20 + b3w * 2, by + btn_y_off, card_w - 28 - b3w * 2, 28, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+        if UI.button("emp_smp", "Sample", bx + 20 + b3w * 2, by + btn_y_off, card_w - 28 - b3w * 2, 28, { ghost = true, font = UI.fonts.xs, align = "center" }) then
             dispatch("help.load_sample")
         end
     else
@@ -2091,10 +2098,29 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
         info_avail = info_avail - 22
     end
     if info_avail > 52 then
-        love.graphics.setFont(UI.fonts.xs)
-        UI.set_color(UI.theme.text_muted)
-        local info_s = string.format("%dx%d · %.0f%% · %.1fms", st.out_w or 0, st.out_h or 0, ImageWS.zoom * 100, st.last_render_ms or 0)
-        love.graphics.print(UI.truncate(UI.fonts.xs, info_s, info_avail), bx, by + 9)
+        local stg_doc = state.nle and state.nle.image_doc
+        local stg_w = (stg_doc and stg_doc.canvas_width and stg_doc.canvas_width > 0 and stg_doc.canvas_width) or st.out_w or 0
+        local stg_h = (stg_doc and stg_doc.canvas_height and stg_doc.canvas_height > 0 and stg_doc.canvas_height) or st.out_h or 0
+        local stg_lbl = string.format("%dx%d", stg_w, stg_h)
+        local stg_bw = UI.button_width(stg_lbl, UI.fonts.xs, 12)
+        if bx + stg_bw <= right_limit then
+            if UI.button("vp_stage_sz", stg_lbl, bx, by + 5, stg_bw, 22, {
+                ghost = true,
+                font = UI.fonts.xs,
+                align = "center",
+                tooltip = "Click to resize Stage / Canvas Size (with 1:1 Keep Media Size option)",
+            }) then
+                dispatch("stage.open_dialog")
+            end
+            bx = bx + stg_bw + 6
+            info_avail = right_limit - bx
+        end
+        if info_avail > 40 then
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text_muted)
+            local info_s = string.format("%.0f%% · %.1fms", ImageWS.zoom * 100, st.last_render_ms or 0)
+            love.graphics.print(UI.truncate(UI.fonts.xs, info_s, info_avail), bx, by + 9)
+        end
     end
 
     -- UX-16 / FU-07: Route Animate Artwork through Popovers.open_handoff_dialog("animate", state)!

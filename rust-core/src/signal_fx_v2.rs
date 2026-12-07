@@ -2,14 +2,14 @@
 //! Implements Audit §§6.8–6.9, §§7.2–7.10, and §8.12 cleanly using shared `render_core`
 //! linear-light glow, gradients, Gaussian blur, borders, and per-layer `LayerTemporalState`.
 
-use crate::color::luma_rec709;
+use crate::color::{linear_to_srgb_u8, luma_rec709, srgb_u8_to_linear};
 use crate::krita::krita_noise_2d;
 use crate::palette::CompiledPalette;
 use crate::render_core::{
     floral_spectral_stops, linear_to_srgb, parse_seed_u64, render_standalone_bloom,
-    sample_rgba_bilinear, sample_rgba_nearest, separable_gaussian_f32, smooth_value_noise_2d,
-    smoothstep, AlphaPolicy, BorderMode, CompiledGradient, GlowSettings, GradientInterp,
-    GradientStop, RenderContext, ThresholdMode, ToneMapMode,
+    sample_rgba_bilinear, sample_rgba_nearest, separable_gaussian_f32, separable_gaussian_rgb,
+    smooth_value_noise_2d, smoothstep, AlphaPolicy, BorderMode, CompiledGradient, GlowSettings,
+    GradientInterp, GradientStop, RenderContext, ThresholdMode, ToneMapMode,
 };
 use crate::signal_fx::LayerTemporalState;
 use rayon::prelude::*;
@@ -164,6 +164,377 @@ pub fn fx_bloom_v2(
 // 2. Rutt/Etra 3D Scanline Terrain (Audit §7.2)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct RuttSeg {
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    col: [f32; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuttColorMode {
+    SourceRgb,
+    Gradient,
+    Monochrome,
+    SourceTint,
+}
+
+#[inline]
+fn sample_src_vert_lerp(src: &[u8], wi: usize, y0: usize, y1: usize, wy: f32, x: usize) -> [f32; 4] {
+    let inv255 = 1.0f32 / 255.0;
+    let o0 = (y0 * wi + x) * 4;
+    if y0 == y1 || wy <= 1e-6 {
+        return [
+            src[o0] as f32 * inv255,
+            src[o0 + 1] as f32 * inv255,
+            src[o0 + 2] as f32 * inv255,
+            src[o0 + 3] as f32 * inv255,
+        ];
+    }
+    let o1 = (y1 * wi + x) * 4;
+    let iwy = 1.0 - wy;
+    [
+        (src[o0] as f32 * iwy + src[o1] as f32 * wy) * inv255,
+        (src[o0 + 1] as f32 * iwy + src[o1 + 1] as f32 * wy) * inv255,
+        (src[o0 + 2] as f32 * iwy + src[o1 + 2] as f32 * wy) * inv255,
+        (src[o0 + 3] as f32 * iwy + src[o1 + 3] as f32 * wy) * inv255,
+    ]
+}
+
+#[inline]
+fn sample_src_horiz_lerp(src: &[u8], wi: usize, y: usize, x0: usize, x1: usize, wx: f32) -> [f32; 4] {
+    let inv255 = 1.0f32 / 255.0;
+    let o0 = (y * wi + x0) * 4;
+    if x0 == x1 || wx <= 1e-6 {
+        return [
+            src[o0] as f32 * inv255,
+            src[o0 + 1] as f32 * inv255,
+            src[o0 + 2] as f32 * inv255,
+            src[o0 + 3] as f32 * inv255,
+        ];
+    }
+    let o1 = (y * wi + x1) * 4;
+    let iwx = 1.0 - wx;
+    [
+        (src[o0] as f32 * iwx + src[o1] as f32 * wx) * inv255,
+        (src[o0 + 1] as f32 * iwx + src[o1 + 1] as f32 * wx) * inv255,
+        (src[o0 + 2] as f32 * iwx + src[o1 + 2] as f32 * wx) * inv255,
+        (src[o0 + 3] as f32 * iwx + src[o1 + 3] as f32 * wx) * inv255,
+    ]
+}
+
+#[inline]
+fn rutt_pick_color(
+    mode: RuttColorMode,
+    grad_srgb: &[[f32; 3]],
+    src_c: [f32; 4],
+    l: f32,
+) -> [f32; 3] {
+    match mode {
+        RuttColorMode::SourceRgb => [src_c[0], src_c[1], src_c[2]],
+        RuttColorMode::Gradient => {
+            let idx = (l.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+            grad_srgb[idx.min(255)]
+        }
+        RuttColorMode::Monochrome => {
+            let b = (0.30 + 0.70 * l).clamp(0.0, 1.0);
+            [0.24 * b, 0.94 * b, 0.90 * b]
+        }
+        RuttColorMode::SourceTint => {
+            let boost = (0.35 + 0.75 * l).clamp(0.0, 1.15);
+            [
+                (src_c[0] * 0.72 + 0.20 * boost).clamp(0.0, 1.0),
+                (src_c[1] * 0.76 + 0.34 * boost).clamp(0.0, 1.0),
+                (src_c[2] * 0.78 + 0.36 * boost).clamp(0.0, 1.0),
+            ]
+        }
+    }
+}
+
+fn rutt_raster_band<const ADDITIVE: bool, const USE_ZBUF: bool, const TRACK_ALPHA: bool>(
+    segs: &[RuttSeg],
+    bin: &[u32],
+    wi: usize,
+    band_y0: usize,
+    band_y1: usize,
+    r_in: f32,
+    r_in2: f32,
+    r_out: f32,
+    r_out2: f32,
+    inv_r_span: f32,
+    band_rgb: &mut [[f32; 3]],
+    band_a: &mut [f32],
+    band_z: &mut [f32],
+) {
+    let wi_m1 = wi as i32 - 1;
+    let by0_i = band_y0 as i32;
+    let by1_i = band_y1 as i32;
+    for &si in bin {
+        let seg = segs[si as usize];
+        let dx = seg.x1 - seg.x0;
+        let dy = seg.y1 - seg.y0;
+        let dz = seg.z1 - seg.z0;
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+        let inv_steps = 1.0 / steps as f32;
+        let col = seg.col;
+        for s in 1..=steps {
+            let t = s as f32 * inv_steps;
+            let px = seg.x0 + dx * t;
+            let py = seg.y0 + dy * t;
+            let iy0 = ((py - r_out).ceil() as i32).max(by0_i);
+            let iy1 = ((py + r_out).floor() as i32).min(by1_i);
+            if iy0 > iy1 {
+                continue;
+            }
+            let ix0 = ((px - r_out).ceil() as i32).max(0);
+            let ix1 = ((px + r_out).floor() as i32).min(wi_m1);
+            if ix0 > ix1 {
+                continue;
+            }
+            let pz = if USE_ZBUF { seg.z0 + dz * t } else { 0.0 };
+            for iy in iy0..=iy1 {
+                let ddy = iy as f32 - py;
+                let ddy2 = ddy * ddy;
+                let row_off = (iy as usize - band_y0) * wi;
+                for ix in ix0..=ix1 {
+                    let ddx = ix as f32 - px;
+                    let d2 = ddx * ddx + ddy2;
+                    if d2 >= r_out2 {
+                        continue;
+                    }
+                    let cov = if d2 <= r_in2 {
+                        1.0
+                    } else {
+                        let u = (d2.sqrt() - r_in) * inv_r_span;
+                        1.0 - u * u * (3.0 - 2.0 * u)
+                    };
+                    if cov <= 1e-3 {
+                        continue;
+                    }
+                    let idx = row_off + ix as usize;
+                    if USE_ZBUF {
+                        if pz > band_z[idx] + 0.002 {
+                            continue;
+                        }
+                        if cov > 0.45 {
+                            band_z[idx] = pz;
+                        }
+                    }
+                    if ADDITIVE {
+                        let dst = &mut band_rgb[idx];
+                        dst[0] = (dst[0] + col[0] * cov).min(1.0);
+                        dst[1] = (dst[1] + col[1] * cov).min(1.0);
+                        dst[2] = (dst[2] + col[2] * cov).min(1.0);
+                        if TRACK_ALPHA {
+                            band_a[idx] = (band_a[idx] + cov).min(1.0);
+                        }
+                    } else {
+                        let inv_c = 1.0 - cov;
+                        let dst = &mut band_rgb[idx];
+                        dst[0] = dst[0] * inv_c + col[0] * cov;
+                        dst[1] = dst[1] * inv_c + col[1] * cov;
+                        dst[2] = dst[2] * inv_c + col[2] * cov;
+                        if TRACK_ALPHA && cov > band_a[idx] {
+                            band_a[idx] = cov;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn shoulder_tonemap_ch(x: f32) -> f32 {
+    let x = x.max(0.0);
+    if x <= 0.80 {
+        x
+    } else {
+        let over = x - 0.80;
+        0.80 + 0.20 * (over / (0.20 + over))
+    }
+}
+
+fn rutt_encode_with_bloom(
+    mut out_rgb: Vec<[f32; 3]>,
+    out_a: &[f32],
+    w: u32,
+    h: u32,
+    glow: f32,
+    length_scale: f32,
+    transparent_bg: bool,
+) -> Vec<u8> {
+    let wi = w as usize;
+    let hi = h as usize;
+    let n = wi * hi;
+
+    // Convert rasterized sRGB buffer to linear straight IN-PLACE and extract soft-knee bright energy
+    // in a single parallel pass (threshold=0.18, knee=0.15, ThresholdMode::MaxChannel).
+    let mut bright = vec![[0.0f32; 3]; n];
+    if transparent_bg {
+        out_rgb
+            .par_iter_mut()
+            .zip(bright.par_iter_mut())
+            .zip(out_a.par_iter())
+            .for_each(|((rgb, br), &a_f)| {
+                let r8 = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g8 = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b8 = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let a8 = (a_f.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let lin = [srgb_u8_to_linear(r8), srgb_u8_to_linear(g8), srgb_u8_to_linear(b8)];
+                *rgb = lin;
+                let af = a8 as f32 * (1.0 / 255.0);
+                let e = [lin[0] * af, lin[1] * af, lin[2] * af];
+                let b = e[0].max(e[1]).max(e[2]);
+                if b > 0.03 {
+                    let s = (b - 0.03).min(0.30);
+                    let contrib = (b - 0.18).max(s * s * (1.0 / 0.60)).max(0.0);
+                    let sc = (contrib / b).min(1.0);
+                    *br = [e[0] * sc, e[1] * sc, e[2] * sc];
+                }
+            });
+    } else {
+        out_rgb
+            .par_iter_mut()
+            .zip(bright.par_iter_mut())
+            .for_each(|(rgb, br)| {
+                let r8 = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g8 = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b8 = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let lin = [srgb_u8_to_linear(r8), srgb_u8_to_linear(g8), srgb_u8_to_linear(b8)];
+                *rgb = lin;
+                let b = lin[0].max(lin[1]).max(lin[2]);
+                if b > 0.03 {
+                    let s = (b - 0.03).min(0.30);
+                    let contrib = (b - 0.18).max(s * s * (1.0 / 0.60)).max(0.0);
+                    let sc = (contrib / b).min(1.0);
+                    *br = [lin[0] * sc, lin[1] * sc, lin[2] * sc];
+                }
+            });
+    }
+
+    let s_near = 2.0 * length_scale;
+    let s_med = 6.0 * length_scale;
+    let s_wide = 14.0 * length_scale;
+    let wn = 0.65f32;
+    let wm = 0.25f32;
+    let ww = 0.10f32;
+
+    let g_near = separable_gaussian_rgb(&bright, w, h, s_near);
+    let mut out = vec![0u8; n * 4];
+
+    if s_med > 2.5 && s_wide > 2.5 && w >= 16 && h >= 16 {
+        // Share ONE 2x downsample for both medium & wide scales and fuse their upsample + tonemap + sRGB!
+        let hw = (w / 2).max(1);
+        let hh = (h / 2).max(1);
+        let hwi = hw as usize;
+        let hhi = hh as usize;
+        let mut half = vec![[0.0f32; 3]; hwi * hhi];
+        half.par_chunks_exact_mut(hwi).enumerate().for_each(|(y, row)| {
+            let sy0 = (y * 2).min(hi - 1);
+            let sy1 = (sy0 + 1).min(hi - 1);
+            let r0 = &bright[sy0 * wi..(sy0 + 1) * wi];
+            let r1 = &bright[sy1 * wi..(sy1 + 1) * wi];
+            for x in 0..hwi {
+                let sx0 = (x * 2).min(wi - 1);
+                let sx1 = (sx0 + 1).min(wi - 1);
+                let c00 = r0[sx0];
+                let c10 = r0[sx1];
+                let c01 = r1[sx0];
+                let c11 = r1[sx1];
+                row[x] = [
+                    0.25 * (c00[0] + c10[0] + c01[0] + c11[0]),
+                    0.25 * (c00[1] + c10[1] + c01[1] + c11[1]),
+                    0.25 * (c00[2] + c10[2] + c01[2] + c11[2]),
+                ];
+            }
+        });
+        drop(bright);
+
+        let mut g_mw = separable_gaussian_rgb(&half, hw, hh, s_med * 0.5);
+        let g_wide_h = separable_gaussian_rgb(&half, hw, hh, s_wide * 0.5);
+        drop(half);
+
+        g_mw.par_iter_mut()
+            .zip(g_wide_h.par_iter())
+            .for_each(|(m, wd)| {
+                m[0] = m[0] * wm + wd[0] * ww;
+                m[1] = m[1] * wm + wd[1] * ww;
+                m[2] = m[2] * wm + wd[2] * ww;
+            });
+        drop(g_wide_h);
+
+        out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, dst_row)| {
+            let fy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (hhi - 1) as f32);
+            let y0 = (fy.floor() as usize).min(hhi - 1);
+            let y1 = (y0 + 1).min(hhi - 1);
+            let wy = fy - y0 as f32;
+            let iwy = 1.0 - wy;
+            let mw0 = &g_mw[y0 * hwi..(y0 + 1) * hwi];
+            let mw1 = &g_mw[y1 * hwi..(y1 + 1) * hwi];
+            let row_base = y * wi;
+            for x in 0..wi {
+                let fx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (hwi - 1) as f32);
+                let x0 = (fx.floor() as usize).min(hwi - 1);
+                let x1 = (x0 + 1).min(hwi - 1);
+                let wx = fx - x0 as f32;
+                let iwx = 1.0 - wx;
+                let c00 = mw0[x0];
+                let c10 = mw0[x1];
+                let c01 = mw1[x0];
+                let c11 = mw1[x1];
+                let idx = row_base + x;
+                let gn = g_near[idx];
+                let g0 = gn[0] * wn + (c00[0] * iwx + c10[0] * wx) * iwy + (c01[0] * iwx + c11[0] * wx) * wy;
+                let g1 = gn[1] * wn + (c00[1] * iwx + c10[1] * wx) * iwy + (c01[1] * iwx + c11[1] * wx) * wy;
+                let g2 = gn[2] * wn + (c00[2] * iwx + c10[2] * wx) * iwy + (c01[2] * iwx + c11[2] * wx) * wy;
+                let lin = out_rgb[idx];
+                let o = x * 4;
+                dst_row[o] = linear_to_srgb_u8(shoulder_tonemap_ch(lin[0] + g0 * glow));
+                dst_row[o + 1] = linear_to_srgb_u8(shoulder_tonemap_ch(lin[1] + g1 * glow));
+                dst_row[o + 2] = linear_to_srgb_u8(shoulder_tonemap_ch(lin[2] + g2 * glow));
+                dst_row[o + 3] = if transparent_bg {
+                    let sa = ((out_a[idx].clamp(0.0, 1.0) * 255.0).round() as u8) as f32 * (1.0 / 255.0);
+                    let glow_a = (g0.max(g1).max(g2) * glow).clamp(0.0, 1.0);
+                    let em_a = lin[0].max(lin[1]).max(lin[2]).clamp(0.0, 1.0);
+                    (sa.max(em_a).max(glow_a).clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+                } else {
+                    255
+                };
+            }
+        });
+    } else {
+        let g_med = separable_gaussian_rgb(&bright, w, h, s_med);
+        let g_wide = separable_gaussian_rgb(&bright, w, h, s_wide);
+        drop(bright);
+        out.par_chunks_exact_mut(4).enumerate().for_each(|(idx, px)| {
+            let gn = g_near[idx];
+            let gm = g_med[idx];
+            let gw = g_wide[idx];
+            let g0 = gn[0] * wn + gm[0] * wm + gw[0] * ww;
+            let g1 = gn[1] * wn + gm[1] * wm + gw[1] * ww;
+            let g2 = gn[2] * wn + gm[2] * wm + gw[2] * ww;
+            let lin = out_rgb[idx];
+            px[0] = linear_to_srgb_u8(shoulder_tonemap_ch(lin[0] + g0 * glow));
+            px[1] = linear_to_srgb_u8(shoulder_tonemap_ch(lin[1] + g1 * glow));
+            px[2] = linear_to_srgb_u8(shoulder_tonemap_ch(lin[2] + g2 * glow));
+            px[3] = if transparent_bg {
+                let sa = ((out_a[idx].clamp(0.0, 1.0) * 255.0).round() as u8) as f32 * (1.0 / 255.0);
+                let glow_a = (g0.max(g1).max(g2) * glow).clamp(0.0, 1.0);
+                let em_a = lin[0].max(lin[1]).max(lin[2]).clamp(0.0, 1.0);
+                (sa.max(em_a).max(glow_a).clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+            } else {
+                255
+            };
+        });
+    }
+    out
+}
+
 pub fn fx_rutt_etra_v2(
     src: &[u8],
     w: u32,
@@ -176,13 +547,22 @@ pub fn fx_rutt_etra_v2(
     let wi = w as usize;
     let hi = h as usize;
     let n = wi * hi;
+    if wi == 0 || hi == 0 || src.len() < n * 4 {
+        return vec![0u8; n * 4];
+    }
+
     let spacing = p_f32(nums, "line_spacing", 5.0).clamp(1.5, 48.0);
     let elevation = p_f32(nums, "elevation", 0.95).clamp(-2.5, 2.5);
     let thickness = p_f32(nums, "thickness", 1.5).clamp(0.4, 6.0);
     let glow = p_f32(nums, "glow", 0.65).clamp(0.0, 2.5);
     let mode = p_str(strs, "mode", "height_field");
     let occlusion = p_str(strs, "occlusion", "horizon");
-    let color_mode = p_str(strs, "color_mode", "source_tint");
+    let color_mode = match p_str(strs, "color_mode", "source_tint") {
+        "source_rgb" => RuttColorMode::SourceRgb,
+        "gradient" => RuttColorMode::Gradient,
+        "monochrome" => RuttColorMode::Monochrome,
+        _ => RuttColorMode::SourceTint,
+    };
     let yaw_rad = p_f32_alias(nums, "yaw_deg", "camera_yaw", 0.0).clamp(-65.0, 65.0).to_radians();
     let pitch_rad = p_f32_alias(nums, "pitch_deg", "camera_pitch", 24.0).clamp(-60.0, 75.0).to_radians();
     let fov_rad = p_f32_alias(nums, "fov_deg", "camera_fov", 48.0).clamp(20.0, 90.0).to_radians();
@@ -194,253 +574,408 @@ pub fn fx_rutt_etra_v2(
     let transparent_bg = p_f32(nums, "transparent_bg", 0.0) >= 0.5;
     let phase_turns = p_f32(nums, "phase_turns", 0.0).rem_euclid(1.0);
 
-    let default_stops = floral_spectral_stops();
-    let grad_lut = CompiledGradient::compile(
-        if gradient.is_empty() { &default_stops } else { gradient },
-        GradientInterp::LinearRgb,
-    );
-
-    let bg_u8 = if transparent_bg { [0u8, 0, 0, 0] } else { [5u8, 7, 12, 255] };
-    let mut out_rgb = vec![[bg_u8[0] as f32 / 255.0, bg_u8[1] as f32 / 255.0, bg_u8[2] as f32 / 255.0]; n];
-    let mut out_a = vec![if transparent_bg { 0.0f32 } else { 1.0f32 }; n];
-    let mut zbuf = vec![f32::INFINITY; n];
-    let mut horizon = vec![hi as f32 + 2.0; wi];
+    let grad_srgb: Vec<[f32; 3]> = if color_mode == RuttColorMode::Gradient {
+        let default_stops = floral_spectral_stops();
+        let grad_lut = CompiledGradient::compile(
+            if gradient.is_empty() { &default_stops } else { gradient },
+            GradientInterp::LinearRgb,
+        );
+        (0..256)
+            .map(|i| {
+                let gl = grad_lut.sample_linear(i as f32 / 255.0);
+                [linear_to_srgb(gl[0]), linear_to_srgb(gl[1]), linear_to_srgb(gl[2])]
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let additive = mode == "emissive_trace";
     let use_3d = mode == "perspective_3d";
     let cross_grid = mode == "cross_grid";
+    let use_zbuf = !additive && occlusion == "zbuffer";
+    let use_horizon = !additive && !use_3d && occlusion == "horizon";
     let half_t = (thickness * 0.5).max(0.25);
 
-    let pick_color = |src_c: [f32; 4], l: f32| -> [f32; 3] {
-        match color_mode {
-            "source_rgb" => [src_c[0], src_c[1], src_c[2]],
-            "gradient" => {
-                let gl = grad_lut.sample_linear(l);
-                [linear_to_srgb(gl[0]), linear_to_srgb(gl[1]), linear_to_srgb(gl[2])]
-            }
-            "monochrome" => {
-                let b = (0.30 + 0.70 * l).clamp(0.0, 1.0);
-                [0.24 * b, 0.94 * b, 0.90 * b]
-            }
-            _ => {
-                // Vivid source + cyan phosphor lift
-                let boost = (0.35 + 0.75 * l).clamp(0.0, 1.15);
-                [
-                    (src_c[0] * 0.72 + 0.20 * boost).clamp(0.0, 1.0),
-                    (src_c[1] * 0.76 + 0.34 * boost).clamp(0.0, 1.0),
-                    (src_c[2] * 0.78 + 0.36 * boost).clamp(0.0, 1.0),
-                ]
-            }
-        }
-    };
-
-    // Draw an anti-aliased segment (x0,y0,z0) -> (x1,y1,z1) with depth/horizon occlusion
-    let r_in = (half_t - 0.55).max(0.0);
-    let r_out = half_t + 0.65;
-    let r_out2 = r_out * r_out;
-    let r_ceil = (half_t + 1.0).ceil() as i32;
-    let mut draw_seg = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32, col: [f32; 3]| {
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
-        let inv_steps = 1.0 / steps as f32;
-        for s in 1..=steps {
-            let t = s as f32 * inv_steps;
-            let px = x0 + dx * t;
-            let py = y0 + dy * t;
-            let pz = z0 + (z1 - z0) * t;
-            let ix0 = (px.floor() as i32 - r_ceil).max(0);
-            let ix1 = (px.ceil() as i32 + r_ceil).min(wi as i32 - 1);
-            let iy0 = (py.floor() as i32 - r_ceil).max(0);
-            let iy1 = (py.ceil() as i32 + r_ceil).min(hi as i32 - 1);
-            for iy in iy0..=iy1 {
-                let ddy = iy as f32 - py;
-                let ddy2 = ddy * ddy;
-                let row_off = iy as usize * wi;
-                for ix in ix0..=ix1 {
-                    let ddx = ix as f32 - px;
-                    let d2 = ddx * ddx + ddy2;
-                    if d2 >= r_out2 {
-                        continue;
-                    }
-                    let cov = 1.0 - smoothstep(r_in, r_out, d2.sqrt());
-                    if cov <= 1e-3 {
-                        continue;
-                    }
-                    let idx = row_off + ix as usize;
-                    if !additive && occlusion == "zbuffer" && pz > zbuf[idx] + 0.002 {
-                        continue;
-                    }
-                    if !additive && occlusion == "zbuffer" && cov > 0.45 {
-                        zbuf[idx] = pz;
-                    }
-                    if additive {
-                        out_rgb[idx][0] = (out_rgb[idx][0] + col[0] * cov).min(1.0);
-                        out_rgb[idx][1] = (out_rgb[idx][1] + col[1] * cov).min(1.0);
-                        out_rgb[idx][2] = (out_rgb[idx][2] + col[2] * cov).min(1.0);
-                        out_a[idx] = (out_a[idx] + cov).min(1.0);
-                    } else {
-                        let inv_c = 1.0 - cov;
-                        out_rgb[idx][0] = out_rgb[idx][0] * inv_c + col[0] * cov;
-                        out_rgb[idx][1] = out_rgb[idx][1] * inv_c + col[1] * cov;
-                        out_rgb[idx][2] = out_rgb[idx][2] * inv_c + col[2] * cov;
-                        out_a[idx] = out_a[idx].max(cov);
-                    }
-                }
-            }
-        }
-    };
+    // Precompute 3D camera constants once outside all loops
+    let wi_f = wi as f32;
+    let hi_f = hi as f32;
+    let inv_w = 1.0 / wi_f;
+    let inv_h = 1.0 / hi_f;
+    let aspect = wi_f * inv_h;
+    let cy = yaw_rad.cos();
+    let sy = yaw_rad.sin();
+    let cp = pitch_rad.cos();
+    let sp = pitch_rad.sin();
+    let f_proj = 1.0 / (fov_rad * 0.5).tan();
+    let proj_x_scale = (f_proj / aspect) * 0.5 * wi_f;
+    let proj_y_scale = f_proj * 0.5 * hi_f;
+    let half_w = 0.5 * wi_f;
+    let half_h = 0.5 * hi_f;
+    let elev_3d = elevation * 0.45;
+    let elev_px = elevation * (hi_f * 0.11).clamp(16.0, 140.0);
+    let max_dx_seg = wi_f * 0.25;
 
     let project_3d = |fx: f32, fy: f32, l: f32| -> Option<(f32, f32, f32)> {
-        let aspect = wi as f32 / hi.max(1) as f32;
-        let nx = ((fx / wi.max(1) as f32) * 2.0 - 1.0) * aspect;
-        let ny = (fy / hi.max(1) as f32) * 2.0 - 1.0;
-        let nz = elevation * 0.45 * (l - 0.15);
-        // Rotate yaw around Y, pitch around X
-        let cy = yaw_rad.cos();
-        let sy = yaw_rad.sin();
-        let cp = pitch_rad.cos();
-        let sp = pitch_rad.sin();
+        let nx = (fx * inv_w * 2.0 - 1.0) * aspect;
+        let ny = fy * inv_h * 2.0 - 1.0;
+        let nz = elev_3d * (l - 0.15);
         let x1 = nx * cy + nz * sy;
         let z1 = -nx * sy + nz * cy;
         let y2 = ny * cp - z1 * sp;
         let z2 = ny * sp + z1 * cp;
-        let cam_dist = 2.65;
-        let z_cam = cam_dist - z2;
+        let z_cam = 2.65 - z2;
         if z_cam < 0.25 {
             return None;
         }
-        let f_proj = 1.0 / (fov_rad * 0.5).tan();
-        let sx = (x1 * f_proj / z_cam / aspect * 0.5 + 0.5) * wi as f32;
-        let sy_s = (y2 * f_proj / z_cam * 0.5 + 0.5) * hi as f32;
-        Some((sx, sy_s, z_cam))
+        let inv_z = 1.0 / z_cam;
+        Some((x1 * proj_x_scale * inv_z + half_w, y2 * proj_y_scale * inv_z + half_h, z_cam))
     };
 
-    let elev_px = elevation * (hi as f32 * 0.11).clamp(16.0, 140.0);
-
-    // Render horizontal scanlines front-to-back with continuous subpixel phase travel (MOT02!)
-    // At phase_turns=0 (or any integer cycle), rem_euclid(1.0)==0 so frame 0 == virtual frame N!
-    let row_count = ((hi as f32) / spacing).ceil() as usize;
+    // Collect valid scanline Y positions in exact front-to-back order (MOT02 subpixel phase travel)
+    let row_count = (hi_f / spacing).ceil() as usize;
     let x_step = if use_3d || cross_grid { 2usize } else { 1usize };
     let y_shift = phase_turns * spacing;
-
+    let mut valid_fys = Vec::with_capacity(row_count + 2);
     for r_inv in 0..=(row_count + 1) {
-        let fy_raw = (hi as f32 - 1.0) - (r_inv as f32 * spacing) + y_shift;
-        if fy_raw > hi as f32 - 0.5 || fy_raw < -spacing {
+        let fy_raw = (hi_f - 1.0) - (r_inv as f32 * spacing) + y_shift;
+        if fy_raw > hi_f - 0.5 || fy_raw < -spacing {
             continue;
         }
-        let fy = fy_raw.clamp(0.0, hi as f32 - 1.0);
-        let mut prev_pt: Option<(f32, f32, f32, f32)> = None;
-        let mut x = 0usize;
-        while x < wi {
-            let sc = sample_rgba_bilinear(src, w, h, x as f32, fy, BorderMode::Clamp);
-            let l = luma_rec709(sc[0], sc[1], sc[2]) * sc[3];
-            let pt_opt = if use_3d {
-                project_3d(x as f32, fy, l).map(|(sx, sy, sz)| (sx, sy, sz, l))
-            } else {
-                let sy = fy - l * elev_px;
-                let sz = (hi as f32 - fy) / hi.max(1) as f32;
-                Some((x as f32, sy, sz, l))
-            };
+        valid_fys.push(fy_raw.clamp(0.0, hi_f - 1.0));
+    }
 
-            if let Some((sx, sy, sz, cl)) = pt_opt {
-                let xi = (sx.round() as i32).clamp(0, wi as i32 - 1) as usize;
-                let visible = if additive || occlusion == "none" || use_3d {
-                    true
-                } else if occlusion == "horizon" {
-                    if sy < horizon[xi] {
-                        horizon[xi] = sy;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                };
+    let need_src_color = matches!(color_mode, RuttColorMode::SourceRgb | RuttColorMode::SourceTint);
 
-                if cl >= luma_cutoff && visible {
-                    let col = pick_color(sc, cl);
-                    if let Some((px, py, pz, pl)) = prev_pt {
-                        let cliff = gap_break > 0.005
-                            && ((cl - pl).abs() > cliff_thresh || (sy - py).abs() > dy_cliff_px);
-                        if !cliff && (sx - px).abs() < wi as f32 * 0.25 {
-                            draw_seg(px, py, pz, sx, sy, sz, col);
-                        }
-                    }
-                    prev_pt = Some((sx, sy, sz, cl));
-                } else {
-                    prev_pt = None;
+    // Parallel segment generation per scanline row
+    let row_seg_lists: Vec<Vec<RuttSeg>> = if use_horizon {
+        let num_rows = valid_fys.len();
+        let nx = (wi + x_step - 1) / x_step;
+        let mut sy_l_grid = vec![(0.0f32, 0.0f32); num_rows * nx];
+        sy_l_grid
+            .par_chunks_exact_mut(nx)
+            .zip(valid_fys.par_iter())
+            .for_each(|(dst_row, &fy)| {
+                let y0 = (fy.floor() as usize).min(hi - 1);
+                let y1 = (y0 + 1).min(hi - 1);
+                let wy = fy - y0 as f32;
+                for k in 0..nx {
+                    let x = k * x_step;
+                    let sc = sample_src_vert_lerp(src, wi, y0, y1, wy, x);
+                    let l = luma_rec709(sc[0], sc[1], sc[2]) * sc[3];
+                    dst_row[k] = (fy - l * elev_px, l);
                 }
-            } else {
-                prev_pt = None;
+            });
+
+        // Fast linear front-to-back horizon scan (L1-resident horizon array)
+        let mut horizon = vec![hi_f + 2.0; nx];
+        let mut vis = vec![0u8; num_rows * nx];
+        for r in 0..num_rows {
+            let base = r * nx;
+            let src_r = &sy_l_grid[base..base + nx];
+            let vis_r = &mut vis[base..base + nx];
+            for k in 0..nx {
+                let sy = src_r[k].0;
+                if sy < horizon[k] {
+                    horizon[k] = sy;
+                    vis_r[k] = 1;
+                }
             }
-            x += x_step;
+        }
+
+        // Build visible horizontal segments in parallel per row
+        (0..num_rows)
+            .into_par_iter()
+            .map(|r| {
+                let fy = valid_fys[r];
+                let y0 = (fy.floor() as usize).min(hi - 1);
+                let y1 = (y0 + 1).min(hi - 1);
+                let wy = fy - y0 as f32;
+                let sz = (hi_f - fy) * inv_h;
+                let base = r * nx;
+                let src_r = &sy_l_grid[base..base + nx];
+                let vis_r = &vis[base..base + nx];
+                let mut segs = Vec::with_capacity(nx / 2);
+                let mut prev_pt: Option<(f32, f32, f32, f32)> = None;
+                for k in 0..nx {
+                    let (sy, cl) = src_r[k];
+                    if vis_r[k] != 0 && cl >= luma_cutoff {
+                        let sx = (k * x_step) as f32;
+                        if let Some((px, py, pz, pl)) = prev_pt {
+                            let cliff = gap_break > 0.005
+                                && ((cl - pl).abs() > cliff_thresh || (sy - py).abs() > dy_cliff_px);
+                            if !cliff && (sx - px).abs() < max_dx_seg {
+                                let sc = if need_src_color {
+                                    sample_src_vert_lerp(src, wi, y0, y1, wy, k * x_step)
+                                } else {
+                                    [0.0; 4]
+                                };
+                                let col = rutt_pick_color(color_mode, &grad_srgb, sc, cl);
+                                segs.push(RuttSeg { x0: px, y0: py, z0: pz, x1: sx, y1: sy, z1: sz, col });
+                            }
+                        }
+                        prev_pt = Some((sx, sy, sz, cl));
+                    } else {
+                        prev_pt = None;
+                    }
+                }
+                segs
+            })
+            .collect()
+    } else {
+        valid_fys
+            .par_iter()
+            .map(|&fy| {
+                let y0 = (fy.floor() as usize).min(hi - 1);
+                let y1 = (y0 + 1).min(hi - 1);
+                let wy = fy - y0 as f32;
+                let sz_2d = (hi_f - fy) * inv_h;
+                let mut segs = Vec::with_capacity(wi / x_step);
+                let mut prev_pt: Option<(f32, f32, f32, f32)> = None;
+                let mut x = 0usize;
+                while x < wi {
+                    let sc = sample_src_vert_lerp(src, wi, y0, y1, wy, x);
+                    let cl = luma_rec709(sc[0], sc[1], sc[2]) * sc[3];
+                    let pt_opt = if use_3d {
+                        project_3d(x as f32, fy, cl)
+                    } else {
+                        Some((x as f32, fy - cl * elev_px, sz_2d))
+                    };
+                    if let Some((sx, sy, sz)) = pt_opt {
+                        if cl >= luma_cutoff {
+                            if let Some((px, py, pz, pl)) = prev_pt {
+                                let cliff = gap_break > 0.005
+                                    && ((cl - pl).abs() > cliff_thresh || (sy - py).abs() > dy_cliff_px);
+                                if !cliff && (sx - px).abs() < max_dx_seg {
+                                    let col = rutt_pick_color(color_mode, &grad_srgb, sc, cl);
+                                    segs.push(RuttSeg { x0: px, y0: py, z0: pz, x1: sx, y1: sy, z1: sz, col });
+                                }
+                            }
+                            prev_pt = Some((sx, sy, sz, cl));
+                        } else {
+                            prev_pt = None;
+                        }
+                    } else {
+                        prev_pt = None;
+                    }
+                    x += x_step;
+                }
+                segs
+            })
+            .collect()
+    };
+
+    // Optional cross-grid vertical wireframes (parallel per column)
+    let col_seg_lists: Vec<Vec<RuttSeg>> = if cross_grid {
+        let col_count = (wi_f / (spacing * 1.35)).ceil() as usize;
+        (0..=col_count)
+            .into_par_iter()
+            .map(|c| {
+                let fx = (c as f32 * spacing * 1.35).clamp(0.0, wi_f - 1.0);
+                let x0 = (fx.floor() as usize).min(wi - 1);
+                let x1 = (x0 + 1).min(wi - 1);
+                let wx = fx - x0 as f32;
+                let mut segs = Vec::with_capacity(hi / 2);
+                let mut prev_pt: Option<(f32, f32, f32, f32)> = None;
+                let mut y = 0usize;
+                while y < hi {
+                    let sc = sample_src_horiz_lerp(src, wi, y, x0, x1, wx);
+                    let l = luma_rec709(sc[0], sc[1], sc[2]) * sc[3];
+                    let sy = y as f32 - l * elev_px;
+                    let sz = (hi_f - y as f32) * inv_h;
+                    if l >= luma_cutoff {
+                        if let Some((px, py, pz, pl)) = prev_pt {
+                            let cliff = gap_break > 0.005
+                                && ((l - pl).abs() > cliff_thresh || (sy - py).abs() > dy_cliff_px);
+                            if !cliff {
+                                let mut col = rutt_pick_color(color_mode, &grad_srgb, sc, l);
+                                col[0] *= 0.72;
+                                col[1] *= 0.72;
+                                col[2] *= 0.72;
+                                segs.push(RuttSeg { x0: px, y0: py, z0: pz, x1: fx, y1: sy, z1: sz, col });
+                            }
+                        }
+                        prev_pt = Some((fx, sy, sz, l));
+                    } else {
+                        prev_pt = None;
+                    }
+                    y += 2;
+                }
+                segs
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Flatten segments in exact original front-to-back order and bin into horizontal bands
+    let total_segs: usize = row_seg_lists.iter().map(|v| v.len()).sum::<usize>()
+        + col_seg_lists.iter().map(|v| v.len()).sum::<usize>();
+    let mut segs = Vec::with_capacity(total_segs);
+    for v in row_seg_lists {
+        segs.extend_from_slice(&v);
+    }
+    for v in col_seg_lists {
+        segs.extend_from_slice(&v);
+    }
+
+    let r_in = (half_t - 0.55).max(0.0);
+    let r_in2 = r_in * r_in;
+    let r_out = half_t + 0.65;
+    let r_out2 = r_out * r_out;
+    let inv_r_span = 1.0 / (r_out - r_in).max(1e-6);
+
+    const BAND_H: usize = 64;
+    let num_bands = (hi + BAND_H - 1) / BAND_H;
+    let mut band_bins: Vec<Vec<u32>> = vec![Vec::new(); num_bands];
+    let hi_m1_f = (hi - 1) as f32;
+    let wi_m1_f = (wi - 1) as f32;
+    for (si, seg) in segs.iter().enumerate() {
+        let x_lo = (seg.x0.min(seg.x1) - r_out).ceil();
+        let x_hi = (seg.x0.max(seg.x1) + r_out).floor();
+        if x_hi < 0.0 || x_lo > wi_m1_f {
+            continue;
+        }
+        let y_lo = (seg.y0.min(seg.y1) - r_out).ceil();
+        let y_hi = (seg.y0.max(seg.y1) + r_out).floor();
+        if y_hi < 0.0 || y_lo > hi_m1_f {
+            continue;
+        }
+        let b0 = (y_lo.max(0.0) as usize) / BAND_H;
+        let b1 = (y_hi.min(hi_m1_f) as usize) / BAND_H;
+        let idx_u32 = si as u32;
+        for bin in &mut band_bins[b0..=b1] {
+            bin.push(idx_u32);
         }
     }
 
-    // Optional cross-grid vertical wireframes
-    if cross_grid {
-        let col_count = ((wi as f32) / (spacing * 1.35)).ceil() as usize;
-        for c in 0..=col_count {
-            let fx = (c as f32 * spacing * 1.35).clamp(0.0, wi as f32 - 1.0);
-            let mut prev_pt: Option<(f32, f32, f32, f32)> = None;
-            let mut y = 0usize;
-            while y < hi {
-                let sc = sample_rgba_bilinear(src, w, h, fx, y as f32, BorderMode::Clamp);
-                let l = luma_rec709(sc[0], sc[1], sc[2]) * sc[3];
-                let sy = y as f32 - l * elev_px;
-                let sz = (hi as f32 - y as f32) / hi.max(1) as f32;
-                if l >= luma_cutoff {
-                    let mut col = pick_color(sc, l);
-                    col[0] *= 0.72;
-                    col[1] *= 0.72;
-                    col[2] *= 0.72;
-                    if let Some((px, py, pz, pl)) = prev_pt {
-                        let cliff = gap_break > 0.005
-                            && ((l - pl).abs() > cliff_thresh || (sy - py).abs() > dy_cliff_px);
-                        if !cliff {
-                            draw_seg(px, py, pz, fx, sy, sz, col);
-                        }
-                    }
-                    prev_pt = Some((fx, sy, sz, l));
-                } else {
-                    prev_pt = None;
-                }
-                y += 2;
-            }
+    let bg_rgb = if transparent_bg {
+        [0.0f32, 0.0, 0.0]
+    } else {
+        [5.0f32 / 255.0, 7.0 / 255.0, 12.0 / 255.0]
+    };
+    let mut out_rgb = vec![bg_rgb; n];
+    let mut out_a = if transparent_bg { vec![0.0f32; n] } else { Vec::new() };
+    let mut zbuf = if use_zbuf { vec![f32::INFINITY; n] } else { Vec::new() };
+
+    let band_pixels = BAND_H * wi;
+    if use_zbuf {
+        if transparent_bg {
+            out_rgb
+                .par_chunks_mut(band_pixels)
+                .zip(out_a.par_chunks_mut(band_pixels))
+                .zip(zbuf.par_chunks_mut(band_pixels))
+                .enumerate()
+                .for_each(|(b, ((brgb, ba), bz))| {
+                    let bin = &band_bins[b];
+                    if bin.is_empty() { return; }
+                    let y0 = b * BAND_H;
+                    let y1 = (y0 + BAND_H).min(hi) - 1;
+                    rutt_raster_band::<false, true, true>(
+                        &segs, bin, wi, y0, y1, r_in, r_in2, r_out, r_out2, inv_r_span, brgb, ba, bz,
+                    );
+                });
+        } else {
+            out_rgb
+                .par_chunks_mut(band_pixels)
+                .zip(zbuf.par_chunks_mut(band_pixels))
+                .enumerate()
+                .for_each(|(b, (brgb, bz))| {
+                    let bin = &band_bins[b];
+                    if bin.is_empty() { return; }
+                    let y0 = b * BAND_H;
+                    let y1 = (y0 + BAND_H).min(hi) - 1;
+                    rutt_raster_band::<false, true, false>(
+                        &segs, bin, wi, y0, y1, r_in, r_in2, r_out, r_out2, inv_r_span, brgb, &mut [], bz,
+                    );
+                });
         }
+    } else if additive {
+        if transparent_bg {
+            out_rgb
+                .par_chunks_mut(band_pixels)
+                .zip(out_a.par_chunks_mut(band_pixels))
+                .enumerate()
+                .for_each(|(b, (brgb, ba))| {
+                    let bin = &band_bins[b];
+                    if bin.is_empty() { return; }
+                    let y0 = b * BAND_H;
+                    let y1 = (y0 + BAND_H).min(hi) - 1;
+                    rutt_raster_band::<true, false, true>(
+                        &segs, bin, wi, y0, y1, r_in, r_in2, r_out, r_out2, inv_r_span, brgb, ba, &mut [],
+                    );
+                });
+        } else {
+            out_rgb
+                .par_chunks_mut(band_pixels)
+                .enumerate()
+                .for_each(|(b, brgb)| {
+                    let bin = &band_bins[b];
+                    if bin.is_empty() { return; }
+                    let y0 = b * BAND_H;
+                    let y1 = (y0 + BAND_H).min(hi) - 1;
+                    rutt_raster_band::<true, false, false>(
+                        &segs, bin, wi, y0, y1, r_in, r_in2, r_out, r_out2, inv_r_span, brgb, &mut [], &mut [],
+                    );
+                });
+        }
+    } else if transparent_bg {
+        out_rgb
+            .par_chunks_mut(band_pixels)
+            .zip(out_a.par_chunks_mut(band_pixels))
+            .enumerate()
+            .for_each(|(b, (brgb, ba))| {
+                let bin = &band_bins[b];
+                if bin.is_empty() { return; }
+                let y0 = b * BAND_H;
+                let y1 = (y0 + BAND_H).min(hi) - 1;
+                rutt_raster_band::<false, false, true>(
+                    &segs, bin, wi, y0, y1, r_in, r_in2, r_out, r_out2, inv_r_span, brgb, ba, &mut [],
+                );
+            });
+    } else {
+        out_rgb
+            .par_chunks_mut(band_pixels)
+            .enumerate()
+            .for_each(|(b, brgb)| {
+                let bin = &band_bins[b];
+                if bin.is_empty() { return; }
+                let y0 = b * BAND_H;
+                let y1 = (y0 + BAND_H).min(hi) - 1;
+                rutt_raster_band::<false, false, false>(
+                    &segs, bin, wi, y0, y1, r_in, r_in2, r_out, r_out2, inv_r_span, brgb, &mut [], &mut [],
+                );
+            });
+    }
+
+    drop(band_bins);
+    drop(segs);
+    drop(zbuf);
+
+    if glow > 0.02 {
+        return rutt_encode_with_bloom(out_rgb, &out_a, w, h, glow, ctx.length_scale(true), transparent_bg);
     }
 
     let mut out = vec![0u8; n * 4];
-    out.par_chunks_exact_mut(4)
-        .zip(out_rgb.par_iter())
-        .zip(out_a.par_iter())
-        .for_each(|((px, rgb), &a)| {
-            px[0] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            px[1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            px[2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-            px[3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-        });
-
-    if glow > 0.02 {
-        let cfg = GlowSettings {
-            enabled: true,
-            threshold_mode: ThresholdMode::MaxChannel,
-            threshold: 0.18,
-            knee: 0.15,
-            strength: glow,
-            near_radius_px: 2.0,
-            medium_radius_px: 6.0,
-            wide_radius_px: 14.0,
-            near_weight: 0.65,
-            medium_weight: 0.25,
-            wide_weight: 0.10,
-            exposure_ev: 0.0,
-            tonemap: ToneMapMode::Shoulder,
-            tint: [255, 255, 255],
-        };
-        let alpha_p = if transparent_bg { AlphaPolicy::ExpandedGlow } else { AlphaPolicy::OpaqueCanvas };
-        return render_standalone_bloom(&out, w, h, &cfg, ctx.length_scale(true), alpha_p, false);
+    if transparent_bg {
+        out.par_chunks_exact_mut(4)
+            .zip(out_rgb.par_iter())
+            .zip(out_a.par_iter())
+            .for_each(|((px, rgb), &a)| {
+                px[0] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                px[1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                px[2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                px[3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+            });
+    } else {
+        out.par_chunks_exact_mut(4)
+            .zip(out_rgb.par_iter())
+            .for_each(|(px, rgb)| {
+                px[0] = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                px[1] = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                px[2] = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                px[3] = 255;
+            });
     }
     out
 }
@@ -456,23 +991,24 @@ fn subsample_plane(plane: &[f32], w: usize, h: usize, sx: usize, sy: usize) -> V
     let sw = (w + sx - 1) / sx;
     let sh = (h + sy - 1) / sy;
     let mut small = vec![0.0f32; sw * sh];
-    for by in 0..sh {
+    small.par_chunks_exact_mut(sw).enumerate().for_each(|(by, srow)| {
+        let y0 = by * sy;
+        let y1 = (y0 + sy).min(h);
         for bx in 0..sw {
+            let x0 = bx * sx;
+            let x1 = (x0 + sx).min(w);
             let mut sum = 0.0f32;
             let mut cnt = 0.0f32;
-            for dy in 0..sy {
-                let y = by * sy + dy;
-                if y >= h { break; }
-                for dx in 0..sx {
-                    let x = bx * sx + dx;
-                    if x >= w { break; }
-                    sum += plane[y * w + x];
+            for y in y0..y1 {
+                let row = &plane[y * w..];
+                for x in x0..x1 {
+                    sum += row[x];
                     cnt += 1.0;
                 }
             }
-            small[by * sw + bx] = sum / cnt.max(1.0);
+            srow[bx] = sum / cnt.max(1.0);
         }
-    }
+    });
     // Bilinear upsample back to full resolution
     let mut out = vec![0.0f32; w * h];
     out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
@@ -754,22 +1290,16 @@ pub fn fx_fm_am_wave_v2(
     };
     let t_phase = (turns_wrapped * std::f64::consts::TAU) as f32;
 
-    // Extract luma plane
-    let luma: Vec<f32> = (0..wi * hi)
-        .map(|i| {
-            let o = i * 4;
-            luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0)
-        })
-        .collect();
-
     let mut out = vec![0u8; src.len()];
+    let inv255 = 1.0f32 / 255.0;
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
         let dy = y as f32 + 0.5 - oy;
+        let srow = &src[y * wi * 4..(y + 1) * wi * 4];
         for x in 0..wi {
-            let i = y * wi + x;
+            let o = x * 4;
             let dx = x as f32 + 0.5 - ox;
             let coord = dx * nx + dy * ny;
-            let l = luma[i];
+            let l = luma_rec709(srow[o] as f32 * inv255, srow[o + 1] as f32 * inv255, srow[o + 2] as f32 * inv255);
             let phi = coord * freq + l * fm_dev + t_phase;
             let cyc = (phi / TAU).rem_euclid(1.0); // [0, 1)
             let duty = duty_min + (duty_max - duty_min) * (0.5 * (1.0 - pwm_mix) + l * pwm_mix);
@@ -793,7 +1323,6 @@ pub fn fx_fm_am_wave_v2(
                 }
             };
 
-            let o = x * 4;
             if use_grad {
                 let gl = grad_lut.sample_linear(l);
                 let col = [
@@ -809,7 +1338,7 @@ pub fn fx_fm_am_wave_v2(
                     row[o + ch] = (dark[ch] as f32 * (1.0 - wave) + light[ch] as f32 * wave).round() as u8;
                 }
             }
-            row[o + 3] = src[i * 4 + 3];
+            row[o + 3] = srow[o + 3];
         }
     });
     out
@@ -947,6 +1476,36 @@ pub fn fx_voronoi_v2(
     fx_voronoi_stipple_v2(src, w, h, nums, strs, palette)
 }
 
+fn build_voronoi_csr_buckets(
+    sx: &[f32],
+    sy: &[f32],
+    gx: usize,
+    gy: usize,
+    cs_f: f32,
+) -> (Vec<u32>, Vec<u32>) {
+    let n_buckets = gx * gy;
+    let n_seeds = sx.len();
+    let mut offsets = vec![0u32; n_buckets + 1];
+    for id in 0..n_seeds {
+        let bx = ((sx[id] / cs_f) as usize).min(gx - 1);
+        let by = ((sy[id] / cs_f) as usize).min(gy - 1);
+        offsets[by * gx + bx + 1] += 1;
+    }
+    for i in 1..=n_buckets {
+        offsets[i] += offsets[i - 1];
+    }
+    let mut cursor = offsets[..n_buckets].to_vec();
+    let mut flat_ids = vec![0u32; n_seeds];
+    for id in 0..n_seeds {
+        let bx = ((sx[id] / cs_f) as usize).min(gx - 1);
+        let by = ((sy[id] / cs_f) as usize).min(gy - 1);
+        let b = by * gx + bx;
+        flat_ids[cursor[b] as usize] = id as u32;
+        cursor[b] += 1;
+    }
+    (offsets, flat_ids)
+}
+
 pub fn fx_voronoi_stipple_v2(
     src: &[u8],
     w: u32,
@@ -957,7 +1516,12 @@ pub fn fx_voronoi_stipple_v2(
 ) -> Vec<u8> {
     let wi = w as usize;
     let hi = h as usize;
+    if wi == 0 || hi == 0 || src.len() < wi * hi * 4 {
+        return vec![0u8; src.len()];
+    }
     let cs = p_f32(nums, "cell_size", 8.0).round().clamp(4.0, 48.0) as i32;
+    let cs_u = cs as usize;
+    let cs_f = cs as f32;
     let stipple_flag = p_f32(nums, "stipple", 1.0) >= 0.5;
     let mode_str = p_str(strs, "mode", if stipple_flag { "jittered" } else { "voronoi_cells" });
     let raw_relax = p_f32(nums, "relax_iters", 3.0);
@@ -975,72 +1539,117 @@ pub fn fx_voronoi_stipple_v2(
 
     let gx = ((wi as i32 + cs - 1) / cs).max(1) as usize;
     let gy = ((hi as i32 + cs - 1) / cs).max(1) as usize;
+    let gx_i = gx as i32;
+    let gy_i = gy as i32;
     let n_seeds = gx * gy;
-
-    // Precompute luma & density plane
-    let density: Vec<f32> = (0..wi * hi)
-        .map(|i| {
-            let o = i * 4;
-            let l = luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0);
-            (1.0 - l).clamp(0.0, 1.0).powf(gamma) + 0.015
-        })
-        .collect();
 
     let mut sx = vec![0.0f32; n_seeds];
     let mut sy = vec![0.0f32; n_seeds];
+    let wi_lim = (wi as f32 - 0.5).max(0.5);
+    let hi_lim = (hi as f32 - 0.5).max(0.5);
     for cy in 0..gy {
+        let cy_i = cy as i32;
+        let cy_f = cy as f32 + 0.5;
+        let row_off = cy * gx;
         for cx in 0..gx {
-            let id = cy * gx + cx;
-            let rx = (krita_noise_2d(cx as i32, cy as i32, seed_u64 ^ 0x1111) - 0.5) * jitter;
-            let ry = (krita_noise_2d(cx as i32, cy as i32, seed_u64 ^ 0x2222) - 0.5) * jitter;
-            sx[id] = ((cx as f32 + 0.5 + rx) * cs as f32).clamp(0.5, wi as f32 - 0.5);
-            sy[id] = ((cy as f32 + 0.5 + ry) * cs as f32).clamp(0.5, hi as f32 - 0.5);
+            let id = row_off + cx;
+            let rx = (krita_noise_2d(cx as i32, cy_i, seed_u64 ^ 0x1111) - 0.5) * jitter;
+            let ry = (krita_noise_2d(cx as i32, cy_i, seed_u64 ^ 0x2222) - 0.5) * jitter;
+            sx[id] = ((cx as f32 + 0.5 + rx) * cs_f).clamp(0.5, wi_lim);
+            sy[id] = ((cy_f + ry) * cs_f).clamp(0.5, hi_lim);
         }
     }
 
-    // Secord 2002 Weighted Centroidal Voronoi Relaxation (iteratively pulls seeds into dark regions!)
+    // Secord 2002 Weighted Centroidal Voronoi Relaxation (only allocate & compute density when needed!)
     let do_relax = (mode_str == "weighted_relaxed"
         || (mode_str == "jittered" && (raw_relax - 3.0).abs() > 1e-3))
         && relax_iters > 0;
     if do_relax {
-        // Build coarse spatial grid buckets for fast exact 3x3 nearest lookup even as seeds migrate
         let step_s = if wi * hi > 400_000 { 2usize } else { 1usize };
+        let sw = (wi + step_s - 1) / step_s;
+        let sh = (hi + step_s - 1) / step_s;
+        let inv255 = 1.0f32 / 255.0;
+        let mut gamma_lut = [0.0f32; 1025];
+        for i in 0..=1024 {
+            gamma_lut[i] = (1.0 - i as f32 * (1.0 / 1024.0)).powf(gamma) + 0.015;
+        }
+        let mut sampled_density = vec![0.0f32; sw * sh];
+        sampled_density
+            .par_chunks_exact_mut(sw)
+            .enumerate()
+            .for_each(|(ry, drow)| {
+                let y = ry * step_s;
+                let srow = &src[y * wi * 4..(y + 1) * wi * 4];
+                for rx in 0..sw {
+                    let o = (rx * step_s) * 4;
+                    let l = luma_rec709(
+                        srow[o] as f32 * inv255,
+                        srow[o + 1] as f32 * inv255,
+                        srow[o + 2] as f32 * inv255,
+                    );
+                    let li = (l.clamp(0.0, 1.0) * 1024.0 + 0.5) as usize;
+                    drow[rx] = gamma_lut[li.min(1024)];
+                }
+            });
+
+        let mut sampled_ids = vec![0u32; sw * sh];
+        let mut wx = vec![0.0f64; n_seeds];
+        let mut wy = vec![0.0f64; n_seeds];
+        let mut ws = vec![0.0f64; n_seeds];
+
         for _ in 0..relax_iters {
-            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n_seeds];
-            for id in 0..n_seeds {
-                let bx = ((sx[id] / cs as f32) as usize).min(gx - 1);
-                let by = ((sy[id] / cs as f32) as usize).min(gy - 1);
-                buckets[by * gx + bx].push(id);
-            }
-            let mut wx = vec![0.0f64; n_seeds];
-            let mut wy = vec![0.0f64; n_seeds];
-            let mut ws = vec![0.0f64; n_seeds];
-            let mut y = 0usize;
-            while y < hi {
-                let by = ((y as i32) / cs).clamp(0, gy as i32 - 1);
-                let mut x = 0usize;
-                while x < wi {
-                    let bx = ((x as i32) / cs).clamp(0, gx as i32 - 1);
-                    let mut best_id = by as usize * gx + bx as usize;
-                    let mut best_d2 = f32::MAX;
-                    for ny in (by - 2).max(0)..=(by + 2).min(gy as i32 - 1) {
-                        for nx in (bx - 2).max(0)..=(bx + 2).min(gx as i32 - 1) {
-                            for &cand in &buckets[ny as usize * gx + nx as usize] {
-                                let d2 = (x as f32 - sx[cand]).powi(2) + (y as f32 - sy[cand]).powi(2);
+            let (offsets, flat_ids) = build_voronoi_csr_buckets(&sx, &sy, gx, gy, cs_f);
+            sampled_ids
+                .par_chunks_exact_mut(sw)
+                .enumerate()
+                .for_each(|(ry, id_row)| {
+                    let y = ry * step_s;
+                    let yf = y as f32;
+                    let by = (y as i32 / cs).clamp(0, gy_i - 1);
+                    let ny0 = (by - 2).max(0) as usize;
+                    let ny1 = (by + 2).min(gy_i - 1) as usize;
+                    for rx in 0..sw {
+                        let x = rx * step_s;
+                        let xf = x as f32;
+                        let bx = (x as i32 / cs).clamp(0, gx_i - 1);
+                        let nx0 = (bx - 2).max(0) as usize;
+                        let nx1 = (bx + 2).min(gx_i - 1) as usize;
+                        let mut best_id = (by as usize * gx + bx as usize) as u32;
+                        let mut best_d2 = f32::MAX;
+                        for ny in ny0..=ny1 {
+                            let b_row = ny * gx;
+                            let start = offsets[b_row + nx0] as usize;
+                            let end = offsets[b_row + nx1 + 1] as usize;
+                            for &cand in &flat_ids[start..end] {
+                                let ci = cand as usize;
+                                let ddx = xf - sx[ci];
+                                let ddy = yf - sy[ci];
+                                let d2 = ddx * ddx + ddy * ddy;
                                 if d2 < best_d2 {
                                     best_d2 = d2;
                                     best_id = cand;
                                 }
                             }
                         }
+                        id_row[rx] = best_id;
                     }
-                    let wgt = density[y * wi + x] as f64;
-                    wx[best_id] += x as f64 * wgt;
-                    wy[best_id] += y as f64 * wgt;
-                    ws[best_id] += wgt;
-                    x += step_s;
+                });
+
+            wx.fill(0.0);
+            wy.fill(0.0);
+            ws.fill(0.0);
+            for ry in 0..sh {
+                let yf = (ry * step_s) as f64;
+                let base = ry * sw;
+                let ids_r = &sampled_ids[base..base + sw];
+                let den_r = &sampled_density[base..base + sw];
+                for rx in 0..sw {
+                    let cid = ids_r[rx] as usize;
+                    let wgt = den_r[rx] as f64;
+                    wx[cid] += (rx * step_s) as f64 * wgt;
+                    wy[cid] += yf * wgt;
+                    ws[cid] += wgt;
                 }
-                y += step_s;
             }
             for id in 0..n_seeds {
                 if ws[id] > 1e-6 {
@@ -1051,109 +1660,311 @@ pub fn fx_voronoi_stipple_v2(
         }
     }
 
-    // Final spatial bucket index + true Voronoi-region average color accumulation!
-    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n_seeds];
-    for id in 0..n_seeds {
-        let bx = ((sx[id] / cs as f32) as usize).min(gx - 1);
-        let by = ((sy[id] / cs as f32) as usize).min(gy - 1);
-        buckets[by * gx + bx].push(id);
-    }
+    // Final flat CSR spatial bucket index (2 contiguous allocations instead of 32K Vecs!)
+    let (offsets, flat_ids) = build_voronoi_csr_buckets(&sx, &sy, gx, gy, cs_f);
 
+    let draw_cells = mode_str == "voronoi_cells" || !stipple_flag;
+    let need_border = border_w > 0.05;
+    let need_d1 = !draw_cells || need_border;
     let search_r = if do_relax { 2i32 } else { 1i32 };
-    // Compute nearest seed ID + distance to 1st and 2nd nearest (for crisp Voronoi cell borders)
-    let pixel_cells: Vec<(usize, f32, f32)> = (0..wi * hi)
-        .into_par_iter()
-        .map(|idx| {
-            let x = (idx % wi) as f32 + 0.5;
-            let y = (idx / wi) as f32 + 0.5;
-            let bx = ((idx % wi) as i32 / cs).clamp(0, gx as i32 - 1);
-            let by = ((idx / wi) as i32 / cs).clamp(0, gy as i32 - 1);
-            let mut best_id = by as usize * gx + bx as usize;
-            let mut d1 = f32::MAX;
-            let mut d2 = f32::MAX;
-            for ny in (by - search_r).max(0)..=(by + search_r).min(gy as i32 - 1) {
-                for nx in (bx - search_r).max(0)..=(bx + search_r).min(gx as i32 - 1) {
-                    for &cand in &buckets[ny as usize * gx + nx as usize] {
-                        let dd = (x - sx[cand]).powi(2) + (y - sy[cand]).powi(2);
-                        if dd < d1 {
-                            d2 = d1;
-                            d1 = dd;
-                            best_id = cand;
-                        } else if dd < d2 {
-                            d2 = dd;
+    let n_px = wi * hi;
+
+    // Row-parallel nearest seed ID (+ d1 / d2 only when actually used!)
+    let mut cell_ids = vec![0u32; n_px];
+    let mut d1_buf = if need_d1 { vec![0.0f32; n_px] } else { Vec::new() };
+    let mut d2_buf = if need_border { vec![0.0f32; n_px] } else { Vec::new() };
+
+    if need_border {
+        cell_ids
+            .par_chunks_exact_mut(wi)
+            .zip(d1_buf.par_chunks_exact_mut(wi))
+            .zip(d2_buf.par_chunks_exact_mut(wi))
+            .enumerate()
+            .for_each(|(y, ((id_row, d1_row), d2_row))| {
+                let yf = y as f32 + 0.5;
+                let by = (y / cs_u).min(gy - 1) as i32;
+                let ny0 = (by - search_r).max(0) as usize;
+                let ny1 = (by + search_r).min(gy_i - 1) as usize;
+                let mut bx_u = 0usize;
+                let mut x_rem = cs_u;
+                for x in 0..wi {
+                    let xf = x as f32 + 0.5;
+                    let bx = bx_u as i32;
+                    let nx0 = (bx - search_r).max(0) as usize;
+                    let nx1 = (bx + search_r).min(gx_i - 1) as usize;
+                    let mut best_id = (by as usize * gx + bx_u) as u32;
+                    let mut d1 = f32::MAX;
+                    let mut d2 = f32::MAX;
+                    for ny in ny0..=ny1 {
+                        let b_row = ny * gx;
+                        let start = offsets[b_row + nx0] as usize;
+                        let end = offsets[b_row + nx1 + 1] as usize;
+                        for &cand in &flat_ids[start..end] {
+                            let ci = cand as usize;
+                            let ddx = xf - sx[ci];
+                            let ddy = yf - sy[ci];
+                            let dd = ddx * ddx + ddy * ddy;
+                            if dd < d1 {
+                                d2 = d1;
+                                d1 = dd;
+                                best_id = cand;
+                            } else if dd < d2 {
+                                d2 = dd;
+                            }
+                        }
+                    }
+                    id_row[x] = best_id;
+                    d1_row[x] = d1.sqrt();
+                    d2_row[x] = d2.sqrt();
+                    x_rem -= 1;
+                    if x_rem == 0 {
+                        x_rem = cs_u;
+                        if bx_u + 1 < gx {
+                            bx_u += 1;
                         }
                     }
                 }
-            }
-            (best_id, d1.sqrt(), d2.sqrt())
-        })
-        .collect();
+            });
+    } else if need_d1 {
+        cell_ids
+            .par_chunks_exact_mut(wi)
+            .zip(d1_buf.par_chunks_exact_mut(wi))
+            .enumerate()
+            .for_each(|(y, (id_row, d1_row))| {
+                let yf = y as f32 + 0.5;
+                let by = (y / cs_u).min(gy - 1) as i32;
+                let ny0 = (by - search_r).max(0) as usize;
+                let ny1 = (by + search_r).min(gy_i - 1) as usize;
+                let mut bx_u = 0usize;
+                let mut x_rem = cs_u;
+                for x in 0..wi {
+                    let xf = x as f32 + 0.5;
+                    let bx = bx_u as i32;
+                    let nx0 = (bx - search_r).max(0) as usize;
+                    let nx1 = (bx + search_r).min(gx_i - 1) as usize;
+                    let mut best_id = (by as usize * gx + bx_u) as u32;
+                    let mut d1 = f32::MAX;
+                    for ny in ny0..=ny1 {
+                        let b_row = ny * gx;
+                        let start = offsets[b_row + nx0] as usize;
+                        let end = offsets[b_row + nx1 + 1] as usize;
+                        for &cand in &flat_ids[start..end] {
+                            let ci = cand as usize;
+                            let ddx = xf - sx[ci];
+                            let ddy = yf - sy[ci];
+                            let dd = ddx * ddx + ddy * ddy;
+                            if dd < d1 {
+                                d1 = dd;
+                                best_id = cand;
+                            }
+                        }
+                    }
+                    id_row[x] = best_id;
+                    d1_row[x] = d1.sqrt();
+                    x_rem -= 1;
+                    if x_rem == 0 {
+                        x_rem = cs_u;
+                        if bx_u + 1 < gx {
+                            bx_u += 1;
+                        }
+                    }
+                }
+            });
+    } else {
+        cell_ids
+            .par_chunks_exact_mut(wi)
+            .enumerate()
+            .for_each(|(y, id_row)| {
+                let yf = y as f32 + 0.5;
+                let by = (y / cs_u).min(gy - 1) as i32;
+                let ny0 = (by - search_r).max(0) as usize;
+                let ny1 = (by + search_r).min(gy_i - 1) as usize;
+                let mut bx_u = 0usize;
+                let mut x_rem = cs_u;
+                for x in 0..wi {
+                    let xf = x as f32 + 0.5;
+                    let bx = bx_u as i32;
+                    let nx0 = (bx - search_r).max(0) as usize;
+                    let nx1 = (bx + search_r).min(gx_i - 1) as usize;
+                    let mut best_id = (by as usize * gx + bx_u) as u32;
+                    let mut d1 = f32::MAX;
+                    for ny in ny0..=ny1 {
+                        let b_row = ny * gx;
+                        let start = offsets[b_row + nx0] as usize;
+                        let end = offsets[b_row + nx1 + 1] as usize;
+                        for &cand in &flat_ids[start..end] {
+                            let ci = cand as usize;
+                            let ddx = xf - sx[ci];
+                            let ddy = yf - sy[ci];
+                            let dd = ddx * ddx + ddy * ddy;
+                            if dd < d1 {
+                                d1 = dd;
+                                best_id = cand;
+                            }
+                        }
+                    }
+                    id_row[x] = best_id;
+                    x_rem -= 1;
+                    if x_rem == 0 {
+                        x_rem = cs_u;
+                        if bx_u + 1 < gx {
+                            bx_u += 1;
+                        }
+                    }
+                }
+            });
+    }
 
     // True Voronoi-cell average RGB & luma per region (Audit §6.9!)
-    let mut r_sum = vec![0u64; n_seeds];
-    let mut g_sum = vec![0u64; n_seeds];
-    let mut b_sum = vec![0u64; n_seeds];
-    let mut cnt = vec![0u64; n_seeds];
-    for (i, &(cid, _, _)) in pixel_cells.iter().enumerate() {
-        let o = i * 4;
-        r_sum[cid] += src[o] as u64;
-        g_sum[cid] += src[o + 1] as u64;
-        b_sum[cid] += src[o + 2] as u64;
-        cnt[cid] += 1;
-    }
-    let mut cell_rgb = vec![[128u8; 3]; n_seeds];
-    let mut cell_luma = vec![0.5f32; n_seeds];
-    for id in 0..n_seeds {
-        let c = cnt[id].max(1);
-        let rgb = [(r_sum[id] / c) as u8, (g_sum[id] / c) as u8, (b_sum[id] / c) as u8];
-        cell_rgb[id] = rgb;
-        cell_luma[id] = luma_rec709(rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0);
-    }
-
-    let draw_cells = mode_str == "voronoi_cells" || !stipple_flag;
-    let cs_f = cs as f32;
-    let mut out = vec![0u8; src.len()];
-    out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
-        let (cid, d1, d2) = pixel_cells[i];
-        if draw_cells {
-            let mut col = cell_rgb[cid];
-            if let Some(pal) = palette {
-                let idx = pal.nearest_index([col[0] as f32 / 255.0, col[1] as f32 / 255.0, col[2] as f32 / 255.0]);
-                col = pal.srgb_u8[idx];
-            }
-            if border_w > 0.05 {
-                let edge_dist = (d2 - d1) * 0.5;
-                let b_cov = 1.0 - smoothstep((border_w - 0.5).max(0.0), border_w + 0.5, edge_dist);
-                for ch in 0..3 {
-                    col[ch] = (col[ch] as f32 * (1.0 - b_cov) + dark[ch] as f32 * b_cov).round() as u8;
-                }
-            }
-            px[0] = col[0];
-            px[1] = col[1];
-            px[2] = col[2];
-        } else {
-            let l = cell_luma[cid];
-            let dot_r = if l > 0.94 {
-                0.0
-            } else {
-                (1.0 - l).clamp(0.0, 1.0).powf(0.55 * gamma.sqrt()) * cs_f * 0.52
-            };
-            let mut cov = if dot_r <= 0.05 {
-                0.0
-            } else {
-                1.0 - smoothstep((dot_r - 0.6).max(0.0), dot_r + 0.6, d1)
-            };
-            if border_w > 0.05 {
-                let edge_dist = (d2 - d1) * 0.5;
-                let b_cov = 1.0 - smoothstep((border_w - 0.5).max(0.0), border_w + 0.5, edge_dist);
-                cov = cov.max(b_cov);
-            }
-            for ch in 0..3 {
-                px[ch] = (light[ch] as f32 * (1.0 - cov) + dark[ch] as f32 * cov).round() as u8;
-            }
+    // Use parallel fold/reduce when accumulator fits comfortably in cache (<= 1 MB/worker)
+    let accum: Vec<[u64; 4]> = if n_seeds <= 65_536 && n_px >= 65_536 && n_px <= 16_000_000 {
+        let reduced = cell_ids
+            .par_chunks(wi * 16)
+            .zip(src.par_chunks(wi * 16 * 4))
+            .fold(
+                || vec![[0u32; 4]; n_seeds],
+                |mut acc, (cids, sbytes)| {
+                    for (k, &cid) in cids.iter().enumerate() {
+                        let o = k * 4;
+                        let slot = &mut acc[cid as usize];
+                        slot[0] += sbytes[o] as u32;
+                        slot[1] += sbytes[o + 1] as u32;
+                        slot[2] += sbytes[o + 2] as u32;
+                        slot[3] += 1;
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || vec![[0u32; 4]; n_seeds],
+                |mut a, b| {
+                    for (da, sb) in a.iter_mut().zip(b.iter()) {
+                        da[0] += sb[0];
+                        da[1] += sb[1];
+                        da[2] += sb[2];
+                        da[3] += sb[3];
+                    }
+                    a
+                },
+            );
+        reduced
+            .into_iter()
+            .map(|a| [a[0] as u64, a[1] as u64, a[2] as u64, a[3] as u64])
+            .collect()
+    } else {
+        let mut acc = vec![[0u64; 4]; n_seeds];
+        for (i, &cid) in cell_ids.iter().enumerate() {
+            let o = i * 4;
+            let slot = &mut acc[cid as usize];
+            slot[0] += src[o] as u64;
+            slot[1] += src[o + 1] as u64;
+            slot[2] += src[o + 2] as u64;
+            slot[3] += 1;
         }
-        px[3] = src[i * 4 + 3];
-    });
+        acc
+    };
+
+    let inv255 = 1.0f32 / 255.0;
+    let mut out = vec![0u8; src.len()];
+    let b_lo = (border_w - 0.5).max(0.0);
+    let b_hi = border_w + 0.5;
+
+    if draw_cells {
+        // Pre-quantize palette colors ONCE per cell instead of once per pixel!
+        let cell_rgb: Vec<[u8; 3]> = accum
+            .iter()
+            .map(|a| {
+                let c = a[3].max(1);
+                let col = [(a[0] / c) as u8, (a[1] / c) as u8, (a[2] / c) as u8];
+                if let Some(pal) = palette {
+                    pal.srgb_u8[pal.nearest_index_rgb_u8(col[0], col[1], col[2])]
+                } else {
+                    col
+                }
+            })
+            .collect();
+
+        if need_border {
+            out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+                let col = cell_rgb[cell_ids[i] as usize];
+                let edge_dist = (d2_buf[i] - d1_buf[i]) * 0.5;
+                let b_cov = 1.0 - smoothstep(b_lo, b_hi, edge_dist);
+                let inv_b = 1.0 - b_cov;
+                px[0] = (col[0] as f32 * inv_b + dark[0] as f32 * b_cov).round() as u8;
+                px[1] = (col[1] as f32 * inv_b + dark[1] as f32 * b_cov).round() as u8;
+                px[2] = (col[2] as f32 * inv_b + dark[2] as f32 * b_cov).round() as u8;
+                px[3] = src[i * 4 + 3];
+            });
+        } else {
+            out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+                let col = cell_rgb[cell_ids[i] as usize];
+                px[0] = col[0];
+                px[1] = col[1];
+                px[2] = col[2];
+                px[3] = src[i * 4 + 3];
+            });
+        }
+    } else {
+        // Precompute stipple dot radius ONCE per cell (eliminates 2M powf/sqrt calls!)
+        let dot_exp = 0.55 * gamma.sqrt();
+        let dot_scale = cs_f * 0.52;
+        let cell_dot_r: Vec<f32> = accum
+            .iter()
+            .map(|a| {
+                let c = a[3].max(1);
+                let r = (a[0] / c) as u8 as f32 * inv255;
+                let g = (a[1] / c) as u8 as f32 * inv255;
+                let b = (a[2] / c) as u8 as f32 * inv255;
+                let l = luma_rec709(r, g, b);
+                if l > 0.94 {
+                    0.0
+                } else {
+                    (1.0 - l).clamp(0.0, 1.0).powf(dot_exp) * dot_scale
+                }
+            })
+            .collect();
+
+        let l0 = light[0] as f32;
+        let l1 = light[1] as f32;
+        let l2 = light[2] as f32;
+        let dl0 = dark[0] as f32 - l0;
+        let dl1 = dark[1] as f32 - l1;
+        let dl2 = dark[2] as f32 - l2;
+
+        if need_border {
+            out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+                let dot_r = cell_dot_r[cell_ids[i] as usize];
+                let d1 = d1_buf[i];
+                let mut cov = if dot_r <= 0.05 {
+                    0.0
+                } else {
+                    1.0 - smoothstep((dot_r - 0.6).max(0.0), dot_r + 0.6, d1)
+                };
+                let edge_dist = (d2_buf[i] - d1) * 0.5;
+                let b_cov = 1.0 - smoothstep(b_lo, b_hi, edge_dist);
+                if b_cov > cov {
+                    cov = b_cov;
+                }
+                px[0] = (l0 + dl0 * cov).round() as u8;
+                px[1] = (l1 + dl1 * cov).round() as u8;
+                px[2] = (l2 + dl2 * cov).round() as u8;
+                px[3] = src[i * 4 + 3];
+            });
+        } else {
+            out.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+                let dot_r = cell_dot_r[cell_ids[i] as usize];
+                let cov = if dot_r <= 0.05 {
+                    0.0
+                } else {
+                    1.0 - smoothstep((dot_r - 0.6).max(0.0), dot_r + 0.6, d1_buf[i])
+                };
+                px[0] = (l0 + dl0 * cov).round() as u8;
+                px[1] = (l1 + dl1 * cov).round() as u8;
+                px[2] = (l2 + dl2 * cov).round() as u8;
+                px[3] = src[i * 4 + 3];
+            });
+        }
+    }
     out
 }
 
@@ -1271,17 +2082,26 @@ pub fn fx_pixel_sort_v2(
     // Optional edge magnitude plane
     let edges = if int_src == "edge" || sort_key == "edge" {
         let mut e = vec![0.0f32; wi * hi];
-        for y in 0..hi {
+        let inv255 = 1.0f32 / 255.0;
+        e.par_chunks_exact_mut(wi).enumerate().for_each(|(y, erow)| {
+            let yu = y.saturating_sub(1);
+            let yd = (y + 1).min(hi - 1);
+            let row_c = &src[y * wi * 4..(y + 1) * wi * 4];
+            let row_u = &src[yu * wi * 4..(yu + 1) * wi * 4];
+            let row_d = &src[yd * wi * 4..(yd + 1) * wi * 4];
             for x in 0..wi {
-                let at = |xx: usize, yy: usize| -> f32 {
-                    let o = (yy.min(hi - 1) * wi + xx.min(wi - 1)) * 4;
-                    luma_rec709(src[o] as f32 / 255.0, src[o + 1] as f32 / 255.0, src[o + 2] as f32 / 255.0)
-                };
-                let gx = at(x + 1, y) - at(x.saturating_sub(1), y);
-                let gy = at(x, y + 1) - at(x, y.saturating_sub(1));
-                e[y * wi + x] = (gx.hypot(gy) * 2.0).clamp(0.0, 1.0);
+                let xl = x.saturating_sub(1) * 4;
+                let xr = (x + 1).min(wi - 1) * 4;
+                let xc = x * 4;
+                let lx_r = luma_rec709(row_c[xr] as f32 * inv255, row_c[xr + 1] as f32 * inv255, row_c[xr + 2] as f32 * inv255);
+                let lx_l = luma_rec709(row_c[xl] as f32 * inv255, row_c[xl + 1] as f32 * inv255, row_c[xl + 2] as f32 * inv255);
+                let ly_d = luma_rec709(row_d[xc] as f32 * inv255, row_d[xc + 1] as f32 * inv255, row_d[xc + 2] as f32 * inv255);
+                let ly_u = luma_rec709(row_u[xc] as f32 * inv255, row_u[xc + 1] as f32 * inv255, row_u[xc + 2] as f32 * inv255);
+                let gx = lx_r - lx_l;
+                let gy = ly_d - ly_u;
+                erow[x] = ((gx * gx + gy * gy).sqrt() * 2.0).clamp(0.0, 1.0);
             }
-        }
+        });
         e
     } else {
         Vec::new()
@@ -1450,25 +2270,31 @@ fn dct_quant_idct_nxn(
     ringing: f32,
     drop_block: bool,
 ) {
-    let mut tmp = vec![0.0f32; n * n];
-    let mut coeff = vec![0.0f32; n * n];
+    debug_assert!(n <= 16);
+    let mut tmp = [0.0f32; 256];
+    let mut coeff = [0.0f32; 256];
     // 2D separable orthonormal DCT-II: coeff = C * block * C^T
     for y in 0..n {
+        let brow = &block[y * n..y * n + n];
+        let trow = &mut tmp[y * n..y * n + n];
         for u in 0..n {
+            let crow = &cmat[u * n..u * n + n];
             let mut s = 0.0f32;
             for x in 0..n {
-                s += block[y * n + x] * cmat[u * n + x];
+                s += brow[x] * crow[x];
             }
-            tmp[y * n + u] = s;
+            trow[u] = s;
         }
     }
     for v in 0..n {
-        for u in 0..n {
-            let mut s = 0.0f32;
-            for y in 0..n {
-                s += cmat[v * n + y] * tmp[y * n + u];
+        let crow = &cmat[v * n..v * n + n];
+        let co_row = &mut coeff[v * n..v * n + n];
+        for y in 0..n {
+            let cvy = crow[y];
+            let trow = &tmp[y * n..y * n + n];
+            for u in 0..n {
+                co_row[u] += cvy * trow[u];
             }
-            coeff[v * n + u] = s;
         }
     }
 
@@ -1501,21 +2327,27 @@ fn dct_quant_idct_nxn(
 
     // Exact orthonormal IDCT-II: block = C^T * coeff * C
     for v in 0..n {
-        for x in 0..n {
-            let mut s = 0.0f32;
-            for u in 0..n {
-                s += coeff[v * n + u] * cmat[u * n + x];
+        let co_row = &coeff[v * n..v * n + n];
+        let trow = &mut tmp[v * n..v * n + n];
+        trow.fill(0.0);
+        for u in 0..n {
+            let cvu = co_row[u];
+            let crow = &cmat[u * n..u * n + n];
+            for x in 0..n {
+                trow[x] += cvu * crow[x];
             }
-            tmp[v * n + x] = s;
         }
     }
-    for y in 0..n {
-        for x in 0..n {
-            let mut s = 0.0f32;
-            for v in 0..n {
-                s += cmat[v * n + y] * tmp[v * n + x];
+    block[..n * n].fill(0.0);
+    for v in 0..n {
+        let crow = &cmat[v * n..v * n + n];
+        let trow = &tmp[v * n..v * n + n];
+        for y in 0..n {
+            let cvy = crow[y];
+            let brow = &mut block[y * n..y * n + n];
+            for x in 0..n {
+                brow[x] += cvy * trow[x];
             }
-            block[y * n + x] = s;
         }
     }
 }
@@ -2464,13 +3296,21 @@ pub fn fx_rgb_time_split_v2(
     let fb = &st.ring[avail - 1 - lag_b.min(avail - 1)].2;
 
     let mut out = vec![0u8; src.len()];
-    for px in 0..(src.len() / 4) {
-        let i = px * 4;
-        out[i] = fr[i];
-        out[i + 1] = fg[i + 1];
-        out[i + 2] = fb[i + 2];
-        out[i + 3] = src[i + 3];
-    }
+    let n_bytes = src.len() & !3;
+    out[..n_bytes].par_chunks_mut(4096).enumerate().for_each(|(c, dst)| {
+        let base = c * 4096;
+        let len = dst.len();
+        let fr_s = &fr[base..base + len];
+        let fg_s = &fg[base..base + len];
+        let fb_s = &fb[base..base + len];
+        let src_s = &src[base..base + len];
+        for i in (0..len).step_by(4) {
+            dst[i] = fr_s[i];
+            dst[i + 1] = fg_s[i + 1];
+            dst[i + 2] = fb_s[i + 2];
+            dst[i + 3] = src_s[i + 3];
+        }
+    });
     out
 }
 
@@ -2503,29 +3343,39 @@ pub fn fx_frame_hold_v2(
         "average" => {
             st.record_ring_input(ctx.frame_idx, ctx.time_seconds, src, w, h, (hold_n as usize).clamp(2, 16));
             let cnt = st.ring.len().min(hold_n as usize).max(1);
+            let frames: Vec<&[u8]> = ((st.ring.len() - cnt)..st.ring.len())
+                .map(|k| st.ring[k].2.as_slice())
+                .collect();
             let mut out = vec![0u8; src.len()];
             let inv = 1.0 / cnt as f32;
-            for i in 0..src.len() {
-                let mut sum = 0.0f32;
-                for k in (st.ring.len() - cnt)..st.ring.len() {
-                    sum += st.ring[k].2[i] as f32;
+            out.par_chunks_mut(16384).enumerate().for_each(|(c, dst)| {
+                let base = c * 16384;
+                for (j, slot) in dst.iter_mut().enumerate() {
+                    let i = base + j;
+                    let mut sum = 0u32;
+                    for frame in &frames {
+                        sum += frame[i] as u32;
+                    }
+                    *slot = (sum as f32 * inv).round().clamp(0.0, 255.0) as u8;
                 }
-                out[i] = (sum * inv).round().clamp(0.0, 255.0) as u8;
-            }
+            });
             out
         }
         "trail" => {
             let out = if let Some(prev) = st.prev_output_before(ctx.frame_idx, src.len()) {
                 let mut buf = vec![0u8; src.len()];
-                for i in 0..src.len() {
-                    if i % 4 == 3 {
-                        buf[i] = src[i];
-                    } else {
-                        let s = src[i] as f32;
-                        let p = prev[i] as f32 * trail_decay;
-                        buf[i] = s.max(p).round().clamp(0.0, 255.0) as u8;
+                let n_bytes = src.len() & !3;
+                buf[..n_bytes].par_chunks_mut(4096).enumerate().for_each(|(c, dst)| {
+                    let base = c * 4096;
+                    let src_s = &src[base..base + dst.len()];
+                    let prev_s = &prev[base..base + dst.len()];
+                    for j in (0..dst.len()).step_by(4) {
+                        dst[j] = (src_s[j] as f32).max(prev_s[j] as f32 * trail_decay).round().clamp(0.0, 255.0) as u8;
+                        dst[j + 1] = (src_s[j + 1] as f32).max(prev_s[j + 1] as f32 * trail_decay).round().clamp(0.0, 255.0) as u8;
+                        dst[j + 2] = (src_s[j + 2] as f32).max(prev_s[j + 2] as f32 * trail_decay).round().clamp(0.0, 255.0) as u8;
+                        dst[j + 3] = src_s[j + 3];
                     }
-                }
+                });
                 buf
             } else {
                 src.to_vec()
@@ -2537,9 +3387,14 @@ pub fn fx_frame_hold_v2(
             let bucket = ctx.frame_idx / hold_n;
             if bucket % 2 == 1 {
                 let mut out = vec![0u8; src.len()];
-                for px in 0..(src.len() / 4) {
-                    out[px * 4 + 3] = src[px * 4 + 3];
-                }
+                let n_bytes = src.len() & !3;
+                out[..n_bytes].par_chunks_mut(4096).enumerate().for_each(|(c, dst)| {
+                    let base = c * 4096;
+                    let src_s = &src[base..base + dst.len()];
+                    for j in (0..dst.len()).step_by(4) {
+                        dst[j + 3] = src_s[j + 3];
+                    }
+                });
                 out
             } else {
                 src.to_vec()

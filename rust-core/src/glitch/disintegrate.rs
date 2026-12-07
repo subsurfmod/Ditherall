@@ -232,7 +232,7 @@ pub fn apply_disintegrate(
     let need_luma = matches!(survival_order, "luminance" | "edge");
     let luma: Vec<f32> = if need_luma {
         frame.rgba[..n_px]
-            .iter()
+            .par_iter()
             .map(|&p| luma709(unpremul_rgb(p)).clamp(0.0, 1.0))
             .collect()
     } else {
@@ -334,65 +334,159 @@ pub fn apply_disintegrate(
     let cx = (w.saturating_sub(1)) as f32 * 0.5;
     let cy = (h.saturating_sub(1)) as f32 * 0.5;
     let axis_span = ((w as f32) * dir_x.abs() + (h as f32) * dir_y.abs()).max(1.0);
-
-    let orig_rgba = frame.rgba.clone();
+    let inv_axis_span = 1.0 / axis_span;
+    let inv_line_w = 1.0 / line_w_px;
     let rids_ref = &rmap.ids;
+    let wu = w as usize;
 
-    frame
-        .rgba
-        .par_chunks_exact_mut(w as usize)
-        .zip(frame.emission.par_chunks_exact_mut(w as usize))
-        .zip(frame.signal.par_chunks_exact_mut(w as usize))
-        .zip(frame.damage_mask.par_chunks_exact_mut(w as usize))
-        .zip(frame.region_ids.par_chunks_exact_mut(w as usize))
+    // Fast path for complete blackout (`progress >= 1.0` with zero persistence):
+    // `surv == 0.0` everywhere and emission block is inactive!
+    if progress >= 1.0 && persistence_frames <= 1e-5 {
+        let eff_surv = 1.0 - amount;
+        let dmg_val = (1.0 - eff_surv).clamp(0.0, 1.0);
+        frame.rgba[..n_px]
+            .par_chunks_exact_mut(wu)
+            .zip(frame.damage_mask[..n_px].par_chunks_exact_mut(wu))
+            .zip(frame.region_ids[..n_px].par_chunks_exact_mut(wu))
+            .enumerate()
+            .for_each(|(y, ((row_rgba, row_dmg), row_rid))| {
+                let row_base = y * wu;
+                row_rid.copy_from_slice(&rids_ref[row_base..row_base + wu]);
+                for x in 0..wu {
+                    let orig = row_rgba[x];
+                    let orig_a = finite(orig[3], 0.0).clamp(0.0, 1.0);
+                    row_rgba[x] = if eff_surv <= 0.0 {
+                        match alpha_mode {
+                            "transparent" => [0.0, 0.0, 0.0, 0.0],
+                            "preserve_alpha" => [0.0, 0.0, 0.0, orig_a],
+                            _ => [0.0, 0.0, 0.0, 1.0],
+                        }
+                    } else {
+                        let r = finite(orig[0], 0.0) * eff_surv;
+                        let g = finite(orig[1], 0.0) * eff_surv;
+                        let b = finite(orig[2], 0.0) * eff_surv;
+                        match alpha_mode {
+                            "transparent" => [r, g, b, orig_a * eff_surv],
+                            "preserve_alpha" => [r, g, b, orig_a],
+                            _ => [r, g, b, orig_a + (1.0 - orig_a) * (1.0 - eff_surv)],
+                        }
+                    };
+                    row_dmg[x] = row_dmg[x].max(dmg_val);
+                }
+            });
+        return;
+    }
+
+    // Precompute per-region color_t once (eliminates 2M hashes/frame)
+    let reg_color_t: Vec<f32> = (0..n_reg)
+        .map(|rid| unit_f32(mix_hash(&[mod_seed, rid as u32, 0x434F_4C52])))
+        .collect();
+
+    // For exact vertical columns (default 90 deg), precompute Tier-2 line hashes once per column `x`!
+    #[derive(Clone, Copy)]
+    struct ColLineInfo {
+        active: bool,
+        seg_center: f32,
+        seg_half: f32,
+        line_score: f32,
+        color_t: f32,
+    }
+    let vert_col_lines: Option<Vec<ColLineInfo>> =
+        if is_hybrid && (collapse_angle_deg - 90.0).abs() <= 1e-4 {
+            let lo = line_conv * 0.72;
+            let cols = (0..wu)
+                .map(|x| {
+                    let t_perp = (x as f32 - cx) * perp_x;
+                    let col_id = (t_perp * inv_line_w).floor() as i32;
+                    let col_h = mix_hash(&[mod_seed, col_id as u32, 0x4C49_4E45]);
+                    if unit_f32(col_h) < 0.22 {
+                        ColLineInfo {
+                            active: true,
+                            seg_center: unit_f32(mix_hash(&[col_h, 11])),
+                            seg_half: 0.14 + 0.34 * unit_f32(mix_hash(&[col_h, 17])),
+                            line_score: lo + (0.92 - lo) * unit_f32(mix_hash(&[col_h, 23])),
+                            color_t: unit_f32(mix_hash(&[col_h, 31])),
+                        }
+                    } else {
+                        ColLineInfo {
+                            active: false,
+                            seg_center: 0.0,
+                            seg_half: 0.0,
+                            line_score: 0.0,
+                            color_t: 0.0,
+                        }
+                    }
+                })
+                .collect();
+            Some(cols)
+        } else {
+            None
+        };
+    let vert_col_ref = vert_col_lines.as_deref();
+    let emit_enabled = emission_gain > 1e-6 && (progress < 1.0 || persistence_frames > 1e-5);
+
+    // Mutate `frame.rgba` directly in-place (eliminates 33 MB `orig_rgba` clone!)
+    frame.rgba[..n_px]
+        .par_chunks_exact_mut(wu)
+        .zip(frame.emission[..n_px].par_chunks_exact_mut(wu))
+        .zip(frame.signal[..n_px].par_chunks_exact_mut(wu))
+        .zip(frame.damage_mask[..n_px].par_chunks_exact_mut(wu))
+        .zip(frame.region_ids[..n_px].par_chunks_exact_mut(wu))
         .enumerate()
         .for_each(|(y, ((((row_rgba, row_em), row_sig), row_dmg), row_rid))| {
-            let row_base = y * w as usize;
+            let row_base = y * wu;
             let yf = y as f32;
-            for x in 0..w as usize {
-                let idx = row_base + x;
-                let xf = x as f32;
-                let orig = orig_rgba[idx];
-                let rid = rids_ref[idx];
-                row_rid[x] = rid;
-                let base_score = if rid != INVALID_REGION_ID && (rid as usize) < n_reg {
-                    reg_scores[rid as usize]
+            let ry = yf - cy;
+            let gy = (y as u32) / pt_px;
+            let s_along_vert = ry * dir_y * inv_axis_span + 0.5;
+            row_rid.copy_from_slice(&rids_ref[row_base..row_base + wu]);
+
+            for x in 0..wu {
+                let orig = row_rgba[x];
+                let rid = row_rid[x];
+                let (base_score, mut color_t) = if rid != INVALID_REGION_ID && (rid as usize) < n_reg {
+                    (reg_scores[rid as usize], reg_color_t[rid as usize])
                 } else {
-                    unit_f32(mix_hash(&[mod_seed, x as u32, y as u32, 0x4446_424B])) * 0.998
+                    (
+                        unit_f32(mix_hash(&[mod_seed, x as u32, y as u32, 0x4446_424B])) * 0.998,
+                        unit_f32(mix_hash(&[mod_seed, rid, 0x434F_4C52])),
+                    )
                 };
 
                 let mut is_line = false;
                 let mut is_point = false;
                 let mut line_score = 0.0f32;
                 let mut point_score = 0.0f32;
-                let mut color_t = unit_f32(mix_hash(&[mod_seed, rid, 0x434F_4C52]));
 
                 let s_pixel = if is_hybrid {
-                    // Tier 1: coarse blocks survive up to `line_conv` (~0.55)
                     let s_block = base_score * line_conv;
 
-                    // Tier 2: narrow luminous columns survive until ~0.92
-                    let rx = xf - cx;
-                    let ry = yf - cy;
-                    let t_perp = rx * perp_x + ry * perp_y;
-                    let s_along = (rx * dir_x + ry * dir_y) / axis_span + 0.5;
-                    let col_id = (t_perp / line_w_px).floor() as i32;
-                    let col_h = mix_hash(&[mod_seed, col_id as u32, 0x4C49_4E45]);
-                    if unit_f32(col_h) < 0.22 {
-                        // Finite vertical/oriented segment along the column
-                        let seg_center = unit_f32(mix_hash(&[col_h, 11]));
-                        let seg_half = 0.14 + 0.34 * unit_f32(mix_hash(&[col_h, 17]));
-                        if (s_along - seg_center).abs() <= seg_half {
+                    if let Some(cols) = vert_col_ref {
+                        let ci = cols[x];
+                        if ci.active && (s_along_vert - ci.seg_center).abs() <= ci.seg_half {
                             is_line = true;
-                            let lo = line_conv * 0.72;
-                            line_score = lo + (0.92 - lo) * unit_f32(mix_hash(&[col_h, 23]));
-                            color_t = unit_f32(mix_hash(&[col_h, 31]));
+                            line_score = ci.line_score;
+                            color_t = ci.color_t;
+                        }
+                    } else {
+                        let rx = x as f32 - cx;
+                        let t_perp = rx * perp_x + ry * perp_y;
+                        let s_along = (rx * dir_x + ry * dir_y) * inv_axis_span + 0.5;
+                        let col_id = (t_perp * inv_line_w).floor() as i32;
+                        let col_h = mix_hash(&[mod_seed, col_id as u32, 0x4C49_4E45]);
+                        if unit_f32(col_h) < 0.22 {
+                            let seg_center = unit_f32(mix_hash(&[col_h, 11]));
+                            let seg_half = 0.14 + 0.34 * unit_f32(mix_hash(&[col_h, 17]));
+                            if (s_along - seg_center).abs() <= seg_half {
+                                is_line = true;
+                                let lo = line_conv * 0.72;
+                                line_score = lo + (0.92 - lo) * unit_f32(mix_hash(&[col_h, 23]));
+                                color_t = unit_f32(mix_hash(&[col_h, 31]));
+                            }
                         }
                     }
 
-                    // Tier 3: fine glowing micro-points survive until 1.0
                     let gx = (x as u32) / pt_px;
-                    let gy = (y as u32) / pt_px;
                     let pt_h = mix_hash(&[mod_seed, gx, gy, 0x504F_494E]);
                     if unit_f32(pt_h) < 0.045 {
                         is_point = true;
@@ -414,7 +508,6 @@ pub fn apply_disintegrate(
                     match alpha_mode {
                         "transparent" => [0.0, 0.0, 0.0, 0.0],
                         "preserve_alpha" => [0.0, 0.0, 0.0, orig_a],
-                        // "opaque_black" (default)
                         _ => [0.0, 0.0, 0.0, 1.0],
                     }
                 } else if eff_surv >= 1.0 {
@@ -430,17 +523,14 @@ pub fn apply_disintegrate(
                     }
                 };
 
-                // Independent residual HDR line/point emission (tapers cleanly to exact zero at progress == 1.0 unless persistence_frames > 0)
-                if emission_gain > 1e-6 && (progress < 1.0 || persistence_frames > 1e-5) {
+                if emit_enabled {
                     let mut emit_env = 0.0f32;
                     if is_hybrid {
                         if is_line && progress >= line_conv * 0.45 {
                             if progress <= line_score {
-                                // Luminous line emerging as surrounding blocks vanish
                                 let ramp = ((progress - line_conv * 0.45) / (line_conv * 0.35).max(0.05)).clamp(0.0, 1.0);
                                 emit_env = emit_env.max(ramp);
                             } else {
-                                // Smooth deterministic release after line disappears
                                 let dt = progress - line_score;
                                 if dt < release_win {
                                     let rel = 1.0 - dt / release_win;

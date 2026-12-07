@@ -2,10 +2,25 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [[ ! -f "$ROOT/rust-core/target/release/libdither_core.so" ]] || [[ "${1:-}" == "--rebuild" ]]; then
+FORCE_REBUILD=0
+if [[ "${1:-}" == "--rebuild" ]]; then
+  FORCE_REBUILD=1
+  shift
+fi
+
+LIB_UI="$ROOT/love-ui/libdither_core.so"
+LIB_REL="$ROOT/rust-core/target/release/libdither_core.so"
+
+if [[ "$FORCE_REBUILD" == "1" ]] || [[ ! -f "$LIB_UI" && ! -f "$LIB_REL" ]]; then
   echo "[Undithered] Building Rust core (release)..."
-  (cd "$ROOT/rust-core" && cargo build --release)
-  if [[ "${1:-}" == "--rebuild" ]]; then shift; fi
+  (cd "$ROOT/rust-core" && cargo build --release --lib)
+  cp "$LIB_REL" "$LIB_UI"
+fi
+
+if [[ -f "$LIB_UI" ]]; then
+  export UNDITHERED_LIB_PATH="$LIB_UI"
+elif [[ -f "$LIB_REL" ]]; then
+  export UNDITHERED_LIB_PATH="$LIB_REL"
 fi
 
 exec love "$ROOT/love-ui" "$@"

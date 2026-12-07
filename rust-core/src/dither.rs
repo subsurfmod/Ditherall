@@ -6,7 +6,7 @@
 //   SPDX-FileCopyrightText: 2019 Carl Olsson <carl.olsson@gmail.com>
 //   SPDX-FileCopyrightText: 2021 L. E. Segovia <amy@amyspark.me>
 
-use crate::color::luma_rec709;
+use crate::color::{linear_to_srgb_u8, luma_rec709};
 use crate::config::{
     Algorithm, AlphaMode, AsciiCharset, AsciiColorMode, CmykPlatePreview, DiffusionBorderPolicy,
     DitherSettings, HalftoneShape, KritaColorMode, ScanOrder, TemporalMode,
@@ -18,10 +18,11 @@ use crate::krita::{
 };
 use crate::modulation::render_spectral;
 use crate::palette::CompiledPalette;
-use crate::render_core::{linear_to_srgb, smoothstep, srgb_to_linear, RenderContext};
+use crate::render_core::{smoothstep, srgb_to_linear, RenderContext};
 use crate::signal_fx::LayerTemporalState;
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Legacy wrapper preserving exact call signature for callers without explicit RenderContext.
 pub fn apply_dithering(
@@ -340,6 +341,51 @@ fn interleaved_gradient_noise(x: i32, y: i32, frame: u32) -> f32 {
     (52.982_918 * v).rem_euclid(1.0)
 }
 
+#[derive(Clone, Copy)]
+struct HalftoneParams {
+    s: f32,
+    c: f32,
+    inv_cell: f32,
+    inv_cell_asp: f32,
+    shape: HalftoneShape,
+    dot_gain: f32,
+}
+
+impl HalftoneParams {
+    #[inline]
+    fn new(cell: f32, angle_deg: f32, shape: HalftoneShape, aspect: f32, dot_gain: f32) -> Self {
+        let (s, c) = angle_deg.to_radians().sin_cos();
+        let inv_cell = 1.0 / cell.max(2.0);
+        let inv_cell_asp = inv_cell / aspect.clamp(0.2, 5.0);
+        Self {
+            s,
+            c,
+            inv_cell,
+            inv_cell_asp,
+            shape,
+            dot_gain: dot_gain.clamp(-0.5, 0.5),
+        }
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: f32, y: f32) -> f32 {
+        let rx = (x * self.c - y * self.s) * self.inv_cell;
+        let ry = (x * self.s + y * self.c) * self.inv_cell_asp;
+        let u = (rx - rx.floor()) * 2.0 - 1.0;
+        let v = (ry - ry.floor()) * 2.0 - 1.0;
+        let spot = match self.shape {
+            HalftoneShape::Circle => {
+                0.5 * (1.0 - (u * std::f32::consts::PI).cos() * (v * std::f32::consts::PI).cos())
+            }
+            HalftoneShape::Diamond => (u.abs() + v.abs()) * 0.5,
+            HalftoneShape::Line => v.abs(),
+            HalftoneShape::Cross => u.abs().min(v.abs()),
+            HalftoneShape::Ellipse => ((u * u + v * v) * 0.5).clamp(0.0, 1.0),
+        };
+        (spot - self.dot_gain).clamp(0.0, 1.0)
+    }
+}
+
 #[inline]
 fn halftone_spot_ex(
     x: f32,
@@ -350,27 +396,7 @@ fn halftone_spot_ex(
     aspect: f32,
     dot_gain: f32,
 ) -> f32 {
-    let rad = angle_deg.to_radians();
-    let (s, c) = rad.sin_cos();
-    let inv_cell = 1.0 / cell.max(2.0);
-    let asp = aspect.clamp(0.2, 5.0);
-    let rx = (x * c - y * s) * inv_cell;
-    let ry = (x * s + y * c) * inv_cell / asp;
-    // Cell local coords in [-1, 1]
-    let u = rx.rem_euclid(1.0) * 2.0 - 1.0;
-    let v = ry.rem_euclid(1.0) * 2.0 - 1.0;
-    // Calibrated Euclidean area-monotonic spot functions (Audit §6.3: avoids area plateau)
-    let spot = match shape {
-        HalftoneShape::Circle => {
-            // Exact cosine dual-spot (PostScript Euclidean dot: round dot <50%, round hole >50%)
-            0.5 * (1.0 - (u * std::f32::consts::PI).cos() * (v * std::f32::consts::PI).cos())
-        }
-        HalftoneShape::Diamond => (u.abs() + v.abs()) * 0.5,
-        HalftoneShape::Line => v.abs(),
-        HalftoneShape::Cross => u.abs().min(v.abs()),
-        HalftoneShape::Ellipse => ((u * u + v * v) * 0.5).clamp(0.0, 1.0),
-    };
-    (spot - dot_gain.clamp(-0.5, 0.5)).clamp(0.0, 1.0)
+    HalftoneParams::new(cell, angle_deg, shape, aspect, dot_gain).eval(x, y)
 }
 
 #[inline]
@@ -380,6 +406,29 @@ fn sample_threshold(
     cfg: &DitherSettings,
     frame_idx: u32,
     custom_pattern: Option<&CustomThresholdPattern>,
+) -> f32 {
+    let hp = if cfg.algorithm == Algorithm::HalftoneDot {
+        Some(HalftoneParams::new(
+            cfg.halftone_cell,
+            cfg.halftone_angle,
+            cfg.halftone_shape,
+            cfg.halftone_aspect,
+            cfg.halftone_dot_gain,
+        ))
+    } else {
+        None
+    };
+    sample_threshold_with_hp(x, y, cfg, frame_idx, custom_pattern, hp.as_ref())
+}
+
+#[inline]
+fn sample_threshold_with_hp(
+    x: i32,
+    y: i32,
+    cfg: &DitherSettings,
+    frame_idx: u32,
+    custom_pattern: Option<&CustomThresholdPattern>,
+    hp: Option<&HalftoneParams>,
 ) -> f32 {
     let scale = cfg.pattern_scale.max(1) as i32;
     let mut sx = (x + cfg.pattern_offset_x).div_euclid(scale);
@@ -446,15 +495,21 @@ fn sample_threshold(
             }
         }
         Algorithm::WhiteNoise => krita_noise_2d(sx, sy, frame_seed),
-        Algorithm::HalftoneDot => halftone_spot_ex(
-            x as f32,
-            y as f32,
-            cfg.halftone_cell,
-            cfg.halftone_angle,
-            cfg.halftone_shape,
-            cfg.halftone_aspect,
-            cfg.halftone_dot_gain,
-        ),
+        Algorithm::HalftoneDot => {
+            if let Some(p) = hp {
+                p.eval(x as f32, y as f32)
+            } else {
+                halftone_spot_ex(
+                    x as f32,
+                    y as f32,
+                    cfg.halftone_cell,
+                    cfg.halftone_angle,
+                    cfg.halftone_shape,
+                    cfg.halftone_aspect,
+                    cfg.halftone_dot_gain,
+                )
+            }
+        }
         _ => 0.5,
     };
 
@@ -497,6 +552,17 @@ fn dither_ordered_parallel(
     let row_bytes = (w as usize) * 4;
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
     let is_none = cfg.algorithm == Algorithm::None;
+    let hp = if cfg.algorithm == Algorithm::HalftoneDot {
+        Some(HalftoneParams::new(
+            cfg.halftone_cell,
+            cfg.halftone_angle,
+            cfg.halftone_shape,
+            cfg.halftone_aspect,
+            cfg.halftone_dot_gain,
+        ))
+    } else {
+        None
+    };
 
     out.par_chunks_exact_mut(row_bytes)
         .enumerate()
@@ -510,7 +576,7 @@ fn dither_ordered_parallel(
                     (src_row[o + 2] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0),
                 ];
 
-                let t_raw = sample_threshold(x as i32, y as i32, cfg, frame_idx, custom_pattern);
+                let t_raw = sample_threshold_with_hp(x as i32, y as i32, cfg, frame_idx, custom_pattern, hp.as_ref());
                 let out_rgb: [u8; 3] = if is_none {
                     if cfg.exact_quant {
                         palette.nearest_color_exact(rgb).0
@@ -937,16 +1003,857 @@ const OSTROMOUKHOV_HALF: [(u16, u16, u16); 128] = [
     (727, 727, 348), (729, 741, 332), (731, 755, 316), (733, 769, 300), (735, 783, 284), (737, 797, 268), (739, 811, 252), (741, 825, 236),
 ];
 
-#[inline]
+#[inline(always)]
 fn ostromoukhov_weights(level_u8: u8) -> (f32, f32, f32) {
+    static LUT: OnceLock<[(f32, f32, f32); 128]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut out = [(0.0f32, 0.0f32, 0.0f32); 128];
+        for i in 0..128 {
+            let (a, b, c) = OSTROMOUKHOV_HALF[i];
+            let inv = 1.0 / (a as f32 + b as f32 + c as f32).max(1.0);
+            out[i] = (a as f32 * inv, b as f32 * inv, c as f32 * inv);
+        }
+        out
+    });
     let idx = if level_u8 < 128 {
         level_u8 as usize
     } else {
         (255 - level_u8) as usize
     };
-    let (a, b, c) = OSTROMOUKHOV_HALF[idx];
-    let sum = (a as f32 + b as f32 + c as f32).max(1.0);
-    (a as f32 / sum, b as f32 / sum, c as f32 / sum)
+    table[idx]
+}
+
+#[inline(always)]
+fn zhou_fang_mod_strength(luma01: f32) -> f32 {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut out = [0.0f32; 256];
+        for i in 0..256 {
+            let l = i as f32 * (1.0 / 255.0);
+            out[i] = (1.0 - (2.0 * l - 1.0).abs()).powf(0.8) * 0.16;
+        }
+        out
+    });
+    let c = if luma01 <= 0.0 { 0.0 } else if luma01 >= 1.0 { 1.0 } else { luma01 };
+    table[((c * 255.0 + 0.5) as usize) & 255]
+}
+
+struct FastLutQuant<'a> {
+    lut: &'a [u8; 32768],
+    u8s: [[u8; 3]; 256],
+    f32s: [[f32; 3]; 256],
+}
+
+impl<'a> FastLutQuant<'a> {
+    fn from_palette(palette: &'a CompiledPalette) -> Option<Self> {
+        if !palette.has_fast_lut() {
+            return None;
+        }
+        let lut = palette.lut_table()?;
+        let mut u8s = [[0u8; 3]; 256];
+        let mut f32s = [[0.0f32; 3]; 256];
+        let len = palette.srgb_u8.len().min(256);
+        u8s[..len].copy_from_slice(&palette.srgb_u8[..len]);
+        f32s[..len].copy_from_slice(&palette.srgb_f32[..len]);
+        Some(Self { lut, u8s, f32s })
+    }
+
+    #[inline(always)]
+    fn quantize(&self, r: f32, g: f32, b: f32) -> ([u8; 3], [f32; 3]) {
+        let rc = if r <= 0.0 { 0.0 } else if r >= 1.0 { 1.0 } else { r };
+        let gc = if g <= 0.0 { 0.0 } else if g >= 1.0 { 1.0 } else { g };
+        let bc = if b <= 0.0 { 0.0 } else if b >= 1.0 { 1.0 } else { b };
+        let r5 = ((rc * 31.0 + 0.5) as usize) & 31;
+        let g5 = ((gc * 31.0 + 0.5) as usize) & 31;
+        let b5 = ((bc * 31.0 + 0.5) as usize) & 31;
+        let idx = self.lut[(r5 << 10) | (g5 << 5) | b5] as usize;
+        (self.u8s[idx], self.f32s[idx])
+    }
+}
+
+#[inline(always)]
+fn fast_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn add_err(slot: &mut [f32; 3], er: f32, eg: f32, eb: f32, wt: f32, lo: f32, hi: f32) {
+    slot[0] = fast_clamp(slot[0] + er * wt, lo, hi);
+    slot[1] = fast_clamp(slot[1] + eg * wt, lo, hi);
+    slot[2] = fast_clamp(slot[2] + eb * wt, lo, hi);
+}
+
+#[inline(always)]
+fn algo_max_dy(algo: Algorithm) -> usize {
+    match algo {
+        Algorithm::StevensonArce => 3,
+        Algorithm::JarvisJudiceNinke
+        | Algorithm::Stucki
+        | Algorithm::Atkinson
+        | Algorithm::Sierra => 2,
+        _ => 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn diffuse_row_core<const SKEW: usize, const REV: bool, Q>(
+    algo: Algorithm,
+    y: i32,
+    x_global_base: isize,
+    p_start: usize,
+    p_end: usize,
+    r0: &mut [[f32; 3]],
+    r1: &mut [[f32; 3]],
+    r2: &mut [[f32; 3]],
+    r3: &mut [[f32; 3]],
+    src_row: &[u8],
+    dst_row: &mut [u8],
+    quant_fn: &Q,
+    strength: f32,
+    bias: f32,
+    lo_lim: f32,
+    hi_lim: f32,
+    noise_jitter: f32,
+    frame_seed: u64,
+    cfg: &DitherSettings,
+) where
+    Q: Fn(f32, f32, f32) -> ([u8; 3], [f32; 3]),
+{
+    if p_start >= p_end {
+        return;
+    }
+    let has_jitter = noise_jitter > 0.001;
+    let is_zhou = algo == Algorithm::ZhouFang;
+    let alpha_preserve = cfg.alpha_mode == AlphaMode::Preserve;
+    let alpha_dither = cfg.alpha_mode == AlphaMode::Dither;
+    let j_seed = if is_zhou {
+        frame_seed ^ 0x5A5A_A5A5
+    } else {
+        frame_seed
+    };
+
+    // Macro to step one pixel `p` (with global x `gx`), quantize, write RGBA, and return (er, eg, eb, clamped_luma_u8)
+    // Register-carry optimization is applied cleanly for 1-tap horizontal kernels (FloydSteinberg, etc.)
+    let count = p_end - p_start;
+    let dir_i: isize = if REV { -1 } else { 1 };
+
+    macro_rules! pixel_quant_write {
+        ($p:expr, $gx:expr, $old:expr) => {{
+            let mut tr = $old[0] + bias;
+            let mut tg = $old[1] + bias;
+            let mut tb = $old[2] + bias;
+            if is_zhou {
+                let luma = luma_rec709(
+                    fast_clamp($old[0], 0.0, 1.0),
+                    fast_clamp($old[1], 0.0, 1.0),
+                    fast_clamp($old[2], 0.0, 1.0),
+                );
+                let mod_s = zhou_fang_mod_strength(luma);
+                let rn = (krita_noise_2d($gx as i32, y, frame_seed) - 0.5) * 2.0 * mod_s;
+                tr += rn;
+                tg += rn;
+                tb += rn;
+            }
+            if has_jitter {
+                let rn = (krita_noise_2d($gx as i32, y, j_seed) - 0.5) * noise_jitter;
+                tr += rn;
+                tg += rn;
+                tb += rn;
+            }
+            let cr = fast_clamp(tr, 0.0, 1.0);
+            let cg = fast_clamp(tg, 0.0, 1.0);
+            let cb = fast_clamp(tb, 0.0, 1.0);
+            let (q_u8, q_f32) = quant_fn(cr, cg, cb);
+            let o = $gx * 4;
+            dst_row[o] = q_u8[0];
+            dst_row[o + 1] = q_u8[1];
+            dst_row[o + 2] = q_u8[2];
+            dst_row[o + 3] = if alpha_preserve {
+                src_row[o + 3]
+            } else {
+                let alpha_t = if alpha_dither {
+                    dither_factor_blue_noise_64($gx as i32, y)
+                } else {
+                    0.5
+                };
+                resolve_alpha(src_row[o + 3], alpha_t, cfg)
+            };
+            (
+                ($old[0] - q_f32[0]) * strength,
+                ($old[1] - q_f32[1]) * strength,
+                ($old[2] - q_f32[2]) * strength,
+                cr,
+                cg,
+                cb,
+            )
+        }};
+    }
+
+    match algo {
+        Algorithm::FloydSteinberg => {
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let base = r0[p];
+                let old = [
+                    fast_clamp(base[0] + c0, lo_lim, hi_lim),
+                    fast_clamp(base[1] + c1, lo_lim, hi_lim),
+                    fast_clamp(base[2] + c2, lo_lim, hi_lim),
+                ];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                c0 = er * (7.0 / 16.0);
+                c1 = eg * (7.0 / 16.0);
+                c2 = eb * (7.0 / 16.0);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 3.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 5.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, 1.0 / 16.0, lo_lim, hi_lim);
+            }
+            let end_p = if REV { p_start - 1 } else { p_end };
+            add_err(&mut r0[end_p], c0, c1, c2, 1.0, lo_lim, hi_lim);
+        }
+        Algorithm::FalseFloydSteinberg => {
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let base = r0[p];
+                let old = [
+                    fast_clamp(base[0] + c0, lo_lim, hi_lim),
+                    fast_clamp(base[1] + c1, lo_lim, hi_lim),
+                    fast_clamp(base[2] + c2, lo_lim, hi_lim),
+                ];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                c0 = er * (3.0 / 8.0);
+                c1 = eg * (3.0 / 8.0);
+                c2 = eb * (3.0 / 8.0);
+                let p1 = p + SKEW;
+                add_err(&mut r1[p1], er, eg, eb, 3.0 / 8.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, 2.0 / 8.0, lo_lim, hi_lim);
+            }
+            let end_p = if REV { p_start - 1 } else { p_end };
+            add_err(&mut r0[end_p], c0, c1, c2, 1.0, lo_lim, hi_lim);
+        }
+        Algorithm::SierraLite => {
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let base = r0[p];
+                let old = [
+                    fast_clamp(base[0] + c0, lo_lim, hi_lim),
+                    fast_clamp(base[1] + c1, lo_lim, hi_lim),
+                    fast_clamp(base[2] + c2, lo_lim, hi_lim),
+                ];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                c0 = er * 0.5;
+                c1 = eg * 0.5;
+                c2 = eb * 0.5;
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 0.25, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 0.25, lo_lim, hi_lim);
+            }
+            let end_p = if REV { p_start - 1 } else { p_end };
+            add_err(&mut r0[end_p], c0, c1, c2, 1.0, lo_lim, hi_lim);
+        }
+        Algorithm::Atkinson => {
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let old = r0[p];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                let e0 = er * 0.125;
+                let e1 = eg * 0.125;
+                let e2 = eb * 0.125;
+                add_err(&mut r0[(p as isize + dir_i) as usize], e0, e1, e2, 1.0, lo_lim, hi_lim);
+                add_err(&mut r0[(p as isize + 2 * dir_i) as usize], e0, e1, e2, 1.0, lo_lim, hi_lim);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], e0, e1, e2, 1.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], e0, e1, e2, 1.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], e0, e1, e2, 1.0, lo_lim, hi_lim);
+                let p2 = p + 2 * SKEW;
+                add_err(&mut r2[p2], e0, e1, e2, 1.0, lo_lim, hi_lim);
+            }
+        }
+        Algorithm::Burkes => {
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let old = r0[p];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                add_err(&mut r0[(p as isize + dir_i) as usize], er, eg, eb, 8.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r0[(p as isize + 2 * dir_i) as usize], er, eg, eb, 4.0 / 32.0, lo_lim, hi_lim);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 2 * dir_i) as usize], er, eg, eb, 2.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 4.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 8.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, 4.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + 2 * dir_i) as usize], er, eg, eb, 2.0 / 32.0, lo_lim, hi_lim);
+            }
+        }
+        Algorithm::SierraTwoRow => {
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let old = r0[p];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                add_err(&mut r0[(p as isize + dir_i) as usize], er, eg, eb, 4.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r0[(p as isize + 2 * dir_i) as usize], er, eg, eb, 3.0 / 16.0, lo_lim, hi_lim);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 2 * dir_i) as usize], er, eg, eb, 1.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 2.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 3.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, 2.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + 2 * dir_i) as usize], er, eg, eb, 1.0 / 16.0, lo_lim, hi_lim);
+            }
+        }
+        Algorithm::Sierra => {
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let old = r0[p];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                add_err(&mut r0[(p as isize + dir_i) as usize], er, eg, eb, 5.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r0[(p as isize + 2 * dir_i) as usize], er, eg, eb, 3.0 / 32.0, lo_lim, hi_lim);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 2 * dir_i) as usize], er, eg, eb, 2.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 4.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 5.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, 4.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + 2 * dir_i) as usize], er, eg, eb, 2.0 / 32.0, lo_lim, hi_lim);
+                let p2 = p + 2 * SKEW;
+                add_err(&mut r2[(p2 as isize - dir_i) as usize], er, eg, eb, 2.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r2[p2], er, eg, eb, 3.0 / 32.0, lo_lim, hi_lim);
+                add_err(&mut r2[(p2 as isize + dir_i) as usize], er, eg, eb, 2.0 / 32.0, lo_lim, hi_lim);
+            }
+        }
+        Algorithm::Stucki => {
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let old = r0[p];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                add_err(&mut r0[(p as isize + dir_i) as usize], er, eg, eb, 8.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r0[(p as isize + 2 * dir_i) as usize], er, eg, eb, 4.0 / 42.0, lo_lim, hi_lim);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 2 * dir_i) as usize], er, eg, eb, 2.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 4.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 8.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, 4.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + 2 * dir_i) as usize], er, eg, eb, 2.0 / 42.0, lo_lim, hi_lim);
+                let p2 = p + 2 * SKEW;
+                add_err(&mut r2[(p2 as isize - 2 * dir_i) as usize], er, eg, eb, 1.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r2[(p2 as isize - dir_i) as usize], er, eg, eb, 2.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r2[p2], er, eg, eb, 4.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r2[(p2 as isize + dir_i) as usize], er, eg, eb, 2.0 / 42.0, lo_lim, hi_lim);
+                add_err(&mut r2[(p2 as isize + 2 * dir_i) as usize], er, eg, eb, 1.0 / 42.0, lo_lim, hi_lim);
+            }
+        }
+        Algorithm::JarvisJudiceNinke => {
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let old = r0[p];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                add_err(&mut r0[(p as isize + dir_i) as usize], er, eg, eb, 7.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r0[(p as isize + 2 * dir_i) as usize], er, eg, eb, 5.0 / 48.0, lo_lim, hi_lim);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 2 * dir_i) as usize], er, eg, eb, 3.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 5.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 7.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, 5.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + 2 * dir_i) as usize], er, eg, eb, 3.0 / 48.0, lo_lim, hi_lim);
+                let p2 = p + 2 * SKEW;
+                add_err(&mut r2[(p2 as isize - 2 * dir_i) as usize], er, eg, eb, 1.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r2[(p2 as isize - dir_i) as usize], er, eg, eb, 3.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r2[p2], er, eg, eb, 5.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r2[(p2 as isize + dir_i) as usize], er, eg, eb, 3.0 / 48.0, lo_lim, hi_lim);
+                add_err(&mut r2[(p2 as isize + 2 * dir_i) as usize], er, eg, eb, 1.0 / 48.0, lo_lim, hi_lim);
+            }
+        }
+        Algorithm::StevensonArce => {
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let old = r0[p];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                add_err(&mut r0[(p as isize + 2 * dir_i) as usize], er, eg, eb, 32.0 / 200.0, lo_lim, hi_lim);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 3 * dir_i) as usize], er, eg, eb, 12.0 / 200.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 26.0 / 200.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, 30.0 / 200.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + 3 * dir_i) as usize], er, eg, eb, 16.0 / 200.0, lo_lim, hi_lim);
+                let p2 = p + 2 * SKEW;
+                add_err(&mut r2[(p2 as isize - 2 * dir_i) as usize], er, eg, eb, 12.0 / 200.0, lo_lim, hi_lim);
+                add_err(&mut r2[p2], er, eg, eb, 26.0 / 200.0, lo_lim, hi_lim);
+                add_err(&mut r2[(p2 as isize + 2 * dir_i) as usize], er, eg, eb, 12.0 / 200.0, lo_lim, hi_lim);
+                let p3 = p + 3 * SKEW;
+                add_err(&mut r3[(p3 as isize - 3 * dir_i) as usize], er, eg, eb, 5.0 / 200.0, lo_lim, hi_lim);
+                add_err(&mut r3[(p3 as isize - dir_i) as usize], er, eg, eb, 12.0 / 200.0, lo_lim, hi_lim);
+                add_err(&mut r3[(p3 as isize + dir_i) as usize], er, eg, eb, 12.0 / 200.0, lo_lim, hi_lim);
+                add_err(&mut r3[(p3 as isize + 3 * dir_i) as usize], er, eg, eb, 5.0 / 200.0, lo_lim, hi_lim);
+            }
+        }
+        Algorithm::Fan => {
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let base = r0[p];
+                let old = [
+                    fast_clamp(base[0] + c0, lo_lim, hi_lim),
+                    fast_clamp(base[1] + c1, lo_lim, hi_lim),
+                    fast_clamp(base[2] + c2, lo_lim, hi_lim),
+                ];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                c0 = er * (7.0 / 16.0);
+                c1 = eg * (7.0 / 16.0);
+                c2 = eb * (7.0 / 16.0);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 2 * dir_i) as usize], er, eg, eb, 1.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 3.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 5.0 / 16.0, lo_lim, hi_lim);
+            }
+            let end_p = if REV { p_start - 1 } else { p_end };
+            add_err(&mut r0[end_p], c0, c1, c2, 1.0, lo_lim, hi_lim);
+        }
+        Algorithm::ShiauFan4 => {
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let base = r0[p];
+                let old = [
+                    fast_clamp(base[0] + c0, lo_lim, hi_lim),
+                    fast_clamp(base[1] + c1, lo_lim, hi_lim),
+                    fast_clamp(base[2] + c2, lo_lim, hi_lim),
+                ];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                c0 = er * 0.5;
+                c1 = eg * 0.5;
+                c2 = eb * 0.5;
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 2 * dir_i) as usize], er, eg, eb, 0.125, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 0.125, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 0.25, lo_lim, hi_lim);
+            }
+            let end_p = if REV { p_start - 1 } else { p_end };
+            add_err(&mut r0[end_p], c0, c1, c2, 1.0, lo_lim, hi_lim);
+        }
+        Algorithm::ShiauFan5 => {
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let base = r0[p];
+                let old = [
+                    fast_clamp(base[0] + c0, lo_lim, hi_lim),
+                    fast_clamp(base[1] + c1, lo_lim, hi_lim),
+                    fast_clamp(base[2] + c2, lo_lim, hi_lim),
+                ];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                c0 = er * 0.5;
+                c1 = eg * 0.5;
+                c2 = eb * 0.5;
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - 3 * dir_i) as usize], er, eg, eb, 1.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - 2 * dir_i) as usize], er, eg, eb, 1.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, 2.0 / 16.0, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, 4.0 / 16.0, lo_lim, hi_lim);
+            }
+            let end_p = if REV { p_start - 1 } else { p_end };
+            add_err(&mut r0[end_p], c0, c1, c2, 1.0, lo_lim, hi_lim);
+        }
+        Algorithm::Ostromoukhov | Algorithm::ZhouFang => {
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let base = r0[p];
+                let old = [
+                    fast_clamp(base[0] + c0, lo_lim, hi_lim),
+                    fast_clamp(base[1] + c1, lo_lim, hi_lim),
+                    fast_clamp(base[2] + c2, lo_lim, hi_lim),
+                ];
+                let (er, eg, eb, cr, cg, cb) = pixel_quant_write!(p, gx, old);
+                let luma_u8 = (luma_rec709(cr, cg, cb) * 255.0 + 0.5) as u8;
+                let (w1, w2, w3) = ostromoukhov_weights(luma_u8);
+                c0 = er * w1;
+                c1 = eg * w1;
+                c2 = eb * w1;
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, w2, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, w3, lo_lim, hi_lim);
+            }
+            let end_p = if REV { p_start - 1 } else { p_end };
+            add_err(&mut r0[end_p], c0, c1, c2, 1.0, lo_lim, hi_lim);
+        }
+        Algorithm::StochasticErrorDiffusion => {
+            let mut c0 = 0.0f32;
+            let mut c1 = 0.0f32;
+            let mut c2 = 0.0f32;
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let gxi = gx as i32;
+                let base = r0[p];
+                let old = [
+                    fast_clamp(base[0] + c0, lo_lim, hi_lim),
+                    fast_clamp(base[1] + c1, lo_lim, hi_lim),
+                    fast_clamp(base[2] + c2, lo_lim, hi_lim),
+                ];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                let n1 = 0.25 + krita_noise_2d(gxi, y, frame_seed) * 0.5;
+                let n2 = 0.15 + krita_noise_2d(gxi + 17, y + 31, frame_seed) * 0.5;
+                let n3 = 0.15 + krita_noise_2d(gxi + 53, y + 11, frame_seed) * 0.5;
+                let n4 = 0.05 + krita_noise_2d(gxi + 97, y + 73, frame_seed) * 0.35;
+                let inv = 1.0 / (n1 + n2 + n3 + n4);
+                c0 = er * (n1 * inv);
+                c1 = eg * (n1 * inv);
+                c2 = eb * (n1 * inv);
+                let p1 = p + SKEW;
+                add_err(&mut r1[(p1 as isize - dir_i) as usize], er, eg, eb, n2 * inv, lo_lim, hi_lim);
+                add_err(&mut r1[p1], er, eg, eb, n3 * inv, lo_lim, hi_lim);
+                add_err(&mut r1[(p1 as isize + dir_i) as usize], er, eg, eb, n4 * inv, lo_lim, hi_lim);
+            }
+            let end_p = if REV { p_start - 1 } else { p_end };
+            add_err(&mut r0[end_p], c0, c1, c2, 1.0, lo_lim, hi_lim);
+        }
+        _ => {
+            let taps = static_kernel(algo);
+            for step in 0..count {
+                let p = if REV { p_end - 1 - step } else { p_start + step };
+                let gx = (x_global_base + p as isize) as usize;
+                let old = r0[p];
+                let (er, eg, eb, _, _, _) = pixel_quant_write!(p, gx, old);
+                for tap in taps {
+                    let pd = ((p + (tap.dy as usize) * SKEW) as isize + (tap.dx as isize) * dir_i) as usize;
+                    match tap.dy {
+                        0 => add_err(&mut r0[pd], er, eg, eb, tap.w, lo_lim, hi_lim),
+                        1 => add_err(&mut r1[pd], er, eg, eb, tap.w, lo_lim, hi_lim),
+                        2 => add_err(&mut r2[pd], er, eg, eb, tap.w, lo_lim, hi_lim),
+                        _ => add_err(&mut r3[pd], er, eg, eb, tap.w, lo_lim, hi_lim),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Anti-diagonal skewed-parallelogram wavefront parallel error diffusion for LeftToRight scans.
+/// Uses `TW = 64, TH = 8` skewed tiles (`u = x + 3*ly - tx*64`), where every causal tap of all
+/// 16 kernels satisfies `0 <= dx + 3*dy <= 12 < 64`, guaranteeing exact dependency ordering along
+/// wavefronts `d = tx + 2*ty` with 100% safe disjoint tile slices and L1-resident tile buffers.
+#[allow(clippy::too_many_arguments)]
+fn dither_error_diffusion_wavefront<Q>(
+    src_rgba: &[u8],
+    wi: usize,
+    hi: usize,
+    cfg: &DitherSettings,
+    quant_fn: &Q,
+    strength: f32,
+    lo_lim: f32,
+    hi_lim: f32,
+    frame_seed: u64,
+) -> Vec<u8>
+where
+    Q: Fn(f32, f32, f32) -> ([u8; 3], [f32; 3]) + Sync,
+{
+    const TW: usize = 64;
+    const TH: usize = 8;
+    const SKEW: usize = 3;
+    const HALO_R: usize = 12; // max(dx + 3*dy) over all 16 kernels
+    const TILE_W: usize = TW + HALO_R; // 76
+    const TILE_H: usize = TH + 3; // 11
+    const INV255: f32 = 1.0 / 255.0;
+
+    let max_dy = algo_max_dy(cfg.algorithm);
+    let ntx = (wi + SKEW * (TH - 1) + TW - 1) / TW;
+    let nty = (hi + TH - 1) / TH;
+    let mut out = vec![0u8; wi * hi * 4];
+
+    // One disjoint output strip and horizontal 12-col carry halo per tile-row `ty`
+    let mut out_strips: Vec<&mut [u8]> = out.chunks_mut(TH * wi * 4).collect();
+    let mut horiz_err: Vec<[[[f32; 3]; HALO_R]; TH]> = vec![[[[0.0f32; 3]; HALO_R]; TH]; nty];
+    // Vertical bottom-halo rows per tile-row `ty` (only `max_dy` rows of width `wi`)
+    let mut vert_err: Vec<Vec<[f32; 3]>> = (0..=nty)
+        .map(|_| vec![[0.0f32; 3]; max_dy * wi])
+        .collect();
+
+    let max_d = (ntx.saturating_sub(1)) + 2 * (nty.saturating_sub(1));
+    let row_bytes = wi * 4;
+    let bias = cfg.threshold_bias;
+    let noise_jitter = cfg.noise_jitter;
+
+    for d in 0..=max_d {
+        let ty_hi = (d / 2).min(nty - 1);
+        let ty_lo = if d >= ntx { (d - ntx + 2) / 2 } else { 0 };
+        if ty_lo > ty_hi {
+            continue;
+        }
+
+        let vert_ref: &[Vec<[f32; 3]>] = &vert_err;
+        let deposits: Vec<(usize, usize, usize, [[[f32; 3]; TILE_W]; 3])> = out_strips[ty_lo..=ty_hi]
+            .par_iter_mut()
+            .zip(horiz_err[ty_lo..=ty_hi].par_iter_mut())
+            .enumerate()
+            .filter_map(|(off, (out_strip, h_err))| {
+                let ty = ty_lo + off;
+                let tx_i = d as isize - 2 * (ty as isize);
+                if tx_i < 0 || (tx_i as usize) >= ntx {
+                    return None;
+                }
+                let tx = tx_i as usize;
+                let y0 = ty * TH;
+                let th = (hi - y0).min(TH);
+                let mut tbuf = [[[0.0f32; 3]; TILE_W]; TILE_H];
+                let v_in = &vert_ref[ty];
+
+                // Load source pixels + incoming vertical & horizontal halos for rows 0..th
+                for ly in 0..th {
+                    let y = y0 + ly;
+                    let srow = &src_rgba[y * row_bytes..(y + 1) * row_bytes];
+                    let x_base = (tx as isize) * (TW as isize) - (SKEW as isize) * (ly as isize);
+                    let u_min = (-x_base).max(0) as usize;
+                    let u_max = (wi as isize - x_base).clamp(0, TW as isize) as usize;
+                    let v_row_off = ly * wi;
+                    for u in u_min..u_max {
+                        let gx = (x_base + u as isize) as usize;
+                        let o = gx * 4;
+                        let mut r = srow[o] as f32 * INV255;
+                        let mut g = srow[o + 1] as f32 * INV255;
+                        let mut b = srow[o + 2] as f32 * INV255;
+                        if ly < max_dy {
+                            let ve = v_in[v_row_off + gx];
+                            r += ve[0];
+                            g += ve[1];
+                            b += ve[2];
+                        }
+                        if tx > 0 && u < HALO_R {
+                            let he = h_err[ly][u];
+                            r += he[0];
+                            g += he[1];
+                            b += he[2];
+                        }
+                        tbuf[ly][u] = [
+                            fast_clamp(r, lo_lim, hi_lim),
+                            fast_clamp(g, lo_lim, hi_lim),
+                            fast_clamp(b, lo_lim, hi_lim),
+                        ];
+                    }
+                }
+
+                // Diffuse rows 0..th strictly left-to-right in skewed coordinates
+                for ly in 0..th {
+                    let y = y0 + ly;
+                    let x_base = (tx as isize) * (TW as isize) - (SKEW as isize) * (ly as isize);
+                    let u_min = (-x_base).max(0) as usize;
+                    let u_max = (wi as isize - x_base).clamp(0, TW as isize) as usize;
+                    if u_min < u_max {
+                        let (head, tail) = tbuf.split_at_mut(ly + 1);
+                        let r0 = &mut head[ly];
+                        let (r1_s, rest2) = tail.split_at_mut(1);
+                        let (r2_s, rest3) = rest2.split_at_mut(1);
+                        let r1 = &mut r1_s[0];
+                        let r2 = &mut r2_s[0];
+                        let r3 = &mut rest3[0];
+                        let srow = &src_rgba[y * row_bytes..(y + 1) * row_bytes];
+                        let drow = &mut out_strip[ly * row_bytes..(ly + 1) * row_bytes];
+                        diffuse_row_core::<SKEW, false, Q>(
+                            cfg.algorithm,
+                            y as i32,
+                            x_base,
+                            u_min,
+                            u_max,
+                            r0,
+                            r1,
+                            r2,
+                            r3,
+                            srow,
+                            drow,
+                            quant_fn,
+                            strength,
+                            bias,
+                            lo_lim,
+                            hi_lim,
+                            noise_jitter,
+                            frame_seed,
+                            cfg,
+                        );
+                    }
+                }
+
+                // Store right 12-col halo for tile (tx + 1, ty)
+                for ly in 0..th {
+                    h_err[ly].copy_from_slice(&tbuf[ly][TW..TILE_W]);
+                }
+
+                if ty + 1 < nty {
+                    let mut bottom = [[[0.0f32; 3]; TILE_W]; 3];
+                    for dy in 0..max_dy {
+                        bottom[dy] = tbuf[th + dy];
+                    }
+                    Some((tx, ty, th, bottom))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Deposit bottom halos into `vert_err[ty + 1]` (only <= ~15 tiles per wavefront)
+        for (tx, ty, th, bottom) in deposits {
+            let v_next = &mut vert_err[ty + 1];
+            for dy in 0..max_dy {
+                let ly_b = th + dy;
+                let x_base = (tx as isize) * (TW as isize) - (SKEW as isize) * (ly_b as isize);
+                let u_min = (-x_base).max(0) as usize;
+                let u_max = (wi as isize - x_base).clamp(0, TILE_W as isize) as usize;
+                let row_off = dy * wi;
+                let brow = &bottom[dy];
+                for u in u_min..u_max {
+                    let gx = (x_base + u as isize) as usize;
+                    let dst = &mut v_next[row_off + gx];
+                    dst[0] += brow[u][0];
+                    dst[1] += brow[u][1];
+                    dst[2] += brow[u][2];
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// L2-cache-resident 4-row ring-buffer error diffusion for Serpentine / RightToLeft / small images.
+#[allow(clippy::too_many_arguments)]
+fn dither_error_diffusion_ring<Q>(
+    src_rgba: &[u8],
+    wi: usize,
+    hi: usize,
+    cfg: &DitherSettings,
+    effective_order: ScanOrder,
+    quant_fn: &Q,
+    strength: f32,
+    lo_lim: f32,
+    hi_lim: f32,
+    frame_seed: u64,
+) -> Vec<u8>
+where
+    Q: Fn(f32, f32, f32) -> ([u8; 3], [f32; 3]),
+{
+    const PAD: usize = 4;
+    const INV255: f32 = 1.0 / 255.0;
+    let stride = wi + 2 * PAD;
+    let row_bytes = wi * 4;
+    let mut out = vec![0u8; hi * row_bytes];
+    let mut rows: [Vec<[f32; 3]>; 4] = [
+        vec![[0.0f32; 3]; stride],
+        vec![[0.0f32; 3]; stride],
+        vec![[0.0f32; 3]; stride],
+        vec![[0.0f32; 3]; stride],
+    ];
+
+    let load_row = |dst: &mut [[f32; 3]], srow: &[u8]| {
+        for x in 0..wi {
+            let o = x * 4;
+            dst[PAD + x] = [
+                srow[o] as f32 * INV255,
+                srow[o + 1] as f32 * INV255,
+                srow[o + 2] as f32 * INV255,
+            ];
+        }
+    };
+
+    for init_y in 0..4.min(hi) {
+        load_row(&mut rows[init_y], &src_rgba[init_y * row_bytes..(init_y + 1) * row_bytes]);
+    }
+
+    let bias = cfg.threshold_bias;
+    let noise_jitter = cfg.noise_jitter;
+
+    for y in 0..hi {
+        let rev = match effective_order {
+            ScanOrder::Serpentine => (y & 1) == 1,
+            ScanOrder::RightToLeft => true,
+            ScanOrder::LeftToRight | ScanOrder::Column => false,
+        };
+        let srow = &src_rgba[y * row_bytes..(y + 1) * row_bytes];
+        let drow = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        let [r0, r1, r2, r3] = &mut rows;
+        if rev {
+            diffuse_row_core::<0, true, Q>(
+                cfg.algorithm,
+                y as i32,
+                -(PAD as isize),
+                PAD,
+                PAD + wi,
+                r0,
+                r1,
+                r2,
+                r3,
+                srow,
+                drow,
+                quant_fn,
+                strength,
+                bias,
+                lo_lim,
+                hi_lim,
+                noise_jitter,
+                frame_seed,
+                cfg,
+            );
+        } else {
+            diffuse_row_core::<0, false, Q>(
+                cfg.algorithm,
+                y as i32,
+                -(PAD as isize),
+                PAD,
+                PAD + wi,
+                r0,
+                r1,
+                r2,
+                r3,
+                srow,
+                drow,
+                quant_fn,
+                strength,
+                bias,
+                lo_lim,
+                hi_lim,
+                noise_jitter,
+                frame_seed,
+                cfg,
+            );
+        }
+        rows.rotate_left(1);
+        if y + 4 < hi {
+            load_row(&mut rows[3], &src_rgba[(y + 4) * row_bytes..(y + 5) * row_bytes]);
+        }
+    }
+
+    out
 }
 
 fn dither_error_diffusion(
@@ -957,21 +1864,17 @@ fn dither_error_diffusion(
     palette: &CompiledPalette,
     frame_idx: u32,
 ) -> Vec<u8> {
-    let wi = w as i32;
-    let hi = h as i32;
-    let n = (w as usize) * (h as usize);
-    let mut buf: Vec<[f32; 3]> = Vec::with_capacity(n);
-    for px in src_rgba.chunks_exact(4) {
-        buf.push([
-            px[0] as f32 / 255.0,
-            px[1] as f32 / 255.0,
-            px[2] as f32 / 255.0,
-        ]);
+    let wu = w as usize;
+    let hu = h as usize;
+    let n = wu.saturating_mul(hu);
+    if n == 0 || src_rgba.len() < n * 4 {
+        return src_rgba.to_vec();
     }
-    let mut out = vec![0u8; n * 4];
+
     let strength = cfg.error_strength.clamp(0.0, 2.0);
     let err_lim = cfg.error_limit.clamp(0.25, 4.0);
-    let taps = static_kernel(cfg.algorithm);
+    let lo_lim = -err_lim;
+    let hi_lim = 1.0 + err_lim;
     let renorm_border = cfg.border_policy == DiffusionBorderPolicy::Renormalize;
     let frame_seed = match cfg.temporal_mode {
         TemporalMode::Locked => cfg.seed,
@@ -981,6 +1884,98 @@ fn dither_error_diffusion(
         ScanOrder::LeftToRight
     } else {
         cfg.scan_order
+    };
+
+    // Ultra-fast parallel path when error_strength == 0 (no pixel dependencies!)
+    if strength <= 1e-7 && cfg.algorithm != Algorithm::ZhouFang && cfg.noise_jitter <= 0.001 {
+        let mut out = vec![0u8; n * 4];
+        let row_bytes = wu * 4;
+        let bias = cfg.threshold_bias;
+        let fast_lut = if !cfg.exact_quant {
+            FastLutQuant::from_palette(palette)
+        } else {
+            None
+        };
+        out.par_chunks_exact_mut(row_bytes).enumerate().for_each(|(y, drow)| {
+            let srow = &src_rgba[y * row_bytes..(y + 1) * row_bytes];
+            for x in 0..wu {
+                let o = x * 4;
+                let r = srow[o] as f32 * (1.0 / 255.0) + bias;
+                let g = srow[o + 1] as f32 * (1.0 / 255.0) + bias;
+                let b = srow[o + 2] as f32 * (1.0 / 255.0) + bias;
+                let q_u8 = if let Some(ref fl) = fast_lut {
+                    fl.quantize(r, g, b).0
+                } else {
+                    let clamped = [fast_clamp(r, 0.0, 1.0), fast_clamp(g, 0.0, 1.0), fast_clamp(b, 0.0, 1.0)];
+                    if cfg.exact_quant {
+                        palette.nearest_color_exact(clamped).0
+                    } else {
+                        palette.nearest_color(clamped).0
+                    }
+                };
+                drow[o] = q_u8[0];
+                drow[o + 1] = q_u8[1];
+                drow[o + 2] = q_u8[2];
+                let alpha_t = if cfg.alpha_mode == AlphaMode::Dither {
+                    dither_factor_blue_noise_64(x as i32, y as i32)
+                } else {
+                    0.5
+                };
+                drow[o + 3] = resolve_alpha(srow[o + 3], alpha_t, cfg);
+            }
+        });
+        return out;
+    }
+
+    // Fast path for all row-scanned algorithms with standard Discard border policy:
+    // - Anti-diagonal skewed-parallelogram wavefront (Rayon parallel) for LeftToRight on large frames
+    // - L2-cache-resident 4-row ring buffer with register carry for Serpentine / RightToLeft / small frames
+    if !renorm_border && effective_order != ScanOrder::Column {
+        let use_wavefront = effective_order == ScanOrder::LeftToRight
+            && wu >= 256
+            && hu >= 128
+            && err_lim >= 1.0
+            && strength <= 1.0;
+        if !cfg.exact_quant {
+            if let Some(fl) = FastLutQuant::from_palette(palette) {
+                let qf = |r: f32, g: f32, b: f32| fl.quantize(r, g, b);
+                return if use_wavefront {
+                    dither_error_diffusion_wavefront(src_rgba, wu, hu, cfg, &qf, strength, lo_lim, hi_lim, frame_seed)
+                } else {
+                    dither_error_diffusion_ring(src_rgba, wu, hu, cfg, effective_order, &qf, strength, lo_lim, hi_lim, frame_seed)
+                };
+            }
+        }
+        if cfg.exact_quant {
+            let qf = |r: f32, g: f32, b: f32| palette.nearest_color_exact([r, g, b]);
+            return if use_wavefront {
+                dither_error_diffusion_wavefront(src_rgba, wu, hu, cfg, &qf, strength, lo_lim, hi_lim, frame_seed)
+            } else {
+                dither_error_diffusion_ring(src_rgba, wu, hu, cfg, effective_order, &qf, strength, lo_lim, hi_lim, frame_seed)
+            };
+        } else {
+            let qf = |r: f32, g: f32, b: f32| palette.nearest_color([r, g, b]);
+            return if use_wavefront {
+                dither_error_diffusion_wavefront(src_rgba, wu, hu, cfg, &qf, strength, lo_lim, hi_lim, frame_seed)
+            } else {
+                dither_error_diffusion_ring(src_rgba, wu, hu, cfg, effective_order, &qf, strength, lo_lim, hi_lim, frame_seed)
+            };
+        }
+    }
+
+    // Fallback for Column scan order or Renormalize border policy
+    let wi = w as i32;
+    let hi = h as i32;
+    let mut buf: Vec<[f32; 3]> = src_rgba[..n * 4]
+        .par_chunks_exact(4)
+        .map(|px| [px[0] as f32 * (1.0 / 255.0), px[1] as f32 * (1.0 / 255.0), px[2] as f32 * (1.0 / 255.0)])
+        .collect();
+    let mut out = vec![0u8; n * 4];
+    let taps = static_kernel(cfg.algorithm);
+    let fast_lut = if !cfg.exact_quant {
+        FastLutQuant::from_palette(palette)
+    } else {
+        None
     };
 
     let distribute = |buf: &mut [[f32; 3]], pts: &[(i32, i32, f32)], err: [f32; 3]| {
@@ -997,21 +1992,17 @@ fn dither_error_diffusion(
                 let scale = total_w / valid_w;
                 for &(nx, ny, wt) in pts {
                     if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
-                        let ni = (ny as usize) * (w as usize) + (nx as usize);
+                        let ni = (ny as usize) * wu + (nx as usize);
                         let f = wt * scale;
-                        buf[ni][0] = (buf[ni][0] + err[0] * f).clamp(-err_lim, 1.0 + err_lim);
-                        buf[ni][1] = (buf[ni][1] + err[1] * f).clamp(-err_lim, 1.0 + err_lim);
-                        buf[ni][2] = (buf[ni][2] + err[2] * f).clamp(-err_lim, 1.0 + err_lim);
+                        add_err(&mut buf[ni], err[0], err[1], err[2], f, lo_lim, hi_lim);
                     }
                 }
             }
         } else {
             for &(nx, ny, wt) in pts {
                 if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
-                    let ni = (ny as usize) * (w as usize) + (nx as usize);
-                    buf[ni][0] = (buf[ni][0] + err[0] * wt).clamp(-err_lim, 1.0 + err_lim);
-                    buf[ni][1] = (buf[ni][1] + err[1] * wt).clamp(-err_lim, 1.0 + err_lim);
-                    buf[ni][2] = (buf[ni][2] + err[2] * wt).clamp(-err_lim, 1.0 + err_lim);
+                    let ni = (ny as usize) * wu + (nx as usize);
+                    add_err(&mut buf[ni], err[0], err[1], err[2], wt, lo_lim, hi_lim);
                 }
             }
         }
@@ -1034,7 +2025,7 @@ fn dither_error_diffusion(
             } else {
                 (if rev { wi - 1 - step } else { step }, outer)
             };
-            let idx = (y as usize) * (w as usize) + (x as usize);
+            let idx = (y as usize) * wu + (x as usize);
             let old = buf[idx];
 
             let mut target = [
@@ -1044,8 +2035,8 @@ fn dither_error_diffusion(
             ];
 
             if cfg.algorithm == Algorithm::ZhouFang {
-                let luma = luma_rec709(old[0].clamp(0.0, 1.0), old[1].clamp(0.0, 1.0), old[2].clamp(0.0, 1.0));
-                let mod_strength = (1.0 - (2.0 * luma - 1.0).abs()).powf(0.8) * 0.16;
+                let luma = luma_rec709(fast_clamp(old[0], 0.0, 1.0), fast_clamp(old[1], 0.0, 1.0), fast_clamp(old[2], 0.0, 1.0));
+                let mod_strength = zhou_fang_mod_strength(luma);
                 let rn = (krita_noise_2d(x, y, frame_seed) - 0.5) * 2.0 * mod_strength;
                 target[0] += rn;
                 target[1] += rn;
@@ -1064,11 +2055,13 @@ fn dither_error_diffusion(
             }
 
             let clamped = [
-                target[0].clamp(0.0, 1.0),
-                target[1].clamp(0.0, 1.0),
-                target[2].clamp(0.0, 1.0),
+                fast_clamp(target[0], 0.0, 1.0),
+                fast_clamp(target[1], 0.0, 1.0),
+                fast_clamp(target[2], 0.0, 1.0),
             ];
-            let (q_u8, q_f32) = if cfg.exact_quant {
+            let (q_u8, q_f32) = if let Some(ref fl) = fast_lut {
+                fl.quantize(clamped[0], clamped[1], clamped[2])
+            } else if cfg.exact_quant {
                 palette.nearest_color_exact(clamped)
             } else {
                 palette.nearest_color(clamped)
@@ -1099,15 +2092,9 @@ fn dither_error_diffusion(
                 }
             };
 
-            let lo_lim = -err_lim;
-            let hi_lim = 1.0 + err_lim;
-            let wu = w as usize;
-
             match cfg.algorithm {
                 Algorithm::Ostromoukhov | Algorithm::ZhouFang => {
-                    let luma = (luma_rec709(clamped[0], clamped[1], clamped[2]) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
+                    let luma = (luma_rec709(clamped[0], clamped[1], clamped[2]) * 255.0 + 0.5) as u8;
                     let (w1, w2, w3) = ostromoukhov_weights(luma);
                     let p0 = map_tap(1, 0);
                     let p1 = map_tap(-1, 1);
@@ -1136,31 +2123,12 @@ fn dither_error_diffusion(
                     );
                 }
                 _ => {
-                    // Fast interior path: zero temporary array copy & zero per-tap bounds branches on 99% of pixels!
-                    if !renorm_border
-                        && effective_order != ScanOrder::Column
-                        && x >= 3
-                        && x < wi - 3
-                        && y < hi - 3
-                    {
-                        for tap in taps {
-                            let ni = ((y + tap.dy) as usize) * wu + ((x + tap.dx * dir) as usize);
-                            let wt = tap.w;
-                            let p = &mut buf[ni];
-                            p[0] = (p[0] + err[0] * wt).clamp(lo_lim, hi_lim);
-                            p[1] = (p[1] + err[1] * wt).clamp(lo_lim, hi_lim);
-                            p[2] = (p[2] + err[2] * wt).clamp(lo_lim, hi_lim);
-                        }
-                    } else if !renorm_border {
+                    if !renorm_border {
                         for tap in taps {
                             let (nx, ny) = map_tap(tap.dx, tap.dy);
                             if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
                                 let ni = (ny as usize) * wu + (nx as usize);
-                                let wt = tap.w;
-                                let p = &mut buf[ni];
-                                p[0] = (p[0] + err[0] * wt).clamp(lo_lim, hi_lim);
-                                p[1] = (p[1] + err[1] * wt).clamp(lo_lim, hi_lim);
-                                p[2] = (p[2] + err[2] * wt).clamp(lo_lim, hi_lim);
+                                add_err(&mut buf[ni], err[0], err[1], err[2], tap.w, lo_lim, hi_lim);
                             }
                         }
                     } else {
@@ -1184,27 +2152,60 @@ fn dither_error_diffusion(
 // Riemersma (Hilbert Space-Filling Curve) Dithering
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn hilbert_d2xy(n: u32, mut d: u64) -> (u32, u32) {
-    let mut x = 0u32;
-    let mut y = 0u32;
-    let mut s = 1u32;
-    while s < n {
-        let rx = (1 & (d >> 1)) as u32;
-        let ry = (1 & (d ^ rx as u64)) as u32;
-        if ry == 0 {
-            if rx == 1 {
-                x = s - 1 - x;
-                y = s - 1 - y;
-            }
-            std::mem::swap(&mut x, &mut y);
-        }
-        x += s * rx;
-        y += s * ry;
-        d >>= 2;
-        s <<= 1;
+/// Recursive Hilbert curve traversal visiting pixels in the exact same order as `hilbert_d2xy(dim, d)`
+/// while culling completely out-of-bounds quadrants in O(1) time.
+fn hilbert_walk<F: FnMut(u32, u32)>(
+    x: i32,
+    y: i32,
+    size: i32,
+    ax: i32,
+    ay: i32,
+    bx: i32,
+    by: i32,
+    w: i32,
+    h: i32,
+    visit: &mut F,
+) {
+    let ex = x + (size - 1) * (ax + bx);
+    let ey = y + (size - 1) * (ay + by);
+    let min_x = x.min(ex);
+    let max_x = x.max(ex);
+    let min_y = y.min(ey);
+    let max_y = y.max(ey);
+    if max_x < 0 || min_x >= w || max_y < 0 || min_y >= h {
+        return;
     }
-    (x, y)
+    if size == 1 {
+        visit(x as u32, y as u32);
+        return;
+    }
+    let half = size >> 1;
+    hilbert_walk(x, y, half, bx, by, ax, ay, w, h, visit);
+    hilbert_walk(x + half * ax, y + half * ay, half, ax, ay, bx, by, w, h, visit);
+    hilbert_walk(
+        x + half * (ax + bx),
+        y + half * (ay + by),
+        half,
+        ax,
+        ay,
+        bx,
+        by,
+        w,
+        h,
+        visit,
+    );
+    hilbert_walk(
+        x + (half - 1) * ax + (size - 1) * bx,
+        y + (half - 1) * ay + (size - 1) * by,
+        half,
+        -bx,
+        -by,
+        -ax,
+        -ay,
+        w,
+        h,
+        visit,
+    );
 }
 
 fn dither_riemersma(
@@ -1215,7 +2216,12 @@ fn dither_riemersma(
     palette: &CompiledPalette,
     frame_idx: u32,
 ) -> Vec<u8> {
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || src_rgba.len() < wu * hu * 4 {
+        return src_rgba.to_vec();
+    }
+    let mut out = vec![0u8; wu * hu * 4];
     let q_len = cfg.riemersma_queue.clamp(2, 128) as usize;
     let ratio = cfg.riemersma_ratio.clamp(0.01, 0.99);
     let strength = cfg.error_strength.clamp(0.0, 2.0);
@@ -1229,68 +2235,89 @@ fn dither_riemersma(
         sum_w += cur_w;
         cur_w *= m;
     }
+    let inv_sum = strength / sum_w;
     for wt in &mut weights {
-        *wt = (*wt / sum_w) * strength;
+        *wt *= inv_sum;
     }
 
-    let mut err_q: Vec<[f32; 3]> = vec![[0.0; 3]; q_len];
+    // Doubled ring buffer eliminates modulo `% q_len` inside the inner dot product!
+    let mut err_q: Vec<[f32; 3]> = vec![[0.0; 3]; q_len * 2];
     let mut q_head = 0usize;
 
-    let dim = w.max(h).next_power_of_two().max(2);
-    let total_steps = (dim as u64) * (dim as u64);
-    // Audit §6.1 fix: genuinely honor TemporalMode::Locked instead of always adding frame_idx!
+    let dim = w.max(h).next_power_of_two().max(2) as i32;
     let frame_seed = match cfg.temporal_mode {
         TemporalMode::Locked => cfg.seed,
         _ => cfg.seed.wrapping_add((frame_idx as u64).wrapping_mul(0x9E37_79B9)),
     };
+    let fast_lut = if !cfg.exact_quant {
+        FastLutQuant::from_palette(palette)
+    } else {
+        None
+    };
+    let has_jitter = cfg.noise_jitter > 0.001;
+    let bias = cfg.threshold_bias;
+    let alpha_preserve = cfg.alpha_mode == AlphaMode::Preserve;
+    let alpha_dither = cfg.alpha_mode == AlphaMode::Dither;
 
-    for d in 0..total_steps {
-        let (x, y) = hilbert_d2xy(dim, d);
-        if x >= w || y >= h {
-            continue;
-        }
-        let idx = (y as usize) * (w as usize) + (x as usize);
+    let mut visit = |x: u32, y: u32| {
+        let idx = (y as usize) * wu + (x as usize);
         let o = idx * 4;
 
-        let mut acc = [0.0f32; 3];
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let q_slice = &err_q[q_head..q_head + q_len];
         for i in 0..q_len {
-            let qi = (q_head + i) % q_len;
             let wt = weights[i];
-            acc[0] += err_q[qi][0] * wt;
-            acc[1] += err_q[qi][1] * wt;
-            acc[2] += err_q[qi][2] * wt;
+            let eq = q_slice[i];
+            a0 += eq[0] * wt;
+            a1 += eq[1] * wt;
+            a2 += eq[2] * wt;
         }
 
-        let j = if cfg.noise_jitter > 0.001 {
+        let j = if has_jitter {
             (krita_noise_2d(x as i32, y as i32, frame_seed) - 0.5) * cfg.noise_jitter
         } else {
             0.0
         };
 
-        let orig = [
-            src_rgba[o] as f32 / 255.0,
-            src_rgba[o + 1] as f32 / 255.0,
-            src_rgba[o + 2] as f32 / 255.0,
-        ];
-        let target = [
-            (orig[0] + acc[0] + cfg.threshold_bias + j).clamp(0.0, 1.0),
-            (orig[1] + acc[1] + cfg.threshold_bias + j).clamp(0.0, 1.0),
-            (orig[2] + acc[2] + cfg.threshold_bias + j).clamp(0.0, 1.0),
-        ];
-        let (q_u8, q_f32) = if cfg.exact_quant {
-            palette.nearest_color_exact(target)
+        let or = src_rgba[o] as f32 * (1.0 / 255.0);
+        let og = src_rgba[o + 1] as f32 * (1.0 / 255.0);
+        let ob = src_rgba[o + 2] as f32 * (1.0 / 255.0);
+        let tr = fast_clamp(or + a0 + bias + j, 0.0, 1.0);
+        let tg = fast_clamp(og + a1 + bias + j, 0.0, 1.0);
+        let tb = fast_clamp(ob + a2 + bias + j, 0.0, 1.0);
+        let (q_u8, q_f32) = if let Some(ref fl) = fast_lut {
+            fl.quantize(tr, tg, tb)
+        } else if cfg.exact_quant {
+            palette.nearest_color_exact([tr, tg, tb])
         } else {
-            palette.nearest_color(target)
+            palette.nearest_color([tr, tg, tb])
         };
         out[o] = q_u8[0];
         out[o + 1] = q_u8[1];
         out[o + 2] = q_u8[2];
-        out[o + 3] = resolve_alpha(src_rgba[o + 3], dither_factor_blue_noise_64(x as i32, y as i32), cfg);
+        out[o + 3] = if alpha_preserve {
+            src_rgba[o + 3]
+        } else {
+            let at = if alpha_dither {
+                dither_factor_blue_noise_64(x as i32, y as i32)
+            } else {
+                0.5
+            };
+            resolve_alpha(src_rgba[o + 3], at, cfg)
+        };
 
-        err_q[q_head] = [orig[0] - q_f32[0], orig[1] - q_f32[1], orig[2] - q_f32[2]];
-        q_head = (q_head + 1) % q_len;
-    }
+        let err = [or - q_f32[0], og - q_f32[1], ob - q_f32[2]];
+        err_q[q_head] = err;
+        err_q[q_head + q_len] = err;
+        q_head += 1;
+        if q_head == q_len {
+            q_head = 0;
+        }
+    };
 
+    hilbert_walk(0, 0, dim, 0, 1, 1, 0, w as i32, h as i32, &mut visit);
     out
 }
 
@@ -1305,26 +2332,40 @@ fn dither_cmyk_halftone(
     cfg: &DitherSettings,
     _frame_idx: u32,
 ) -> Vec<u8> {
-    let row_bytes = (w as usize) * 4;
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let wu = w as usize;
+    let hu = h as usize;
+    let row_bytes = wu * 4;
+    if wu == 0 || hu == 0 || src_rgba.len() < hu * row_bytes {
+        return src_rgba.to_vec();
+    }
+    let mut out = vec![0u8; hu * row_bytes];
     let cell = cfg.halftone_cell.max(2.0);
     let base_angle = cfg.halftone_angle - 45.0; // 45° default maps to classic C15/M75/Y0/K45
     let gcr = cfg.cmyk_gcr.clamp(0.0, 1.0);
     let ink_limit = cfg.cmyk_ink_limit.clamp(0.5, 4.0);
     let off_x = cfg.cmyk_offset_x.clamp(-32.0, 32.0);
     let off_y = cfg.cmyk_offset_y.clamp(-32.0, 32.0);
+    let has_plate_offset = off_x.abs() > 1e-4 || off_y.abs() > 1e-4;
     let soft = (cfg.halftone_softness / cell).clamp(0.0, 0.35);
     let wi = w as i32;
     let hi = h as i32;
+    let bias = cfg.threshold_bias;
+
+    // Precompute trig & scale for all 4 rotated plates once per frame
+    let hp_c = HalftoneParams::new(cell, 15.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
+    let hp_m = HalftoneParams::new(cell, 75.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
+    let hp_y = HalftoneParams::new(cell, 0.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
+    let hp_k = HalftoneParams::new(cell, 45.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
+    let paper = [srgb_to_linear(0.97), srgb_to_linear(0.96), srgb_to_linear(0.93)];
 
     let sample_rgb = |sx: f32, sy: f32| -> [f32; 3] {
         let cx = (sx.round() as i32).clamp(0, wi - 1) as usize;
         let cy = (sy.round() as i32).clamp(0, hi - 1) as usize;
-        let o = (cy * w as usize + cx) * 4;
+        let o = (cy * wu + cx) * 4;
         [
-            (src_rgba[o] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0),
-            (src_rgba[o + 1] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0),
-            (src_rgba[o + 2] as f32 / 255.0 + cfg.threshold_bias).clamp(0.0, 1.0),
+            fast_clamp(src_rgba[o] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
+            fast_clamp(src_rgba[o + 1] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
+            fast_clamp(src_rgba[o + 2] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
         ]
     };
 
@@ -1333,14 +2374,14 @@ fn dither_cmyk_halftone(
         let m0 = 1.0 - rgb[1];
         let y0 = 1.0 - rgb[2];
         let k_raw = c0.min(m0).min(y0);
-        let k = (k_raw * gcr).clamp(0.0, 1.0);
-        let inv = (1.0 - k).max(1e-5);
-        let mut c = ((c0 - k) / inv).clamp(0.0, 1.0);
-        let mut m = ((m0 - k) / inv).clamp(0.0, 1.0);
-        let mut yv = ((y0 - k) / inv).clamp(0.0, 1.0);
+        let k = fast_clamp(k_raw * gcr, 0.0, 1.0);
+        let inv = 1.0 / (1.0 - k).max(1e-5);
+        let mut c = fast_clamp((c0 - k) * inv, 0.0, 1.0);
+        let mut m = fast_clamp((m0 - k) * inv, 0.0, 1.0);
+        let mut yv = fast_clamp((y0 - k) * inv, 0.0, 1.0);
         let sum = c + m + yv + k;
         if sum > ink_limit && (c + m + yv) > 1e-5 {
-            let scale = ((ink_limit - k).max(0.0) / (c + m + yv)).clamp(0.0, 1.0);
+            let scale = fast_clamp((ink_limit - k).max(0.0) / (c + m + yv), 0.0, 1.0);
             c *= scale;
             m *= scale;
             yv *= scale;
@@ -1352,20 +2393,33 @@ fn dither_cmyk_halftone(
         .enumerate()
         .for_each(|(y, dst_row)| {
             let yf = y as f32;
-            for x in 0..w as usize {
+            let srow = &src_rgba[y * row_bytes..(y + 1) * row_bytes];
+            for x in 0..wu {
                 let xf = x as f32;
                 let o = x * 4;
 
-                // Spatial plate registration offsets per ink plate (Audit §6.4!)
-                let (c, _, _, _) = sep_cmyk(sample_rgb(xf - off_x, yf - off_y * 0.5));
-                let (_, m, _, _) = sep_cmyk(sample_rgb(xf + off_x * 0.7, yf + off_y));
-                let (_, _, yv, _) = sep_cmyk(sample_rgb(xf - off_x * 0.4, yf + off_y * 0.7));
-                let (_, _, _, k) = sep_cmyk(sample_rgb(xf, yf));
+                let (c, m, yv, k) = if has_plate_offset {
+                    let (cc, _, _, _) = sep_cmyk(sample_rgb(xf - off_x, yf - off_y * 0.5));
+                    let (_, mm, _, _) = sep_cmyk(sample_rgb(xf + off_x * 0.7, yf + off_y));
+                    let (_, _, yy, _) = sep_cmyk(sample_rgb(xf - off_x * 0.4, yf + off_y * 0.7));
+                    let (_, _, _, kk) = sep_cmyk([
+                        fast_clamp(srow[o] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
+                        fast_clamp(srow[o + 1] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
+                        fast_clamp(srow[o + 2] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
+                    ]);
+                    (cc, mm, yy, kk)
+                } else {
+                    sep_cmyk([
+                        fast_clamp(srow[o] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
+                        fast_clamp(srow[o + 1] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
+                        fast_clamp(srow[o + 2] as f32 * (1.0 / 255.0) + bias, 0.0, 1.0),
+                    ])
+                };
 
-                let sc = halftone_spot_ex(xf - off_x, yf - off_y * 0.5, cell, 15.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
-                let sm = halftone_spot_ex(xf + off_x * 0.7, yf + off_y, cell, 75.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
-                let sy = halftone_spot_ex(xf - off_x * 0.4, yf + off_y * 0.7, cell, 0.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
-                let sk = halftone_spot_ex(xf, yf, cell, 45.0 + base_angle, cfg.halftone_shape, cfg.halftone_aspect, cfg.halftone_dot_gain);
+                let sc = hp_c.eval(xf - off_x, yf - off_y * 0.5);
+                let sm = hp_m.eval(xf + off_x * 0.7, yf + off_y);
+                let sy = hp_y.eval(xf - off_x * 0.4, yf + off_y * 0.7);
+                let sk = hp_k.eval(xf, yf);
 
                 let dot = |val: f32, spot: f32| -> f32 {
                     if soft <= 0.005 {
@@ -1379,36 +2433,44 @@ fn dither_cmyk_halftone(
                 let ink_y = dot(yv, sy);
                 let ink_k = dot(k, sk);
 
-                let (or, og, ob) = match cfg.cmyk_plate_preview {
-                    CmykPlatePreview::Cyan => (1.0 - ink_c, 1.0, 1.0),
-                    CmykPlatePreview::Magenta => (1.0, 1.0 - ink_m, 1.0),
-                    CmykPlatePreview::Yellow => (1.0, 1.0, 1.0 - ink_y),
-                    CmykPlatePreview::Black => {
-                        let v = 1.0 - ink_k;
-                        (v, v, v)
-                    }
-                    CmykPlatePreview::TotalInk => {
-                        let t = ((c + m + yv + k) / 4.0).clamp(0.0, 1.0);
-                        (t, (1.0 - (t - 0.5).abs() * 2.0).max(0.0), 1.0 - t)
-                    }
+                match cfg.cmyk_plate_preview {
                     CmykPlatePreview::Composite => {
-                        // Linear optical-density subtractive model: paper * exp(-sum density * cov) (Audit §6.4!)
-                        let paper = [srgb_to_linear(0.97), srgb_to_linear(0.96), srgb_to_linear(0.93)];
                         let dr = 2.15 * ink_c + 0.12 * ink_m + 0.04 * ink_y + 2.60 * ink_k;
                         let dg = 0.22 * ink_c + 2.15 * ink_m + 0.10 * ink_y + 2.60 * ink_k;
                         let db = 0.10 * ink_c + 0.25 * ink_m + 2.25 * ink_y + 2.60 * ink_k;
-                        (
-                            linear_to_srgb(paper[0] * (-dr).exp()),
-                            linear_to_srgb(paper[1] * (-dg).exp()),
-                            linear_to_srgb(paper[2] * (-db).exp()),
-                        )
+                        dst_row[o] = linear_to_srgb_u8(paper[0] * (-dr).exp());
+                        dst_row[o + 1] = linear_to_srgb_u8(paper[1] * (-dg).exp());
+                        dst_row[o + 2] = linear_to_srgb_u8(paper[2] * (-db).exp());
                     }
-                };
-
-                dst_row[o] = (or.clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst_row[o + 1] = (og.clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst_row[o + 2] = (ob.clamp(0.0, 1.0) * 255.0).round() as u8;
-                dst_row[o + 3] = resolve_alpha(src_rgba[(y * w as usize + x) * 4 + 3], sk, cfg);
+                    CmykPlatePreview::Cyan => {
+                        dst_row[o] = (fast_clamp(1.0 - ink_c, 0.0, 1.0) * 255.0 + 0.5) as u8;
+                        dst_row[o + 1] = 255;
+                        dst_row[o + 2] = 255;
+                    }
+                    CmykPlatePreview::Magenta => {
+                        dst_row[o] = 255;
+                        dst_row[o + 1] = (fast_clamp(1.0 - ink_m, 0.0, 1.0) * 255.0 + 0.5) as u8;
+                        dst_row[o + 2] = 255;
+                    }
+                    CmykPlatePreview::Yellow => {
+                        dst_row[o] = 255;
+                        dst_row[o + 1] = 255;
+                        dst_row[o + 2] = (fast_clamp(1.0 - ink_y, 0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                    CmykPlatePreview::Black => {
+                        let v = (fast_clamp(1.0 - ink_k, 0.0, 1.0) * 255.0 + 0.5) as u8;
+                        dst_row[o] = v;
+                        dst_row[o + 1] = v;
+                        dst_row[o + 2] = v;
+                    }
+                    CmykPlatePreview::TotalInk => {
+                        let t = fast_clamp((c + m + yv + k) * 0.25, 0.0, 1.0);
+                        dst_row[o] = (t * 255.0 + 0.5) as u8;
+                        dst_row[o + 1] = ((1.0 - (t - 0.5).abs() * 2.0).max(0.0) * 255.0 + 0.5) as u8;
+                        dst_row[o + 2] = ((1.0 - t) * 255.0 + 0.5) as u8;
+                    }
+                }
+                dst_row[o + 3] = resolve_alpha(srow[o + 3], sk, cfg);
             }
         });
 
@@ -1437,23 +2499,30 @@ fn dither_knuth_dot(
     cfg: &DitherSettings,
     palette: &CompiledPalette,
 ) -> Vec<u8> {
+    let wu = w as usize;
+    let hu = h as usize;
     let wi = w as i32;
     let hi = h as i32;
-    let n = (w as usize) * (h as usize);
-    let mut buf: Vec<[f32; 3]> = src_rgba
-        .chunks_exact(4)
-        .map(|px| [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0])
+    let n = wu.saturating_mul(hu);
+    if n == 0 || src_rgba.len() < n * 4 {
+        return src_rgba.to_vec();
+    }
+    let mut buf: Vec<[f32; 3]> = src_rgba[..n * 4]
+        .par_chunks_exact(4)
+        .map(|px| [px[0] as f32 * (1.0 / 255.0), px[1] as f32 * (1.0 / 255.0), px[2] as f32 * (1.0 / 255.0)])
         .collect();
     let mut out = vec![0u8; n * 4];
     let strength = cfg.error_strength.clamp(0.0, 1.5);
     let err_lim = cfg.error_limit.clamp(0.25, 4.0);
+    let lo_lim = -err_lim;
+    let hi_lim = 1.0 + err_lim;
+    let bias = cfg.threshold_bias;
 
-    // Pre-index each class's (dx, dy) within an 8x8 tile
-    let mut class_pos = [(0i32, 0i32); 64];
+    let mut class_pos = [(0usize, 0usize); 64];
     for ty in 0..8 {
         for tx in 0..8 {
             let c = KNUTH_CLASS_8[ty * 8 + tx] as usize;
-            class_pos[c] = (tx as i32, ty as i32);
+            class_pos[c] = (tx, ty);
         }
     }
 
@@ -1463,41 +2532,86 @@ fn dither_knuth_dot(
         (-1,  1, 1.0), (0,  1, 2.0), (1,  1, 1.0),
     ];
 
+    // Precompute exact normalized interior taps per class c in 0..64 (constant for all interior tiles!)
+    let mut class_taps: [([(i32, i32, f32); 8], usize); 64] = [([(0, 0, 0.0); 8], 0); 64];
     for c in 0..64u8 {
         let (ox, oy) = class_pos[c as usize];
-        let mut y = oy;
-        while y < hi {
-            let mut x = ox;
-            while x < wi {
-                let idx = (y as usize) * (w as usize) + (x as usize);
-                let old = buf[idx];
-                let clamped = [
-                    (old[0] + cfg.threshold_bias).clamp(0.0, 1.0),
-                    (old[1] + cfg.threshold_bias).clamp(0.0, 1.0),
-                    (old[2] + cfg.threshold_bias).clamp(0.0, 1.0),
-                ];
-                let (q_u8, q_f32) = if cfg.exact_quant {
-                    palette.nearest_color_exact(clamped)
-                } else {
-                    palette.nearest_color(clamped)
-                };
-                let o = idx * 4;
-                out[o] = q_u8[0];
-                out[o + 1] = q_u8[1];
-                out[o + 2] = q_u8[2];
-                out[o + 3] = resolve_alpha(src_rgba[o + 3], (c as f32 + 0.5) / 64.0, cfg);
+        let mut w_sum = 0.0f32;
+        for &(dx, dy, wt) in &NEIGHBORS {
+            let nx = (ox as i32 + dx) & 7;
+            let ny = (oy as i32 + dy) & 7;
+            if KNUTH_CLASS_8[(ny * 8 + nx) as usize] > c {
+                w_sum += wt;
+            }
+        }
+        if w_sum > 0.0 {
+            let inv = 1.0 / w_sum;
+            let mut cnt = 0usize;
+            for &(dx, dy, wt) in &NEIGHBORS {
+                let nx = (ox as i32 + dx) & 7;
+                let ny = (oy as i32 + dy) & 7;
+                if KNUTH_CLASS_8[(ny * 8 + nx) as usize] > c {
+                    class_taps[c as usize].0[cnt] = (dx, dy, wt * inv);
+                    cnt += 1;
+                }
+            }
+            class_taps[c as usize].1 = cnt;
+        }
+    }
 
-                let err = [
-                    (old[0] - q_f32[0]) * strength,
-                    (old[1] - q_f32[1]) * strength,
-                    (old[2] - q_f32[2]) * strength,
-                ];
+    let fast_lut = if !cfg.exact_quant {
+        FastLutQuant::from_palette(palette)
+    } else {
+        None
+    };
 
-                // Distribute error only to 8-neighbors with strictly higher class number
+    let process_class_row = |c: u8,
+                             ox: usize,
+                             y: usize,
+                             local_y: usize,
+                             buf_strip: &mut [[f32; 3]],
+                             out_strip: &mut [u8]| {
+        let alpha_t = (c as f32 + 0.5) * (1.0 / 64.0);
+        let strip_h = buf_strip.len() / wu;
+        let (taps_arr, tap_cnt) = class_taps[c as usize];
+        let interior_y = y > 0 && y + 1 < hu;
+        let mut x = ox;
+        while x < wu {
+            let lidx = local_y * wu + x;
+            let old = buf_strip[lidx];
+            let cr = fast_clamp(old[0] + bias, 0.0, 1.0);
+            let cg = fast_clamp(old[1] + bias, 0.0, 1.0);
+            let cb = fast_clamp(old[2] + bias, 0.0, 1.0);
+            let (q_u8, q_f32) = if let Some(ref fl) = fast_lut {
+                fl.quantize(cr, cg, cb)
+            } else if cfg.exact_quant {
+                palette.nearest_color_exact([cr, cg, cb])
+            } else {
+                palette.nearest_color([cr, cg, cb])
+            };
+            let o_strip = (local_y * wu + x) * 4;
+            let o_src = (y * wu + x) * 4;
+            out_strip[o_strip] = q_u8[0];
+            out_strip[o_strip + 1] = q_u8[1];
+            out_strip[o_strip + 2] = q_u8[2];
+            out_strip[o_strip + 3] = resolve_alpha(src_rgba[o_src + 3], alpha_t, cfg);
+
+            let er = (old[0] - q_f32[0]) * strength;
+            let eg = (old[1] - q_f32[1]) * strength;
+            let eb = (old[2] - q_f32[2]) * strength;
+
+            if interior_y && x > 0 && x + 1 < wu {
+                for t in 0..tap_cnt {
+                    let (dx, dy, f) = taps_arr[t];
+                    let ny_l = (local_y as i32 + dy) as usize;
+                    let nx = (x as i32 + dx) as usize;
+                    add_err(&mut buf_strip[ny_l * wu + nx], er, eg, eb, f, lo_lim, hi_lim);
+                }
+            } else {
                 let mut w_sum = 0.0f32;
                 for &(dx, dy, wt) in &NEIGHBORS {
-                    let nx = x + dx;
-                    let ny = y + dy;
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
                     if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
                         let nc = KNUTH_CLASS_8[((ny & 7) * 8 + (nx & 7)) as usize];
                         if nc > c {
@@ -1508,25 +2622,62 @@ fn dither_knuth_dot(
                 if w_sum > 0.0 {
                     let inv = 1.0 / w_sum;
                     for &(dx, dy, wt) in &NEIGHBORS {
-                        let nx = x + dx;
-                        let ny = y + dy;
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
                         if nx >= 0 && nx < wi && ny >= 0 && ny < hi {
-                            let nc = KNUTH_CLASS_8[((ny & 7) * 8 + (nx & 7)) as usize];
-                            if nc > c {
-                                let ni = (ny as usize) * (w as usize) + (nx as usize);
-                                let f = wt * inv;
-                                buf[ni][0] = (buf[ni][0] + err[0] * f).clamp(-err_lim, 1.0 + err_lim);
-                                buf[ni][1] = (buf[ni][1] + err[1] * f).clamp(-err_lim, 1.0 + err_lim);
-                                buf[ni][2] = (buf[ni][2] + err[2] * f).clamp(-err_lim, 1.0 + err_lim);
+                            let ny_l = local_y as i32 + dy;
+                            if ny_l >= 0 && (ny_l as usize) < strip_h {
+                                let nc = KNUTH_CLASS_8[((ny & 7) * 8 + (nx & 7)) as usize];
+                                if nc > c {
+                                    add_err(
+                                        &mut buf_strip[ny_l as usize * wu + nx as usize],
+                                        er,
+                                        eg,
+                                        eb,
+                                        wt * inv,
+                                        lo_lim,
+                                        hi_lim,
+                                    );
+                                }
                             }
                         }
                     }
                 }
-
-                x += 8;
             }
-            y += 8;
+            x += 8;
         }
+    };
+
+    // Each class `c` visits rows spaced by 8 and touches only rows [y-1..=y+1] (5 rows gap),
+    // so every 8-row strip is 100% disjoint and runs in parallel via Rayon!
+    for c in 0..64u8 {
+        let (ox, oy) = class_pos[c as usize];
+        if oy >= hu {
+            continue;
+        }
+        let start_y = if oy == 0 {
+            // Process y = 0 directly (touches rows 0..=1), then parallelize y = 8, 16, 24, ...
+            let r_cnt = 2.min(hu);
+            process_class_row(c, ox, 0, 0, &mut buf[0..r_cnt * wu], &mut out[0..r_cnt * wu * 4]);
+            if hu <= 8 {
+                continue;
+            }
+            7usize
+        } else {
+            oy - 1
+        };
+        let buf_tail = &mut buf[start_y * wu..];
+        let out_tail = &mut out[start_y * wu * 4..];
+        buf_tail
+            .par_chunks_mut(8 * wu)
+            .zip(out_tail.par_chunks_mut(8 * wu * 4))
+            .enumerate()
+            .for_each(|(k, (b_strip, o_strip))| {
+                let y = start_y + 1 + k * 8;
+                if y < hu {
+                    process_class_row(c, ox, y, 1, b_strip, o_strip);
+                }
+            });
     }
 
     out
@@ -1565,39 +2716,45 @@ fn dither_patterning(
     palette: &CompiledPalette,
     block: usize,
 ) -> Vec<u8> {
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || src_rgba.len() < wu * hu * 4 {
+        return src_rgba.to_vec();
+    }
+    let mut out = vec![0u8; wu * hu * 4];
     let sorted = palette.luma_sorted_indices();
     let dark_c = sorted.first().map(|&i| palette.srgb_u8[i]).unwrap_or([0, 0, 0]);
     let light_c = sorted.last().map(|&i| palette.srgb_u8[i]).unwrap_or([255, 255, 255]);
+    let strip_bytes = block * wu * 4;
+    let levels = block * block;
+    let levels_f = levels as f32;
 
-    let mut by = 0usize;
-    while by < h as usize {
+    out.par_chunks_mut(strip_bytes).enumerate().for_each(|(brow, dst_strip)| {
+        let by = brow * block;
+        let bh = (hu - by).min(block);
         let mut bx = 0usize;
-        while bx < w as usize {
+        while bx < wu {
+            let bw = (wu - bx).min(block);
             let mut sr = 0.0f32;
             let mut sg = 0.0f32;
             let mut sb = 0.0f32;
-            let mut cnt = 0.0f32;
-            for dy in 0..block {
-                let y = by + dy;
-                if y >= h as usize { continue; }
-                for dx in 0..block {
-                    let x = bx + dx;
-                    if x >= w as usize { continue; }
-                    let o = (y * w as usize + x) * 4;
-                    sr += src_rgba[o] as f32 / 255.0;
-                    sg += src_rgba[o + 1] as f32 / 255.0;
-                    sb += src_rgba[o + 2] as f32 / 255.0;
-                    cnt += 1.0;
+            let cnt = (bh * bw) as f32;
+            for dy in 0..bh {
+                let row_off = (by + dy) * wu;
+                for dx in 0..bw {
+                    let o = (row_off + bx + dx) * 4;
+                    sr += src_rgba[o] as f32;
+                    sg += src_rgba[o + 1] as f32;
+                    sb += src_rgba[o + 2] as f32;
                 }
             }
+            let inv = 1.0 / (cnt * 255.0);
             let avg = [
-                (sr / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
-                (sg / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
-                (sb / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
+                fast_clamp(sr * inv + cfg.threshold_bias, 0.0, 1.0),
+                fast_clamp(sg * inv + cfg.threshold_bias, 0.0, 1.0),
+                fast_clamp(sb * inv + cfg.threshold_bias, 0.0, 1.0),
             ];
 
-            // Choose dark/light pair either from nearest-2 palette colors or global dark/light
             let (c0, c1, frac) = if palette.work.len() > 2 {
                 let (i0, d0, i1, d1) = palette.nearest_two_krita(avg);
                 let ca = palette.srgb_f32[i0];
@@ -1606,42 +2763,37 @@ fn dither_patterning(
                 let lb = luma_rec709(cb[0], cb[1], cb[2]);
                 let sum = (d0 + d1).max(1e-5);
                 if la <= lb {
-                    (palette.srgb_u8[i0], palette.srgb_u8[i1], (d0 / sum).clamp(0.0, 1.0))
+                    (palette.srgb_u8[i0], palette.srgb_u8[i1], fast_clamp(d0 / sum, 0.0, 1.0))
                 } else {
-                    (palette.srgb_u8[i1], palette.srgb_u8[i0], (d1 / sum).clamp(0.0, 1.0))
+                    (palette.srgb_u8[i1], palette.srgb_u8[i0], fast_clamp(d1 / sum, 0.0, 1.0))
                 }
             } else {
                 let l = luma_rec709(avg[0], avg[1], avg[2]);
                 (dark_c, light_c, l)
             };
 
-            let levels = block * block;
-            let lvl = (frac * levels as f32).round().clamp(0.0, levels as f32) as usize;
-
-            for dy in 0..block {
-                let y = by + dy;
-                if y >= h as usize { continue; }
-                for dx in 0..block {
-                    let x = bx + dx;
-                    if x >= w as usize { continue; }
+            let lvl = (frac * levels_f).round().clamp(0.0, levels_f) as usize;
+            for dy in 0..bh {
+                let dst_row_off = dy * wu;
+                let src_row_off = (by + dy) * wu;
+                for dx in 0..bw {
                     let on = if block == 2 {
                         PAT_2X2[lvl][dy * 2 + dx] != 0
                     } else {
                         PAT_3X3[lvl][dy * 3 + dx] != 0
                     };
                     let col = if on { c1 } else { c0 };
-                    let o = (y * w as usize + x) * 4;
-                    out[o] = col[0];
-                    out[o + 1] = col[1];
-                    out[o + 2] = col[2];
-                    // QA-007: preserve exact per-pixel source alpha rather than block-averaged alpha!
-                    out[o + 3] = resolve_alpha(src_rgba[o + 3], 0.5, cfg);
+                    let doff = (dst_row_off + bx + dx) * 4;
+                    let soff = (src_row_off + bx + dx) * 4;
+                    dst_strip[doff] = col[0];
+                    dst_strip[doff + 1] = col[1];
+                    dst_strip[doff + 2] = col[2];
+                    dst_strip[doff + 3] = resolve_alpha(src_rgba[soff + 3], 0.5, cfg);
                 }
             }
             bx += block;
         }
-        by += block;
-    }
+    });
 
     out
 }
@@ -1698,7 +2850,12 @@ fn dither_ascii_mosaic(
     cfg: &DitherSettings,
     palette: &CompiledPalette,
 ) -> Vec<u8> {
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu == 0 || hu == 0 || src_rgba.len() < wu * hu * 4 {
+        return src_rgba.to_vec();
+    }
+    let mut out = vec![0u8; wu * hu * 4];
     let sorted = palette.luma_sorted_indices();
     let bg_col = sorted.first().map(|&i| palette.srgb_u8[i]).unwrap_or([8, 8, 12]);
     let hi_col = sorted.last().map(|&i| palette.srgb_u8[i]).unwrap_or([255, 255, 255]);
@@ -1710,32 +2867,32 @@ fn dither_ascii_mosaic(
         AsciiCharset::Minimal => &ASCII_8X8[0..6],
     };
     let g_max = glyphs.len().saturating_sub(1);
+    let strip_bytes = cell * wu * 4;
 
-    let mut by = 0usize;
-    while by < h as usize {
+    out.par_chunks_mut(strip_bytes).enumerate().for_each(|(crow, dst_strip)| {
+        let by = crow * cell;
+        let bh = (hu - by).min(cell);
         let mut bx = 0usize;
-        while bx < w as usize {
+        while bx < wu {
+            let bw = (wu - bx).min(cell);
             let mut sr = 0.0f32;
             let mut sg = 0.0f32;
             let mut sb = 0.0f32;
-            let mut cnt = 0.0f32;
-            for dy in 0..cell {
-                let y = by + dy;
-                if y >= h as usize { continue; }
-                for dx in 0..cell {
-                    let x = bx + dx;
-                    if x >= w as usize { continue; }
-                    let o = (y * w as usize + x) * 4;
-                    sr += src_rgba[o] as f32 / 255.0;
-                    sg += src_rgba[o + 1] as f32 / 255.0;
-                    sb += src_rgba[o + 2] as f32 / 255.0;
-                    cnt += 1.0;
+            let cnt = (bh * bw) as f32;
+            for dy in 0..bh {
+                let row_off = (by + dy) * wu;
+                for dx in 0..bw {
+                    let o = (row_off + bx + dx) * 4;
+                    sr += src_rgba[o] as f32;
+                    sg += src_rgba[o + 1] as f32;
+                    sb += src_rgba[o + 2] as f32;
                 }
             }
+            let inv = 1.0 / (cnt * 255.0);
             let avg = [
-                (sr / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
-                (sg / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
-                (sb / cnt + cfg.threshold_bias).clamp(0.0, 1.0),
+                fast_clamp(sr * inv + cfg.threshold_bias, 0.0, 1.0),
+                fast_clamp(sg * inv + cfg.threshold_bias, 0.0, 1.0),
+                fast_clamp(sb * inv + cfg.threshold_bias, 0.0, 1.0),
             ];
             let luma = luma_rec709(avg[0], avg[1], avg[2]);
             let glyph_idx = (luma * g_max as f32).round().clamp(0.0, g_max as f32) as usize;
@@ -1756,29 +2913,26 @@ fn dither_ascii_mosaic(
             };
 
             let glyph = &glyphs[glyph_idx];
-            for dy in 0..cell {
-                let y = by + dy;
-                if y >= h as usize { continue; }
+            for dy in 0..bh {
                 let gy = (dy * 8 / cell).min(7);
                 let row_bits = glyph[gy];
-                for dx in 0..cell {
-                    let x = bx + dx;
-                    if x >= w as usize { continue; }
+                let dst_row_off = dy * wu;
+                let src_row_off = (by + dy) * wu;
+                for dx in 0..bw {
                     let gx = (dx * 8 / cell).min(7);
                     let bit = (row_bits >> (7 - gx)) & 1;
                     let col = if bit != 0 { fg_col } else { bg_col };
-                    let o = (y * w as usize + x) * 4;
-                    out[o] = col[0];
-                    out[o + 1] = col[1];
-                    out[o + 2] = col[2];
-                    // QA-007: preserve exact per-pixel source alpha rather than block-averaged alpha!
-                    out[o + 3] = resolve_alpha(src_rgba[o + 3], 0.5, cfg);
+                    let doff = (dst_row_off + bx + dx) * 4;
+                    let soff = (src_row_off + bx + dx) * 4;
+                    dst_strip[doff] = col[0];
+                    dst_strip[doff + 1] = col[1];
+                    dst_strip[doff + 2] = col[2];
+                    dst_strip[doff + 3] = resolve_alpha(src_rgba[soff + 3], 0.5, cfg);
                 }
             }
             bx += cell;
         }
-        by += cell;
-    }
+    });
 
     out
 }

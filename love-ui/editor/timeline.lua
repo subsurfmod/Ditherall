@@ -25,7 +25,112 @@ KTimeline._mixer_max_scroll = 0
 KTimeline._hsb_grab_off = 0
 KTimeline.selected_track_idx = 1
 KTimeline.selected_clip_id = nil
+KTimeline.selected_clip_ids = {} -- Multi-select set `[clip_id] = true` (Shift/Ctrl+Click across tracks for Precompose!)
 KTimeline.selected_scope = "clip" -- "clip" | "track" | "master"
+KTimeline.precomp_stack = {} -- Array of `{ clip_id = id, name = label }` for Pre-Comp sub-timeline navigation
+KTimeline._marquee = nil -- { x0, y0, x1, y1, additive }
+KTimeline._last_click_clip_id = nil
+KTimeline._last_click_time = 0
+
+function KTimeline.get_active_precomp(nle)
+    if not nle then return {}, nil, 0 end
+    local tracks = nle.tracks or {}
+    local stack = KTimeline.precomp_stack
+    if type(stack) ~= "table" or #stack == 0 then
+        return tracks, nil, 0
+    end
+    local active_pc = nil
+    local time_offset = 0
+    for i = 1, #stack do
+        local entry = stack[i]
+        local found_clip = nil
+        if entry and entry.clip_id ~= nil then
+            for _, tr in ipairs(tracks) do
+                for _, cl in ipairs(tr.clips or {}) do
+                    if cl.id == entry.clip_id then
+                        found_clip = cl
+                        break
+                    end
+                end
+                if found_clip then break end
+            end
+        end
+        if found_clip and type(found_clip.nested_tracks) == "table" then
+            entry.name = found_clip.name or entry.name or "Pre-Comp"
+            time_offset = time_offset + (found_clip.timeline_start or 0)
+            active_pc = found_clip
+            tracks = found_clip.nested_tracks
+        else
+            for j = #stack, i, -1 do
+                table.remove(stack, j)
+            end
+            break
+        end
+    end
+    return tracks, active_pc, time_offset
+end
+
+function KTimeline.get_active_tracks(nle)
+    local tracks = KTimeline.get_active_precomp(nle)
+    return tracks
+end
+
+local function snapshot_clip_kf_frames(clip)
+    local snap = {}
+    if clip and type(clip.keyframes) == "table" then
+        for ti, ktr in ipairs(clip.keyframes) do
+            local tsnap = {}
+            for ki, k in ipairs(ktr.keyframes or {}) do
+                tsnap[ki] = k.frame or 0
+            end
+            snap[ti] = tsnap
+        end
+    end
+    return snap
+end
+
+local function apply_clip_kf_shift(clip, snap, delta_frames)
+    if not clip or type(clip.keyframes) ~= "table" or type(snap) ~= "table" then return end
+    for ti, ktr in ipairs(clip.keyframes) do
+        local tsnap = snap[ti]
+        if tsnap then
+            for ki, k in ipairs(ktr.keyframes or {}) do
+                if tsnap[ki] ~= nil then
+                    k.frame = math.max(0, math.floor(tsnap[ki] + delta_frames + 0.5))
+                end
+            end
+        end
+    end
+end
+
+function KTimeline.is_clip_selected(id)
+    if not id then return false end
+    if KTimeline.selected_clip_ids and KTimeline.selected_clip_ids[id] then return true end
+    return KTimeline.selected_clip_id == id
+end
+
+function KTimeline.get_selected_clip_ids()
+    local ids = {}
+    local seen = {}
+    if KTimeline.selected_clip_ids then
+        for cid, on in pairs(KTimeline.selected_clip_ids) do
+            if on and not seen[cid] then
+                seen[cid] = true
+                ids[#ids + 1] = cid
+            end
+        end
+    end
+    if KTimeline.selected_clip_id and not seen[KTimeline.selected_clip_id] then
+        ids[#ids + 1] = KTimeline.selected_clip_id
+    end
+    return ids
+end
+
+function KTimeline.set_single_selection(clip_id, track_idx)
+    KTimeline.selected_clip_id = clip_id
+    KTimeline.selected_clip_ids = clip_id and { [clip_id] = true } or {}
+    if track_idx then KTimeline.selected_track_idx = track_idx end
+end
 
 -- Overflow [Edit ▾] menu & right-click Clip/Track/GlitchEvent context menu state (UX-21, UX-24, G-011, G-025)
 KTimeline.edit_menu_open = false
@@ -162,7 +267,7 @@ local function find_active_glitch_ctx(nle, state, allow_project_fallback)
                 clip_start = clip_start, label = (cl.name or "Clip") .. " · " .. (fx.name or "Glitch"),
             }
         end
-        if cl.clip_kind == "composition" and cl.source_comp_id and cl.source_comp_id ~= "" then
+        if cl.source_comp_id and cl.source_comp_id ~= "" then
             local comp = find_comp_in_nle(nle, cl.source_comp_id)
             if comp then
                 local lfx, lyr = find_glitch_in_comp_layers(comp.layers, pref_id, 0)
@@ -186,9 +291,10 @@ local function find_active_glitch_ctx(nle, state, allow_project_fallback)
         return nil
     end
 
+    local active_tracks = KTimeline.get_active_tracks(nle)
     -- 1. Selected scope first (clip -> linked comp -> track -> master)
     if KTimeline.selected_scope == "clip" and KTimeline.selected_clip_id then
-        for _, tr in ipairs(nle.tracks or {}) do
+        for _, tr in ipairs(active_tracks) do
             for _, cl in ipairs(tr.clips or {}) do
                 if cl.id == KTimeline.selected_clip_id then
                     local res = check_clip(tr, cl)
@@ -197,7 +303,7 @@ local function find_active_glitch_ctx(nle, state, allow_project_fallback)
             end
         end
     elseif KTimeline.selected_scope == "track" then
-        local tr = (nle.tracks or {})[KTimeline.selected_track_idx]
+        local tr = active_tracks[KTimeline.selected_track_idx]
         if tr then
             local fx = find_glitch_in_list(tr.effects, pref_id)
             if fx then
@@ -220,7 +326,7 @@ local function find_active_glitch_ctx(nle, state, allow_project_fallback)
 
     -- 3. Selected clip / track even if scope is master, or project-wide fallback when Events lane is manually expanded
     if allow_project_fallback then
-        for _, tr in ipairs(nle.tracks or {}) do
+        for _, tr in ipairs(active_tracks) do
             local tfx = find_glitch_in_list(tr.effects, pref_id)
             if tfx then
                 return {
@@ -372,9 +478,11 @@ local function collect_snap_targets(nle, playhead, exclude_clip_id)
     if nle.work_in then pts[#pts + 1] = nle.work_in end
     if nle.work_out then pts[#pts + 1] = nle.work_out end
     for _, m in ipairs(nle.markers or {}) do pts[#pts + 1] = m.frame or 0 end
-    for _, tr in ipairs(nle.tracks or {}) do
+    local excl_set = (type(exclude_clip_id) == "table") and exclude_clip_id or nil
+    for _, tr in ipairs(KTimeline.get_active_tracks(nle)) do
         for _, c in ipairs(tr.clips or {}) do
-            if c.id ~= exclude_clip_id then
+            local is_excl = excl_set and excl_set[c.id] or (not excl_set and c.id == exclude_clip_id)
+            if not is_excl then
                 local s = c.timeline_start or 0
                 pts[#pts + 1] = s
                 pts[#pts + 1] = s + clip_dur(c, pfps)
@@ -424,13 +532,30 @@ local function zoom_timeline_at(new_ppf, anchor_x, lane_x)
 end
 
 function KTimeline.cancel_drag()
+    local dg = KTimeline.drag
+    if dg then
+        if dg.multi_items then
+            for _, it in ipairs(dg.multi_items) do
+                if it.clip then
+                    it.clip.timeline_start = it.orig_start
+                    apply_clip_kf_shift(it.clip, it.orig_kf_frames, 0)
+                end
+            end
+        elseif dg.mode == "fade_in" and dg.clip then
+            dg.clip.fade_in = dg.orig_fade
+        elseif dg.mode == "fade_out" and dg.clip then
+            dg.clip.fade_out = dg.orig_fade
+        end
+    end
     KTimeline.drag = nil
+    KTimeline._marquee = nil
     KTimeline.edit_menu_open = false
     KTimeline.context_menu = nil
 end
 
 local function dispatch_lift_or_extract(is_extract, nle, dispatch)
-    local tr = (nle and nle.tracks or {})[KTimeline.selected_track_idx] or (nle and nle.tracks and nle.tracks[1])
+    local vtracks = KTimeline.get_active_tracks(nle)
+    local tr = vtracks[KTimeline.selected_track_idx] or vtracks[1]
     if not tr then
         dispatch("ui.notify_err", "No video track available")
         return
@@ -514,7 +639,7 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
     if cm.kind == "clip" then
         -- Refresh live clip reference in case state changed
         local live_clip = nil
-        for _, tr in ipairs(nle.tracks or {}) do
+        for _, tr in ipairs(KTimeline.get_active_tracks(nle)) do
             if tr.id == cm.track_id then
                 for _, cl in ipairs(tr.clips or {}) do
                     if cl.id == cm.clip_id then live_clip = cl; break end
@@ -525,15 +650,19 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
             KTimeline.context_menu = nil
             return
         end
-        local is_comp = (live_clip.clip_kind == "composition" and live_clip.source_comp_id ~= nil and live_clip.source_comp_id ~= "")
+        local is_comp = (live_clip.source_comp_id ~= nil and live_clip.source_comp_id ~= "")
+        local is_precomp = (live_clip.clip_kind == "precomp") or (type(live_clip.nested_tracks) == "table" and #live_clip.nested_tracks > 0)
+        local sel_ids = KTimeline.get_selected_clip_ids()
+        local sel_count = math.max(1, #sel_ids)
         local cur_spd = live_clip.speed or 1.0
         local is_rev = (live_clip.reverse == true)
+        local is_disabled = (live_clip.enabled == false)
         local has_link = (live_clip.sync_group ~= nil)
 
-        local pw = 232
-        local row_h = 25
-        local item_count = 7 + (is_comp and 2 or 0)
-        local ph = 24 + item_count * (row_h + 2) + 38 -- extra 38px for Clip Color palette row & separator
+        local pw = 252
+        local row_h = 24
+        local item_count = 12 + (is_precomp and 3 or 0) + (is_comp and 2 or 0)
+        local ph = 24 + item_count * (row_h + 2) + 38 + (is_comp and 4 or 0) -- extra space for Clip Color palette row & separators
         local px = math.floor(clamp(cm.x, 8, W - pw - 8))
         local py = math.floor(clamp(cm.y, 8, H - ph - 8))
         if cm.y + ph > H - 8 then
@@ -606,6 +735,13 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
         end
         ry = ry + row_h + 2
 
+        if UI.button("ktcm_en", "Enable / Disable Clip [Shift+E]", bx, ry, bw, row_h, { active = is_disabled, ghost = not is_disabled, font = UI.fonts.xs, tooltip = is_disabled and "Clip is currently disabled — click to enable" or "Disable clip rendering without deleting it" }) then
+            dispatch("nle.toggle_enable")
+            KTimeline.context_menu = nil
+            return
+        end
+        ry = ry + row_h + 2
+
         if UI.button("ktcm_unlk", "Unlink Audio", bx, ry, bw, row_h, { ghost = true, disabled = not has_link, font = UI.fonts.xs, tooltip = has_link and "Detach linked audio clip" or "Clip has no linked audio" }) then
             dispatch("nle.command", { op = "unlink", track_id = cm.track_id, clip_id = cm.clip_id })
             KTimeline.context_menu = nil
@@ -619,11 +755,12 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
         if UI.in_rect(bx, ry, bw, row_h) then
             cm.tr_sub_open = true
         end
-        if UI.button("ktcm_tr_sub", UI.truncate(UI.fonts.xs, cur_tr_lbl, bw - 10), bx, ry, bw, row_h, {
+        if UI.button("ktcm_tr_sub", cur_tr_lbl, bx, ry, bw, row_h, {
             active = (cm.tr_sub_open == true) or (live_clip.transition_in ~= nil),
             ghost = not (cm.tr_sub_open == true or live_clip.transition_in ~= nil),
             font = UI.fonts.xs,
-            tooltip = "Assign or remove a two-source Glitch Transition at this clip's incoming cut",
+            allow_truncate = (live_clip.transition_in ~= nil),
+            tooltip = live_clip.transition_in and ("Incoming Glitch Transition: " .. transition_label(live_clip.transition_in)) or "Assign or remove a two-source Glitch Transition at this clip's incoming cut",
         }) then
             cm.tr_sub_open = not (cm.tr_sub_open == true)
         end
@@ -662,11 +799,66 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
         end
         ry = ry + 24
 
+        if UI.button("ktcm_copyfx", "Copy FX Stack", bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Copy this clip's effect stack to clipboard" }) then
+            dispatch("nle.copy_fx")
+            KTimeline.context_menu = nil
+            return
+        end
+        ry = ry + row_h + 2
+
+        if UI.button("ktcm_pastefx", "Paste FX Stack", bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Paste copied effect stack onto selected clip(s)" }) then
+            dispatch("nle.paste_fx")
+            KTimeline.context_menu = nil
+            return
+        end
+        ry = ry + row_h + 2
+
+        local dup_lbl = (sel_count > 1)
+            and string.format("Duplicate %d Clips After [Ctrl+D]", sel_count)
+            or "Duplicate Clip After [Ctrl+D]"
+        if UI.button("ktcm_dup", dup_lbl, bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Clone selected clip(s) with FX & keyframes and place them immediately after" }) then
+            dispatch("nle.duplicate_selected", sel_ids)
+            KTimeline.context_menu = nil
+            return
+        end
+        ry = ry + row_h + 2
+
+        local pc_lbl = (sel_count > 1)
+            and string.format("Precompose %d Clips [Ctrl+Shift+C]", sel_count)
+            or "Precompose Clip [Ctrl+Shift+C]"
+        if UI.button("ktcm_precomp", pc_lbl, bx, ry, bw, row_h, { primary = (sel_count > 1), ghost = (sel_count <= 1), font = UI.fonts.xs, tooltip = "Group selected clip(s) & Adjustment layers into an isolated Pre-Comp so internal effects never bleed onto outer tracks below" }) then
+            dispatch("nle.precompose_selected", sel_ids)
+            KTimeline.context_menu = nil
+            return
+        end
+        ry = ry + row_h + 2
+
+        if is_precomp then
+            if UI.button("ktcm_open_pc", "Open Pre-Comp Timeline", bx, ry, bw, row_h, { primary = true, font = UI.fonts.xs, tooltip = "Open this Pre-Comp's nested sub-timeline (or double-click clip)" }) then
+                dispatch("nle.enter_precomp", { clip_id = cm.clip_id })
+                KTimeline.context_menu = nil
+                return
+            end
+            ry = ry + row_h + 2
+            if UI.button("ktcm_export_pc", "Export Pre-Comp Alone…", bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Open Deliver modal to render this isolated Pre-Comp alone (or batch-queue with other Pre-Comps)" }) then
+                dispatch("delivery.open_precomp", cm.clip_id)
+                KTimeline.context_menu = nil
+                return
+            end
+            ry = ry + row_h + 2
+            if UI.button("ktcm_unpack", "Unpack Pre-Comp to Tracks", bx, ry, bw, row_h, { ghost = true, font = UI.fonts.xs, tooltip = "Expand this Pre-Comp's nested clips back onto timeline tracks" }) then
+                dispatch("nle.unpack_precomp", { track_id = cm.track_id, clip_id = cm.clip_id })
+                KTimeline.context_menu = nil
+                return
+            end
+            ry = ry + row_h + 2
+        end
+
         if is_comp then
             UI.dotted_hline(px + 4, ry + 1, pw - 8)
             ry = ry + 4
-            if UI.button("ktcm_editsrc", "Edit Source in Image…", bx, ry, bw, row_h, { primary = true, font = UI.fonts.xs, tooltip = "Open linked composition in Image workspace" }) then
-                dispatch("comp.edit_source", live_clip.source_comp_id)
+            if UI.button("ktcm_editsrc", "Edit in Image Editor…", bx, ry, bw, row_h, { primary = true, font = UI.fonts.xs, tooltip = "Open linked composition in Image workspace" }) then
+                dispatch("comp.edit_source", { comp_id = live_clip.source_comp_id, clip_id = live_clip.id })
                 KTimeline.context_menu = nil
                 return
             end
@@ -847,7 +1039,7 @@ local function draw_context_menu(nle, cur_f, state, dispatch)
             return
         end
     elseif cm.kind == "track" then
-        local tr = (nle.tracks or {})[cm.track_i]
+        local tr = KTimeline.get_active_tracks(nle)[cm.track_i]
         if not tr then KTimeline.context_menu = nil; return end
         local pw = 186
         local row_h = 25
@@ -1069,12 +1261,58 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             fn = function() dispatch("nle.unlink") end,
         },
         {
+            id = "kt_addm",
+            lbl = "+M",
+            menu_lbl = "+ Add Timeline Marker",
+            ghost = true,
+            tip = "Add a timeline marker at the current playhead",
+            fn = function() dispatch("nle.add_marker") end,
+        },
+        {
             id = "kt_addtr",
             lbl = "+Track",
             menu_lbl = "+ Add Video Track",
             ghost = true,
             tip = "Add a new video track",
             fn = function() dispatch("nle.add_track") end,
+        },
+        {
+            id = "kt_addtxt",
+            lbl = "+ Text",
+            menu_lbl = "+ Add Text / Title Clip",
+            ghost = true,
+            tip = "Add an editable Text / Title clip at playhead (with font picker & styling)",
+            fn = function() dispatch("nle.add_text_clip") end,
+        },
+        {
+            id = "kt_addlyr",
+            lbl = "+ Layer ▾",
+            menu_lbl = "+ Add Layer Clip (Adjustment / Solid / Gradient / Shape / Generator)…",
+            ghost = true,
+            tip = "Add an Adjustment, Text, Solid, Gradient, Shape, Generator, or Image layer clip at playhead",
+            fn = function(anchor)
+                local Popovers = require("widgets.popovers")
+                Popovers.open_layer_picker(anchor or { x = UI.mx, y = UI.my, w = 80, h = 24 }, state)
+            end,
+        },
+        {
+            id = "kt_dup",
+            lbl = "Dup",
+            menu_lbl = "Duplicate Selected After [Ctrl+D]",
+            ghost = true,
+            tip = "Duplicate selected clip(s) (including multi-selected stacks) immediately after on the timeline (Ctrl+D)",
+            fn = function() dispatch("nle.duplicate_selected") end,
+        },
+        {
+            id = "kt_precomp",
+            lbl = (function()
+                local n = #KTimeline.get_selected_clip_ids()
+                return (n > 1) and ("Precomp (" .. tostring(n) .. ")") or "Precomp"
+            end)(),
+            menu_lbl = "Precompose Selected Clips [Ctrl+Shift+C]",
+            ghost = true,
+            tip = "Precompose selected clip(s) (Shift/Ctrl+Click to multi-select across tracks) into an isolated Pre-Comp",
+            fn = function() dispatch("nle.precompose_selected") end,
         },
     }
 
@@ -1135,7 +1373,7 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                 align = "center",
                 tooltip = ab.tip,
             }) then
-                ab.fn()
+                ab.fn({ x = tx, y = ty, w = aw, h = 24 })
             end
             tx = tx + aw + 3
         else
@@ -1165,18 +1403,75 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
 
     UI.dotted_hline(x, y + TOOLBAR_H, w)
 
+    -- Resolve active tracks FIRST (auto-pruning any stale precomp_stack entries)
+    local vtracks, active_pc, pc_time_offset = KTimeline.get_active_precomp(nle)
+    local in_precomp = (active_pc ~= nil)
+    local seq_cur_f = cur_f
+    if in_precomp then
+        cur_f = math.max(0, seq_cur_f - pc_time_offset)
+    end
+    local precomp_bar_h = in_precomp and 24 or 0
+
     -- Optional Right Audio Mixer Strip & Responsive Track Header Width
     local mixer_w = KTimeline.show_mixer and math.min(210, math.max(130, math.floor(w * 0.28))) or 0
     local tl_w = math.max(160, w - mixer_w)
-    local head_w = math.max(114, math.min(196, math.floor(tl_w * 0.22)))
+    local head_w = math.max(122, math.min(204, math.floor(tl_w * 0.22)))
     local lane_x = x + head_w
     local lane_w = math.max(60, tl_w - head_w)
-    local ruler_y = y + TOOLBAR_H + 1
+
+    -- Pre-Comp Sub-Timeline Breadcrumb Bar when navigated inside nested pre-comp(s)
+    if in_precomp then
+        local by_pc = y + TOOLBAR_H + 1
+        UI.set_color(UI.theme.accent_bg or UI.theme.surface_hi)
+        love.graphics.rectangle("fill", x, by_pc, tl_w, precomp_bar_h - 1)
+        UI.dotted_hline(x, by_pc + precomp_bar_h - 1, tl_w)
+        local f_pc = UI.fonts.xs
+        love.graphics.setFont(f_pc)
+        local pcx = x + 6
+        local pcy = by_pc + 2
+        local pch = precomp_bar_h - 5
+        local back_lbl = "← Back"
+        local back_w = f_pc:getWidth(back_lbl) + 12
+        if UI.button("kt_pc_back", back_lbl, pcx, pcy, back_w, pch, { primary = true, font = f_pc, align = "center", tooltip = "Return to parent timeline" }) then
+            dispatch("nle.exit_precomp", #KTimeline.precomp_stack - 1)
+        end
+        pcx = pcx + back_w + 6
+
+        local seq_lbl = "Sequence"
+        local seq_w = f_pc:getWidth(seq_lbl) + 10
+        if UI.button("kt_pc_root", seq_lbl, pcx, pcy, seq_w, pch, { ghost = true, font = f_pc, align = "center", tooltip = "Return to root Sequence timeline" }) then
+            dispatch("nle.exit_precomp", 0)
+        end
+        pcx = pcx + seq_w + 2
+
+        local max_pcx = x + tl_w - 8
+        for si, entry in ipairs(KTimeline.precomp_stack) do
+            if pcx + 14 >= max_pcx then break end
+            UI.set_color(UI.theme.text_muted)
+            love.graphics.print(">", pcx + 2, pcy + 3)
+            pcx = pcx + 12
+            local seg_name = tostring((entry and entry.name) or "Pre-Comp")
+            local is_last = (si == #KTimeline.precomp_stack)
+            local avail_seg = math.max(24, max_pcx - pcx)
+            local seg_trunc = UI.truncate(f_pc, seg_name, avail_seg - 10)
+            local seg_w = math.min(avail_seg, f_pc:getWidth(seg_trunc) + 10)
+            if is_last then
+                UI.set_color(UI.theme.accent or UI.theme.text)
+                love.graphics.print(seg_trunc, pcx + 4, pcy + 3)
+            else
+                if UI.button("kt_pc_lvl_" .. si, seg_trunc, pcx, pcy, seg_w, pch, { ghost = true, font = f_pc, align = "center", tooltip = "Jump to " .. seg_name }) then
+                    dispatch("nle.exit_precomp", si)
+                end
+            end
+            pcx = pcx + seg_w + 2
+        end
+    end
+
+    local ruler_y = y + TOOLBAR_H + 1 + precomp_bar_h
     KTimeline._lane_x = lane_x
 
     -- Compute timeline horizontal & vertical content extents for scrollbars (UX-24, G-011)
-    local vtracks = nle.tracks or {}
-    local atracks = nle.audio_tracks or {}
+    local atracks = in_precomp and {} or (nle.audio_tracks or {})
     local glitch_group = active_glitch and active_glitch.fx and active_glitch.fx.glitch_group or nil
     local glitch_clock_offset = (glitch_group and glitch_group.clock == "clip_local" and active_glitch and active_glitch.clip_start) or 0
     local ev_tracks = (show_event_lane and glitch_group and type(glitch_group.event_tracks) == "table") and glitch_group.event_tracks or {}
@@ -1214,14 +1509,16 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
     KTimeline._max_scroll_y = math.max(0, content_h - tracks_h)
     KTimeline.scroll_y = clamp(KTimeline.scroll_y or 0, 0, KTimeline._max_scroll_y)
 
-    -- UX-24: Register visible scroll region `"timeline_body"` (Ctrl+wheel zoom, Shift+wheel vertical, wheel horizontal!)
+    -- UX-24: Register visible scroll region `"timeline_body"` (honors editor.timeline_wheel_mode!)
+    local wheel_mode = (state.prefs and state.prefs.editor and state.prefs.editor.timeline_wheel_mode) or "scroll_ctrl_zoom"
     UI.register_scroll_region("timeline_body", x, ruler_y, tl_w, math.max(20, (y + h) - ruler_y), 10, function(dy, dx)
         local ctrl = love.keyboard.isDown("lctrl") or love.keyboard.isDown("rctrl")
         local shift = love.keyboard.isDown("lshift") or love.keyboard.isDown("rshift")
-        if ctrl then
+        local want_zoom = (wheel_mode == "zoom_shift_scroll") and (not shift and not ctrl) or ctrl
+        if want_zoom then
             local f = dy > 0 and 1.22 or (1 / 1.22)
             zoom_timeline_at(KTimeline.px_per_frame * f, UI.mx, lane_x)
-        elseif shift and KTimeline._max_scroll_y > 0 then
+        elseif shift and wheel_mode ~= "zoom_shift_scroll" and KTimeline._max_scroll_y > 0 then
             KTimeline.scroll_y = clamp((KTimeline.scroll_y or 0) - dy * 36, 0, KTimeline._max_scroll_y)
         else
             local delta = (dx and math.abs(dx) > 1e-4) and (dx * 56) or (-dy * 56)
@@ -1236,11 +1533,19 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
     UI.set_color(UI.theme.bg)
     love.graphics.rectangle("fill", x, ruler_y, tl_w, RULER_H)
     UI.dotted_hline(x, ruler_y + RULER_H - 1, tl_w)
-    UI.dotted_vline(lane_x, ruler_y, h - TOOLBAR_H)
+    UI.dotted_vline(lane_x, ruler_y, math.max(0, (y + h) - ruler_y))
 
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.accent or UI.theme.text)
-    local tc_corner = string.format("%s · %df", st.smpte_tc or "00:00:00:00", cur_f)
+    local tc_fmt = (state.prefs and state.prefs.editor and state.prefs.editor.timecode_format) or "smpte"
+    local tc_corner
+    if tc_fmt == "frames" then
+        tc_corner = string.format("Frame %d", cur_f)
+    elseif tc_fmt == "seconds" then
+        tc_corner = string.format("%.2fs · %df", cur_f / math.max(1, pfps), cur_f)
+    else
+        tc_corner = string.format("%s · %df", st.smpte_tc or "00:00:00:00", cur_f)
+    end
     love.graphics.print(UI.truncate(UI.fonts.xs, tc_corner, math.max(24, head_w - 12)), x + 6, ruler_y + 4)
 
     -- Ruler ticks + Playhead grabbable head handle
@@ -1290,27 +1595,39 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
         end
     end
 
-    -- Timeline markers vertical pin triangles on ruler (G-011 marker snapping clarity!)
+    -- Timeline markers colored flag ticks on ruler (click to seek, right-click to delete, hover tooltip)
+    local marker_hit = false
     for _, m in ipairs(nle.markers or {}) do
         local mf = m.frame or 0
         local mx_m = math.floor(frame_to_x(mf, lane_x))
         if mx_m >= lane_x - 8 and mx_m <= lane_x + lane_w + 8 then
             local mc = (type(m.color) == "table" and #m.color >= 3) and m.color or { 235, 190, 50 }
             local mr, mg, mb = mc[1] / 255, mc[2] / 255, mc[3] / 255
+            local m_lbl = tostring(m.label or m.name or "Marker")
             if m.duration and m.duration > 0 then
                 local mdw = math.max(2, m.duration * KTimeline.px_per_frame)
                 love.graphics.setColor(mr, mg, mb, 0.30)
                 love.graphics.rectangle("fill", mx_m, ruler_y + 1, mdw, 4)
             end
-            love.graphics.setColor(mr, mg, mb, 0.96)
+            local hov_m = (not menu_blocking) and (not hov_ph_head) and UI.active_id == nil
+                and UI.in_rect(mx_m - 6, ruler_y, 14, RULER_H)
+            -- Crisp flag tick (flag head + stem)
+            love.graphics.setColor(mr, mg, mb, hov_m and 1.0 or 0.94)
             love.graphics.polygon("fill",
-                mx_m - 5, ruler_y + 1,
-                mx_m + 5, ruler_y + 1,
-                mx_m,     ruler_y + 10
+                mx_m,     ruler_y + 1,
+                mx_m + 9, ruler_y + 4,
+                mx_m,     ruler_y + 9
             )
-            love.graphics.rectangle("fill", mx_m, ruler_y + 10, 1, RULER_H - 10)
-            if UI.in_rect(mx_m - 6, ruler_y, 12, RULER_H) and not hov_ph_head then
-                UI.set_tooltip(string.format("Marker: %s (f%d)", tostring(m.name or "Marker"), mf))
+            love.graphics.rectangle("fill", mx_m - 1, ruler_y + 1, 2, RULER_H - 1)
+            if hov_m then
+                marker_hit = true
+                UI.set_cursor("hand", 6)
+                UI.set_tooltip(string.format("Marker: %s (f%d) — Click to seek, Right-click to delete", m_lbl, mf))
+                if UI.pressed then
+                    dispatch("playback.seek", mf)
+                elseif UI.r_pressed then
+                    dispatch("nle.delete_marker", m.id)
+                end
             end
         end
     end
@@ -1347,14 +1664,14 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
 
     if is_scrubbing then
         UI.set_cursor("sizewe", 8)
-    elseif hov_ph_head or hov_ruler then
+    elseif (hov_ph_head or hov_ruler) and not marker_hit then
         UI.set_cursor("hand", 5)
         UI.set_tooltip("Drag playhead handle or click ruler to scrub timeline")
     end
 
-    if (not menu_blocking) and (hov_ph_head or hov_ruler) and UI.pressed and UI.active_id == nil then
+    if (not menu_blocking) and (not marker_hit) and (hov_ph_head or hov_ruler) and UI.pressed and UI.active_id == nil then
         KTimeline.drag = { mode = "scrub" }
-        dispatch("playback.seek", x_to_frame(UI.mx, lane_x))
+        dispatch("playback.seek", pc_time_offset + x_to_frame(UI.mx, lane_x))
     end
 
     -- 3. Glitch Event Track Lane (G-011) + Video + Audio Track Lanes
@@ -1560,16 +1877,23 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
     end
 
     -- Video Tracks (top down: highest track index on top, like Kdenlive/Premiere)
-    local hdr_btn_w = (head_w < 140) and 19 or 24
-    local hdr_gap = (head_w < 140) and 2 or 4
+    local hdr_btn_w = (head_w < 140) and 18 or 20
+    local hdr_gap = 2
     local hdr_btns_total = hdr_btn_w * 3 + hdr_gap * 2 + 6
     local show_waveforms = (not state.prefs) or (not state.prefs.editor) or (state.prefs.editor.show_waveforms ~= false)
+    local drawn_clip_rects = {}
+    local any_clip_hit = false
+    local vtracks_y0 = ry
 
     for ti = #vtracks, 1, -1 do
         local tr = vtracks[ti]
         local sel_tr = (KTimeline.selected_track_idx == ti)
         UI.set_color(sel_tr and UI.theme.surface_hi or UI.theme.surface)
         love.graphics.rectangle("fill", x, ry, head_w - 1, VTRACK_H)
+        if sel_tr then
+            UI.set_color(UI.theme.accent or UI.theme.kf_active)
+            love.graphics.rectangle("fill", x, ry, 3, VTRACK_H - 1)
+        end
         UI.dotted_hline(x, ry + VTRACK_H - 1, tl_w - vsb_reserve)
 
         love.graphics.setFont(UI.fonts.xs)
@@ -1586,13 +1910,26 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             KTimeline.edit_menu_open = false
         end
         local b1x = x + head_w - hdr_btns_total + 2
-        if UI.button("vt_vis_" .. ti, tr.visible ~= false and "V" or "·", b1x, ry + 8, hdr_btn_w, 22, { active = tr.visible ~= false, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle track visibility" }) then
+        -- Top compact row: Track Reorder (▲ / ▼) & Delete (×)
+        if UI.button("vt_up_" .. ti, "▲", b1x, ry + 2, hdr_btn_w, 16, { ghost = true, disabled = (ti >= #vtracks), font = UI.fonts.xs, align = "center", tooltip = "Move track up in stack" }) then
+            dispatch("nle.move_track", { track_idx = ti, dir = 1 })
+        end
+        if UI.button("vt_dn_" .. ti, "▼", b1x + hdr_btn_w + hdr_gap, ry + 2, hdr_btn_w, 16, { ghost = true, disabled = (ti <= 1), font = UI.fonts.xs, align = "center", tooltip = "Move track down in stack" }) then
+            dispatch("nle.move_track", { track_idx = ti, dir = -1 })
+        end
+        if #vtracks > 1 then
+            if UI.button("vt_del_" .. ti, "×", b1x + (hdr_btn_w + hdr_gap) * 2, ry + 2, hdr_btn_w, 16, { danger = true, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Delete track" }) then
+                dispatch("nle.delete_track", { track_idx = ti })
+            end
+        end
+        -- Bottom compact row: Visibility (V), Solo (S), Lock (L)
+        if UI.button("vt_vis_" .. ti, tr.visible ~= false and "V" or "·", b1x, ry + 20, hdr_btn_w, 16, { active = tr.visible ~= false, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle track visibility" }) then
             tr.visible = not (tr.visible ~= false); changed_track_flags = true
         end
-        if UI.button("vt_solo_" .. ti, "S", b1x + hdr_btn_w + hdr_gap, ry + 8, hdr_btn_w, 22, { active = tr.solo == true, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Solo track" }) then
+        if UI.button("vt_solo_" .. ti, "S", b1x + hdr_btn_w + hdr_gap, ry + 20, hdr_btn_w, 16, { active = tr.solo == true, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Solo track" }) then
             tr.solo = not (tr.solo == true); changed_track_flags = true
         end
-        if UI.button("vt_lock_" .. ti, "L", b1x + (hdr_btn_w + hdr_gap) * 2, ry + 8, hdr_btn_w, 22, { active = tr.locked == true, danger = tr.locked == true, ghost = not tr.locked, font = UI.fonts.xs, align = "center", tooltip = "Lock/unlock track" }) then
+        if UI.button("vt_lock_" .. ti, "L", b1x + (hdr_btn_w + hdr_gap) * 2, ry + 20, hdr_btn_w, 16, { active = tr.locked == true, danger = tr.locked == true, ghost = not tr.locked, font = UI.fonts.xs, align = "center", tooltip = "Lock/unlock track" }) then
             tr.locked = not (tr.locked == true); changed_track_flags = true
         end
 
@@ -1616,24 +1953,32 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             local dur = clip_dur(clip, pfps)
             local cx1 = frame_to_x(clip.timeline_start or 0, lane_x)
             local cw = math.max(8, dur * KTimeline.px_per_frame)
-            local is_sel = (KTimeline.selected_clip_id == clip.id)
-            local is_comp = (clip.clip_kind == "composition")
+            local is_sel = KTimeline.is_clip_selected(clip.id)
+            local ck = clip.clip_kind or "media"
+            local is_comp = (ck == "composition")
+            local is_precomp = (ck == "precomp") or (type(clip.nested_tracks) == "table" and #clip.nested_tracks > 0)
+            local is_disabled = (clip.enabled == false)
+            local c_alpha = is_disabled and 0.38 or 1.0
             local c_rgb = (type(clip.color) == "table" and #clip.color >= 3) and clip.color
                 or auto_clip_palette[((tonumber(clip.id) or ci_clip) % #auto_clip_palette) + 1]
+            local cy_top = ry + 3
+            local cy_bot = ry + VTRACK_H - 4
+            local ch_clip = cy_bot - cy_top
+
             if clip.offline then
-                UI.set_color(UI.theme.danger_bg)
-                love.graphics.rectangle("fill", cx1, ry + 3, cw, VTRACK_H - 7)
+                UI.set_color(UI.theme.danger_bg, c_alpha)
+                love.graphics.rectangle("fill", cx1, cy_top, cw, ch_clip)
             else
                 -- Distinct custom or auto clip color tint + crisp saturated top/left accent stripe!
                 local boost = is_sel and 0.42 or 0.28
-                love.graphics.setColor((c_rgb[1] / 255) * boost + 0.06, (c_rgb[2] / 255) * boost + 0.06, (c_rgb[3] / 255) * boost + 0.07, 1.0)
-                love.graphics.rectangle("fill", cx1, ry + 3, cw, VTRACK_H - 7)
-                love.graphics.setColor(c_rgb[1] / 255, c_rgb[2] / 255, c_rgb[3] / 255, 0.92)
-                love.graphics.rectangle("fill", math.floor(cx1), ry + 3, math.min(4, cw), VTRACK_H - 7)
+                love.graphics.setColor((c_rgb[1] / 255) * boost + 0.06, (c_rgb[2] / 255) * boost + 0.06, (c_rgb[3] / 255) * boost + 0.07, c_alpha)
+                love.graphics.rectangle("fill", cx1, cy_top, cw, ch_clip)
+                love.graphics.setColor(c_rgb[1] / 255, c_rgb[2] / 255, c_rgb[3] / 255, 0.92 * c_alpha)
+                love.graphics.rectangle("fill", math.floor(cx1), cy_top, math.min(4, cw), ch_clip)
             end
             if is_sel then
-                local outline_c = clip.offline and UI.theme.danger or { c_rgb[1] / 255, c_rgb[2] / 255, c_rgb[3] / 255, 1.0 }
-                UI.solid_rect_outline(cx1, ry + 3, cw, VTRACK_H - 7, outline_c)
+                local outline_c = clip.offline and UI.theme.danger or { c_rgb[1] / 255, c_rgb[2] / 255, c_rgb[3] / 255, is_disabled and 0.65 or 1.0 }
+                UI.solid_rect_outline(cx1, cy_top, cw, ch_clip, outline_c)
                 -- Crisp left/right trim handles on selected clip
                 if cw >= 18 then
                     UI.set_color(outline_c)
@@ -1641,7 +1986,7 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                     love.graphics.rectangle("fill", math.floor(cx1 + cw - 4), ry + 4, 3, VTRACK_H - 9)
                 end
             else
-                UI.dotted_rect(cx1, ry + 3, cw, VTRACK_H - 7)
+                UI.dotted_rect(cx1, cy_top, cw, ch_clip)
             end
 
             -- G-025: Crisp cyan diagonal transition wedge + badge + right-edge duration drag handle!
@@ -1652,8 +1997,6 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                 local is_drag_tr = KTimeline.drag and KTimeline.drag.mode == "tr_resize" and KTimeline.drag.clip_id == clip.id and KTimeline.drag.track_id == tr.id
                 local tr_dur = is_drag_tr and KTimeline.drag.preview_tr_dur or math.max(1, tonumber(tr_in.duration_frames) or 15)
                 tr_w = math.max(10, math.min(cw, tr_dur * KTimeline.px_per_frame))
-                local cy_top = ry + 3
-                local cy_bot = ry + VTRACK_H - 4
                 love.graphics.setColor(0.14, 0.87, 0.92, is_drag_tr and 0.46 or 0.30)
                 love.graphics.polygon("fill", cx1, cy_top, cx1 + tr_w, cy_top, cx1, cy_bot)
                 love.graphics.setColor(0.14, 0.87, 0.92, 0.96)
@@ -1663,7 +2006,7 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                 -- Draggable right handle on transition wedge
                 local hx = math.floor(cx1 + tr_w - 2)
                 love.graphics.setColor(0.14, 0.87, 0.92, 0.98)
-                love.graphics.rectangle("fill", hx, cy_top, 3, cy_bot - cy_top)
+                love.graphics.rectangle("fill", hx, cy_top, 3, ch_clip)
 
                 local tr_lbl_txt = string.format("[TR: %s %df]", transition_label(tr_in), tr_dur)
                 local bdg_x = math.max(lane_x + 2, cx1 + 4)
@@ -1680,16 +2023,87 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
 
                 local h_vis_x = math.max(lane_x, cx1 + tr_w - 6)
                 local h_vis_r = math.min(lane_x + lane_draw_w, cx1 + tr_w + 6)
-                in_tr_handle = (h_vis_r > h_vis_x) and UI.in_rect(h_vis_x, cy_top, h_vis_r - h_vis_x, cy_bot - cy_top)
+                in_tr_handle = (h_vis_r > h_vis_x) and UI.in_rect(h_vis_x, cy_top, h_vis_r - h_vis_x, ch_clip)
                 if (not menu_blocking) and in_tr_handle and UI.active_id == nil then
                     UI.set_cursor("sizewe", 6)
                     UI.set_tooltip(string.format("Drag to resize transition duration: %s (%df)", transition_label(tr_in), tr_dur))
                 end
             end
 
+            -- Draggable Clip Fade-In / Fade-Out corner triangle handles & diagonal ramp lines
+            local in_fade_in = false
+            local in_fade_out = false
+            if ck ~= "adjustment" and ck ~= "null" and cw >= 36 then
+                local is_dfi = KTimeline.drag and KTimeline.drag.mode == "fade_in" and KTimeline.drag.clip_id == clip.id and KTimeline.drag.track_id == tr.id
+                local is_dfo = KTimeline.drag and KTimeline.drag.mode == "fade_out" and KTimeline.drag.clip_id == clip.id and KTimeline.drag.track_id == tr.id
+                local f_in = is_dfi and KTimeline.drag.preview_fade or math.max(0, math.floor(tonumber(clip.fade_in) or 0))
+                local f_out = is_dfo and KTimeline.drag.preview_fade or math.max(0, math.floor(tonumber(clip.fade_out) or 0))
+                local fi_px = math.min(cw * 0.5, f_in * KTimeline.px_per_frame)
+                local fo_px = math.min(cw * 0.5, f_out * KTimeline.px_per_frame)
+
+                if f_in > 0 and fi_px >= 1 then
+                    love.graphics.setColor(0, 0, 0, 0.34)
+                    love.graphics.polygon("fill", cx1, cy_top, cx1 + fi_px, cy_top, cx1, cy_bot)
+                    love.graphics.setColor(1, 1, 1, is_dfi and 0.95 or 0.68)
+                    love.graphics.setLineWidth(1.25)
+                    love.graphics.line(cx1, cy_bot, cx1 + fi_px, cy_top)
+                    love.graphics.setLineWidth(1)
+                end
+                if f_out > 0 and fo_px >= 1 then
+                    love.graphics.setColor(0, 0, 0, 0.34)
+                    love.graphics.polygon("fill", cx1 + cw - fo_px, cy_top, cx1 + cw, cy_top, cx1 + cw, cy_bot)
+                    love.graphics.setColor(1, 1, 1, is_dfo and 0.95 or 0.68)
+                    love.graphics.setLineWidth(1.25)
+                    love.graphics.line(cx1 + cw - fo_px, cy_top, cx1 + cw, cy_bot)
+                    love.graphics.setLineWidth(1)
+                end
+
+                local fi_hx = cx1 + fi_px
+                local fo_hx = cx1 + cw - fo_px
+                local fi_vis_x = math.max(lane_x, fi_hx - 3)
+                local fi_vis_r = math.min(lane_x + lane_draw_w, fi_hx + 10)
+                if (not in_tr_handle) and (not tr_in) and fi_vis_r > fi_vis_x then
+                    in_fade_in = UI.in_rect(fi_vis_x, cy_top - 1, fi_vis_r - fi_vis_x, 12)
+                end
+                local fo_vis_x = math.max(lane_x, fo_hx - 10)
+                local fo_vis_r = math.min(lane_x + lane_draw_w, fo_hx + 3)
+                if fo_vis_r > fo_vis_x then
+                    in_fade_out = UI.in_rect(fo_vis_x, cy_top - 1, fo_vis_r - fo_vis_x, 12)
+                end
+
+                if not tr_in then
+                    local a_in = (is_dfi or in_fade_in) and 0.95 or ((f_in > 0) and 0.72 or 0.35)
+                    love.graphics.setColor(1, 1, 1, a_in * c_alpha)
+                    love.graphics.polygon("fill", fi_hx, cy_top, fi_hx + 7, cy_top, fi_hx, cy_top + 7)
+                end
+                local a_out = (is_dfo or in_fade_out) and 0.95 or ((f_out > 0) and 0.72 or 0.35)
+                love.graphics.setColor(1, 1, 1, a_out * c_alpha)
+                love.graphics.polygon("fill", fo_hx, cy_top, fo_hx - 7, cy_top, fo_hx, cy_top + 7)
+
+                if (not menu_blocking) and UI.active_id == nil then
+                    if in_fade_in then
+                        UI.set_cursor("sizewe", 6)
+                        UI.set_tooltip(string.format("Drag to adjust Fade In (%df)", f_in))
+                    elseif in_fade_out then
+                        UI.set_cursor("sizewe", 6)
+                        UI.set_tooltip(string.format("Drag to adjust Fade Out (%df)", f_out))
+                    end
+                end
+            end
+
             love.graphics.setFont(UI.fonts.xs)
-            UI.set_color(clip.offline and UI.theme.danger or UI.theme.text)
-            local badge = (is_comp and "[COMP] " or "") .. (clip.sync_group and "[L] " or "") .. (clip.reverse and "[REV] " or "")
+            UI.set_color(clip.offline and UI.theme.danger or UI.theme.text, is_disabled and 0.55 or 1.0)
+            local kind_badge = (is_disabled and "[OFF] " or "")
+                .. ((is_precomp and "[PRECOMP] ")
+                or (ck == "null" and "[NULL] ")
+                or (ck == "adjustment" and "[ADJ] ")
+                or (ck == "text" and "[TXT] ")
+                or (ck == "solid" and "[SOL] ")
+                or (ck == "generator" and "[GEN] ")
+                or (is_comp and "[COMP] " or ""))
+            local loop_badge = clip.loop_media and "[LOOP] " or ""
+            local matte_badge = (clip.track_matte_mode and clip.track_matte_mode ~= "" and clip.track_matte_mode ~= "none") and "[MATTE] " or ""
+            local badge = kind_badge .. loop_badge .. matte_badge .. (clip.sync_group and "[L] " or "") .. (clip.reverse and "[REV] " or "")
             local spd_tag = (clip.speed and math.abs(clip.speed - 1.0) > 0.01) and string.format(" %.2fx", clip.speed) or ""
             local fx_tag = (clip.effects and #clip.effects > 0) and (" [" .. #clip.effects .. " FX]") or ""
             local pad_r = is_sel and 6 or 4
@@ -1700,14 +2114,42 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                 love.graphics.print(UI.truncate(UI.fonts.xs, badge .. (clip.name or "Clip") .. spd_tag .. fx_tag, avail_w), text_x, text_y)
             end
 
-            -- Hit-test transition handle, clip left-click (select / razor / drag) AND right-click (context menu — UX-24!)
+            -- Draw tiny gold ◇ keyframe diamonds along the bottom edge of clips with opacity/transform keyframes
+            if type(clip.keyframes) == "table" and #clip.keyframes > 0 then
+                UI.set_color(UI.theme.kf_active or { 0.96, 0.78, 0.24, 1.0 }, c_alpha)
+                local ky = ry + VTRACK_H - 7
+                for _, ktr in ipairs(clip.keyframes) do
+                    for _, kf in ipairs(ktr.keyframes or {}) do
+                        local kx = frame_to_x(kf.frame or 0, lane_x)
+                        if kx >= math.max(lane_x, cx1) and kx <= math.min(lane_x + lane_draw_w, cx1 + cw) then
+                            love.graphics.polygon("fill", kx, ky - 3, kx + 3, ky, kx, ky + 3, kx - 3, ky)
+                        end
+                    end
+                end
+            end
+
+            -- Record clip visual rect for marquee box-select intersection
             local vis_x = math.max(lane_x, cx1)
             local vis_w = math.min(cx1 + cw, lane_x + lane_draw_w) - vis_x
-            local in_clip = (vis_w > 0) and UI.in_rect(vis_x, ry + 3, vis_w, VTRACK_H - 7)
+            if vis_w > 0 then
+                drawn_clip_rects[#drawn_clip_rects + 1] = {
+                    id = clip.id,
+                    track_idx = ti,
+                    x = vis_x,
+                    y = cy_top,
+                    w = vis_w,
+                    h = ch_clip,
+                }
+            end
+
+            -- Hit-test transition handle, fade handles, clip left-click (select / multi-select / double-click precomp / alt-clone / razor / drag) AND right-click
+            local in_clip = (vis_w > 0) and UI.in_rect(vis_x, cy_top, vis_w, ch_clip)
+            if in_clip or in_tr_handle or in_fade_in or in_fade_out then
+                any_clip_hit = true
+            end
 
             if (not menu_blocking) and in_tr_handle and tr_in and UI.pressed and UI.active_id == nil then
-                KTimeline.selected_track_idx = ti
-                KTimeline.selected_clip_id = clip.id
+                KTimeline.set_single_selection(clip.id, ti)
                 KTimeline.selected_scope = "clip"
                 if tr.locked then
                     KTimeline.drag = { mode = "locked_flash", clip = clip, locked_warn = "Track is locked!" }
@@ -1726,9 +2168,36 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                         preview_tr_dur = orig_tr,
                     }
                 end
+            elseif (not menu_blocking) and (in_fade_in or in_fade_out) and UI.pressed and UI.active_id == nil then
+                KTimeline.set_single_selection(clip.id, ti)
+                KTimeline.selected_scope = "clip"
+                if tr.locked then
+                    KTimeline.drag = { mode = "locked_flash", clip = clip, locked_warn = "Track is locked!" }
+                else
+                    local is_in = in_fade_in
+                    local cur_fi = math.max(0, math.floor(tonumber(clip.fade_in) or 0))
+                    local cur_fo = math.max(0, math.floor(tonumber(clip.fade_out) or 0))
+                    local orig_f = is_in and cur_fi or cur_fo
+                    local other_f = is_in and cur_fo or cur_fi
+                    KTimeline.drag = {
+                        mode = is_in and "fade_in" or "fade_out",
+                        track_idx = ti,
+                        track_id = tr.id,
+                        clip_id = clip.id,
+                        clip = clip,
+                        orig_fade = orig_f,
+                        max_fade = math.max(0, dur - other_f),
+                        start_mx = UI.mx,
+                        preview_fade = orig_f,
+                    }
+                end
             elseif (not menu_blocking) and in_clip and UI.r_pressed and UI.active_id == nil then
-                KTimeline.selected_track_idx = ti
-                KTimeline.selected_clip_id = clip.id
+                if not KTimeline.is_clip_selected(clip.id) then
+                    KTimeline.set_single_selection(clip.id, ti)
+                else
+                    KTimeline.selected_track_idx = ti
+                    KTimeline.selected_clip_id = clip.id
+                end
                 KTimeline.selected_scope = "clip"
                 state.selected_fx_id = nil
                 KTimeline.context_menu = {
@@ -1739,94 +2208,306 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                     track_idx = ti - 1,
                     clip_id = clip.id,
                     clip = clip,
-                    is_comp = (is_comp and clip.source_comp_id ~= nil),
+                    is_comp = (clip.source_comp_id ~= nil and clip.source_comp_id ~= ""),
                 }
                 KTimeline.edit_menu_open = false
             elseif (not menu_blocking) and in_clip and UI.pressed and UI.active_id == nil then
-                KTimeline.selected_track_idx = ti
-                KTimeline.selected_clip_id = clip.id
-                KTimeline.selected_scope = "clip"
-                state.selected_fx_id = nil
+                local multi_mod = love.keyboard.isDown("lshift", "rshift", "lctrl", "rctrl")
+                local alt_mod = love.keyboard.isDown("lalt", "ralt")
+                local now_t = love.timer and love.timer.getTime() or 0
+                local is_dbl_precomp = (not multi_mod) and (not alt_mod) and KTimeline.tool == "select" and is_precomp
+                    and (KTimeline._last_click_clip_id == clip.id) and ((now_t - (KTimeline._last_click_time or 0)) < 0.38)
 
-                if KTimeline.tool == "razor" then
-                    local split_f = x_to_frame(UI.mx, lane_x)
-                    dispatch("nle.command", { op = "split", track_id = tr.id, clip_id = clip.id, frame = split_f })
-                elseif tr.locked or is_linked_audio_locked(nle, clip.sync_group) then
-                    KTimeline.drag = { mode = "locked_flash", clip = clip, locked_warn = "Track or linked audio track is locked!" }
+                if is_dbl_precomp then
+                    KTimeline._last_click_clip_id = nil
+                    KTimeline._last_click_time = 0
+                    KTimeline.set_single_selection(clip.id, ti)
+                    KTimeline.selected_scope = "clip"
+                    dispatch("nle.enter_precomp", { clip_id = clip.id })
                 else
-                    local edge_l = (UI.mx - cx1) < 8
-                    local edge_r = ((cx1 + cw) - UI.mx) < 8
-                    local dmode = "move"
-                    local roll_left_id, roll_right_id = nil, nil
-                    if KTimeline.tool == "roll" then
-                        -- Find adjacent clip on this track for real Roll Edit (S04-005 / NLE-01!)
-                        local c_start = clip.timeline_start or 0
-                        local c_end = c_start + dur
-                        local click_right_half = (UI.mx >= cx1 + cw * 0.5)
-                        for _, other in ipairs(tr.clips or {}) do
-                            if other.id ~= clip.id then
-                                local o_s = other.timeline_start or 0
-                                local o_e = o_s + clip_dur(other, pfps)
-                                if click_right_half and math.abs(o_s - c_end) <= 1 then
-                                    roll_left_id, roll_right_id = clip.id, other.id
-                                    dmode = "roll"
-                                    break
-                                elseif (not click_right_half) and math.abs(o_e - c_start) <= 1 then
-                                    roll_left_id, roll_right_id = other.id, clip.id
-                                    dmode = "roll"
-                                    break
+                    KTimeline._last_click_clip_id = clip.id
+                    KTimeline._last_click_time = now_t
+
+                    if multi_mod and KTimeline.tool == "select" then
+                        KTimeline.selected_clip_ids = KTimeline.selected_clip_ids or {}
+                        if KTimeline.selected_clip_id then
+                            KTimeline.selected_clip_ids[KTimeline.selected_clip_id] = true
+                        end
+                        if KTimeline.selected_clip_ids[clip.id] then
+                            KTimeline.selected_clip_ids[clip.id] = nil
+                            local next_id = nil
+                            for cid, on in pairs(KTimeline.selected_clip_ids) do
+                                if on then next_id = cid; break end
+                            end
+                            KTimeline.selected_clip_id = next_id
+                        else
+                            KTimeline.selected_clip_ids[clip.id] = true
+                            KTimeline.selected_clip_id = clip.id
+                            KTimeline.selected_track_idx = ti
+                        end
+                        KTimeline.selected_scope = "clip"
+                        state.selected_fx_id = nil
+                    else
+                        local existing_sel = KTimeline.get_selected_clip_ids()
+                        if KTimeline.tool == "select" and KTimeline.is_clip_selected(clip.id) and #existing_sel > 1 then
+                            -- Preserve multi-selection when grabbing one of the selected clips to move together
+                            KTimeline.selected_clip_id = clip.id
+                            KTimeline.selected_track_idx = ti
+                        else
+                            KTimeline.set_single_selection(clip.id, ti)
+                        end
+                        KTimeline.selected_scope = "clip"
+                        state.selected_fx_id = nil
+                    end
+
+                    if multi_mod and KTimeline.tool == "select" then
+                        -- Multi-select toggle only; don't initiate drag on shift/ctrl click
+                    elseif KTimeline.tool == "razor" then
+                        local split_f = x_to_frame(UI.mx, lane_x)
+                        dispatch("nle.command", { op = "split", track_id = tr.id, clip_id = clip.id, frame = split_f })
+                    elseif tr.locked or is_linked_audio_locked(nle, clip.sync_group) then
+                        KTimeline.drag = { mode = "locked_flash", clip = clip, locked_warn = "Track or linked audio track is locked!" }
+                    else
+                        local edge_l = (UI.mx - cx1) < 8
+                        local edge_r = ((cx1 + cw) - UI.mx) < 8
+                        local dmode = "move"
+                        local roll_left_id, roll_right_id = nil, nil
+                        if KTimeline.tool == "roll" then
+                            -- Find adjacent clip on this track for real Roll Edit (S04-005 / NLE-01!)
+                            local c_start = clip.timeline_start or 0
+                            local c_end = c_start + dur
+                            local click_right_half = (UI.mx >= cx1 + cw * 0.5)
+                            for _, other in ipairs(tr.clips or {}) do
+                                if other.id ~= clip.id then
+                                    local o_s = other.timeline_start or 0
+                                    local o_e = o_s + clip_dur(other, pfps)
+                                    if click_right_half and math.abs(o_s - c_end) <= 1 then
+                                        roll_left_id, roll_right_id = clip.id, other.id
+                                        dmode = "roll"
+                                        break
+                                    elseif (not click_right_half) and math.abs(o_e - c_start) <= 1 then
+                                        roll_left_id, roll_right_id = other.id, clip.id
+                                        dmode = "roll"
+                                        break
+                                    end
+                                end
+                            end
+                        elseif KTimeline.tool == "slip" then dmode = "slip"
+                        elseif KTimeline.tool == "slide" then dmode = "slide"
+                        elseif KTimeline.tool == "rate" then dmode = "rate"
+                        elseif KTimeline.tool == "trim" then
+                            dmode = (UI.mx < cx1 + cw * 0.5) and "trim_in" or "trim_out"
+                        elseif edge_l then dmode = "trim_in"
+                        elseif edge_r then dmode = "trim_out"
+                        end
+
+                        local drag_clip = clip
+                        local drag_clip_id = clip.id
+                        local drag_tr_idx = ti
+                        local drag_tr_id = tr.id
+                        local sel_ids = KTimeline.get_selected_clip_ids()
+                        local did_alt_clone = false
+
+                        -- Alt+Drag Clone: clone selected clip(s) immediately at drag start and drag the clones
+                        if dmode == "move" and alt_mod then
+                            local res = dispatch("nle.clone_for_drag", { clip_ids = sel_ids })
+                            if type(res) == "table" and res.primary_id then
+                                did_alt_clone = true
+                                drag_clip_id = res.primary_id
+                                sel_ids = res.clip_ids or { res.primary_id }
+                                KTimeline.selected_clip_id = res.primary_id
+                                KTimeline.selected_clip_ids = {}
+                                for _, cid in ipairs(sel_ids) do
+                                    KTimeline.selected_clip_ids[cid] = true
+                                end
+                                vtracks = KTimeline.get_active_tracks(nle)
+                                for nt_i, nt in ipairs(vtracks) do
+                                    for _, ncl in ipairs(nt.clips or {}) do
+                                        if ncl.id == drag_clip_id then
+                                            drag_clip = ncl
+                                            drag_tr_idx = nt_i
+                                            drag_tr_id = nt.id
+                                            break
+                                        end
+                                    end
                                 end
                             end
                         end
-                    elseif KTimeline.tool == "slip" then dmode = "slip"
-                    elseif KTimeline.tool == "slide" then dmode = "slide"
-                    elseif KTimeline.tool == "rate" then dmode = "rate"
-                    elseif KTimeline.tool == "trim" then
-                        dmode = (UI.mx < cx1 + cw * 0.5) and "trim_in" or "trim_out"
-                    elseif edge_l then dmode = "trim_in"
-                    elseif edge_r then dmode = "trim_out"
+
+                        local multi_items = nil
+                        local sel_set = nil
+                        local min_orig_start = drag_clip.timeline_start or 0
+                        if dmode == "move" and KTimeline.tool == "select" and (#sel_ids > 1 or in_precomp or did_alt_clone) then
+                            sel_set = {}
+                            for _, cid in ipairs(sel_ids) do sel_set[cid] = true end
+                            sel_set[drag_clip_id] = true
+                            multi_items = {}
+                            min_orig_start = math.huge
+                            for mt_i, mt in ipairs(vtracks) do
+                                if not mt.locked then
+                                    for _, mcl in ipairs(mt.clips or {}) do
+                                        if sel_set[mcl.id] then
+                                            local ms = mcl.timeline_start or 0
+                                            if ms < min_orig_start then min_orig_start = ms end
+                                            multi_items[#multi_items + 1] = {
+                                                clip = mcl,
+                                                clip_id = mcl.id,
+                                                track_idx = mt_i,
+                                                track_id = mt.id,
+                                                orig_start = ms,
+                                                dur = clip_dur(mcl, pfps),
+                                                orig_kf_frames = snapshot_clip_kf_frames(mcl),
+                                            }
+                                        end
+                                    end
+                                end
+                            end
+                            if #multi_items == 0 then
+                                multi_items = nil
+                                min_orig_start = drag_clip.timeline_start or 0
+                            end
+                        end
+
+                        local d_dur = clip_dur(drag_clip, pfps)
+                        KTimeline.drag = {
+                            mode = dmode,
+                            track_idx = drag_tr_idx,
+                            track_id = drag_tr_id,
+                            clip_id = drag_clip_id,
+                            clip = drag_clip,
+                            left_clip_id = roll_left_id,
+                            right_clip_id = roll_right_id,
+                            roll_delta = 0,
+                            orig_start = drag_clip.timeline_start or 0,
+                            orig_in = drag_clip.in_frame or 0,
+                            orig_out = drag_clip.out_frame or 1,
+                            orig_dur = d_dur,
+                            start_mx = UI.mx,
+                            preview_start = drag_clip.timeline_start or 0,
+                            preview_in = drag_clip.in_frame or 0,
+                            preview_out = drag_clip.out_frame or 1,
+                            preview_dur = d_dur,
+                            delta_frames = 0,
+                            multi_items = multi_items,
+                            sel_set = sel_set,
+                            min_orig_start = min_orig_start,
+                            did_alt_clone = did_alt_clone,
+                            snap_frame = nil,
+                        }
                     end
-                    KTimeline.drag = {
-                        mode = dmode,
-                        track_idx = ti,
-                        track_id = tr.id,
-                        clip_id = clip.id,
-                        clip = clip,
-                        left_clip_id = roll_left_id,
-                        right_clip_id = roll_right_id,
-                        roll_delta = 0,
-                        orig_start = clip.timeline_start or 0,
-                        orig_in = clip.in_frame or 0,
-                        orig_out = clip.out_frame or 1,
-                        orig_dur = dur,
-                        start_mx = UI.mx,
-                        preview_start = clip.timeline_start or 0,
-                        preview_in = clip.in_frame or 0,
-                        preview_out = clip.out_frame or 1,
-                        preview_dur = dur,
-                        snap_frame = nil,
-                    }
                 end
             end
         end
 
-        -- Draw Ghost Preview Box if dragging a clip on this track (NEVER mutates live project mid-drag!)
-        if KTimeline.drag and KTimeline.drag.track_idx == ti
+        -- Draw Ghost Preview Box(es) if dragging clip(s) on this track
+        if KTimeline.drag
             and KTimeline.drag.mode ~= "scrub"
             and KTimeline.drag.mode ~= "locked_flash"
             and KTimeline.drag.mode ~= "tr_resize"
+            and KTimeline.drag.mode ~= "fade_in"
+            and KTimeline.drag.mode ~= "fade_out"
             and KTimeline.drag.mode ~= "ev_move"
             and KTimeline.drag.mode ~= "ev_resize"
         then
             local dg = KTimeline.drag
-            local gx = frame_to_x(dg.preview_start, lane_x)
-            local gw = math.max(8, dg.preview_dur * KTimeline.px_per_frame)
-            UI.set_color(UI.theme.kf_active, 0.25)
-            love.graphics.rectangle("fill", gx, ry + 2, gw, VTRACK_H - 5)
-            UI.solid_rect_outline(gx, ry + 2, gw, VTRACK_H - 5, UI.theme.kf_active)
+            if dg.multi_items then
+                for _, it in ipairs(dg.multi_items) do
+                    if it.track_idx == ti then
+                        local gx = frame_to_x(it.orig_start + (dg.delta_frames or 0), lane_x)
+                        local gw = math.max(8, it.dur * KTimeline.px_per_frame)
+                        UI.set_color(UI.theme.kf_active, 0.22)
+                        love.graphics.rectangle("fill", gx, ry + 2, gw, VTRACK_H - 5)
+                        UI.solid_rect_outline(gx, ry + 2, gw, VTRACK_H - 5, UI.theme.kf_active)
+                    end
+                end
+            elseif dg.track_idx == ti then
+                local gx = frame_to_x(dg.preview_start, lane_x)
+                local gw = math.max(8, dg.preview_dur * KTimeline.px_per_frame)
+                UI.set_color(UI.theme.kf_active, 0.25)
+                love.graphics.rectangle("fill", gx, ry + 2, gw, VTRACK_H - 5)
+                UI.solid_rect_outline(gx, ry + 2, gw, VTRACK_H - 5, UI.theme.kf_active)
+            end
         end
         UI.pop_clip()
         ry = ry + VTRACK_H
+    end
+
+    -- Marquee Box-Select on empty video track lane area (left-drag on background)
+    local vtracks_area_h = math.max(0, math.min(tracks_y + tracks_h, ry) - math.max(tracks_y, vtracks_y0))
+    local mq_zone_y = tracks_y
+    local mq_zone_h = math.max(vtracks_area_h, tracks_h)
+    if (not menu_blocking) and (not any_clip_hit) and (not KTimeline.drag) and (not KTimeline._marquee)
+        and UI.pressed and UI.active_id == nil and KTimeline.tool == "select"
+        and UI.in_rect(lane_x, mq_zone_y, lane_draw_w, mq_zone_h)
+    then
+        local row_off = math.floor((UI.my - vtracks_y0) / VTRACK_H)
+        local clicked_ti = #vtracks - row_off
+        if clicked_ti >= 1 and clicked_ti <= #vtracks then
+            KTimeline.selected_track_idx = clicked_ti
+        end
+        KTimeline._marquee = {
+            x0 = UI.mx,
+            y0 = UI.my,
+            x1 = UI.mx,
+            y1 = UI.my,
+            additive = love.keyboard.isDown("lshift", "rshift"),
+        }
+    end
+    if KTimeline._marquee then
+        local mq = KTimeline._marquee
+        if UI._esc_pressed then
+            KTimeline._marquee = nil
+        elseif UI.down then
+            mq.x1 = clamp(UI.mx, lane_x, lane_x + lane_draw_w)
+            mq.y1 = clamp(UI.my, tracks_y, tracks_y + tracks_h)
+            local mx0 = math.min(mq.x0, mq.x1)
+            local my0 = math.min(mq.y0, mq.y1)
+            local mw = math.abs(mq.x1 - mq.x0)
+            local mh = math.abs(mq.y1 - mq.y0)
+            if mw >= 2 or mh >= 2 then
+                UI.push_clip(lane_x, tracks_y, lane_draw_w, tracks_h)
+                UI.set_color(UI.theme.accent or UI.theme.kf_active, 0.18)
+                love.graphics.rectangle("fill", mx0, my0, mw, mh)
+                UI.solid_rect_outline(mx0, my0, mw, mh, UI.theme.accent or UI.theme.kf_active)
+                UI.pop_clip()
+            end
+        else
+            local mx0 = math.min(mq.x0, mq.x1)
+            local mx1 = math.max(mq.x0, mq.x1)
+            local my0 = math.min(mq.y0, mq.y1)
+            local my1 = math.max(mq.y0, mq.y1)
+            if (mx1 - mx0) >= 3 or (my1 - my0) >= 3 then
+                if not mq.additive then
+                    KTimeline.selected_clip_ids = {}
+                    KTimeline.selected_clip_id = nil
+                else
+                    KTimeline.selected_clip_ids = KTimeline.selected_clip_ids or {}
+                    if KTimeline.selected_clip_id then
+                        KTimeline.selected_clip_ids[KTimeline.selected_clip_id] = true
+                    end
+                end
+                local first_id, first_ti = nil, nil
+                for _, cr in ipairs(drawn_clip_rects) do
+                    if not (cr.x + cr.w < mx0 or cr.x > mx1 or cr.y + cr.h < my0 or cr.y > my1) then
+                        KTimeline.selected_clip_ids[cr.id] = true
+                        if not first_id then
+                            first_id = cr.id
+                            first_ti = cr.track_idx
+                        end
+                    end
+                end
+                if first_id then
+                    KTimeline.selected_clip_id = KTimeline.selected_clip_id or first_id
+                    if first_ti then KTimeline.selected_track_idx = first_ti end
+                    KTimeline.selected_scope = "clip"
+                    state.selected_fx_id = nil
+                end
+            elseif not mq.additive then
+                KTimeline.selected_clip_ids = {}
+                KTimeline.selected_clip_id = nil
+            end
+            KTimeline._marquee = nil
+        end
     end
 
     -- Audio Tracks
@@ -1983,7 +2664,23 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
         local dg = KTimeline.drag
         if UI.down then
             if dg.mode == "scrub" then
-                dispatch("playback.seek", x_to_frame(UI.mx, lane_x))
+                dispatch("playback.seek", pc_time_offset + x_to_frame(UI.mx, lane_x))
+            elseif dg.mode == "move" and dg.multi_items then
+                local df = math.floor((UI.mx - dg.start_mx) / math.max(0.05, KTimeline.px_per_frame) + 0.5)
+                df = math.max(-(dg.min_orig_start or 0), df)
+                local raw_s = math.max(0, dg.orig_start + df)
+                local targets = collect_snap_targets(nle, cur_f, dg.sel_set or dg.clip_id)
+                local snapped_s, sf = apply_snap(raw_s, targets, snap_tol)
+                local final_df = math.max(-(dg.min_orig_start or 0), snapped_s - dg.orig_start)
+                dg.delta_frames = final_df
+                dg.preview_start = dg.orig_start + final_df
+                dg.snap_frame = sf
+                for _, it in ipairs(dg.multi_items) do
+                    if it.clip then
+                        it.clip.timeline_start = math.max(0, it.orig_start + final_df)
+                        apply_clip_kf_shift(it.clip, it.orig_kf_frames, final_df)
+                    end
+                end
             elseif dg.mode == "move" or dg.mode == "slide" then
                 local df = math.floor((UI.mx - dg.start_mx) / math.max(0.05, KTimeline.px_per_frame) + 0.5)
                 local raw_s = math.max(0, dg.orig_start + df)
@@ -1991,6 +2688,14 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
                 local snapped_s, sf = apply_snap(raw_s, targets, snap_tol)
                 dg.preview_start = snapped_s
                 dg.snap_frame = sf
+            elseif dg.mode == "fade_in" and dg.clip then
+                local df = math.floor((UI.mx - dg.start_mx) / math.max(0.05, KTimeline.px_per_frame) + 0.5)
+                dg.preview_fade = clamp(dg.orig_fade + df, 0, dg.max_fade or 0)
+                dg.clip.fade_in = dg.preview_fade
+            elseif dg.mode == "fade_out" and dg.clip then
+                local df = math.floor((dg.start_mx - UI.mx) / math.max(0.05, KTimeline.px_per_frame) + 0.5)
+                dg.preview_fade = clamp(dg.orig_fade + df, 0, dg.max_fade or 0)
+                dg.clip.fade_out = dg.preview_fade
             elseif dg.mode == "trim_in" then
                 local df = math.floor((UI.mx - dg.start_mx) / math.max(0.05, KTimeline.px_per_frame) + 0.5)
                 local max_d = math.max(0, dg.orig_out - dg.orig_in - 1)
@@ -2043,8 +2748,18 @@ function KTimeline.draw(x, y, w, h, state, dispatch)
             end
         else
             -- Commit atomically via Rust `ds_nle_command_json` or `nle.commit_live`!
-            if dg.mode == "move" and dg.preview_start ~= dg.orig_start then
+            if dg.mode == "move" and dg.multi_items then
+                if (dg.delta_frames and dg.delta_frames ~= 0) or dg.did_alt_clone then
+                    dispatch("nle.commit_live")
+                end
+            elseif dg.mode == "move" and dg.preview_start ~= dg.orig_start then
                 dispatch("nle.command", { op = "move", track_id = dg.track_id, clip_id = dg.clip_id, new_start = dg.preview_start })
+            elseif (dg.mode == "fade_in" or dg.mode == "fade_out") and dg.clip then
+                if dg.preview_fade ~= dg.orig_fade then
+                    if dg.mode == "fade_in" then dg.clip.fade_in = dg.preview_fade
+                    else dg.clip.fade_out = dg.preview_fade end
+                    dispatch("nle.commit_live")
+                end
             elseif dg.mode == "roll" and dg.roll_delta ~= 0 and dg.left_clip_id and dg.right_clip_id then
                 dispatch("nle.command", {
                     op = "roll", track_id = dg.track_id,

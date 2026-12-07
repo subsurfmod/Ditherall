@@ -237,6 +237,7 @@ local EFFECT_SEARCH_TAGS = {
     ChromaticAberration = "chromatic aberration rgb split lens fringe analog color bleed prism",
     GlitchSlice         = "glitch slice tear digital corrupt databend shift",
     AdvancedGlitch      = "glitch cyberpunk signal injection macroblock datamosh overload blackout disintegrate reveal hud corrupt fragment packet loss static desync spectral bit damage raster",
+    Blackwall           = "blackwall gateway cyberpunk 2077 canto songbird kiroshi prism crimson plasma fire neural breach silhouette corruption firewall spires magenta",
     VhsWarp             = "vhs analog color bleed tape tracking wobble static noise retro video",
     VhsOverlay          = "vhs overlay osd camcorder vcr timestamp date rec play timecode battery viewfinder retro tape",
     ScreenShake         = "screen shake camera skew shear wobble handheld earthquake impact rolling shutter motion blur tilt",
@@ -1309,11 +1310,23 @@ end
 -- Popover 3: Layer Kind Picker (Image Workspace)
 -- ---------------------------------------------------------------------------
 
+local VIDEO_LAYER_PICKER_ITEMS = {
+    { kind = "adjustment", label = "Adjustment", desc = "Applies effects to all tracks below",             badge = "FX" },
+    { kind = "text",       label = "Text",       desc = "Editable title / typography clip",                badge = "TYPE" },
+    { kind = "solid",      label = "Solid",      desc = "Flat matte color clip",                           badge = "FILL" },
+    { kind = "gradient",   label = "Gradient",   desc = "Linear / radial color gradient clip",             badge = "GRAD" },
+    { kind = "shape",      label = "Shape",      desc = "Procedural geometric shape clip",                 badge = "VEC" },
+    { kind = "generator",  label = "Generator",   desc = "Procedural pattern / noise / orb clip",           badge = "PROC" },
+    { kind = "null",       label = "Null Object", desc = "Invisible transform carrier for parenting clips", badge = "NULL" },
+    { kind = "image",      label = "Image",       desc = "Import image file onto timeline",                 badge = "FILE" },
+}
+
 function Popovers.open_layer_picker(anchor, state)
+    local is_vid = (state and state.workspace_tab == "video")
     activate_popover({
         kind = "layer_picker",
         anchor = clone_anchor(anchor),
-        _item_count = #LAYER_PICKER_ITEMS,
+        _item_count = is_vid and #VIDEO_LAYER_PICKER_ITEMS or #LAYER_PICKER_ITEMS,
     })
 end
 
@@ -1334,9 +1347,12 @@ local function draw_layer_picker(p, px, py, pw, ph, state, dispatch)
     local f_xs = UI.fonts.xs
     local f_sm = UI.fonts.sm
 
+    local is_vid = (state and state.workspace_tab == "video")
+    local items = is_vid and VIDEO_LAYER_PICKER_ITEMS or LAYER_PICKER_ITEMS
+
     love.graphics.setFont(f_sm)
     UI.set_color(UI.theme.text)
-    love.graphics.print(UI.truncate(f_sm, "ADD LAYER", math.max(0, iw - 26)), px + pad, iy + 1)
+    love.graphics.print(UI.truncate(f_sm, is_vid and "ADD LAYER CLIP" or "ADD LAYER", math.max(0, iw - 26)), px + pad, iy + 1)
     if UI.button("pop_lyr_close", "X", px + pw - pad - 22, iy - 1, 22, 20, { ghost = true, font = f_xs, align = "center", tooltip = "Close (Esc)" }) then
         Popovers.close()
         return
@@ -1358,12 +1374,12 @@ local function draw_layer_picker(p, px, py, pw, ph, state, dispatch)
     UI.dotted_hline(px + pad, iy, iw)
     iy = iy + 6
 
-    p._item_count = #LAYER_PICKER_ITEMS
-    p.selected_idx = clamp(p.selected_idx or 1, 1, #LAYER_PICKER_ITEMS)
+    p._item_count = #items
+    p.selected_idx = clamp(p.selected_idx or 1, 1, #items)
 
     if p._commit_requested then
         p._commit_requested = false
-        commit_layer_picker_item(p, LAYER_PICKER_ITEMS[p.selected_idx], dispatch)
+        commit_layer_picker_item(p, items[p.selected_idx], dispatch)
         return
     end
 
@@ -1372,7 +1388,7 @@ local function draw_layer_picker(p, px, py, pw, ph, state, dispatch)
     local list_w = iw
     local list_h = math.max(24, (py + ph - pad) - list_y)
     local row_h = 38
-    local total_h = #LAYER_PICKER_ITEMS * (row_h + 4)
+    local total_h = #items * (row_h + 4)
     local need_sb = total_h > list_h
     local row_w = need_sb and (list_w - 9) or list_w
 
@@ -1394,7 +1410,7 @@ local function draw_layer_picker(p, px, py, pw, ph, state, dispatch)
     local cy = list_y - p.scroll
     local clicked = nil
 
-    for idx, item in ipairs(LAYER_PICKER_ITEMS) do
+    for idx, item in ipairs(items) do
         if cy + row_h >= list_y and cy <= list_y + list_h then
             local is_sel = (idx == p.selected_idx)
             local hov = UI.in_rect(list_x, cy, row_w, row_h) and UI.active_id == nil

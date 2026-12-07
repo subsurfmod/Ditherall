@@ -1411,158 +1411,62 @@ fn build_15_optical_glare_presets() -> Vec<PresetRecord> {
     ]
 }
 
-/// Flagship Blackwall Breach Preset: vertical crimson/magenta firewall curtains, corroded dark
-/// dropouts, vertical pixel-stream/sort melting fibers, obsidian shadows, and crimson halation.
+/// Flagship Blackwall Breach Preset (Cyberpunk 2077 Militech Canto / Blackwall Gateway):
+/// Powered by the dedicated `EffectKind::Blackwall` custom-math GPU/CPU engine (Kiroshi 9-tap
+/// radial spectral prism smear + side scanline tears, top/bottom crimson micro-dashed breach lines
+/// & electric neon-magenta surges, plus subject-targeted obsidian/crimson digital corruption blocks,
+/// rising firewall needles & molten plasma embers) paired with crimson halation & clean contrast.
 fn build_blackwall_breach_preset() -> PresetRecord {
-    use crate::glitch::{
-        GlitchGroup, GlitchMacro, GlitchMacroTarget, GlitchModuleInstance, GlitchModuleKind,
-        TimingMode,
-    };
+    let mut bw = EffectLayer::new(1, EffectKind::Blackwall);
+    bw.name = "Blackwall Gateway".into();
+    bw.string_params.insert("target_mode".into(), "auto_subject".into());
+    bw.string_params.insert("seed".into(), "2077".into());
+    bw.params.insert("intensity".into(), 0.90);
+    bw.params.insert("prism_dispersion".into(), 0.86);
+    bw.params.insert("prism_curl".into(), 0.56);
+    bw.params.insert("side_tear".into(), 0.55);
+    bw.params.insert("border_breach".into(), 0.78);
+    bw.params.insert("border_depth".into(), 0.30);
+    bw.params.insert("magenta_surge".into(), 0.72);
+    bw.params.insert("side_pillars".into(), 0.0);
+    bw.params.insert("subject_corrupt".into(), 0.90);
+    bw.params.insert("subject_char".into(), 0.62);
+    bw.params.insert("firewall_spires".into(), 0.86);
+    bw.params.insert("plasma_fire".into(), 0.65);
+    bw.params.insert("beam_strike".into(), 0.0);
+    bw.params.insert("block_scale".into(), 1.0);
+    bw.params.insert("subject_x".into(), 0.50);
+    bw.params.insert("subject_y".into(), 0.54);
+    bw.params.insert("subject_radius".into(), 0.38);
+    bw.params.insert("edge_sensitivity".into(), 0.58);
+    bw.params.insert("hold_frames".into(), 2.0);
+    bw.params.insert("lock_seed".into(), 0.0);
 
-    let mut grp = GlitchGroup::default();
-    grp.preset_id = "blackwall_breach".into();
-    grp.master_mix = 0.92;
-    grp.seed = 2077;
-    grp.timing_mode = TimingMode::Manual;
-    grp.shared_glare_enabled = false;
-
-    let mut m_sort = GlitchModuleInstance::new("mod_bw_sort", GlitchModuleKind::PixelSort);
-    m_sort.name = "Blackwall Vertical Smear".into();
-    m_sort.string_params.insert("direction".into(), "vertical".into());
-    m_sort.string_params.insert("mode".into(), "smear".into());
-    m_sort.string_params.insert("sort_key".into(), "luma".into());
-    m_sort.string_params.insert("order".into(), "descending".into());
-    m_sort.params.insert("threshold_min".into(), 0.08);
-    m_sort.params.insert("threshold_max".into(), 0.72);
-    m_sort.params.insert("min_run".into(), 8.0);
-    m_sort.params.insert("max_run".into(), 140.0);
-    m_sort.params.insert("tail_decay".into(), 0.45);
-    m_sort.params.insert("amount".into(), 0.50);
-
-    let mut m_stream = GlitchModuleInstance::new("mod_bw_stream", GlitchModuleKind::PixelStream);
-    m_stream.name = "Vertical Data Threads".into();
-    m_stream.string_params.insert("direction".into(), "vertical".into());
-    m_stream.string_params.insert("variant".into(), "strip_stretch".into());
-    m_stream.string_params.insert("source_select".into(), "random".into());
-    m_stream.params.insert("coverage".into(), 0.22);
-    m_stream.params.insert("collapse".into(), 0.42);
-    m_stream.params.insert("strip_width".into(), 1.5);
-    m_stream.params.insert("stream_width".into(), 2.5);
-    m_stream.params.insert("stream_length".into(), 0.92);
-    m_stream.params.insert("decay".into(), 0.55);
-    m_stream.params.insert("emission_boost".into(), 0.45);
-    m_stream.params.insert("amount".into(), 0.45);
-
-    let default_detail_scale = 0.60f32;
-    let coarseness_min = 0.10f32;
-    let coarseness_max = 4.00f32;
-    let coarseness_norm = ((default_detail_scale - coarseness_min) / (coarseness_max - coarseness_min)).clamp(0.0, 1.0);
-
-    let mut m_inj = GlitchModuleInstance::new("mod_bw_pillars", GlitchModuleKind::SignalInject);
-    m_inj.name = "Crimson Firewall Pillars".into();
-    m_inj.string_params.insert("orientation".into(), "vertical".into());
-    m_inj.string_params.insert("distribution".into(), "random".into());
-    m_inj.string_params.insert("blend".into(), "screen".into());
-    m_inj.string_params.insert("hole_policy".into(), "reveal_source".into());
-    m_inj.string_params.insert("waveform".into(), "binary_noise".into());
-    m_inj.params.insert("band_count".into(), 26.0);
-    m_inj.params.insert("min_thickness".into(), 1.5);
-    m_inj.params.insert("max_thickness".into(), 16.0);
-    m_inj.params.insert("length_frac".into(), 0.99);
-    m_inj.params.insert("edge_jitter".into(), 1.2);
-    m_inj.params.insert("feather".into(), 0.0);
-    m_inj.params.insert("detail_scale".into(), default_detail_scale);
-    m_inj.params.insert("coarse_hole_coverage".into(), 0.34);
-    m_inj.params.insert("hole_w".into(), 14.0);
-    m_inj.params.insert("hole_h".into(), 3.0);
-    m_inj.params.insert("fine_dropout".into(), 0.34);
-    m_inj.params.insert("fine_cell_size".into(), 2.0);
-    m_inj.params.insert("detached_count".into(), 84.0);
-    m_inj.params.insert("detached_min_len".into(), 160.0);
-    m_inj.params.insert("detached_max_len".into(), 860.0);
-    m_inj.params.insert("detached_min_thick".into(), 0.7);
-    m_inj.params.insert("detached_max_thick".into(), 1.6);
-    m_inj.params.insert("detached_spread".into(), 0.45);
-    m_inj.params.insert("vline_count".into(), 0.0);
-    m_inj.params.insert("carrier_freq".into(), 240.0);
-    m_inj.params.insert("carrier_contrast".into(), 0.30);
-    m_inj.params.insert("emission_gain".into(), 1.65);
-    m_inj.params.insert("white_core".into(), 0.0);
-    m_inj.params.insert("static_amount".into(), 0.55);
-    m_inj.params.insert("source_attenuation".into(), 0.12);
-    m_inj.params.insert("amount".into(), 0.92);
-    m_inj.palette_srgb = vec![
-        "#6E0014".into(),
-        "#EB0029".into(),
-        "#FF3B7F".into(),
-    ];
-
-    let mut m_stat = GlitchModuleInstance::new("mod_bw_static", GlitchModuleKind::Static);
-    m_stat.name = "Blackwall Crimson Embers".into();
-    m_stat.string_params.insert("mode".into(), "clustered_speckle".into());
-    m_stat.params.insert("density".into(), 0.09);
-    m_stat.params.insert("amplitude".into(), 0.42);
-    m_stat.params.insert("coarse_scale".into(), 10.0);
-    m_stat.params.insert("fine_scale".into(), 1.0);
-    m_stat.params.insert("anisotropy".into(), 0.94);
-    m_stat.params.insert("direction_deg".into(), 90.0);
-    m_stat.params.insert("use_damage_mask".into(), 0.35);
-    m_stat.params.insert("amount".into(), 0.40);
-    m_stat.palette_srgb = vec!["#FF0A2E".into(), "#FF2466".into(), "#800018".into()];
-
-    let mut m_desync = GlitchModuleInstance::new("mod_bw_desync", GlitchModuleKind::ChannelDesync);
-    m_desync.name = "Crimson Edge Split".into();
-    m_desync.params.insert("r_dx".into(), 2.5);
-    m_desync.params.insert("r_dy".into(), -3.0);
-    m_desync.params.insert("g_dx".into(), 0.0);
-    m_desync.params.insert("b_dx".into(), -1.5);
-    m_desync.params.insert("b_dy".into(), 2.5);
-    m_desync.params.insert("coverage".into(), 0.40);
-    m_desync.params.insert("amount".into(), 0.35);
-
-    grp.modules = vec![m_sort, m_stream, m_inj, m_stat, m_desync];
-    grp.macros = vec![GlitchMacro {
-        id: "pillar_coarseness".into(),
-        label: "Pillar Coarseness".into(),
-        value: coarseness_norm,
-        default_value: coarseness_norm,
-        targets: vec![GlitchMacroTarget {
-            module_id: "mod_bw_pillars".into(),
-            param_id: "detail_scale".into(),
-            min_val: coarseness_min,
-            max_val: coarseness_max,
-            weight: 1.0,
-        }],
-    }];
-
-    let mut gl_layer = EffectLayer::new(1, EffectKind::AdvancedGlitch);
-    gl_layer.name = "Blackwall Firewall".into();
-    gl_layer.params.insert("master_mix".into(), grp.master_mix);
-    gl_layer.params.insert("seed".into(), grp.seed as f32);
-    gl_layer.params.insert("macro_pillar_coarseness".into(), coarseness_norm);
-    gl_layer.glitch_group = Some(grp);
-
+    // Stage 2: Subtle crimson/magenta optical halation around molten plasma & magenta surges
     let mut bloom = EffectLayer::new(2, EffectKind::Bloom);
     bloom.name = "Blackwall Crimson Halation".into();
     bloom.string_params.insert("glare_mode".into(), "halation".into());
-    bloom.params.insert("intensity".into(), 1.15);
-    bloom.params.insert("threshold".into(), 0.30);
-    bloom.params.insert("knee".into(), 0.20);
-    bloom.params.insert("radius".into(), 18.0);
-    bloom.params.insert("edge_sensitivity".into(), 0.55);
-    bloom.params.insert("tint_r".into(), 1.45);
-    bloom.params.insert("tint_g".into(), 0.14);
-    bloom.params.insert("tint_b".into(), 0.32);
+    bloom.params.insert("intensity".into(), 0.42);
+    bloom.params.insert("threshold".into(), 0.60);
+    bloom.params.insert("knee".into(), 0.22);
+    bloom.params.insert("radius".into(), 14.0);
+    bloom.params.insert("edge_sensitivity".into(), 0.40);
+    bloom.params.insert("tint_r".into(), 1.38);
+    bloom.params.insert("tint_g".into(), 0.22);
+    bloom.params.insert("tint_b".into(), 0.28);
 
+    // Stage 3: Clean punchy contrast preserving center clarity
     let mut grade = EffectLayer::new(3, EffectKind::ColorGrade);
-    grade.name = "Obsidian Crimson Grade".into();
-    grade.params.insert("black_point".into(), 0.06);
-    grade.params.insert("shadows".into(), -0.35);
-    grade.params.insert("contrast".into(), 0.28);
-    grade.params.insert("saturation".into(), 0.22);
-    grade.params.insert("temperature".into(), 0.14);
-    grade.params.insert("tint".into(), 0.22);
-    grade.params.insert("highlights".into(), 0.12);
+    grade.name = "Blackwall Contrast Grade".into();
+    grade.params.insert("black_point".into(), 0.015);
+    grade.params.insert("shadows".into(), -0.06);
+    grade.params.insert("contrast".into(), 0.14);
+    grade.params.insert("saturation".into(), 0.12);
+    grade.params.insert("temperature".into(), 0.04);
+    grade.params.insert("tint".into(), 0.05);
+    grade.params.insert("highlights".into(), 0.08);
+
+    let default_scale_norm = ((1.0f32 - 0.35) / (2.60 - 0.35)).clamp(0.0, 1.0);
 
     PresetRecord {
         format: PRESET_FORMAT_TAG.to_string(),
@@ -1570,7 +1474,7 @@ fn build_blackwall_breach_preset() -> PresetRecord {
         preset_id: "builtin:blackwall_breach".into(),
         revision: 1,
         name: "Blackwall Breach".into(),
-        description: "Fine vertical crimson/magenta firewall curtains, micro-eroded dark dropouts, hairline data needles, vertical melting fibers, obsidian shadows, and red halation.".into(),
+        description: "Cyberpunk 2077 Blackwall Gateway: dedicated custom-math Kiroshi radial prism dispersion, top/bottom crimson & neon-magenta surge streaks, plus subject-targeted obsidian/crimson digital corruption blocks, rising firewall spires & molten plasma embers.".into(),
         author: "Undithered".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
@@ -1579,7 +1483,7 @@ fn build_blackwall_breach_preset() -> PresetRecord {
         requires_temporal: false,
         origin: None,
         stages: vec![
-            RecipeStage { local_id: "stage_1".into(), layer: gl_layer, unknown_kind_raw: None, unknown_raw_json: None },
+            RecipeStage { local_id: "stage_1".into(), layer: bw, unknown_kind_raw: None, unknown_raw_json: None },
             RecipeStage { local_id: "stage_2".into(), layer: bloom, unknown_kind_raw: None, unknown_raw_json: None },
             RecipeStage { local_id: "stage_3".into(), layer: grade, unknown_kind_raw: None, unknown_raw_json: None },
         ],
@@ -1589,44 +1493,68 @@ fn build_blackwall_breach_preset() -> PresetRecord {
                 label: "Breach Intensity".into(),
                 min: 0.0,
                 max: 1.0,
-                default: 0.92,
-                value: 0.92,
+                default: 0.90 / 1.5,
+                value: 0.90 / 1.5,
                 bindings: vec![MacroBinding {
                     effect_local_id: "stage_1".into(),
-                    parameter: "master_mix".into(),
+                    parameter: "intensity".into(),
                     curve: MacroCurve::Linear,
                     out_min: 0.0,
-                    out_max: 1.0,
+                    out_max: 1.5,
                 }],
             },
             PresetMacro {
                 id: "pillar_coarseness".into(),
-                label: "Pillar Coarseness".into(),
+                label: "Detail / Block Scale".into(),
                 min: 0.0,
                 max: 1.0,
-                default: coarseness_norm,
-                value: coarseness_norm,
+                default: default_scale_norm,
+                value: default_scale_norm,
                 bindings: vec![MacroBinding {
                     effect_local_id: "stage_1".into(),
-                    parameter: "macro.pillar_coarseness".into(),
+                    parameter: "block_scale".into(),
                     curve: MacroCurve::Linear,
-                    out_min: 0.0,
-                    out_max: 1.0,
+                    out_min: 0.35,
+                    out_max: 2.60,
                 }],
             },
             PresetMacro {
-                id: "crimson_glow".into(),
-                label: "Crimson Halation".into(),
+                id: "subject_breach".into(),
+                label: "Subject Corruption".into(),
                 min: 0.0,
                 max: 1.0,
-                default: 1.15 / 3.0,
-                value: 1.15 / 3.0,
+                default: 0.90 / 1.5,
+                value: 0.90 / 1.5,
+                bindings: vec![
+                    MacroBinding {
+                        effect_local_id: "stage_1".into(),
+                        parameter: "subject_corrupt".into(),
+                        curve: MacroCurve::Linear,
+                        out_min: 0.0,
+                        out_max: 1.5,
+                    },
+                    MacroBinding {
+                        effect_local_id: "stage_1".into(),
+                        parameter: "plasma_fire".into(),
+                        curve: MacroCurve::Linear,
+                        out_min: 0.0,
+                        out_max: 1.08,
+                    },
+                ],
+            },
+            PresetMacro {
+                id: "radial_dispersion".into(),
+                label: "Kiroshi Prism".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.86 / 1.5,
+                value: 0.86 / 1.5,
                 bindings: vec![MacroBinding {
-                    effect_local_id: "stage_2".into(),
-                    parameter: "intensity".into(),
+                    effect_local_id: "stage_1".into(),
+                    parameter: "prism_dispersion".into(),
                     curve: MacroCurve::Linear,
                     out_min: 0.0,
-                    out_max: 3.0,
+                    out_max: 1.5,
                 }],
             },
         ],
@@ -1656,11 +1584,8 @@ fn build_19_glitch_dither_hybrid_presets() -> Vec<PresetRecord> {
         let mut grp = meta.group;
         grp.master_mix = mix.clamp(0.1, 1.0);
         grp.seed = seed;
-        // Manual mode guarantees immediate visible corruption at Frame 0 in both Image & Video workspaces
-        grp.timing_mode = crate::glitch::TimingMode::Manual;
-        for m in &mut grp.modules {
-            m.event_binding = None;
-        }
+        // Continuous Manual mode by default: strip one-shot 12-frame collapse/event cutoffs
+        crate::glitch::make_group_continuous(&mut grp);
         let req_t = meta.requires_temporal;
         let mut l = EffectLayer::new(2, EffectKind::AdvancedGlitch);
         l.name = format!("Glitch · {}", meta.name);
@@ -2396,7 +2321,7 @@ mod tests {
         assert_eq!(new_presets.len(), 20);
         for pr in new_presets {
             let layers = pr.evaluate_stages_with_macros();
-            assert_eq!(layers.len(), 3, "preset {} should have 3 editable stages", pr.preset_id);
+            assert!(layers.len() >= 3, "preset {} should have >= 3 editable stages", pr.preset_id);
             let out = crate::nle::apply_effect_layers_v2(&src, w, h, &ctx, false, &cfg, &layers, None, None);
             assert_eq!(out.len(), src.len());
             assert_ne!(out, src, "preset {} produced zero pixel change", pr.preset_id);

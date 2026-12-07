@@ -102,6 +102,12 @@ ffi.cdef[[
     char* ds_get_preferences_json(DitherEngine* engine);
     char* ds_set_preferences_json(DitherEngine* engine, const char* prefs_json);
     char* ds_reset_preferences_category(DitherEngine* engine, const char* cat);
+    char* ds_export_preferences_to(DitherEngine* engine, const char* path);
+    char* ds_import_preferences_from(DitherEngine* engine, const char* path);
+    int ds_mix_audio_samples(DitherEngine* engine, int64_t start_sample, uint32_t num_samples, uint32_t sample_rate, float* out_f32, float* out_peak_l, float* out_peak_r);
+    int ds_generate_test_tone(uint32_t sample_rate, float* out_f32, uint32_t num_samples);
+    char* ds_get_cache_stats_json(DitherEngine* engine);
+    char* ds_purge_caches(DitherEngine* engine, const char* which);
     char* ds_get_gpu_info_json(DitherEngine* engine);
     char* ds_rescan_gpu_json(DitherEngine* engine);
     char* ds_composition_command_json(DitherEngine* engine, const char* cmd_json);
@@ -943,8 +949,13 @@ function Bridge:get_preferences()
 end
 
 function Bridge:set_preferences(prefs_tbl)
-    if type(prefs_tbl) == "table" and type(prefs_tbl.shortcuts) == "table" and type(prefs_tbl.shortcuts.custom_bindings) == "table" then
-        json.object(prefs_tbl.shortcuts.custom_bindings)
+    if type(prefs_tbl) == "table" then
+        if type(prefs_tbl.shortcuts) == "table" and type(prefs_tbl.shortcuts.custom_bindings) == "table" then
+            json.object(prefs_tbl.shortcuts.custom_bindings)
+        end
+        if type(prefs_tbl.appearance) == "table" and type(prefs_tbl.appearance.clip_colors) == "table" then
+            json.object(prefs_tbl.appearance.clip_colors)
+        end
     end
     local payload, enc_err = safe_encode_obj(prefs_tbl)
     if not payload then return { ok = false, error = "Encode error: " .. tostring(enc_err) } end
@@ -953,6 +964,44 @@ end
 
 function Bridge:reset_preferences_category(cat)
     return take_json(C.ds_reset_preferences_category(self.ptr, cat or "all"))
+end
+
+function Bridge:export_preferences_to(path)
+    return take_json(C.ds_export_preferences_to(self.ptr, path or ""))
+end
+
+function Bridge:import_preferences_from(path)
+    return take_json(C.ds_import_preferences_from(self.ptr, path or ""))
+end
+
+function Bridge:mix_audio_samples(start_sample, num_samples, sample_rate, out_f32, out_peak_l, out_peak_r)
+    return tonumber(C.ds_mix_audio_samples(
+        self.ptr,
+        ffi.cast("int64_t", math.floor(start_sample or 0)),
+        math.max(0, math.floor(num_samples or 0)),
+        math.max(8000, math.floor(sample_rate or 48000)),
+        out_f32,
+        out_peak_l,
+        out_peak_r
+    )) or 0
+end
+
+function Bridge:generate_test_tone(sample_rate, out_f32, num_samples)
+    return tonumber(C.ds_generate_test_tone(
+        math.max(8000, math.floor(sample_rate or 48000)),
+        out_f32,
+        math.max(0, math.floor(num_samples or 0))
+    )) or 0
+end
+
+function Bridge:get_cache_stats()
+    local ok, res = pcall(function() return take_json(C.ds_get_cache_stats_json(self.ptr)) end)
+    return (ok and res) or {}
+end
+
+function Bridge:purge_caches(which)
+    local ok, res = pcall(function() return take_json(C.ds_purge_caches(self.ptr, which or "ram")) end)
+    return (ok and res) or { ok = false }
 end
 
 function Bridge:get_gpu_info()

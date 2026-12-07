@@ -8,13 +8,22 @@ local Dialogs = require("lib.dialogs")
 local Deliver = {}
 
 Deliver.open = false
-Deliver.mode = "image" -- "image" | "loop" | "video"
+Deliver.mode = "image" -- "image" | "loop" | "video" | "precomp"
 Deliver.img_fmt = "png" -- "png" | "jpeg" | "webp"
 Deliver.img_quality = 92
 Deliver.img_flatten = false
 Deliver.img_bg = { 0, 0, 0 }
 Deliver.loop_profile = "gif_loop" -- "gif_loop" | "webp_loop" | "web_h264" | "high444_h264" | "png_sequence"
 Deliver.vid_profile = "web_h264"  -- "web_h264" | "high444_h264" | "pixel_perfect_master_ffv1" | "png_sequence" | "audio_wav_only"
+Deliver.precomp_profile = "web_h264"
+Deliver.precomp_selected = {} -- { [clip_id] = true }
+Deliver.precomp_use_range = false
+Deliver.precomp_start = 0
+Deliver.precomp_end = 0
+Deliver.precomp_fps = 0 -- 0 = Sequence FPS
+Deliver.precomp_hw = "auto" -- "auto" | "cpu"
+Deliver.precomp_keep_audio = false
+Deliver._last_single_pc_id = nil
 Deliver.crf = 18
 Deliver.keep_audio = true
 Deliver.use_work_area = false
@@ -54,6 +63,71 @@ local VID_PROFILES = {
     { value = "png_sequence",              label = "PNG Sequence RGBA",  ext = "png" },
     { value = "audio_wav_only",            label = "Audio Mixdown WAV",  ext = "wav" },
 }
+
+local PRECOMP_PROFILES = {
+    { value = "web_h264",                  label = "Web H.264 (4:2:0)",  ext = "mp4" },
+    { value = "high444_h264",              label = "Sharp Lines (4:4:4)",ext = "mp4" },
+    { value = "pixel_perfect_master_ffv1", label = "FFV1 Lossless MKV",  ext = "mkv" },
+    { value = "png_sequence",              label = "PNG Sequence RGBA",  ext = "png" },
+    { value = "gif_loop",                  label = "Animated GIF",       ext = "gif" },
+    { value = "webp_loop",                 label = "Animated WebP",      ext = "webp" },
+    { value = "audio_wav_only",            label = "Audio Mixdown WAV",  ext = "wav" },
+}
+
+local function precomp_clip_dur(c)
+    local raw = math.max(1, (tonumber(c.out_frame) or 0) - (tonumber(c.in_frame) or 0))
+    local spd = math.max(0.01, tonumber(c.speed) or 1.0)
+    return math.max(1, math.floor(raw / spd + 0.5))
+end
+
+local function precomp_nested_stats(tracks)
+    local max_end = 0
+    local clip_count = 0
+    local track_count = (type(tracks) == "table") and #tracks or 0
+    for _, tr in ipairs(tracks or {}) do
+        for _, c in ipairs(tr.clips or {}) do
+            clip_count = clip_count + 1
+            local e = (tonumber(c.timeline_start) or 0) + precomp_clip_dur(c)
+            if e > max_end then max_end = e end
+        end
+    end
+    return max_end, track_count, clip_count
+end
+
+local function collect_precomps(nle)
+    local out = {}
+    local function walk(tracks, prefix)
+        for _, tr in ipairs(tracks or {}) do
+            for _, c in ipairs(tr.clips or {}) do
+                local is_pc = (c.clip_kind == "precomp") or (type(c.nested_tracks) == "table" and #c.nested_tracks > 0)
+                if is_pc and c.id then
+                    local max_end, tc, cc = precomp_nested_stats(c.nested_tracks)
+                    local clip_span = math.max(0, (tonumber(c.out_frame) or 0) - (tonumber(c.in_frame) or 0))
+                    local dur = math.max(1, max_end, clip_span)
+                    local cname = (c.name and c.name ~= "") and tostring(c.name) or ("Pre-Comp #" .. tostring(c.id))
+                    local path_lbl = prefix and (prefix .. " / " .. cname) or cname
+                    out[#out + 1] = {
+                        id = c.id,
+                        name = cname,
+                        path_label = path_lbl,
+                        is_nested = (prefix ~= nil),
+                        duration = dur,
+                        track_count = tc,
+                        clip_count = cc,
+                        timeline_start = tonumber(c.timeline_start) or 0,
+                    }
+                    if type(c.nested_tracks) == "table" and #c.nested_tracks > 0 then
+                        walk(c.nested_tracks, path_lbl)
+                    end
+                end
+            end
+        end
+    end
+    if nle and type(nle.tracks) == "table" then
+        walk(nle.tracks, nil)
+    end
+    return out
+end
 
 local RES_PRESETS = {
     { value = "native",      label = "Native (Source Resolution)", sub = "1:1" },
@@ -275,6 +349,21 @@ function Deliver.show(state)
     end
 end
 
+function Deliver.open_precomp(clip_id)
+    Deliver.open = true
+    Deliver.mode = "precomp"
+    Deliver.last_export_msg = nil
+    Deliver.spec_scroll = 0
+    Deliver.queue_scroll = 0
+    Deliver.detail_scroll = 0
+    Deliver.precomp_selected = {}
+    if clip_id and tonumber(clip_id) and tonumber(clip_id) > 0 then
+        Deliver.precomp_selected[tonumber(clip_id)] = true
+    end
+    Deliver.precomp_use_range = false
+    Deliver._last_single_pc_id = nil
+end
+
 function Deliver.close()
     Deliver.open = false
 end
@@ -353,10 +442,15 @@ function Deliver.draw(W, H, state, dispatch)
     UI.dotted_hline(mx, my + 40, mw)
 
     -- Mode selector tabs (wraps cleanly at 200% scale / narrow windows)
+    local all_precomps = collect_precomps(state.nle)
+    local pc_tab_lbl = (#all_precomps > 0)
+        and string.format("Pre-Comps (%d)", #all_precomps)
+        or "Pre-Comps"
     local mode_tabs = {
-        { id = "image", label = (mw < 690) and "Still Image" or "Image Still (PNG / JPEG / WebP)" },
-        { id = "loop",  label = (mw < 690) and "Seamless Loop" or "Seamless Loop (0..N-1)" },
-        { id = "video", label = (mw < 690) and "Video Sequence" or "Video Sequence (Multi-Track)" },
+        { id = "image",   label = (mw < 690) and "Still Image" or "Image Still (PNG / JPEG / WebP)" },
+        { id = "loop",    label = (mw < 690) and "Seamless Loop" or "Seamless Loop (0..N-1)" },
+        { id = "video",   label = (mw < 690) and "Video Sequence" or "Video Sequence (Multi-Track)" },
+        { id = "precomp", label = pc_tab_lbl },
     }
     local tx = mx + 14
     local ty = my + 47
@@ -717,6 +811,247 @@ function Deliver.draw(W, H, state, dispatch)
         end
         ly = ly + 38
 
+    elseif Deliver.mode == "precomp" then
+        -- Isolated Pre-Comp Single & Batch Export (ignores all outer tracks, outer Adj. layers & outer Master FX)
+        if #all_precomps == 0 then
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text_dim)
+            local empty_pc = "No Pre-Comps in this timeline yet.\n\nSelect one or more clips in the Video Timeline and press Ctrl+Shift+C (or right-click -> Precompose) to create an isolated Pre-Comp. Each Pre-Comp can then be rendered alone or batch-queued here."
+            local _, el = UI.fonts.xs:getWrap(empty_pc, lw)
+            love.graphics.printf(empty_pc, lx, ly + 6, lw, "left")
+            ly = ly + math.max(60, #el * (UI.fonts.xs:getHeight() + 3) + 20)
+        else
+            -- Prune stale IDs and auto-select first Pre-Comp if nothing checked yet
+            local valid_ids = {}
+            local selected_list = {}
+            for _, pc in ipairs(all_precomps) do
+                valid_ids[pc.id] = true
+            end
+            for k in pairs(Deliver.precomp_selected) do
+                if not valid_ids[k] then Deliver.precomp_selected[k] = nil end
+            end
+            for _, pc in ipairs(all_precomps) do
+                if Deliver.precomp_selected[pc.id] then
+                    selected_list[#selected_list + 1] = pc
+                end
+            end
+
+            -- Header row with Select All / None quick buttons
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.accent or UI.theme.text)
+            love.graphics.print(
+                UI.truncate(UI.fonts.xs, string.format("SELECT PRE-COMPS (%d/%d)", #selected_list, #all_precomps), math.max(40, lw - 106)),
+                lx, ly + 4
+            )
+            if UI.button("del_pc_all", "All", lx + lw - 96, ly, 44, 21, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Select all Pre-Comps for batch export" }) then
+                for _, pc in ipairs(all_precomps) do Deliver.precomp_selected[pc.id] = true end
+            end
+            if UI.button("del_pc_none", "None", lx + lw - 48, ly, 48, 21, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Clear Pre-Comp selection" }) then
+                Deliver.precomp_selected = {}
+            end
+            ly = ly + 25
+
+            -- Pre-Comp checklist rows
+            local row_h = 26
+            for _, pc in ipairs(all_precomps) do
+                local is_chk = (Deliver.precomp_selected[pc.id] == true)
+                local dur_sec = pc.duration / math.max(1, seq_fps)
+                local meta = string.format("%df (%.1fs) · %dT/%dC", pc.duration, dur_sec, pc.track_count, pc.clip_count)
+                local lbl = (is_chk and "[x] " or "[ ] ") .. (pc.is_nested and pc.path_label or pc.name)
+                local meta_w = UI.fonts.xs:getWidth(meta) + 12
+                local hov = UI.in_rect(lx, ly, lw, row_h) and UI.active_id == nil and UI.press_id == nil
+                UI.set_color(is_chk and (UI.theme.accent_bg or UI.theme.surface_active) or (hov and UI.theme.surface_hi or UI.theme.surface))
+                love.graphics.rectangle("fill", lx, ly, lw, row_h)
+                UI.solid_rect_outline(lx, ly, lw, row_h, is_chk and (UI.theme.accent or UI.theme.border_solid) or UI.theme.border_dotted)
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(is_chk and (UI.theme.accent or UI.theme.text) or UI.theme.text)
+                love.graphics.print(UI.truncate(UI.fonts.xs, lbl, math.max(40, lw - meta_w - 10)), lx + 6, ly + 6)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print(meta, lx + lw - meta_w + 4, ly + 6)
+                if hov and UI.pressed then
+                    if is_chk then
+                        Deliver.precomp_selected[pc.id] = nil
+                    else
+                        Deliver.precomp_selected[pc.id] = true
+                    end
+                end
+                ly = ly + row_h + 3
+            end
+            ly = ly + 5
+            UI.dotted_hline(lx, ly, lw)
+            ly = ly + 7
+
+            -- Recompute selected_list after clicks above
+            selected_list = {}
+            for _, pc in ipairs(all_precomps) do
+                if Deliver.precomp_selected[pc.id] then
+                    selected_list[#selected_list + 1] = pc
+                end
+            end
+
+            -- Full Export Controls for single or batch Pre-Comp render
+            local pprof, pch, phh = UI.switcher("del_pc_prof", "Output Format / Profile", PRECOMP_PROFILES, Deliver.precomp_profile, lx, ly, lw)
+            if pch then Deliver.precomp_profile = pprof end
+            ly = ly + phh + 6
+
+            if Deliver.precomp_profile == "web_h264" or Deliver.precomp_profile == "high444_h264" or Deliver.precomp_profile == "webp_loop" then
+                local cv, cch, chh = UI.slider("del_pc_crf", "Encoder Quality (CRF — lower is sharper)", Deliver.crf, 8, 34, lx, ly, lw, { int = true, default = 18 })
+                if cch then Deliver.crf = math.floor(cv) end
+                ly = ly + chh + 6
+            end
+
+            local seq_src_w = nle.width or 1920
+            local seq_src_h = nle.height or 1080
+            local out_w, out_h, scale_desc = seq_src_w, seq_src_h, "Audio Only"
+            local is_audio_only = (Deliver.precomp_profile == "audio_wav_only")
+            if not is_audio_only then
+                local force_even = (Deliver.precomp_profile == "web_h264" or Deliver.precomp_profile == "high444_h264")
+                ly, out_w, out_h, scale_desc = draw_resolution_controls("del_pc", seq_src_w, seq_src_h, force_even, lx, ly, lw)
+            end
+
+            local fps_val, fps_ch, fps_h = UI.slider("del_pc_fps", "FPS Override (0 = Sequence FPS)", Deliver.precomp_fps or 0, 0, 120, lx, ly, lw, { int = true, default = 0, suffix = " fps" })
+            if fps_ch then Deliver.precomp_fps = math.floor(fps_val) end
+            ly = ly + fps_h + 5
+
+            local eff_fps = ((Deliver.precomp_fps or 0) >= 1) and Deliver.precomp_fps or seq_fps
+
+            if Deliver.precomp_profile == "web_h264" then
+                local hwv, hwch, hwh = UI.switcher("del_pc_hw", "H.264 Encoder", {
+                    { value = "auto", label = "Auto (GPU NVENC / CPU)" },
+                    { value = "cpu",  label = "CPU Software (x264)" },
+                }, Deliver.precomp_hw or "auto", lx, ly, lw)
+                if hwch then Deliver.precomp_hw = hwv end
+                ly = ly + hwh + 5
+            end
+
+            if Deliver.precomp_profile ~= "png_sequence" and Deliver.precomp_profile ~= "gif_loop" and Deliver.precomp_profile ~= "webp_loop" then
+                local ka, kch, khh = UI.toggle("del_pc_ka", "Include Internal Clip Audio (outer timeline audio ignored)", Deliver.precomp_keep_audio or is_audio_only, lx, ly, lw)
+                if kch and not is_audio_only then Deliver.precomp_keep_audio = ka end
+                ly = ly + khh + 4
+            end
+
+            -- Per-Pre-Comp Frame Range (single mode) vs automatic full duration (batch mode)
+            local single_pc = (#selected_list == 1) and selected_list[1] or nil
+            local sf, ef = 0, single_pc and single_pc.duration or 0
+            if single_pc then
+                if Deliver._last_single_pc_id ~= single_pc.id then
+                    Deliver._last_single_pc_id = single_pc.id
+                    Deliver.precomp_start = 0
+                    Deliver.precomp_end = single_pc.duration
+                end
+                local ur, urch, urh = UI.toggle("del_pc_rng", "Custom Local Frame Range", Deliver.precomp_use_range, lx, ly, lw)
+                if urch then
+                    Deliver.precomp_use_range = ur
+                    if ur then
+                        Deliver.precomp_start = math.max(0, math.min(Deliver.precomp_start or 0, math.max(0, single_pc.duration - 1)))
+                        Deliver.precomp_end = math.max(Deliver.precomp_start + 1, math.min(Deliver.precomp_end or single_pc.duration, single_pc.duration))
+                    end
+                end
+                ly = ly + urh + 4
+                if Deliver.precomp_use_range then
+                    local max_s = math.max(0, single_pc.duration - 1)
+                    local s_v, s_ch, s_h = UI.slider("del_pc_sf", "Start Frame (Pre-Comp Local)", Deliver.precomp_start or 0, 0, max_s, lx, ly, lw, { int = true, default = 0 })
+                    if s_ch then
+                        Deliver.precomp_start = math.floor(s_v)
+                        if (Deliver.precomp_end or single_pc.duration) <= Deliver.precomp_start then
+                            Deliver.precomp_end = math.min(single_pc.duration, Deliver.precomp_start + 1)
+                        end
+                    end
+                    ly = ly + s_h + 4
+                    local e_v, e_ch, e_h = UI.slider("del_pc_ef", "End Frame (Exclusive)", Deliver.precomp_end or single_pc.duration, math.min(single_pc.duration, (Deliver.precomp_start or 0) + 1), single_pc.duration, lx, ly, lw, { int = true, default = single_pc.duration })
+                    if e_ch then Deliver.precomp_end = math.floor(e_v) end
+                    ly = ly + e_h + 6
+                    sf = math.max(0, math.min(Deliver.precomp_start or 0, max_s))
+                    ef = math.max(sf + 1, math.min(Deliver.precomp_end or single_pc.duration, single_pc.duration))
+                else
+                    sf = 0
+                    ef = single_pc.duration
+                end
+            elseif #selected_list > 1 then
+                love.graphics.setFont(UI.fonts.xs)
+                UI.set_color(UI.theme.text_muted)
+                love.graphics.print(UI.truncate(UI.fonts.xs, "Batch mode renders each Pre-Comp's full local range [0..dur).", lw), lx, ly)
+                ly = ly + 18
+            end
+
+            -- Preflight summary
+            local total_sel_frames = 0
+            if single_pc then
+                total_sel_frames = math.max(1, ef - sf)
+            else
+                for _, pc in ipairs(selected_list) do
+                    total_sel_frames = total_sel_frames + pc.duration
+                end
+            end
+
+            if #selected_list == 0 then
+                preflight.source = "No Pre-Comps selected"
+                preflight.range = "—"
+                preflight.frames = "0 frames"
+            elseif single_pc then
+                preflight.source = string.format("Isolated Pre-Comp '%s' (outer clips, Adj. layers & Master FX ignored)", single_pc.name)
+                preflight.range = string.format("[%d .. %d) (%.2fs @ %.2f fps)", sf, ef, total_sel_frames / math.max(1, eff_fps), eff_fps)
+                preflight.frames = string.format("%d frames", total_sel_frames)
+            else
+                preflight.source = string.format("%d Isolated Pre-Comps (outer clips, Adj. layers & Master FX ignored)", #selected_list)
+                preflight.range = string.format("Each Pre-Comp full duration @ %.2f fps", eff_fps)
+                preflight.frames = string.format("%d total frames across %d jobs", total_sel_frames, #selected_list)
+            end
+            preflight.output = is_audio_only
+                and "48 kHz Stereo PCM WAV"
+                or string.format("%dx%d · %s", out_w, out_h, scale_desc)
+            preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.precomp_profile] or Deliver.precomp_profile
+            preflight.chroma_warn = (Deliver.precomp_profile == "web_h264")
+            preflight.loop = "Isolated Pre-Comp (Self-Contained)"
+            preflight.loop_col = UI.theme.accent
+
+            ly = ly + draw_preflight_summary(lx, ly, lw, preflight) + 10
+
+            local items_payload = {}
+            for _, pc in ipairs(selected_list) do
+                items_payload[#items_payload + 1] = {
+                    id = pc.id,
+                    name = pc.name,
+                    start_frame = single_pc and sf or 0,
+                    end_frame = single_pc and ef or pc.duration,
+                }
+            end
+
+            local cta_lbl
+            if #selected_list == 0 then
+                cta_lbl = "Select Pre-Comp(s) Above to Queue"
+            elseif single_pc then
+                cta_lbl = "Add '" .. single_pc.name .. "' to Render Queue…"
+            else
+                cta_lbl = string.format("Batch Queue %d Pre-Comps to Folder…", #selected_list)
+            end
+
+            if UI.button("del_enqueue_pc", cta_lbl, lx, ly, lw, 32, {
+                primary = (#selected_list > 0),
+                disabled = (#selected_list == 0),
+                font = UI.fonts.sm,
+                align = "center",
+                tooltip = (#selected_list > 1)
+                    and "Choose one output folder and queue all checked Pre-Comps with these settings"
+                    or "Choose output file and queue this isolated Pre-Comp with these settings (you can queue multiple Pre-Comps with different settings)",
+            }) then
+                dispatch("delivery.enqueue_precomps", {
+                    items = items_payload,
+                    batch = (#selected_list > 1),
+                    profile = Deliver.precomp_profile,
+                    width = (not is_audio_only) and out_w or 0,
+                    height = (not is_audio_only) and out_h or 0,
+                    fit_mode = Deliver.fit_mode,
+                    sampling = Deliver.sampling,
+                    crf = Deliver.crf,
+                    fps = eff_fps,
+                    keep_audio = Deliver.precomp_keep_audio or is_audio_only,
+                    hardware_encoder = Deliver.precomp_hw or "auto",
+                })
+            end
+            ly = ly + 38
+        end
+
     else -- "video"
         local v, ch, hh = UI.switcher("del_vprof", "Video Delivery Profile", VID_PROFILES, Deliver.vid_profile, lx, ly, lw)
         if ch then Deliver.vid_profile = v end
@@ -998,10 +1333,10 @@ function Deliver.draw(W, H, state, dispatch)
 
                 love.graphics.setFont(UI.fonts.xs)
                 local st_col = (jst == "done") and UI.theme.accent or (is_failed and UI.theme.danger or UI.theme.warn)
-                local badge = UI.truncate(UI.fonts.xs, tostring(j.phase or j.status or ""):upper(), 82)
+                local badge = tostring(j.phase or j.status or ""):upper()
                 local bw = UI.fonts.xs:getWidth(badge)
                 UI.set_color(UI.theme.text)
-                local title = "#" .. tostring(j.job_id or "?") .. " " .. tostring(j.label or "Export")
+                local title = "#" .. tostring(j.job_id or "?") .. ((j.source_mode == "precomp") and " [PC] " or " ") .. tostring(j.label or "Export")
                 love.graphics.print(UI.truncate(UI.fonts.xs, title, math.max(0, q_inner_w - bw - 20)), rx + 8, row_y + 6)
                 UI.set_color(st_col)
                 love.graphics.print(badge, rx + q_inner_w - bw - 8, row_y + 6)
@@ -1107,6 +1442,9 @@ function Deliver.draw(W, H, state, dispatch)
         end
 
         print_block("Path: " .. tostring(sel_job.output_path or "(unspecified)"), UI.theme.text)
+        if sel_job.source_mode == "precomp" then
+            print_block("Source: Isolated Pre-Comp #" .. tostring(sel_job.precomp_clip_id or "?") .. " (outer clips & FX excluded)", UI.theme.accent or UI.theme.text)
+        end
         print_block(string.format("Spec: %s · %dx%d @ %.2ffps · Frames [%d..%d]",
             tostring(sel_job.profile or ""),
             tonumber(sel_job.width) or 0, tonumber(sel_job.height) or 0, tonumber(sel_job.fps) or 0,

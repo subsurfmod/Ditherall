@@ -414,25 +414,19 @@ impl GlitchFrame {
 
     pub fn from_flat_f32_linear(src_flat: &[f32], w: u32, h: u32, premultiplied: bool) -> Self {
         let n = (w as usize) * (h as usize);
-        let mut rgba = Vec::with_capacity(n);
-        for i in 0..n {
-            let o = i * 4;
-            if o + 3 < src_flat.len() {
-                let a = src_flat[o + 3].clamp(0.0, 1.0);
-                if premultiplied {
-                    rgba.push([src_flat[o], src_flat[o + 1], src_flat[o + 2], a]);
+        let mut rgba = vec![[0.0f32; 4]; n];
+        let avail_px = (src_flat.len() / 4).min(n);
+        rgba[..avail_px]
+            .par_iter_mut()
+            .zip(src_flat[..avail_px * 4].par_chunks_exact(4))
+            .for_each(|(dst, px)| {
+                let a = px[3].clamp(0.0, 1.0);
+                *dst = if premultiplied {
+                    [px[0], px[1], px[2], a]
                 } else {
-                    rgba.push([
-                        src_flat[o] * a,
-                        src_flat[o + 1] * a,
-                        src_flat[o + 2] * a,
-                        a,
-                    ]);
-                }
-            } else {
-                rgba.push([0.0; 4]);
-            }
-        }
+                    [px[0] * a, px[1] * a, px[2] * a, a]
+                };
+            });
         Self::with_rgba(w, h, rgba)
     }
 
@@ -454,7 +448,7 @@ impl GlitchFrame {
 
     pub fn compute_luma_plane(&self) -> Vec<f32> {
         self.rgba
-            .iter()
+            .par_iter()
             .map(|p| luma709([p[0], p[1], p[2]]).clamp(0.0, 1.0))
             .collect()
     }
@@ -677,6 +671,34 @@ impl<'a> GlitchExecContext<'a> {
     }
 }
 
+/// Strip one-shot authored events and failure-sequence collapse stages from a preset group so it
+/// stays continuously active across the entire clip (`TimingMode::Manual`), promoting zero-rest
+/// sequence-driven parameters (`collapse` / `progress`) to visible continuous values.
+pub fn make_group_continuous(grp: &mut GlitchGroup) {
+    let had_sequence = !grp.failure_stages.is_empty();
+    grp.timing_mode = TimingMode::Manual;
+    grp.event_tracks.clear();
+    grp.failure_stages.clear();
+    for m in &mut grp.modules {
+        m.event_binding = None;
+        if had_sequence {
+            match m.kind {
+                GlitchModuleKind::PixelStream => {
+                    if m.param("collapse", 0.0) <= 1e-4 {
+                        m.params.insert("collapse".into(), 0.55);
+                    }
+                }
+                GlitchModuleKind::Disintegrate => {
+                    if m.param("progress", 0.0) <= 1e-4 {
+                        m.params.insert("progress".into(), 0.35);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Evaluate effective scalar parameters for a module after applying macros, event bindings,
 /// and failure sequence stage curves (§3.3, §4.3, §4.4).
 pub fn resolve_effective_module(
@@ -702,43 +724,46 @@ pub fn resolve_effective_module(
     }
 
     // 2. Event bindings & module-level event_binding gate (`GLT-003`, §4.3)
+    // In `TimingMode::Manual`, modules run continuously across the whole clip without event-track gating!
     let mut bound_by_track = false;
     let mut any_bound_track_active = false;
-    for tr in &group.event_tracks {
-        let Some(te) = events.tracks.get(&tr.id) else {
-            continue;
-        };
-        if module.event_binding.as_deref() == Some(tr.id.as_str()) {
-            bound_by_track = true;
-            if te.active {
-                any_bound_track_active = true;
-                active_evt_id = te.active_event_id;
-                let amt = eff.param("amount", 1.0);
-                eff.params.insert("amount".into(), amt * te.energy.max(0.0));
-                for (ok, &ov) in &te.overrides {
-                    eff.params.insert(ok.clone(), ov);
-                }
-            }
-        }
-        for b in &tr.bindings {
-            if b.module_id == module.id {
+    if group.timing_mode != TimingMode::Manual {
+        for tr in &group.event_tracks {
+            let Some(te) = events.tracks.get(&tr.id) else {
+                continue;
+            };
+            if module.event_binding.as_deref() == Some(tr.id.as_str()) {
                 bound_by_track = true;
                 if te.active {
                     any_bound_track_active = true;
                     active_evt_id = te.active_event_id;
+                    let amt = eff.param("amount", 1.0);
+                    eff.params.insert("amount".into(), amt * te.energy.max(0.0));
+                    for (ok, &ov) in &te.overrides {
+                        eff.params.insert(ok.clone(), ov);
+                    }
                 }
-                let default_v = if module.kind == GlitchModuleKind::SourceGate && b.property == "visibility" {
-                    1.0
-                } else {
-                    eff.param(&b.property, 0.0)
-                };
-                let new_v = apply_event_binding(default_v, b, te);
-                eff.params.insert(b.property.clone(), new_v);
+            }
+            for b in &tr.bindings {
+                if b.module_id == module.id {
+                    bound_by_track = true;
+                    if te.active {
+                        any_bound_track_active = true;
+                        active_evt_id = te.active_event_id;
+                    }
+                    let default_v = if module.kind == GlitchModuleKind::SourceGate && b.property == "visibility" {
+                        1.0
+                    } else {
+                        eff.param(&b.property, 0.0)
+                    };
+                    let new_v = apply_event_binding(default_v, b, te);
+                    eff.params.insert(b.property.clone(), new_v);
+                }
             }
         }
     }
 
-    // 3. Failure sequence macro curves (when active in Sequence mode or when stages exist)
+    // 3. Failure sequence macro curves (only active when not in Manual continuous mode)
     let in_sequence_mode =
         group.timing_mode == TimingMode::Sequence && !group.failure_stages.is_empty();
     let seq_driven_kind = matches!(
@@ -749,7 +774,7 @@ pub fn resolve_effective_module(
             | GlitchModuleKind::Disintegrate
             | GlitchModuleKind::Residual
     );
-    if events.sequence.active {
+    if group.timing_mode != TimingMode::Manual && events.sequence.active {
         let seq = &events.sequence;
         match module.kind {
             GlitchModuleKind::SourceGate => {
@@ -834,13 +859,16 @@ fn build_field_mask_from_binding(
         FieldCombine::Multiply | FieldCombine::Min | FieldCombine::Replace => 1.0,
         FieldCombine::Add | FieldCombine::Max => 0.0,
     };
-    for y in 0..h {
-        let row = (y * w) as usize;
-        for x in 0..w {
-            let raw = src_field.sample_aligned(x, y, w, h, fb.address);
-            data[row + x as usize] = evaluate_field_binding(base, raw, fb).clamp(0.0, 1.0);
-        }
-    }
+    let wu = w as usize;
+    data.par_chunks_exact_mut(wu)
+        .enumerate()
+        .for_each(|(y_u, row)| {
+            let y = y_u as u32;
+            for x in 0..w {
+                let raw = src_field.sample_aligned(x, y, w, h, fb.address);
+                row[x as usize] = evaluate_field_binding(base, raw, fb).clamp(0.0, 1.0);
+            }
+        });
     ScalarField { width: w, height: h, data }
 }
 
@@ -892,7 +920,7 @@ pub fn execute_glitch_group_f32(
         diag.bypassed = true;
         return (input.clone(), diag);
     }
-    execute_glitch_group_f32_owned(input.clone(), None, group, ctx)
+    execute_glitch_group_f32_owned(input.clone(), None, group, ctx, None)
 }
 
 /// Zero-copy owned execution path used by `execute_glitch_group_u8` so high-MP images NEVER
@@ -902,6 +930,7 @@ fn execute_glitch_group_f32_owned(
     orig_u8_for_mask: Option<&[u8]>,
     group: &GlitchGroup,
     ctx: &mut GlitchExecContext<'_>,
+    precomputed: Option<(Vec<String>, GroupEventEval)>,
 ) -> (GlitchFrame, GlitchRenderDiagnostics) {
     let mut diag = GlitchRenderDiagnostics::default();
     let w = work.width;
@@ -917,26 +946,30 @@ fn execute_glitch_group_f32_owned(
         return (work, diag);
     }
 
-    let val_rep = validate_glitch_group(group);
-    diag.warnings.extend(val_rep.warnings);
-    if !val_rep.ok {
-        diag.warnings.extend(val_rep.errors);
-        diag.bypassed = true;
-        return (work, diag);
-    }
-
     let clock_f = ctx.clock_frame(group.clock, group.preview_ref_frame);
-    let evt_ctx = EventEvalContext {
-        frame: clock_f,
-        fps: ctx.fps.max(1.0),
-        loop_period: group.loop_period_frames,
-        marker_frames: ctx.marker_frames,
-        audio_timeline: ctx.audio_timeline,
-        motion_energy: None,
-        transition_progress: ctx.transition_progress,
-        recorded_triggers: ctx.recorded_triggers,
+    let group_events = if let Some((pre_warn, pre_ev)) = precomputed {
+        diag.warnings.extend(pre_warn);
+        pre_ev
+    } else {
+        let val_rep = validate_glitch_group(group);
+        diag.warnings.extend(val_rep.warnings);
+        if !val_rep.ok {
+            diag.warnings.extend(val_rep.errors);
+            diag.bypassed = true;
+            return (work, diag);
+        }
+        let evt_ctx = EventEvalContext {
+            frame: clock_f,
+            fps: ctx.fps.max(1.0),
+            loop_period: group.loop_period_frames,
+            marker_frames: ctx.marker_frames,
+            audio_timeline: ctx.audio_timeline,
+            motion_energy: None,
+            transition_progress: ctx.transition_progress,
+            recorded_triggers: ctx.recorded_triggers,
+        };
+        evaluate_group_events(group, &evt_ctx)
     };
-    let group_events = evaluate_group_events(group, &evt_ctx);
     diag.active_events = group_events
         .tracks
         .values()
@@ -966,13 +999,33 @@ fn execute_glitch_group_f32_owned(
         None
     };
 
-    // Fast path: in Events/Sequence timing mode with NO active events and NO standalone unbound modules -> exact bypass (`GLT-003`)
+    // Pre-resolve every module step so contiguous GPU-eligible modules can be batched into
+    // ONE VRAM upload -> N ping-pong compute passes -> ONE readback!
+    enum ResolvedStep {
+        Bypass {
+            module_id: String,
+            kind: String,
+            note: String,
+        },
+        Active {
+            module_id: String,
+            kind: String,
+            eff_mod: GlitchModuleInstance,
+            mod_seed: u32,
+            epoch: u32,
+            active_evt_id: u32,
+        },
+    }
+
     let any_solo = group.modules.iter().any(|m| m.solo && m.enabled);
-    let mut any_module_ran = false;
+    let ref_h = group.reference_extent[1].max(1);
+    let mut steps: Vec<ResolvedStep> = Vec::with_capacity(group.modules.len());
 
     for raw_mod in &group.modules {
-        let t0 = std::time::Instant::now();
-        if !raw_mod.enabled || (any_solo && !raw_mod.solo) || raw_mod.kind == GlitchModuleKind::Unknown {
+        if !raw_mod.enabled
+            || (any_solo && !raw_mod.solo)
+            || raw_mod.kind == GlitchModuleKind::Unknown
+        {
             let note = if raw_mod.kind == GlitchModuleKind::Unknown {
                 format!(
                     "Unsupported module kind '{}' preserved as placeholder",
@@ -981,11 +1034,9 @@ fn execute_glitch_group_f32_owned(
             } else {
                 "Bypassed".into()
             };
-            diag.modules.push(ModuleExecRecord {
+            steps.push(ResolvedStep::Bypass {
                 module_id: raw_mod.id.clone(),
                 kind: raw_mod.kind.id().into(),
-                backend: "bypass".into(),
-                elapsed_ms: 0.0,
                 note,
             });
             continue;
@@ -993,27 +1044,153 @@ fn execute_glitch_group_f32_owned(
 
         let (eff_mod, active, active_evt_id) = resolve_effective_module(group, raw_mod, &group_events);
         if !active {
-            diag.modules.push(ModuleExecRecord {
+            steps.push(ResolvedStep::Bypass {
                 module_id: raw_mod.id.clone(),
                 kind: raw_mod.kind.id().into(),
-                backend: "bypass".into(),
-                elapsed_ms: 0.0,
                 note: "Inactive event/zero amount".into(),
             });
             continue;
         }
 
+        let mod_seed = module_namespace_seed(group.seed, &eff_mod);
+        let epoch = resolve_module_epoch(&eff_mod, clock_f, active_evt_id, group.loop_period_frames);
+        steps.push(ResolvedStep::Active {
+            module_id: raw_mod.id.clone(),
+            kind: raw_mod.kind.id().into(),
+            eff_mod,
+            mod_seed,
+            epoch,
+            active_evt_id,
+        });
+    }
+
+    let mut any_module_ran = false;
+    let mut step_idx = 0usize;
+
+    while step_idx < steps.len() {
+        match &steps[step_idx] {
+            ResolvedStep::Bypass {
+                module_id,
+                kind,
+                note,
+            } => {
+                diag.modules.push(ModuleExecRecord {
+                    module_id: module_id.clone(),
+                    kind: kind.clone(),
+                    backend: "bypass".into(),
+                    elapsed_ms: 0.0,
+                    note: note.clone(),
+                });
+                step_idx += 1;
+                continue;
+            }
+            ResolvedStep::Active { eff_mod, .. } => {
+                // Attempt batched GPU execution across the longest contiguous run of unmasked active modules!
+                if ctx.prefer_gpu && eff_mod.fields.is_empty() {
+                    let mut run_indices: Vec<usize> = Vec::new();
+                    let mut scan = step_idx;
+                    while scan < steps.len() {
+                        match &steps[scan] {
+                            ResolvedStep::Bypass { .. } => {
+                                scan += 1;
+                            }
+                            ResolvedStep::Active { eff_mod: m, .. } => {
+                                if m.fields.is_empty() {
+                                    run_indices.push(scan);
+                                    scan += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let batch_items: Vec<(&GlitchModuleInstance, u32, u32, i64)> = run_indices
+                        .iter()
+                        .filter_map(|&si| match &steps[si] {
+                            ResolvedStep::Active {
+                                eff_mod: m,
+                                mod_seed,
+                                epoch,
+                                ..
+                            } => Some((m, *mod_seed, *epoch, clock_f)),
+                            _ => None,
+                        })
+                        .collect();
+
+                    let outcome = gpu::try_execute_batch_gpu(&mut work, &batch_items, ref_h);
+                    if outcome.executed > 0 {
+                        any_module_ran = true;
+                        let last_exec_step = run_indices[outcome.executed - 1];
+                        let mut gpu_pos = 0usize;
+                        for si in step_idx..=last_exec_step {
+                            match &steps[si] {
+                                ResolvedStep::Bypass {
+                                    module_id,
+                                    kind,
+                                    note,
+                                } => {
+                                    diag.modules.push(ModuleExecRecord {
+                                        module_id: module_id.clone(),
+                                        kind: kind.clone(),
+                                        backend: "bypass".into(),
+                                        elapsed_ms: 0.0,
+                                        note: note.clone(),
+                                    });
+                                }
+                                ResolvedStep::Active {
+                                    module_id, kind, ..
+                                } => {
+                                    let ms = outcome
+                                        .elapsed_ms
+                                        .get(gpu_pos)
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        as f32;
+                                    gpu_pos += 1;
+                                    diag.modules.push(ModuleExecRecord {
+                                        module_id: module_id.clone(),
+                                        kind: kind.clone(),
+                                        backend: "gpu".into(),
+                                        elapsed_ms: ms,
+                                        note: String::new(),
+                                    });
+                                }
+                            }
+                        }
+                        step_idx = last_exec_step + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // CPU fallback / CPU-specialized module execution for `steps[step_idx]`
+        let t0 = std::time::Instant::now();
+        let ResolvedStep::Active {
+            module_id,
+            kind,
+            eff_mod,
+            mod_seed,
+            epoch,
+            active_evt_id,
+        } = &steps[step_idx]
+        else {
+            step_idx += 1;
+            continue;
+        };
+        let mod_seed = *mod_seed;
+        let epoch = *epoch;
+        let active_evt_id = *active_evt_id;
+
         // Resolve optional spatial field mask (only converts to u8 if field bindings actually exist)
         let mod_mask = if !eff_mod.fields.is_empty() {
             let snap_u8 = work.render_view_to_u8(OutputView::Combined, None);
-            resolve_module_mask(&eff_mod, &snap_u8, w, h, ctx.field_sources, &mut diag.warnings)
+            resolve_module_mask(eff_mod, &snap_u8, w, h, ctx.field_sources, &mut diag.warnings)
         } else {
             None
         };
 
-        let mod_seed = module_namespace_seed(group.seed, &eff_mod);
-        let epoch = resolve_module_epoch(&eff_mod, clock_f, active_evt_id, group.loop_period_frames);
-        let ref_h = group.reference_extent[1].max(1);
         let before_state = if mod_mask.is_some() {
             Some((
                 work.rgba.clone(),
@@ -1025,213 +1202,211 @@ fn execute_glitch_group_f32_owned(
             None
         };
 
-        // Optional GPU acceleration path for supported core modules (`G-012`, `GLT-006`, `GLT-080`)
-        let gpu_handled = if ctx.prefer_gpu && mod_mask.is_none() {
-            gpu::try_execute_module_gpu(&mut work, &eff_mod, mod_seed, epoch, clock_f, ref_h)
-        } else {
-            false
-        };
-
-        let backend = if gpu_handled {
-            any_module_ran = true;
-            "gpu"
-        } else {
-            any_module_ran = true;
-            match eff_mod.kind {
-                GlitchModuleKind::LegacySlice => {
-                    let in_u8 = work.render_view_to_u8(OutputView::Combined, None);
-                    let rctx = RenderContext::for_frame(clock_f.max(0) as u32, ctx.fps, w, h);
-                    let out_u8 = fx_glitch_slice_v2(
-                        &in_u8,
-                        w,
-                        h,
-                        &eff_mod.params,
-                        &eff_mod.string_params,
-                        &rctx,
-                    );
-                    let next = GlitchFrame::from_u8_srgb(&out_u8, w, h);
-                    work.rgba = next.rgba;
-                }
-                GlitchModuleKind::Fragment => {
-                    fragment::apply_fragment(&mut work, &eff_mod, mod_seed, epoch, ref_h, mod_mask.as_ref());
-                }
-                GlitchModuleKind::BlockDamage => {
-                    fragment::apply_block_damage(
-                        &mut work,
-                        &eff_mod,
-                        mod_seed,
-                        epoch,
-                        ref_h,
-                        clock_f,
-                        ctx.history_frames,
-                        &mut diag.warnings,
-                    );
-                }
-                GlitchModuleKind::SignalInject => {
-                    inject::apply_signal_inject(&mut work, &eff_mod, mod_seed, epoch, clock_f, ctx.fps, ref_h);
-                }
-                GlitchModuleKind::Static => {
-                    static_fx::apply_static(&mut work, &eff_mod, mod_seed, epoch, clock_f, ref_h);
-                }
-                GlitchModuleKind::ChannelDesync => {
-                    channels::apply_channel_desync(
-                        &mut work,
-                        &eff_mod,
-                        mod_seed,
-                        epoch,
-                        ref_h,
-                        clock_f,
-                        ctx.history_frames,
-                    );
-                }
-                GlitchModuleKind::Overload => {
-                    channels::apply_overload(&mut work, &eff_mod, mod_seed, epoch, ref_h);
-                }
-                GlitchModuleKind::PixelStream => {
-                    stream::apply_pixel_stream(&mut work, &eff_mod, mod_seed, epoch, ref_h, ctx.temporal_state.as_deref_mut());
-                }
-                GlitchModuleKind::PixelSort => {
-                    stream::apply_pixel_sort(&mut work, &eff_mod, mod_seed, epoch);
-                }
-                GlitchModuleKind::SourceGate => {
-                    disintegrate::apply_source_gate(&mut work, &eff_mod);
-                }
-                GlitchModuleKind::Disintegrate => {
-                    disintegrate::apply_disintegrate(&mut work, &eff_mod, mod_seed, epoch, ref_h);
-                }
-                GlitchModuleKind::Residual => {
-                    disintegrate::apply_residual(&mut work, &eff_mod, mod_seed, epoch, clock_f, ref_h, active_evt_id != 0 || group_events.any_event_active);
-                }
-                GlitchModuleKind::EventDriver | GlitchModuleKind::FailureSequence => {
-                    // Pure control modules already evaluated in `group_events`
-                }
-                GlitchModuleKind::TimeFragments => {
-                    temporal::apply_time_fragments(
-                        &mut work,
-                        &eff_mod,
-                        mod_seed,
-                        epoch,
-                        ref_h,
-                        clock_f,
-                        ctx.history_frames,
-                        ctx.temporal_state.as_deref_mut(),
-                        &mut diag.warnings,
-                    );
-                }
-                GlitchModuleKind::PacketLoss => {
-                    temporal::apply_packet_loss(
-                        &mut work,
-                        &eff_mod,
-                        mod_seed,
-                        ref_h,
-                        clock_f,
-                        ctx.history_frames,
-                        ctx.temporal_state.as_deref_mut(),
-                        group_events.sequence.reset_temporal,
-                    );
-                }
-                GlitchModuleKind::MotionDamage => {
-                    motion::apply_motion_damage(
-                        &mut work,
-                        &eff_mod,
-                        mod_seed,
-                        ref_h,
-                        clock_f,
-                        ctx.history_frames,
-                        ctx.temporal_state.as_deref_mut(),
-                        group_events.sequence.reset_temporal,
-                    );
-                }
-                GlitchModuleKind::Compression => {
-                    math_damage::apply_compression(&mut work, &eff_mod, mod_seed, epoch, ref_h);
-                }
-                GlitchModuleKind::BitDamage => {
-                    math_damage::apply_bit_damage(&mut work, &eff_mod, mod_seed, epoch, clock_f, ctx.history_frames);
-                }
-                GlitchModuleKind::SpectralDamage => {
-                    math_damage::apply_spectral_damage(&mut work, &eff_mod, mod_seed, epoch);
-                }
-                GlitchModuleKind::RasterDamage => {
-                    raster::apply_raster_damage(&mut work, &eff_mod, mod_seed, epoch, clock_f, ref_h);
-                }
-                GlitchModuleKind::DisplayFailure => {
-                    raster::apply_display_failure(&mut work, &eff_mod, mod_seed, epoch, clock_f, ref_h);
-                }
-                GlitchModuleKind::GlyphDamage => {
-                    glyphs::apply_glyph_damage(&mut work, &eff_mod, mod_seed, epoch, clock_f, ref_h, ctx.source_text);
-                }
-                GlitchModuleKind::Diagnostics => {
-                    glyphs::apply_diagnostics(&mut work, &eff_mod, mod_seed, epoch, clock_f, ref_h);
-                }
-                GlitchModuleKind::FragmentReveal => {
-                    glyphs::apply_fragment_reveal(&mut work, &eff_mod, mod_seed, epoch, clock_f, ref_h);
-                }
-                GlitchModuleKind::Transition => {
-                    if let Some(frame_b) = ctx.secondary_b {
-                        let p = ctx
-                            .transition_progress
-                            .unwrap_or_else(|| eff_mod.param("progress", 0.5));
-                        transitions::apply_glitch_transition_f32(&mut work, frame_b, &eff_mod, p, mod_seed, ref_h);
-                    } else {
-                        diag.warnings.push(format!(
-                            "Transition module '{}' has no secondary input B",
-                            eff_mod.id
-                        ));
-                    }
-                }
-                GlitchModuleKind::CodecExperiment => {
-                    codec_lab::apply_codec_experiment_module(&mut work, &eff_mod, &mut diag.warnings);
-                }
-                GlitchModuleKind::Unknown => {}
+        any_module_ran = true;
+        match eff_mod.kind {
+            GlitchModuleKind::LegacySlice => {
+                let in_u8 = work.render_view_to_u8(OutputView::Combined, None);
+                let rctx = RenderContext::for_frame(clock_f.max(0) as u32, ctx.fps, w, h);
+                let out_u8 = fx_glitch_slice_v2(
+                    &in_u8,
+                    w,
+                    h,
+                    &eff_mod.params,
+                    &eff_mod.string_params,
+                    &rctx,
+                );
+                let next = GlitchFrame::from_u8_srgb(&out_u8, w, h);
+                work.rgba = next.rgba;
             }
-            "cpu"
-        };
+            GlitchModuleKind::Fragment => {
+                fragment::apply_fragment(&mut work, eff_mod, mod_seed, epoch, ref_h, mod_mask.as_ref());
+            }
+            GlitchModuleKind::BlockDamage => {
+                fragment::apply_block_damage(
+                    &mut work,
+                    eff_mod,
+                    mod_seed,
+                    epoch,
+                    ref_h,
+                    clock_f,
+                    ctx.history_frames,
+                    &mut diag.warnings,
+                );
+            }
+            GlitchModuleKind::SignalInject => {
+                inject::apply_signal_inject(&mut work, eff_mod, mod_seed, epoch, clock_f, ctx.fps, ref_h);
+            }
+            GlitchModuleKind::Static => {
+                static_fx::apply_static(&mut work, eff_mod, mod_seed, epoch, clock_f, ref_h);
+            }
+            GlitchModuleKind::ChannelDesync => {
+                channels::apply_channel_desync(
+                    &mut work,
+                    eff_mod,
+                    mod_seed,
+                    epoch,
+                    ref_h,
+                    clock_f,
+                    ctx.history_frames,
+                );
+            }
+            GlitchModuleKind::Overload => {
+                channels::apply_overload(&mut work, eff_mod, mod_seed, epoch, ref_h);
+            }
+            GlitchModuleKind::PixelStream => {
+                stream::apply_pixel_stream(&mut work, eff_mod, mod_seed, epoch, ref_h, ctx.temporal_state.as_deref_mut());
+            }
+            GlitchModuleKind::PixelSort => {
+                stream::apply_pixel_sort(&mut work, eff_mod, mod_seed, epoch);
+            }
+            GlitchModuleKind::SourceGate => {
+                disintegrate::apply_source_gate(&mut work, eff_mod);
+            }
+            GlitchModuleKind::Disintegrate => {
+                disintegrate::apply_disintegrate(&mut work, eff_mod, mod_seed, epoch, ref_h);
+            }
+            GlitchModuleKind::Residual => {
+                disintegrate::apply_residual(&mut work, eff_mod, mod_seed, epoch, clock_f, ref_h, active_evt_id != 0 || group_events.any_event_active);
+            }
+            GlitchModuleKind::EventDriver | GlitchModuleKind::FailureSequence => {
+                // Pure control modules already evaluated in `group_events`
+            }
+            GlitchModuleKind::TimeFragments => {
+                temporal::apply_time_fragments(
+                    &mut work,
+                    eff_mod,
+                    mod_seed,
+                    epoch,
+                    ref_h,
+                    clock_f,
+                    ctx.history_frames,
+                    ctx.temporal_state.as_deref_mut(),
+                    &mut diag.warnings,
+                );
+            }
+            GlitchModuleKind::PacketLoss => {
+                temporal::apply_packet_loss(
+                    &mut work,
+                    eff_mod,
+                    mod_seed,
+                    ref_h,
+                    clock_f,
+                    ctx.history_frames,
+                    ctx.temporal_state.as_deref_mut(),
+                    group_events.sequence.reset_temporal,
+                );
+            }
+            GlitchModuleKind::MotionDamage => {
+                motion::apply_motion_damage(
+                    &mut work,
+                    eff_mod,
+                    mod_seed,
+                    ref_h,
+                    clock_f,
+                    ctx.history_frames,
+                    ctx.temporal_state.as_deref_mut(),
+                    group_events.sequence.reset_temporal,
+                );
+            }
+            GlitchModuleKind::Compression => {
+                math_damage::apply_compression(&mut work, eff_mod, mod_seed, epoch, ref_h);
+            }
+            GlitchModuleKind::BitDamage => {
+                math_damage::apply_bit_damage(&mut work, eff_mod, mod_seed, epoch, clock_f, ctx.history_frames);
+            }
+            GlitchModuleKind::SpectralDamage => {
+                math_damage::apply_spectral_damage(&mut work, eff_mod, mod_seed, epoch);
+            }
+            GlitchModuleKind::RasterDamage => {
+                raster::apply_raster_damage(&mut work, eff_mod, mod_seed, epoch, clock_f, ref_h);
+            }
+            GlitchModuleKind::DisplayFailure => {
+                raster::apply_display_failure(&mut work, eff_mod, mod_seed, epoch, clock_f, ref_h);
+            }
+            GlitchModuleKind::GlyphDamage => {
+                glyphs::apply_glyph_damage(&mut work, eff_mod, mod_seed, epoch, clock_f, ref_h, ctx.source_text);
+            }
+            GlitchModuleKind::Diagnostics => {
+                glyphs::apply_diagnostics(&mut work, eff_mod, mod_seed, epoch, clock_f, ref_h);
+            }
+            GlitchModuleKind::FragmentReveal => {
+                glyphs::apply_fragment_reveal(&mut work, eff_mod, mod_seed, epoch, clock_f, ref_h);
+            }
+            GlitchModuleKind::Transition => {
+                if let Some(frame_b) = ctx.secondary_b {
+                    let p = ctx
+                        .transition_progress
+                        .unwrap_or_else(|| eff_mod.param("progress", 0.5));
+                    transitions::apply_glitch_transition_f32(&mut work, frame_b, eff_mod, p, mod_seed, ref_h);
+                } else {
+                    diag.warnings.push(format!(
+                        "Transition module '{}' has no secondary input B",
+                        eff_mod.id
+                    ));
+                }
+            }
+            GlitchModuleKind::CodecExperiment => {
+                codec_lab::apply_codec_experiment_module(&mut work, eff_mod, &mut diag.warnings);
+            }
+            GlitchModuleKind::Unknown => {}
+        }
 
-        // Apply per-module spatial field mask cleanly across rgba, HDR emission, signal, and damage_mask
+        // Apply per-module spatial field mask in parallel across rgba, HDR emission, signal, and damage_mask
         if let (
             Some((orig_rgba, orig_emission, orig_signal, orig_damage)),
             Some(mask_f),
         ) = (before_state, mod_mask)
         {
-            for y in 0..h {
-                let row = (y * w) as usize;
-                for x in 0..w {
-                    let i = row + x as usize;
-                    let m = mask_f.sample_aligned(x, y, w, h, FieldAddress::Clamp).clamp(0.0, 1.0);
-                    let a = orig_rgba[i];
-                    let b = work.rgba[i];
-                    work.rgba[i] = [
-                        a[0] + (b[0] - a[0]) * m,
-                        a[1] + (b[1] - a[1]) * m,
-                        a[2] + (b[2] - a[2]) * m,
-                        a[3] + (b[3] - a[3]) * m,
-                    ];
-                    let ea = orig_emission[i];
-                    let eb = work.emission[i];
-                    work.emission[i] = [
-                        ea[0] + (eb[0] - ea[0]) * m,
-                        ea[1] + (eb[1] - ea[1]) * m,
-                        ea[2] + (eb[2] - ea[2]) * m,
-                    ];
-                    let sa = orig_signal[i];
-                    let sb = work.signal[i];
-                    work.signal[i] = [
-                        sa[0] + (sb[0] - sa[0]) * m,
-                        sa[1] + (sb[1] - sa[1]) * m,
-                        sa[2] + (sb[2] - sa[2]) * m,
-                    ];
-                    work.damage_mask[i] = orig_damage[i] + (work.damage_mask[i] - orig_damage[i]) * m;
-                }
-            }
+            let wu = w as usize;
+            work.rgba
+                .par_chunks_exact_mut(wu)
+                .zip(work.emission.par_chunks_exact_mut(wu))
+                .zip(work.signal.par_chunks_exact_mut(wu))
+                .zip(work.damage_mask.par_chunks_exact_mut(wu))
+                .enumerate()
+                .for_each(|(y_u, (((rgba_row, em_row), sig_row), dmg_row))| {
+                    let y = y_u as u32;
+                    let row = y_u * wu;
+                    for x in 0..wu {
+                        let i = row + x;
+                        let m = mask_f
+                            .sample_aligned(x as u32, y, w, h, FieldAddress::Clamp)
+                            .clamp(0.0, 1.0);
+                        let a = orig_rgba[i];
+                        let b = rgba_row[x];
+                        rgba_row[x] = [
+                            a[0] + (b[0] - a[0]) * m,
+                            a[1] + (b[1] - a[1]) * m,
+                            a[2] + (b[2] - a[2]) * m,
+                            a[3] + (b[3] - a[3]) * m,
+                        ];
+                        let ea = orig_emission[i];
+                        let eb = em_row[x];
+                        em_row[x] = [
+                            ea[0] + (eb[0] - ea[0]) * m,
+                            ea[1] + (eb[1] - ea[1]) * m,
+                            ea[2] + (eb[2] - ea[2]) * m,
+                        ];
+                        let sa = orig_signal[i];
+                        let sb = sig_row[x];
+                        sig_row[x] = [
+                            sa[0] + (sb[0] - sa[0]) * m,
+                            sa[1] + (sb[1] - sa[1]) * m,
+                            sa[2] + (sb[2] - sa[2]) * m,
+                        ];
+                        dmg_row[x] = orig_damage[i] + (dmg_row[x] - orig_damage[i]) * m;
+                    }
+                });
         }
 
         diag.modules.push(ModuleExecRecord {
-            module_id: raw_mod.id.clone(),
-            kind: raw_mod.kind.id().into(),
-            backend: backend.into(),
+            module_id: module_id.clone(),
+            kind: kind.clone(),
+            backend: "cpu".into(),
             elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
             note: String::new(),
         });
+        step_idx += 1;
     }
 
     if !any_module_ran {
@@ -1249,32 +1424,31 @@ fn execute_glitch_group_f32_owned(
     };
     if group.shared_glare_enabled && glare_gain > 1e-4 {
         let combined = work.to_combined_f32_linear();
-        let mut flat = Vec::with_capacity(combined.len() * 4);
-        for p in &combined {
-            flat.push(p[0]);
-            flat.push(p[1]);
-            flat.push(p[2]);
-            flat.push(p[3]);
-        }
-        let mut gnums = HashMap::new();
-        gnums.insert("intensity".into(), glare_gain);
-        gnums.insert("threshold".into(), group.shared_glare_threshold);
-        gnums.insert("knee".into(), group.shared_glare_knee);
-        gnums.insert("radius".into(), group.shared_glare_med_px);
-        gnums.insert("wide_weight".into(), 0.25);
-        let mut gstrs = HashMap::new();
-        gstrs.insert("glare_mode".into(), "multiscale".into());
-        gstrs.insert("threshold_mode".into(), "max_channel".into());
-        let glared = fx_glare_v3_f32(&flat, w, h, &gnums, &gstrs);
-        for i in 0..work.rgba.len() {
-            let o = i * 4;
-            if o + 3 < glared.len() {
-                // Keep glare delta inside emission so we don't double-count
-                let base_c = combined[i];
-                work.emission[i][0] += (glared[o] - base_c[0]).max(0.0);
-                work.emission[i][1] += (glared[o + 1] - base_c[1]).max(0.0);
-                work.emission[i][2] += (glared[o + 2] - base_c[2]).max(0.0);
-            }
+        let min_thresh = (group.shared_glare_threshold - group.shared_glare_knee).max(0.0);
+        let any_bright = combined
+            .par_iter()
+            .any(|p| p[0].max(p[1]).max(p[2]) > min_thresh);
+        if any_bright {
+            let flat: &[f32] = bytemuck::cast_slice(&combined);
+            let mut gnums = HashMap::new();
+            gnums.insert("intensity".into(), glare_gain);
+            gnums.insert("threshold".into(), group.shared_glare_threshold);
+            gnums.insert("knee".into(), group.shared_glare_knee);
+            gnums.insert("radius".into(), group.shared_glare_med_px);
+            gnums.insert("wide_weight".into(), 0.25);
+            let mut gstrs = HashMap::new();
+            gstrs.insert("glare_mode".into(), "multiscale".into());
+            gstrs.insert("threshold_mode".into(), "max_channel".into());
+            gstrs.insert("preview_view".into(), "glare_only".into());
+            let glared = fx_glare_v3_f32(flat, w, h, &gnums, &gstrs);
+            work.emission
+                .par_iter_mut()
+                .zip(glared.par_chunks_exact(4))
+                .for_each(|(em, gpx)| {
+                    em[0] += gpx[0].max(0.0);
+                    em[1] += gpx[1].max(0.0);
+                    em[2] += gpx[2].max(0.0);
+                });
         }
     }
 
@@ -1377,7 +1551,13 @@ pub fn execute_glitch_group_u8(
     }
 
     let work = GlitchFrame::from_u8_srgb(src_rgba, w, h);
-    let (out_frame, diag) = execute_glitch_group_f32_owned(work, Some(src_rgba), group, ctx);
+    let (out_frame, diag) = execute_glitch_group_f32_owned(
+        work,
+        Some(src_rgba),
+        group,
+        ctx,
+        Some((val_rep.warnings, pre_events)),
+    );
     if diag.bypassed {
         return (src_rgba.to_vec(), diag);
     }

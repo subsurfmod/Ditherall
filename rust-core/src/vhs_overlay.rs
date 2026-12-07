@@ -94,22 +94,25 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 struct OsdCanvas {
     w: usize,
     h: usize,
-    /// Pre-multiplied RGBA float layer (`[r, g, b, a]`) for crisp overlay rendering before CRT bloom/bleed.
-    rgba: Vec<[f32; 4]>,
+    /// Straight RGBA8 layer (`[r, g, b, a]`) — 4× smaller than `[f32; 4]`, empty when OSD disabled.
+    rgba: Vec<[u8; 4]>,
+    /// Per-row active X span `[min_x, max_x)` (`min_x >= max_x` means empty row).
+    row_span: Vec<(usize, usize)>,
 }
 
 impl OsdCanvas {
-    fn new(w: usize, h: usize) -> Self {
+    fn new(w: usize, h: usize, alloc: bool) -> Self {
         Self {
             w,
             h,
-            rgba: vec![[0.0; 4]; w * h],
+            rgba: if alloc { vec![[0u8; 4]; w * h] } else { Vec::new() },
+            row_span: vec![(usize::MAX, 0); h],
         }
     }
 
     #[inline]
     fn fill_rect(&mut self, x0: i32, y0: i32, rw: i32, rh: i32, col: [f32; 3], a: f32) {
-        if rw <= 0 || rh <= 0 || a <= 0.0 {
+        if self.rgba.is_empty() || rw <= 0 || rh <= 0 || a <= 0.0 {
             return;
         }
         let sx = x0.max(0) as usize;
@@ -119,16 +122,23 @@ impl OsdCanvas {
         if sx >= ex || sy >= ey {
             return;
         }
+        let r8 = (col[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let g8 = (col[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let b8 = (col[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let a8 = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        if a8 == 0 {
+            return;
+        }
+        let px = [r8, g8, b8, a8];
         for y in sy..ey {
+            let span = &mut self.row_span[y];
+            if sx < span.0 { span.0 = sx; }
+            if ex > span.1 { span.1 = ex; }
             let row = y * self.w;
             for x in sx..ex {
                 let dst = &mut self.rgba[row + x];
-                // Keep strongest ink color cleanly
-                if a >= dst[3] {
-                    dst[0] = col[0];
-                    dst[1] = col[1];
-                    dst[2] = col[2];
-                    dst[3] = a;
+                if a8 >= dst[3] {
+                    *dst = px;
                 }
             }
         }
@@ -460,7 +470,7 @@ pub fn fx_vhs_overlay_v2(
         _ => [0.98, 0.18, 0.16],
     };
 
-    let mut osd = OsdCanvas::new(wi, hi);
+    let mut osd = OsdCanvas::new(wi, hi, osd_opacity > 1e-4);
 
     // 1. Viewfinder corner brackets & optional center crosshair
     if show_viewfinder && osd_opacity > 1e-4 {
@@ -618,62 +628,300 @@ pub fn fx_vhs_overlay_v2(
         }
     }
 
-    // Precompute separable O(N) dark outline mask + 2-pass soft CRT phosphor bloom buffer
+    // Precompute separable O(N) dark outline mask + compact active-row 2-pass CRT phosphor bloom
     let scale_x_res = (wi as f32 / 640.0).clamp(0.75, 2.5);
     let out_rad = (base_unit * 0.95).round().clamp(1.0, 5.0) as usize;
     let drop_off = (out_rad as i32).max(1);
     let bleed_px = (osd_chroma_bleed * scale_x_res).round().clamp(0.0, 36.0) as i32;
     let frame_seed = seed_val.wrapping_add(ctx.frame_idx.wrapping_mul(7919));
 
-    // O(N) separable max dilation for crisp gap-free OSD outline & drop shadow
-    let outline_mask: Vec<f32> = if osd_opacity > 1e-4 && outline_strength > 1e-4 {
-        let mut h_max = vec![0.0f32; n];
-        h_max.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
-            let row = y * wi;
-            for x in 0..wi {
-                let x0 = x.saturating_sub(out_rad);
-                let x1 = (x + out_rad).min(wi - 1);
-                let mut m = 0.0f32;
-                for sx_i in x0..=x1 {
-                    let a = osd.rgba[row + sx_i][3];
-                    if a > m {
-                        m = a;
-                    }
-                }
-                dst[x] = m;
-            }
-        });
-        let mut v_max = vec![0.0f32; n];
-        v_max.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
-            let y0 = y.saturating_sub(out_rad);
-            let y1 = (y + out_rad).min(hi - 1);
-            for x in 0..wi {
-                let mut m = 0.0f32;
-                for sy_i in y0..=y1 {
-                    let a = h_max[sy_i * wi + x];
-                    if a > m {
-                        m = a;
-                    }
-                }
-                dst[x] = m;
-            }
-        });
-        v_max
-    } else {
-        Vec::new()
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CrtFrameMode {
+        Off,
+        TapeEdgesOrPillarbox,
+        CrtBezel,
+    }
+    let crt_frame_mode = match crt_frame {
+        "tape_edges" | "pillarbox_43" => CrtFrameMode::TapeEdgesOrPillarbox,
+        "crt_bezel" => CrtFrameMode::CrtBezel,
+        _ => CrtFrameMode::Off,
     };
 
-    // O(N) 2-pass separable box blur (tent kernel) for true soft CRT phosphor bloom halo:
-    // skips empty rows and runs both horizontal and vertical passes in parallel without a full col_pref buffer.
-    let glow_buf: Vec<[f32; 4]> = if osd_opacity > 1e-4 && osd_glow > 1e-4 {
-        let glow_rad = ((base_unit * (1.5 + 3.8 * osd_glow)).round() as usize).clamp(2, 26);
-        let box_blur_pass = |src_buf: &[[f32; 4]]| -> Vec<[f32; 4]> {
-            let mut tmp = vec![[0.0f32; 4]; n];
-            tmp.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
-                let row = &src_buf[y * wi..(y + 1) * wi];
-                if !row.iter().any(|p| p[3] > 0.0) {
-                    return;
+    let any_osd = osd_opacity > 1e-4 && osd.row_span.iter().any(|&(a, b)| a < b);
+
+    // Exact identity fast path when all effects are off
+    if !any_osd
+        && scanlines <= 1e-4
+        && tape_noise <= 1e-4
+        && tape_damage <= 1e-4
+        && head_switch_bar <= 1e-4
+        && tracking_lines <= 1e-4
+        && ff_rew_bars <= 1e-4
+        && vhs_grade <= 1e-4
+        && vsync_roll <= 1e-4
+        && vignette <= 1e-4
+        && osd_jitter <= 1.5
+        && crt_frame_mode == CrtFrameMode::Off
+    {
+        return src_rgba[..n * 4].to_vec();
+    }
+
+    // O(N) sparse separable max dilation in u8 (4× smaller than f32, skips empty rows & spans!)
+    let (outline_mask, outline_span): (Vec<u8>, Vec<(usize, usize)>) = if any_osd && outline_strength > 1e-4 {
+        let mut h_max = vec![0u8; n];
+        let mut h_span = vec![(usize::MAX, 0usize); hi];
+        for y in 0..hi {
+            let (sx, ex) = osd.row_span[y];
+            if sx < ex {
+                h_span[y] = (sx.saturating_sub(out_rad), (ex + out_rad).min(wi));
+            }
+        }
+        h_max.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
+            let (ax0, ax1) = h_span[y];
+            if ax0 >= ax1 {
+                return;
+            }
+            let row = &osd.rgba[y * wi..(y + 1) * wi];
+            for x in ax0..ax1 {
+                let x0 = x.saturating_sub(out_rad);
+                let x1 = (x + out_rad).min(wi - 1);
+                let mut m = 0u8;
+                for sx_i in x0..=x1 {
+                    let a = row[sx_i][3];
+                    if a > m {
+                        m = a;
+                    }
                 }
+                dst[x] = m;
+            }
+        });
+        let mut v_span = vec![(usize::MAX, 0usize); hi];
+        for y in 0..hi {
+            let y0 = y.saturating_sub(out_rad);
+            let y1 = (y + out_rad).min(hi - 1);
+            let mut mn = usize::MAX;
+            let mut mx = 0usize;
+            for ry in y0..=y1 {
+                let (a, b) = h_span[ry];
+                if a < b {
+                    if a < mn { mn = a; }
+                    if b > mx { mx = b; }
+                }
+            }
+            v_span[y] = (mn, mx);
+        }
+        let mut v_max = vec![0u8; n];
+        v_max.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
+            let (ax0, ax1) = v_span[y];
+            if ax0 >= ax1 {
+                return;
+            }
+            let y0 = y.saturating_sub(out_rad);
+            let y1 = (y + out_rad).min(hi - 1);
+            for ry in y0..=y1 {
+                let (rx0, rx1) = h_span[ry];
+                if rx0 >= rx1 {
+                    continue;
+                }
+                let srow = &h_max[ry * wi..(ry + 1) * wi];
+                let lo = ax0.max(rx0);
+                let hi_x = ax1.min(rx1);
+                for x in lo..hi_x {
+                    let a = srow[x];
+                    if a > dst[x] {
+                        dst[x] = a;
+                    }
+                }
+            }
+        });
+        (v_max, v_span)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // Compact active-row 2-pass O(1)-sliding-window separable box blur for CRT phosphor bloom halo:
+    // allocates ONLY rows within ±2*glow_rad of active OSD (cuts ~166 MB -> ~10-18 MB @ 1080p!).
+    let (glow_buf, glow_row_map): (Vec<[f32; 4]>, Vec<u32>) = if any_osd && osd_glow > 1e-4 {
+        let glow_rad = ((base_unit * (1.5 + 3.8 * osd_glow)).round() as usize).clamp(2, 26);
+
+        // Identify active row sets at pass 0 (OSD), pass 1 (±r), and pass 2 (±2r)
+        let mut p0_map = vec![u32::MAX; hi];
+        let mut p0_ys = Vec::new();
+        for y in 0..hi {
+            if osd.row_span[y].0 < osd.row_span[y].1 {
+                p0_map[y] = p0_ys.len() as u32;
+                p0_ys.push(y);
+            }
+        }
+        let mut p1_map = vec![u32::MAX; hi];
+        let mut p1_ys = Vec::new();
+        for y in 0..hi {
+            let y0 = y.saturating_sub(glow_rad);
+            let y1 = (y + glow_rad + 1).min(hi);
+            if (y0..y1).any(|ry| p0_map[ry] != u32::MAX) {
+                p1_map[y] = p1_ys.len() as u32;
+                p1_ys.push(y);
+            }
+        }
+        let mut p2_map = vec![u32::MAX; hi];
+        let mut p2_ys = Vec::new();
+        for y in 0..hi {
+            let y0 = y.saturating_sub(glow_rad);
+            let y1 = (y + glow_rad + 1).min(hi);
+            if (y0..y1).any(|ry| p1_map[ry] != u32::MAX) {
+                p2_map[y] = p2_ys.len() as u32;
+                p2_ys.push(y);
+            }
+        }
+
+        // Helper: O(1) vertical sliding-window box blur from compact `src_buf` (indexed by `src_map`)
+        // into compact `dst_buf` (rows listed in `dst_ys`), parallelized in strips of 64 compact rows.
+        let v_box_blur_compact = |src_buf: &[[f32; 4]],
+                                  src_map: &[u32],
+                                  dst_ys: &[usize],
+                                  dst_buf: &mut [[f32; 4]]| {
+            const STRIP: usize = 64;
+            dst_buf
+                .par_chunks_mut(STRIP * wi)
+                .enumerate()
+                .for_each(|(s_idx, chunk)| {
+                    let k0 = s_idx * STRIP;
+                    let k_count = chunk.len() / wi;
+                    let mut acc = vec![[0.0f32; 4]; wi];
+                    let mut prev_y = usize::MAX;
+                    for lk in 0..k_count {
+                        let y = dst_ys[k0 + lk];
+                        let y0 = y.saturating_sub(glow_rad);
+                        let y1 = (y + glow_rad + 1).min(hi);
+                        if prev_y != usize::MAX && y == prev_y + 1 {
+                            if y > glow_rad {
+                                let leave_y = y - 1 - glow_rad;
+                                let m = src_map[leave_y];
+                                if m != u32::MAX {
+                                    let srow = &src_buf[m as usize * wi..(m as usize + 1) * wi];
+                                    for x in 0..wi {
+                                        let v = srow[x];
+                                        acc[x][0] -= v[0];
+                                        acc[x][1] -= v[1];
+                                        acc[x][2] -= v[2];
+                                        acc[x][3] -= v[3];
+                                    }
+                                }
+                            }
+                            if y + glow_rad < hi {
+                                let enter_y = y + glow_rad;
+                                let m = src_map[enter_y];
+                                if m != u32::MAX {
+                                    let srow = &src_buf[m as usize * wi..(m as usize + 1) * wi];
+                                    for x in 0..wi {
+                                        let v = srow[x];
+                                        acc[x][0] += v[0];
+                                        acc[x][1] += v[1];
+                                        acc[x][2] += v[2];
+                                        acc[x][3] += v[3];
+                                    }
+                                }
+                            }
+                        } else {
+                            for slot in &mut acc {
+                                *slot = [0.0; 4];
+                            }
+                            for ry in y0..y1 {
+                                let m = src_map[ry];
+                                if m != u32::MAX {
+                                    let srow = &src_buf[m as usize * wi..(m as usize + 1) * wi];
+                                    for x in 0..wi {
+                                        let v = srow[x];
+                                        acc[x][0] += v[0];
+                                        acc[x][1] += v[1];
+                                        acc[x][2] += v[2];
+                                        acc[x][3] += v[3];
+                                    }
+                                }
+                            }
+                        }
+                        prev_y = y;
+                        let inv = 1.0 / ((y1 - y0) as f32);
+                        let drow = &mut chunk[lk * wi..(lk + 1) * wi];
+                        for x in 0..wi {
+                            let a = acc[x];
+                            drow[x] = [
+                                a[0].max(0.0) * inv,
+                                a[1].max(0.0) * inv,
+                                a[2].max(0.0) * inv,
+                                a[3].max(0.0) * inv,
+                            ];
+                        }
+                    }
+                });
+        };
+
+        // Pass 1 H-blur directly from straight RGBA8 OSD (premultiplying on the fly!)
+        let inv255 = 1.0f32 / 255.0;
+        let inv255_sq = inv255 * inv255;
+        let mut h1 = vec![[0.0f32; 4]; p0_ys.len() * wi];
+        h1.par_chunks_exact_mut(wi)
+            .zip(p0_ys.par_iter())
+            .for_each(|(dst, &y)| {
+                let srow = &osd.rgba[y * wi..(y + 1) * wi];
+                let mut acc = [0.0f32; 4];
+                let init_end = (glow_rad + 1).min(wi);
+                for x in 0..init_end {
+                    let p = srow[x];
+                    if p[3] != 0 {
+                        let a = p[3] as f32 * inv255;
+                        let sc = p[3] as f32 * inv255_sq;
+                        acc[0] += p[0] as f32 * sc;
+                        acc[1] += p[1] as f32 * sc;
+                        acc[2] += p[2] as f32 * sc;
+                        acc[3] += a;
+                    }
+                }
+                for x in 0..wi {
+                    let x0 = x.saturating_sub(glow_rad);
+                    let x1 = (x + glow_rad + 1).min(wi);
+                    let inv = 1.0 / ((x1 - x0) as f32);
+                    dst[x] = [
+                        acc[0].max(0.0) * inv,
+                        acc[1].max(0.0) * inv,
+                        acc[2].max(0.0) * inv,
+                        acc[3].max(0.0) * inv,
+                    ];
+                    if x >= glow_rad {
+                        let p = srow[x - glow_rad];
+                        if p[3] != 0 {
+                            let a = p[3] as f32 * inv255;
+                            let sc = p[3] as f32 * inv255_sq;
+                            acc[0] -= p[0] as f32 * sc;
+                            acc[1] -= p[1] as f32 * sc;
+                            acc[2] -= p[2] as f32 * sc;
+                            acc[3] -= a;
+                        }
+                    }
+                    if x + glow_rad + 1 < wi {
+                        let p = srow[x + glow_rad + 1];
+                        if p[3] != 0 {
+                            let a = p[3] as f32 * inv255;
+                            let sc = p[3] as f32 * inv255_sq;
+                            acc[0] += p[0] as f32 * sc;
+                            acc[1] += p[1] as f32 * sc;
+                            acc[2] += p[2] as f32 * sc;
+                            acc[3] += a;
+                        }
+                    }
+                }
+            });
+
+        // Pass 1 V-blur -> p1
+        let mut p1 = vec![[0.0f32; 4]; p1_ys.len() * wi];
+        v_box_blur_compact(&h1, &p0_map, &p1_ys, &mut p1);
+        drop(h1);
+
+        // Pass 2 H-blur -> h2 (only p1_ys rows)
+        let mut h2 = vec![[0.0f32; 4]; p1_ys.len() * wi];
+        h2.par_chunks_exact_mut(wi)
+            .zip(p1.par_chunks_exact(wi))
+            .for_each(|(dst, row)| {
                 let mut acc = [0.0f32; 4];
                 let init_end = (glow_rad + 1).min(wi);
                 for x in 0..init_end {
@@ -684,7 +932,12 @@ pub fn fx_vhs_overlay_v2(
                     let x0 = x.saturating_sub(glow_rad);
                     let x1 = (x + glow_rad + 1).min(wi);
                     let inv = 1.0 / ((x1 - x0) as f32);
-                    dst[x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+                    dst[x] = [
+                        acc[0].max(0.0) * inv,
+                        acc[1].max(0.0) * inv,
+                        acc[2].max(0.0) * inv,
+                        acc[3].max(0.0) * inv,
+                    ];
                     if x >= glow_rad {
                         let o = row[x - glow_rad];
                         acc[0] -= o[0]; acc[1] -= o[1]; acc[2] -= o[2]; acc[3] -= o[3];
@@ -695,47 +948,14 @@ pub fn fx_vhs_overlay_v2(
                     }
                 }
             });
-            let row_active: Vec<bool> = (0..hi)
-                .into_par_iter()
-                .map(|y| tmp[y * wi..(y + 1) * wi].iter().any(|p| p[3] > 0.0))
-                .collect();
-            let mut out_b = vec![[0.0f32; 4]; n];
-            out_b.par_chunks_exact_mut(wi).enumerate().for_each(|(y, dst)| {
-                let y0 = y.saturating_sub(glow_rad);
-                let y1 = (y + glow_rad + 1).min(hi);
-                if !(y0..y1).any(|ry| row_active[ry]) {
-                    return;
-                }
-                let inv = 1.0 / ((y1 - y0) as f32);
-                for ry in y0..y1 {
-                    if !row_active[ry] { continue; }
-                    let srow = &tmp[ry * wi..(ry + 1) * wi];
-                    for x in 0..wi {
-                        let v = srow[x];
-                        dst[x][0] += v[0];
-                        dst[x][1] += v[1];
-                        dst[x][2] += v[2];
-                        dst[x][3] += v[3];
-                    }
-                }
-                for x in 0..wi {
-                    dst[x][0] *= inv;
-                    dst[x][1] *= inv;
-                    dst[x][2] *= inv;
-                    dst[x][3] *= inv;
-                }
-            });
-            out_b
-        };
-        let premul: Vec<[f32; 4]> = osd
-            .rgba
-            .par_iter()
-            .map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
-            .collect();
-        let pass1 = box_blur_pass(&premul);
-        box_blur_pass(&pass1)
+        drop(p1);
+
+        // Pass 2 V-blur -> final compact glow buffer (p2_ys rows)
+        let mut p2 = vec![[0.0f32; 4]; p2_ys.len() * wi];
+        v_box_blur_compact(&h2, &p1_map, &p2_ys, &mut p2);
+        (p2, p2_map)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     // Precompute rolling tracking interference bands (FPS-independent, resolution-proportional)
@@ -784,12 +1004,29 @@ pub fn fx_vhs_overlay_v2(
     let mut out = vec![0u8; n * 4];
     let inv_w = 1.0 / (wi.max(1) as f32);
     let inv_h = 1.0 / (hi.max(1) as f32);
+    let inv255 = 1.0f32 / 255.0;
     let has_outline = !outline_mask.is_empty();
     let has_glow = !glow_buf.is_empty();
+    let wi_i = wi as i32;
+    let wi_m1_i = wi_i - 1;
+    let mix_c = vhs_grade * 0.58;
+    let inv_mix_c = 1.0 - mix_c;
+    let grade_sat = 1.0 - 0.22 * vhs_grade;
+    let grade_lift = 0.105 * vhs_grade;
+    let grade_comp = 1.0 - 0.16 * vhs_grade;
+    let min_vig = 1.0 - vignette * 0.92;
+    let g_boost = osd_glow * 1.45;
 
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, dst_row)| {
         let yf = y as f32;
         let ny = yf * inv_h - 0.5;
+        let ny2 = ny * ny;
+        let uy_bezel = (yf * inv_h * 2.0 - 1.0).abs();
+        let uy6_bezel = {
+            let u2 = uy_bezel * uy_bezel;
+            u2 * u2 * u2
+        };
+        let even_row = (y & 1) == 0;
 
         // V-Sync vertical roll wraps source scanline and exposes a dark blanking bar with static edges
         let src_y = if vsync_blank_h > 0 { (y + vsync_roll_rows) % hi } else { y };
@@ -817,22 +1054,23 @@ pub fn fx_vhs_overlay_v2(
         };
 
         // Per-row VHS timebase jitter (resolution-scaled)
-        let row_rnd = hash_f32(y as u32, ctx.frame_idx, frame_seed) * 2.0 - 1.0;
-        let row_jump = if hash_f32(y as u32 / 3, ctx.frame_idx.wrapping_add(17), frame_seed ^ 0xBEEF) > 0.94 {
-            (hash_f32(y as u32, 31, frame_seed) * 2.0 - 1.0) * 1.6
+        let (jitter_dx, bg_jitter_dx) = if osd_jitter > 1e-4 {
+            let row_rnd = hash_f32(y as u32, ctx.frame_idx, frame_seed) * 2.0 - 1.0;
+            let row_jump = if hash_f32(y as u32 / 3, ctx.frame_idx.wrapping_add(17), frame_seed ^ 0xBEEF) > 0.94 {
+                (hash_f32(y as u32, 31, frame_seed) * 2.0 - 1.0) * 1.6
+            } else {
+                0.0
+            };
+            let row_wave = ((yf * 0.11 + ctx.time_seconds as f32 * 18.0).sin()) * 0.45 + row_rnd * 0.55 + row_jump;
+            let jdx = (row_wave * osd_jitter * scale_x_res).round() as i32;
+            let bjdx = if osd_jitter > 1.5 {
+                ((row_wave * (osd_jitter - 1.5) * 0.28 * scale_x_res)).round() as i32
+            } else {
+                0
+            };
+            (jdx, bjdx)
         } else {
-            0.0
-        };
-        let row_wave = ((yf * 0.11 + ctx.time_seconds as f32 * 18.0).sin()) * 0.45 + row_rnd * 0.55 + row_jump;
-        let jitter_dx = if osd_jitter > 1e-4 {
-            (row_wave * osd_jitter * scale_x_res).round() as i32
-        } else {
-            0
-        };
-        let bg_jitter_dx = if osd_jitter > 1.5 {
-            ((row_wave * (osd_jitter - 1.5) * 0.28 * scale_x_res)).round() as i32
-        } else {
-            0
+            (0, 0)
         };
 
         // Head-switching distortion in the bottom 2.5%–7% of frame
@@ -882,18 +1120,84 @@ pub fn fx_vhs_overlay_v2(
         };
 
         // Ragged per-row VHS overscan left/right indentation
-        let edge_jit_l = (hash_f32(y as u32, ctx.frame_idx, frame_seed ^ 0xE011) * 4.0) as i32;
-        let edge_jit_r = (hash_f32(y as u32, ctx.frame_idx, frame_seed ^ 0xE022) * 4.0) as i32;
+        let (left_b, right_b) = if crt_frame_mode == CrtFrameMode::TapeEdgesOrPillarbox {
+            let edge_jit_l = (hash_f32(y as u32, ctx.frame_idx, frame_seed ^ 0xE011) * 4.0) as i32;
+            let edge_jit_r = (hash_f32(y as u32, ctx.frame_idx, frame_seed ^ 0xE022) * 4.0) as i32;
+            (frame_x0 + edge_jit_l, frame_x1 - edge_jit_r)
+        } else {
+            (0, wi_i)
+        };
+
+        // Per-row OSD / outline / glow activity flags (skip all OSD memory traffic on empty ~70% of rows!)
+        let row_has_osd = any_osd && osd.row_span[y].0 < osd.row_span[y].1;
+        let row_has_cur_outline = has_outline && outline_span[y].0 < outline_span[y].1;
+        let sy_drop = y as i32 - drop_off;
+        let row_has_drop_outline = has_outline && sy_drop >= 0 && outline_span[sy_drop as usize].0 < outline_span[sy_drop as usize].1;
+        let row_has_outline = row_has_cur_outline || row_has_drop_outline;
+        let row_glow_idx = if has_glow { glow_row_map[y] } else { u32::MAX };
+        let row_has_glow = row_glow_idx != u32::MAX;
+        let row_osd_active = row_has_osd || row_has_outline || row_has_glow;
+        let osd_row_slice: &[[u8; 4]] = if row_has_osd {
+            &osd.rgba[y * wi..(y + 1) * wi]
+        } else {
+            &[]
+        };
+        let outline_cur_row: &[u8] = if row_has_cur_outline {
+            &outline_mask[y * wi..(y + 1) * wi]
+        } else {
+            &[]
+        };
+        let outline_drop_row: &[u8] = if row_has_drop_outline {
+            let sdu = sy_drop as usize;
+            &outline_mask[sdu * wi..(sdu + 1) * wi]
+        } else {
+            &[]
+        };
+        let glow_row_slice: &[[f32; 4]] = if row_has_glow {
+            let gi = row_glow_idx as usize;
+            &glow_buf[gi * wi..(gi + 1) * wi]
+        } else {
+            &[]
+        };
+
+        // Per-row FF/REW early cull (if row is far from both bands, skip per-pixel FF check!)
+        let row_can_ff = ff_rew_bars > 1e-4 && {
+            let max_d = ff_band_h + 0.5 * ff_slant.abs() + 1.0;
+            (yf - ff_y_top).abs() < max_d || (yf - ff_y_bot).abs() < max_d
+        };
+        let ff_row_rnd = if row_can_ff {
+            (hash_f32(y as u32, ctx.frame_idx ^ 0xF0F0, frame_seed) - 0.5) * 44.0 * scale_x_res
+        } else {
+            0.0
+        };
+
+        // Cached block-constant noise state along X (bit-identical to x/4, x/6, x/5, x/14)
+        let mut n1_cached = 0.0f32;
+        let mut nc_cached = 0.0f32;
+        let mut fleck_cached = 0.0f32;
+        let mut rem6 = 0usize;
+        let mut b6 = 0u32;
+        let mut rem5 = 0usize;
+        let mut b5 = 0u32;
+        let mut fl_active = false;
+        let mut fl_sub_len = 0.0f32;
+        let mut fl_is_w = false;
+        let mut rem14 = 0usize;
+        let mut b14 = 0u32;
+        let fl_thresh = 1.0 - tape_damage * 0.018;
+        let fleck_hi = 1.0 - tape_noise * 0.065;
+        let fleck_lo = tape_noise * 0.035;
 
         let src_row_base = src_y * wi * 4;
         let total_bg_shift = head_shift + tr_shift + bg_jitter_dx;
         for x in 0..wi {
             let xf_norm = x as f32 * inv_w;
 
-            // FF / REW slanted twin thick static bands (computed per-pixel for authentic helical slant)
-            let ff_strength = if ff_rew_bars > 1e-4 {
-                let d_top = (yf - (ff_y_top + (xf_norm - 0.5) * ff_slant)).abs();
-                let d_bot = (yf - (ff_y_bot + (xf_norm - 0.5) * ff_slant)).abs();
+            // FF / REW slanted twin thick static bands (only on rows overlapping the bands)
+            let ff_strength = if row_can_ff {
+                let slant_off = (xf_norm - 0.5) * ff_slant;
+                let d_top = (yf - (ff_y_top + slant_off)).abs();
+                let d_bot = (yf - (ff_y_bot + slant_off)).abs();
                 let w_top = (1.0 - d_top / ff_band_h).max(0.0);
                 let w_bot = (1.0 - d_bot / ff_band_h).max(0.0);
                 let w_ff = w_top.max(w_bot);
@@ -906,40 +1210,35 @@ pub fn fx_vhs_overlay_v2(
                 0.0
             };
             let ff_shift = if ff_strength > 0.05 {
-                ((hash_f32(y as u32, ctx.frame_idx ^ 0xF0F0, frame_seed) - 0.5) * 44.0 * ff_strength * scale_x_res).round() as i32
+                (ff_row_rnd * ff_strength).round() as i32
             } else {
                 0
             };
 
-            let sx_src = ((x as i32 + total_bg_shift + ff_shift).clamp(0, wi as i32 - 1)) as usize;
+            let sx_src = ((x as i32 + total_bg_shift + ff_shift).clamp(0, wi_m1_i)) as usize;
             let so = src_row_base + sx_src * 4;
-            let mut r = src_rgba[so] as f32 / 255.0;
-            let mut g = src_rgba[so + 1] as f32 / 255.0;
-            let mut b = src_rgba[so + 2] as f32 / 255.0;
-            let mut a_out = src_rgba[so + 3] as f32 / 255.0;
+            let mut r = src_rgba[so] as f32 * inv255;
+            let mut g = src_rgba[so + 1] as f32 * inv255;
+            let mut b = src_rgba[so + 2] as f32 * inv255;
+            let mut a_out = src_rgba[so + 3] as f32 * inv255;
 
             // 80s VHS tape cast: subtle horizontal RGB composite smear + lifted milky shadows + warm analog tint
             if vhs_grade > 1e-4 {
-                let sx_r = ((sx_src as i32 - grade_rgb_px).clamp(0, wi as i32 - 1)) as usize;
-                let sx_b = ((sx_src as i32 + grade_rgb_px).clamp(0, wi as i32 - 1)) as usize;
-                let r_shift = src_rgba[src_row_base + sx_r * 4] as f32 / 255.0;
-                let b_shift = src_rgba[src_row_base + sx_b * 4 + 2] as f32 / 255.0;
-                let mix_c = vhs_grade * 0.58;
-                r = r * (1.0 - mix_c) + r_shift * mix_c;
-                b = b * (1.0 - mix_c) + b_shift * mix_c;
+                let sx_r = ((sx_src as i32 - grade_rgb_px).clamp(0, wi_m1_i)) as usize;
+                let sx_b = ((sx_src as i32 + grade_rgb_px).clamp(0, wi_m1_i)) as usize;
+                let r_shift = src_rgba[src_row_base + sx_r * 4] as f32 * inv255;
+                let b_shift = src_rgba[src_row_base + sx_b * 4 + 2] as f32 * inv255;
+                r = r * inv_mix_c + r_shift * mix_c;
+                b = b * inv_mix_c + b_shift * mix_c;
 
                 let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                let sat = 1.0 - 0.22 * vhs_grade;
-                r = luma + (r - luma) * sat;
-                g = luma + (g - luma) * sat;
-                b = luma + (b - luma) * sat;
+                r = luma + (r - luma) * grade_sat;
+                g = luma + (g - luma) * grade_sat;
+                b = luma + (b - luma) * grade_sat;
 
-                // Milky lifted blacks, gentle 80s highlight compression & warm-vintage / cool-shadow split cast
-                let lift = 0.105 * vhs_grade;
-                let comp = 1.0 - 0.16 * vhs_grade;
-                r = (r * comp + lift + 0.055 * vhs_grade * (0.4 + 0.6 * luma)).clamp(0.0, 1.0);
-                g = (g * comp + lift + 0.025 * vhs_grade * luma).clamp(0.0, 1.0);
-                b = (b * comp + lift * 1.15 - 0.045 * vhs_grade * luma).clamp(0.0, 1.0);
+                r = (r * grade_comp + grade_lift + 0.055 * vhs_grade * (0.4 + 0.6 * luma)).clamp(0.0, 1.0);
+                g = (g * grade_comp + grade_lift + 0.025 * vhs_grade * luma).clamp(0.0, 1.0);
+                b = (b * grade_comp + grade_lift * 1.15 - 0.045 * vhs_grade * luma).clamp(0.0, 1.0);
             }
 
             // V-Sync vertical blanking black bar + jagged sync static borders
@@ -963,8 +1262,8 @@ pub fn fx_vhs_overlay_v2(
             // Lens / CRT bezel vignette
             if vignette > 1e-4 {
                 let nx = xf_norm - 0.5;
-                let r2 = (nx * nx + ny * ny) * 2.35;
-                let vig = (1.0 - r2 * vignette * 0.92).clamp(1.0 - vignette * 0.92, 1.0);
+                let r2 = (nx * nx + ny2) * 2.35;
+                let vig = (1.0 - r2 * vignette * 0.92).clamp(min_vig, 1.0);
                 r *= vig;
                 g *= vig;
                 b *= vig;
@@ -977,22 +1276,33 @@ pub fn fx_vhs_overlay_v2(
                 b *= scan_mul;
             }
 
-            // Analog VHS tape grain, chroma hiss, rolling tracking snow streaks, popping lines/flecks, FF/REW bars, and head-switch bar
+            // Analog VHS tape grain, chroma hiss & flecks (block-constant hashes cached across 4/5/6-px runs)
             if tape_noise > 1e-4 {
                 let n0 = hash_f32(x as u32, y as u32, frame_seed) - 0.5;
-                let n1 = hash_f32(x as u32 / 4, y as u32, frame_seed ^ 0xA5A5) - 0.5;
-                let nc = hash_f32(x as u32 / 6, y as u32, frame_seed ^ 0x3C3C) - 0.5;
-                let mut grain = n0 * tape_noise * 0.36 + n1 * tape_noise * 0.30;
-                // Horizontal analog tape snow flecks
-                let fleck = hash_f32(x as u32 / 5, y as u32, frame_seed ^ 0x7711);
-                if fleck > 1.0 - tape_noise * 0.065 {
+                if (x & 3) == 0 {
+                    n1_cached = hash_f32((x >> 2) as u32, y as u32, frame_seed ^ 0xA5A5) - 0.5;
+                }
+                if rem6 == 0 {
+                    nc_cached = hash_f32(b6, y as u32, frame_seed ^ 0x3C3C) - 0.5;
+                    b6 += 1;
+                    rem6 = 6;
+                }
+                rem6 -= 1;
+                if rem5 == 0 {
+                    fleck_cached = hash_f32(b5, y as u32, frame_seed ^ 0x7711);
+                    b5 += 1;
+                    rem5 = 5;
+                }
+                rem5 -= 1;
+                let mut grain = n0 * tape_noise * 0.36 + n1_cached * tape_noise * 0.30;
+                if fleck_cached > fleck_hi {
                     grain += 0.58 * tape_noise;
-                } else if fleck < tape_noise * 0.035 {
+                } else if fleck_cached < fleck_lo {
                     grain -= 0.40 * tape_noise;
                 }
-                r += grain + nc * tape_noise * 0.14;
-                g += grain - nc * tape_noise * 0.05;
-                b += grain - nc * tape_noise * 0.12;
+                r += grain + nc_cached * tape_noise * 0.14;
+                g += grain - nc_cached * tape_noise * 0.05;
+                b += grain - nc_cached * tape_noise * 0.12;
             }
 
             // Enchanted Studios VHS "Popping Lines & Flecks" tape damage
@@ -1003,7 +1313,7 @@ pub fn fx_vhs_overlay_v2(
                         let k_pop = (0.55 + 0.45 * tape_damage).min(1.0);
                         if pop_bright {
                             let (pr, pg, pb) = if pop_chroma && (x & 3) < 2 {
-                                (0.98, 0.72, 1.0) // subtle magenta/cyan VHS chroma pop
+                                (0.98, 0.72, 1.0)
                             } else {
                                 (0.96, 0.97, 0.99)
                             };
@@ -1019,23 +1329,34 @@ pub fn fx_vhs_overlay_v2(
                         }
                     }
                 }
-                // Short horizontal white/black VHS tape flecks (4-16 px wide dashes)
-                let fl_cell = hash_f32(x as u32 / 14, y as u32 / 2, frame_seed ^ 0x89AB);
-                if fl_cell > 1.0 - tape_damage * 0.018 {
-                    let sub_x = (x % 14) as f32 / 14.0;
-                    let sub_len = 0.25 + hash_f32(x as u32 / 14, y as u32, frame_seed ^ 0xCDEF) * 0.65;
-                    if sub_x < sub_len && (y & 1) == 0 {
-                        let is_w = hash_f32(x as u32 / 14, y as u32 + 7, frame_seed) > 0.28;
+                // Short horizontal white/black VHS tape flecks (even rows only, cached per 14-px run)
+                if even_row {
+                    if rem14 == 0 {
+                        let fl_cell = hash_f32(b14, (y >> 1) as u32, frame_seed ^ 0x89AB);
+                        if fl_cell > fl_thresh {
+                            fl_active = true;
+                            fl_sub_len = 0.25 + hash_f32(b14, y as u32, frame_seed ^ 0xCDEF) * 0.65;
+                            fl_is_w = hash_f32(b14, y as u32 + 7, frame_seed) > 0.28;
+                        } else {
+                            fl_active = false;
+                        }
+                        b14 += 1;
+                        rem14 = 14;
+                    }
+                    let sub_x = (14 - rem14) as f32 * (1.0 / 14.0);
+                    rem14 -= 1;
+                    if fl_active && sub_x < fl_sub_len {
                         let k = 0.65 + 0.35 * tape_damage;
-                        if is_w {
+                        if fl_is_w {
                             r = r * (1.0 - k) + 0.95 * k;
                             g = g * (1.0 - k) + 0.96 * k;
                             b = b * (1.0 - k) + 0.98 * k;
                             a_out = a_out.max(k);
                         } else {
-                            r *= 1.0 - k * 0.8;
-                            g *= 1.0 - k * 0.8;
-                            b *= 1.0 - k * 0.8;
+                            let d = 1.0 - k * 0.8;
+                            r *= d;
+                            g *= d;
+                            b *= d;
                         }
                     }
                 }
@@ -1071,9 +1392,10 @@ pub fn fx_vhs_overlay_v2(
                 b += band_static;
                 if streak > (1.0 - tr_band * 0.46) {
                     let s_val = (0.55 + streak * 0.45) * tr_band * 0.95;
-                    r = r * (1.0 - tr_band * 0.55) + s_val;
-                    g = g * (1.0 - tr_band * 0.55) + s_val;
-                    b = b * (1.0 - tr_band * 0.55) + s_val;
+                    let k_tr = 1.0 - tr_band * 0.55;
+                    r = r * k_tr + s_val;
+                    g = g * k_tr + s_val;
+                    b = b * k_tr + s_val;
                     a_out = a_out.max(tr_band * 0.75);
                 } else if streak < tr_band * 0.16 {
                     let dark = 1.0 - tr_band * 0.65;
@@ -1087,7 +1409,6 @@ pub fn fx_vhs_overlay_v2(
                 let h_streak = hash_f32(x as u32 / 7, y as u32, frame_seed ^ 0x1337);
                 let h_fine = hash_f32(x as u32, y as u32, frame_seed ^ 0x4242) - 0.5;
                 if head_seam {
-                    // Distinct VHS switching seam line
                     let seam_s = (0.35 + h_streak * 0.55) * head_switch_bar;
                     r += seam_s;
                     g += seam_s;
@@ -1100,9 +1421,10 @@ pub fn fx_vhs_overlay_v2(
                     b += snow;
                     if h_streak > 1.0 - head_switch_bar * (0.28 + head_t * 0.35) {
                         let w_burst = (0.65 + 0.35 * head_t) * head_switch_bar;
-                        r = r * (1.0 - w_burst * 0.65) + w_burst;
-                        g = g * (1.0 - w_burst * 0.65) + w_burst;
-                        b = b * (1.0 - w_burst * 0.65) + w_burst;
+                        let k_wb = 1.0 - w_burst * 0.65;
+                        r = r * k_wb + w_burst;
+                        g = g * k_wb + w_burst;
+                        b = b * k_wb + w_burst;
                         a_out = a_out.max(w_burst * 0.8);
                     } else if h_streak < head_switch_bar * 0.18 {
                         let d_mul = 1.0 - head_switch_bar * 0.7;
@@ -1113,29 +1435,25 @@ pub fn fx_vhs_overlay_v2(
                 }
             }
 
-            // Composite OSD with outline/drop-shadow, true CRT phosphor bloom, chroma bleed & scanlines
-            if osd_opacity > 1e-4 {
+            // Composite OSD ONLY on active OSD/outline/glow rows!
+            if row_osd_active {
                 let ox = x as i32 - jitter_dx;
-                let sample_osd = |px: i32, py: i32| -> [f32; 4] {
-                    if px >= 0 && py >= 0 && px < wi as i32 && py < hi as i32 {
-                        osd.rgba[py as usize * wi + px as usize]
-                    } else {
-                        [0.0; 4]
-                    }
+                let center_u8 = if row_has_osd && ox >= 0 && ox < wi_i {
+                    osd_row_slice[ox as usize]
+                } else {
+                    [0u8; 4]
                 };
-
-                let center = sample_osd(ox, y as i32);
+                let center_a = center_u8[3] as f32 * inv255;
 
                 // 1. Crisp gap-free dark outline + classic bottom-right VCR drop shadow
-                if has_outline && center[3] < 0.99 {
+                if row_has_outline && center_u8[3] < 253 {
                     let mut sa = 0.0f32;
-                    if ox >= 0 && ox < wi as i32 {
-                        sa = outline_mask[y * wi + ox as usize];
+                    if row_has_cur_outline && ox >= 0 && ox < wi_i {
+                        sa = outline_cur_row[ox as usize] as f32 * inv255;
                     }
                     let sx_drop = ox - drop_off;
-                    let sy_drop = y as i32 - drop_off;
-                    if sx_drop >= 0 && sy_drop >= 0 && sx_drop < wi as i32 && sy_drop < hi as i32 {
-                        sa = sa.max(outline_mask[sy_drop as usize * wi + sx_drop as usize] * 0.92);
+                    if row_has_drop_outline && sx_drop >= 0 && sx_drop < wi_i {
+                        sa = sa.max(outline_drop_row[sx_drop as usize] as f32 * inv255 * 0.92);
                     }
                     let shadow_a = sa * outline_strength * 0.92;
                     if shadow_a > 1e-4 {
@@ -1148,10 +1466,9 @@ pub fn fx_vhs_overlay_v2(
                 }
 
                 // 2. Soft 2-pass CRT phosphor bloom halo around OSD characters & icons
-                if has_glow && ox >= 0 && ox < wi as i32 {
-                    let gv = glow_buf[y * wi + ox as usize];
+                if row_has_glow && ox >= 0 && ox < wi_i {
+                    let gv = glow_row_slice[ox as usize];
                     if gv[3] > 1e-4 {
-                        let g_boost = osd_glow * 1.45;
                         r += gv[0] * g_boost;
                         g += gv[1] * g_boost;
                         b += gv[2] * g_boost;
@@ -1160,23 +1477,35 @@ pub fn fx_vhs_overlay_v2(
                 }
 
                 // 3. Vivid analog composite horizontal RGB chroma bleed on OSD
-                if bleed_px > 0 {
-                    let sr = sample_osd(ox - bleed_px, y as i32);
-                    let sb = sample_osd(ox + bleed_px, y as i32);
-                    let sr_mid = sample_osd(ox - bleed_px / 2, y as i32);
-                    let sb_mid = sample_osd(ox + bleed_px / 2, y as i32);
+                if row_has_osd && bleed_px > 0 {
+                    let sample_row_u8 = |px: i32| -> [u8; 4] {
+                        if px >= 0 && px < wi_i {
+                            osd_row_slice[px as usize]
+                        } else {
+                            [0u8; 4]
+                        }
+                    };
+                    let sr = sample_row_u8(ox - bleed_px);
+                    let sb = sample_row_u8(ox + bleed_px);
+                    let sr_mid = sample_row_u8(ox - bleed_px / 2);
+                    let sb_mid = sample_row_u8(ox + bleed_px / 2);
 
-                    let r_luma = (0.299 * sr[0] + 0.587 * sr[1] + 0.114 * sr[2]).max(0.55);
-                    let b_luma = (0.299 * sb[0] + 0.587 * sb[1] + 0.114 * sb[2]).max(0.55);
-                    let red_fringe_a = (sr[3] * 0.68 + sr_mid[3] * 0.35).min(0.85) * (1.0 - center[3] * 0.6);
-                    let cyan_fringe_a = (sb[3] * 0.68 + sb_mid[3] * 0.35).min(0.85) * (1.0 - center[3] * 0.6);
+                    let sr_a = sr[3] as f32 * inv255;
+                    let sr_mid_a = sr_mid[3] as f32 * inv255;
+                    let sb_a = sb[3] as f32 * inv255;
+                    let sb_mid_a = sb_mid[3] as f32 * inv255;
+
+                    let red_fringe_a = (sr_a * 0.68 + sr_mid_a * 0.35).min(0.85) * (1.0 - center_a * 0.6);
+                    let cyan_fringe_a = (sb_a * 0.68 + sb_mid_a * 0.35).min(0.85) * (1.0 - center_a * 0.6);
 
                     if red_fringe_a > 1e-4 {
+                        let r_luma = ((0.299 * sr[0] as f32 + 0.587 * sr[1] as f32 + 0.114 * sr[2] as f32) * inv255).max(0.55);
                         r = (r + r_luma * red_fringe_a * 0.95).min(1.0);
                         g = (g + r_luma * red_fringe_a * 0.16).min(1.0);
                         a_out = a_out.max(red_fringe_a * 0.75);
                     }
                     if cyan_fringe_a > 1e-4 {
+                        let b_luma = ((0.299 * sb[0] as f32 + 0.587 * sb[1] as f32 + 0.114 * sb[2] as f32) * inv255).max(0.55);
                         g = (g + b_luma * cyan_fringe_a * 0.42).min(1.0);
                         b = (b + b_luma * cyan_fringe_a * 0.98).min(1.0);
                         a_out = a_out.max(cyan_fringe_a * 0.75);
@@ -1184,26 +1513,24 @@ pub fn fx_vhs_overlay_v2(
                 }
 
                 // 4. Core OSD ink with CRT scanline modulation
-                if center[3] > 1e-4 {
-                    let ca = center[3];
-                    let cr = center[0] * osd_scan_mul;
-                    let cg = center[1] * osd_scan_mul;
-                    let cb = center[2] * osd_scan_mul;
-                    r = r * (1.0 - ca) + cr * ca;
-                    g = g * (1.0 - ca) + cg * ca;
-                    b = b * (1.0 - ca) + cb * ca;
+                if center_u8[3] != 0 {
+                    let ca = center_a;
+                    let cr = center_u8[0] as f32 * inv255 * osd_scan_mul;
+                    let cg = center_u8[1] as f32 * inv255 * osd_scan_mul;
+                    let cb = center_u8[2] as f32 * inv255 * osd_scan_mul;
+                    let inv_ca = 1.0 - ca;
+                    r = r * inv_ca + cr * ca;
+                    g = g * inv_ca + cg * ca;
+                    b = b * inv_ca + cb * ca;
                     a_out = a_out.max(ca);
                 }
             }
 
             // Optional VHS Tape Overscan Edges / Rounded CRT Tube Bezel / 4:3 Retro Tape Frame
-            match crt_frame {
-                "tape_edges" | "pillarbox_43" => {
+            match crt_frame_mode {
+                CrtFrameMode::TapeEdgesOrPillarbox => {
                     let xi = x as i32;
-                    let left_b = frame_x0 + edge_jit_l;
-                    let right_b = frame_x1 - edge_jit_r;
                     if xi < left_b || xi >= right_b {
-                        // Dark outer pillarbox / blanking area with very subtle analog static
                         let bn = hash_f32(x as u32, y as u32, frame_seed ^ 0x9090) * 0.04;
                         r = 0.02 + bn;
                         g = 0.025 + bn;
@@ -1214,7 +1541,6 @@ pub fn fx_vhs_overlay_v2(
                         if d_edge < overscan_edge_w {
                             let t_edge = 1.0 - d_edge as f32 / overscan_edge_w as f32;
                             let en = hash_f32(x as u32 / 2, y as u32, frame_seed ^ 0xE777);
-                            // Authentic warm sepia/amber ragged VHS capture edge
                             let dark_m = 1.0 - t_edge * t_edge * 0.72;
                             r = r * dark_m + t_edge * (0.18 + en * 0.14);
                             g = g * dark_m + t_edge * (0.09 + en * 0.08);
@@ -1222,27 +1548,26 @@ pub fn fx_vhs_overlay_v2(
                         }
                     }
                 }
-                "crt_bezel" => {
+                CrtFrameMode::CrtBezel => {
                     let ux = (xf_norm * 2.0 - 1.0).abs();
-                    let uy = (yf * inv_h * 2.0 - 1.0).abs();
-                    let super_r = ux.powi(6) + uy.powi(6);
+                    let u2 = ux * ux;
+                    let super_r = u2 * u2 * u2 + uy6_bezel;
                     if super_r > 0.94 {
-                        let mask = ((super_r - 0.94) / 0.06).clamp(0.0, 1.0);
+                        let mask = ((super_r - 0.94) * (1.0 / 0.06)).clamp(0.0, 1.0);
                         let keep = 1.0 - mask * mask * (3.0 - 2.0 * mask);
                         r = r * keep + 0.025 * (1.0 - keep);
                         g = g * keep + 0.025 * (1.0 - keep);
                         b = b * keep + 0.030 * (1.0 - keep);
                         a_out = 1.0;
                     } else if super_r > 0.82 {
-                        // Subtle curved tube glass rim shadow
-                        let rim = (super_r - 0.82) / 0.12;
+                        let rim = (super_r - 0.82) * (1.0 / 0.12);
                         let shade = 1.0 - rim * 0.25;
                         r *= shade;
                         g *= shade;
                         b *= shade;
                     }
                 }
-                _ => {}
+                CrtFrameMode::Off => {}
             }
 
             let o = x * 4;

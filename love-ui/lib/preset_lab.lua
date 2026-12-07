@@ -60,7 +60,7 @@ local LOOK_EFFECT_KINDS = {
     ColorGrade = true, Bloom = true, FilmGrain = true, CrtScanlines = true,
     VhsWarp = true, VhsOverlay = true, DuotoneMap = true, ColorLab = true,
     ChromaticAberration = true, Vignette = true, Blur = true, Sharpen = true,
-    SobelEdge = true, ScreenShake = true,
+    SobelEdge = true, ScreenShake = true, Blackwall = true,
 }
 
 local function load_glitch_inspector()
@@ -598,7 +598,8 @@ local function draw_apply_actions(id_prefix, st, cb, rec, x, y, w)
     end
     cy = cy + tl_h
 
-    if UI.button(id_prefix .. "_append", UI.truncate(UI.fonts.xs, "Append to Stack", math.max(0, w - 10)), x, cy, w, 26, {
+    local app_lbl = UI.fit_label(UI.fonts.xs, w - 10, "Append to Stack", "Append")
+    if UI.button(id_prefix .. "_append", app_lbl, x, cy, w, 26, {
         primary = tgt.ok, ghost = not tgt.ok, align = "center", font = UI.fonts.xs,
         tooltip = "Append preset stages to the end of the active FX stack",
     }) then
@@ -606,7 +607,8 @@ local function draw_apply_actions(id_prefix, st, cb, rec, x, y, w)
     end
     cy = cy + 30
 
-    if UI.button(id_prefix .. "_ins_after", UI.truncate(UI.fonts.xs, "Insert After Selected", math.max(0, w - 10)), x, cy, w, 24, {
+    local ins_lbl = UI.fit_label(UI.fonts.xs, w - 10, "Insert After Selected", "Insert After", "Insert")
+    if UI.button(id_prefix .. "_ins_after", ins_lbl, x, cy, w, 24, {
         ghost = true, align = "center", font = UI.fonts.xs,
         tooltip = "Insert preset stages immediately after the currently selected effect",
     }) then
@@ -615,9 +617,9 @@ local function draw_apply_actions(id_prefix, st, cb, rec, x, y, w)
     cy = cy + 28
 
     if st.confirm_replace_key == rep_key then
-        local conf_lbl = string.format("Confirm Replace %d fx?", cur_count)
         local cw_ok = math.floor((w - 4) * 0.68)
-        if UI.button(id_prefix .. "_rep_ok", UI.truncate(UI.fonts.xs, conf_lbl, math.max(40, cw_ok - 6)), x, cy, cw_ok, 26, {
+        local conf_lbl = UI.fit_label(UI.fonts.xs, cw_ok - 6, string.format("Confirm Replace %d fx?", cur_count), string.format("Replace %d fx?", cur_count), "Confirm")
+        if UI.button(id_prefix .. "_rep_ok", conf_lbl, x, cy, cw_ok, 26, {
             danger = true, align = "center", font = UI.fonts.xs,
             tooltip = string.format("Click to replace %d existing effect(s) on %s", cur_count, tostring(tgt.label or "target")),
         }) then
@@ -627,8 +629,8 @@ local function draw_apply_actions(id_prefix, st, cb, rec, x, y, w)
             st.confirm_replace_key = nil
         end
     else
-        local rep_lbl = string.format("Replace Stack (%d fx)", cur_count)
-        if UI.button(id_prefix .. "_rep", UI.truncate(UI.fonts.xs, rep_lbl, math.max(0, w - 10)), x, cy, w, 26, {
+        local rep_lbl = UI.fit_label(UI.fonts.xs, w - 10, string.format("Replace Stack (%d fx)", cur_count), string.format("Replace (%d fx)", cur_count), "Replace")
+        if UI.button(id_prefix .. "_rep", rep_lbl, x, cy, w, 26, {
             ghost = true, align = "center", font = UI.fonts.xs,
             tooltip = string.format("Replace all %d existing effect(s) on target (asks confirmation first)", cur_count),
         }) then
@@ -1107,7 +1109,8 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             st.use_current_image = false; st.draft_needs_render = true
         end
         if exp_w >= 36 then
-            if UI.button("pl_exp_json", UI.truncate(UI.fonts.xs, exp_lbl, math.max(0, exp_w - 6)), exp_x, src_t_y, exp_w, 22, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+            local fit_exp = UI.fit_label(UI.fonts.xs, exp_w - 6, exp_lbl, "Export .json", "Export")
+            if UI.button("pl_exp_json", fit_exp, exp_x, src_t_y, exp_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Export preset as .undither-preset.json" }) then
                 local p, dlg_err = Dialogs.save_file("Export Preset v2", "look.undither-preset.json", "Undithered Preset", "*.json")
                 if dlg_err then cb.notify(dlg_err, true)
                 elseif p then
@@ -1636,8 +1639,10 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         end
         dy = dy + 8
 
-        local fav_lbl = sel_rec.favorite and "[*] Favorited" or "[ ] Add to Favorites"
-        if UI.button("pl_det_fav", UI.truncate(UI.fonts.xs, fav_lbl, math.max(0, inner_w - 10)), dx + 12, dy, inner_w, 24, { active = sel_rec.favorite == true, ghost = not sel_rec.favorite, align = "center", font = UI.fonts.xs }) then
+        local fav_lbl = sel_rec.favorite
+            and UI.fit_label(UI.fonts.xs, inner_w - 10, "[*] Favorited", "[*] Favorite")
+            or UI.fit_label(UI.fonts.xs, inner_w - 10, "[ ] Add to Favorites", "[ ] Favorite")
+        if UI.button("pl_det_fav", fav_lbl, dx + 12, dy, inner_w, 24, { active = sel_rec.favorite == true, ghost = not sel_rec.favorite, align = "center", font = UI.fonts.xs }) then
             local nf = engine and engine.toggle_preset_favorite and engine:toggle_preset_favorite(sel_rec.preset_id)
             if nf ~= nil then sel_rec.favorite = nf else sel_rec.favorite = not (sel_rec.favorite == true) end
         end

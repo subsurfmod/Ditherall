@@ -1125,11 +1125,21 @@ local function draw_module_palette(m, fid, x, cy, w)
     end
     cy = cy + 22
 
-    -- Quick cyber palette chips
-    local qx = x
-    local qw = math.floor((w - 9) / 4)
+    -- Quick cyber palette chips (wrap 2x2 on narrow panels so labels never truncate)
+    local q_cols = 4
+    for _, rec in ipairs(QUICK_PALETTE_RECIPES) do
+        if UI.button_width(rec.label, UI.fonts.xs, 8) > math.floor((w - 9) / 4) then
+            q_cols = 2
+            break
+        end
+    end
+    local qw = math.floor((w - (q_cols - 1) * 3) / q_cols)
     for qi, rec in ipairs(QUICK_PALETTE_RECIPES) do
-        if UI.button(uid .. "q_" .. qi, UI.truncate(UI.fonts.xs, rec.label, math.max(16, qw - 4)), qx, cy, qw, 18, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Apply " .. rec.label .. " palette" }) then
+        local qcol = (qi - 1) % q_cols
+        local qrow = math.floor((qi - 1) / q_cols)
+        local qx = x + qcol * (qw + 3)
+        local qy = cy + qrow * 21
+        if UI.button(uid .. "q_" .. qi, rec.label, qx, qy, qw, 18, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Apply " .. rec.label .. " palette" }) then
             local cp = json.array({})
             for _, hex in ipairs(rec.colors) do cp[#cp + 1] = hex end
             m.palette_srgb = cp
@@ -1137,9 +1147,8 @@ local function draw_module_palette(m, fid, x, cy, w)
             sel = nil
             dirty = true
         end
-        qx = qx + qw + 3
     end
-    cy = cy + 22
+    cy = cy + math.ceil(#QUICK_PALETTE_RECIPES / q_cols) * 21 + 1
 
     -- Inline RGB editor when a swatch is clicked
     if sel and m.palette_srgb[sel] then
@@ -1417,17 +1426,31 @@ local function draw_spec_control(spec, m, g, fx, fid, x, cy, w, anim_slider)
         if ch then
             local val = spec.int and math.floor(nv + 0.5) or nv
             m.params[spec.k] = val
-            -- Keep single-target group macros in sync so direct module edits never fight a macro!
+            -- Keep full-weight group macros in sync so direct module edits never fight a macro!
             if type(g) == "table" and type(g.macros) == "table" then
                 for _, mac in ipairs(g.macros) do
-                    if type(mac.targets) == "table" and #mac.targets == 1 then
-                        local t = mac.targets[1]
-                        if t.module_id == m.id and t.param_id == spec.k and (tonumber(t.weight) or 1.0) >= 0.99 then
-                            local lo, hi = tonumber(t.min_val) or 0.0, tonumber(t.max_val) or 1.0
-                            if math.abs(hi - lo) > 1e-6 then
-                                local norm = math.max(0.0, math.min(1.0, (val - lo) / (hi - lo)))
-                                mac.value = norm
-                                if fx and fx.params then fx.params["macro_" .. tostring(mac.id)] = norm end
+                    if type(mac.targets) == "table" then
+                        for _, t in ipairs(mac.targets) do
+                            if t.module_id == m.id and t.param_id == spec.k and (tonumber(t.weight) or 1.0) >= 0.99 then
+                                local lo, hi = tonumber(t.min_val) or 0.0, tonumber(t.max_val) or 1.0
+                                if math.abs(hi - lo) > 1e-6 then
+                                    local norm = math.max(0.0, math.min(1.0, (val - lo) / (hi - lo)))
+                                    mac.value = norm
+                                    if fx and fx.params then fx.params["macro_" .. tostring(mac.id)] = norm end
+                                    for _, sib in ipairs(mac.targets) do
+                                        if sib.module_id ~= m.id and (tonumber(sib.weight) or 1.0) >= 0.99 then
+                                            local slo, shi = tonumber(sib.min_val) or 0.0, tonumber(sib.max_val) or 1.0
+                                            local smap = slo + (shi - slo) * norm
+                                            for _, tm in ipairs(g.modules or {}) do
+                                                if tm.id == sib.module_id then
+                                                    tm.params = tm.params or json.object({})
+                                                    tm.params[sib.param_id] = smap
+                                                    break
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -1830,7 +1853,8 @@ local function draw_event_tracks_section(g, fx, fx_ctx, x, cy, w, state, dispatc
                 GlitchInspector._evt_expanded[tkey .. ":" .. eid] = true
                 dirty = true
             end
-            if UI.button(tuid .. "bake", UI.truncate(UI.fonts.xs, "Bake -> Authored", math.max(24, iw - half_w - 8)), ix + half_w + 4, cy, iw - half_w - 4, 22, {
+            local bake_lbl = UI.fit_label(UI.fonts.xs, iw - half_w - 8, "Bake -> Authored", "Bake Authored", "Bake")
+            if UI.button(tuid .. "bake", bake_lbl, ix + half_w + 4, cy, iw - half_w - 4, 22, {
                 ghost = (md == "authored"), active = (md ~= "authored"), font = UI.fonts.xs, align = "center",
                 tooltip = "Bake procedural / beat / audio triggers into explicit editable Authored events",
             }) then
@@ -2098,6 +2122,24 @@ function GlitchInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider
         end
     end
     cy = cy + ph + 2
+    if g.preset_id and g.preset_id ~= "" and #(g.event_tracks or {}) == 0 and #(g.failure_stages or {}) == 0 then
+        if UI.button(uid .. "load_tim", "Load Preset Burst / Failure Timing", x, cy, w, 20, {
+            ghost = true, font = UI.fonts.xs, align = "center",
+            tooltip = "Optionally load this preset's built-in burst events & failure sequence (off by default so effects stay continuous)",
+        }) then
+            dispatch("glitch.apply_preset", {
+                comp_id = fx_ctx.comp_id,
+                clip_id = fx_ctx.clip_id,
+                scope = fx_ctx.scope,
+                owner_id = fx_ctx.owner_id or 0,
+                effect_id = fx.id,
+                preset_id = g.preset_id,
+                preset_name = (active_preset_meta and active_preset_meta.name) or g.preset_id,
+                keep_timing = true,
+            })
+        end
+        cy = cy + 24
+    end
 
     -- Master Mix (animatable with [◇]/[f] targeting "master_mix")
     local mm, mmch, mmh = anim_slider(uid .. "mmix", "Master Mix", "master_mix", g.master_mix ~= nil and g.master_mix or 1.0, 0.0, 1.0, x, cy, w, { default = 1.0 })
@@ -2245,13 +2287,24 @@ function GlitchInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider
         local px0, pw0 = x, w
         local py0 = cy
         local py = py0 + 6
-        local col_w = math.floor((pw0 - 16) * 0.5)
+        local two_col_w = math.floor((pw0 - 16) * 0.5)
+        local p_cols = 2
+        for _, grp in ipairs(MODULE_PICKER_GROUPS) do
+            for _, it in ipairs(grp.items) do
+                if UI.button_width(it.label, UI.fonts.xs, 10) > two_col_w then
+                    p_cols = 1
+                    break
+                end
+            end
+            if p_cols == 1 then break end
+        end
+        local col_w = (p_cols == 2) and two_col_w or (pw0 - 12)
         -- First measure or draw inside bordered box using two-pass-free direct layout
         UI.set_color(UI.theme.bg)
         -- Estimate height cleanly
         local est_h = 8
         for _, grp in ipairs(MODULE_PICKER_GROUPS) do
-            est_h = est_h + 16 + math.ceil(#grp.items / 2) * 23 + 4
+            est_h = est_h + 16 + math.ceil(#grp.items / p_cols) * 23 + 4
         end
         love.graphics.rectangle("fill", px0, py0, pw0, est_h)
         UI.solid_rect_outline(px0, py0, pw0, est_h, UI.theme.accent or UI.theme.border_solid)
@@ -2262,10 +2315,10 @@ function GlitchInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider
             love.graphics.print(UI.truncate(UI.fonts.xs, grp.title:upper(), pw0 - 12), px0 + 6, py)
             py = py + 16
             for ii, it in ipairs(grp.items) do
-                local col = (ii - 1) % 2
+                local col = (p_cols == 2) and ((ii - 1) % 2) or 0
                 local bx = px0 + 6 + col * (col_w + 4)
-                local bw = (col == 1) and (pw0 - 12 - col_w - 4) or col_w
-                if UI.button(uid .. "pk_" .. gi .. "_" .. it.kind, UI.truncate(UI.fonts.xs, it.label, math.max(16, bw - 6)), bx, py, bw, 20, {
+                local bw = (p_cols == 2 and col == 1) and (pw0 - 12 - col_w - 4) or col_w
+                if UI.button(uid .. "pk_" .. gi .. "_" .. it.kind, it.label, bx, py, bw, 20, {
                     ghost = true, font = UI.fonts.xs, tooltip = "Add " .. it.label .. " (" .. it.kind .. ")",
                 }) then
                     local nm = GlitchInspector.make_default_module(it.kind, g.modules)
@@ -2274,7 +2327,7 @@ function GlitchInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider
                     GlitchInspector._picker_open[fid] = false
                     dirty = true
                 end
-                if col == 1 or ii == #grp.items then
+                if p_cols == 1 or col == 1 or ii == #grp.items then
                     py = py + 23
                 end
             end

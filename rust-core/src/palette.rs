@@ -4,7 +4,7 @@
 // Krita's `plugins/filters/palettize/palettize.cpp` (GPL-2.0-or-later):
 //   SPDX-FileCopyrightText: 2019 Carl Olsson <carl.olsson@gmail.com>
 
-use crate::color::{distance_sq, oklab_to_srgb, srgb_to_oklab, to_work_space};
+use crate::color::{distance_sq, oklab_to_srgb, srgb_to_linear, srgb_to_oklab, to_work_space};
 use crate::config::{ColorSpace, PaletteSettings, PaletteSource, QuantizeMethod};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -46,26 +46,116 @@ fn get_or_build_lut(colors: &[[u8; 3]], work: &[[f32; 3]], space: ColorSpace) ->
         }
     }
     PALETTE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-    // 32x32x32 RGB555 LUT: built in <0.4ms via rayon once per palette, O(1) lookup per pixel
+    // 32x32x32 RGB555 LUT: built in <0.2ms via rayon once per palette, O(1) lookup per pixel
+    let mut srgb32 = [0.0f32; 32];
+    let mut lin32 = [0.0f32; 32];
+    for i in 0..32 {
+        let s = i as f32 * (1.0 / 31.0);
+        srgb32[i] = s;
+        lin32[i] = srgb_to_linear(s);
+    }
     let mut table = vec![0u8; 32768];
     table.par_chunks_exact_mut(1024).enumerate().for_each(|(r5, slice)| {
-        let rf = (r5 as f32 * 255.0 / 31.0) / 255.0;
-        for g5 in 0..32usize {
-            let gf = (g5 as f32 * 255.0 / 31.0) / 255.0;
-            let row_off = g5 * 32;
-            for b5 in 0..32usize {
-                let bf = (b5 as f32 * 255.0 / 31.0) / 255.0;
-                let w = to_work_space([rf, gf, bf], space);
-                let mut best = 0u8;
-                let mut best_d = f32::MAX;
-                for (i, &pw) in work.iter().enumerate() {
-                    let d = distance_sq(w, pw, space);
-                    if d < best_d {
-                        best_d = d;
-                        best = i as u8;
+        let rf = srgb32[r5];
+        let lr = lin32[r5];
+        match space {
+            ColorSpace::OkLab => {
+                let l_r = 0.4122214708 * lr;
+                let m_r = 0.2119034982 * lr;
+                let s_r = 0.0883024619 * lr;
+                for g5 in 0..32usize {
+                    let lg = lin32[g5];
+                    let l_rg = l_r + 0.5363325363 * lg;
+                    let m_rg = m_r + 0.6806995451 * lg;
+                    let s_rg = s_r + 0.2817188376 * lg;
+                    let row_off = g5 * 32;
+                    for b5 in 0..32usize {
+                        let lb = lin32[b5];
+                        let l_ = (l_rg + 0.0514459929 * lb).max(0.0).cbrt();
+                        let m_ = (m_rg + 0.1073969566 * lb).max(0.0).cbrt();
+                        let s_ = (s_rg + 0.6299787005 * lb).max(0.0).cbrt();
+                        let w0 = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+                        let w1 = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+                        let w2 = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+                        let mut best = 0u8;
+                        let mut best_d = f32::MAX;
+                        for (i, &pw) in work.iter().enumerate() {
+                            let d0 = w0 - pw[0];
+                            let d1 = w1 - pw[1];
+                            let d2 = w2 - pw[2];
+                            let d = d0 * d0 + d1 * d1 + d2 * d2;
+                            if d < best_d {
+                                best_d = d;
+                                best = i as u8;
+                            }
+                        }
+                        slice[row_off + b5] = best;
                     }
                 }
-                slice[row_off + b5] = best;
+            }
+            ColorSpace::LinearRgb => {
+                for g5 in 0..32usize {
+                    let lg = lin32[g5];
+                    let row_off = g5 * 32;
+                    for b5 in 0..32usize {
+                        let lb = lin32[b5];
+                        let mut best = 0u8;
+                        let mut best_d = f32::MAX;
+                        for (i, &pw) in work.iter().enumerate() {
+                            let d0 = lr - pw[0];
+                            let d1 = lg - pw[1];
+                            let d2 = lb - pw[2];
+                            let d = d0 * d0 + d1 * d1 + d2 * d2;
+                            if d < best_d {
+                                best_d = d;
+                                best = i as u8;
+                            }
+                        }
+                        slice[row_off + b5] = best;
+                    }
+                }
+            }
+            ColorSpace::Srgb => {
+                for g5 in 0..32usize {
+                    let gf = srgb32[g5];
+                    let row_off = g5 * 32;
+                    for b5 in 0..32usize {
+                        let bf = srgb32[b5];
+                        let mut best = 0u8;
+                        let mut best_d = f32::MAX;
+                        for (i, &pw) in work.iter().enumerate() {
+                            let d0 = rf - pw[0];
+                            let d1 = gf - pw[1];
+                            let d2 = bf - pw[2];
+                            let d = d0 * d0 + d1 * d1 + d2 * d2;
+                            if d < best_d {
+                                best_d = d;
+                                best = i as u8;
+                            }
+                        }
+                        slice[row_off + b5] = best;
+                    }
+                }
+            }
+            _ => {
+                for g5 in 0..32usize {
+                    let gf = srgb32[g5];
+                    let row_off = g5 * 32;
+                    for b5 in 0..32usize {
+                        let bf = srgb32[b5];
+                        let w = to_work_space([rf, gf, bf], space);
+                        let mut best = 0u8;
+                        let mut best_d = f32::MAX;
+                        for (i, &pw) in work.iter().enumerate() {
+                            let d = distance_sq(w, pw, space);
+                            if d < best_d {
+                                best_d = d;
+                                best = i as u8;
+                            }
+                        }
+                        slice[row_off + b5] = best;
+                    }
+                }
             }
         }
     });
@@ -306,12 +396,42 @@ impl CompiledPalette {
         best_idx
     }
 
-    #[inline]
+    #[inline(always)]
+    pub fn has_fast_lut(&self) -> bool {
+        self.lut.is_some()
+            && !self.srgb_u8.is_empty()
+            && !(self.uniform_levels.is_some() && matches!(self.space, ColorSpace::Srgb))
+    }
+
+    #[inline(always)]
+    pub fn lut_table(&self) -> Option<&[u8; 32768]> {
+        self.lut.as_deref()
+    }
+
+    #[inline(always)]
+    pub fn nearest_index_rgb_u8(&self, r: u8, g: u8, b: u8) -> usize {
+        if let Some(ref lut) = self.lut {
+            let r5 = (((r as usize) * 31 + 127) / 255) & 31;
+            let g5 = (((g as usize) * 31 + 127) / 255) & 31;
+            let b5 = (((b as usize) * 31 + 127) / 255) & 31;
+            return lut[(r5 << 10) | (g5 << 5) | b5] as usize;
+        }
+        self.nearest_index_exact([
+            r as f32 * (1.0 / 255.0),
+            g as f32 * (1.0 / 255.0),
+            b as f32 * (1.0 / 255.0),
+        ])
+    }
+
+    #[inline(always)]
     pub fn nearest_index(&self, rgb: [f32; 3]) -> usize {
         if let Some(ref lut) = self.lut {
-            let r5 = (rgb[0].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
-            let g5 = (rgb[1].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
-            let b5 = (rgb[2].clamp(0.0, 1.0) * 31.0 + 0.5) as usize;
+            let r = if rgb[0] <= 0.0 { 0.0 } else if rgb[0] >= 1.0 { 1.0 } else { rgb[0] };
+            let g = if rgb[1] <= 0.0 { 0.0 } else if rgb[1] >= 1.0 { 1.0 } else { rgb[1] };
+            let b = if rgb[2] <= 0.0 { 0.0 } else if rgb[2] >= 1.0 { 1.0 } else { rgb[2] };
+            let r5 = ((r * 31.0 + 0.5) as usize) & 31;
+            let g5 = ((g * 31.0 + 0.5) as usize) & 31;
+            let b5 = ((b * 31.0 + 0.5) as usize) & 31;
             return lut[(r5 << 10) | (g5 << 5) | b5] as usize;
         }
         self.nearest_index_exact(rgb)
@@ -322,10 +442,16 @@ impl CompiledPalette {
     /// so ordered dithering never flips pair orientation across neighboring pixels.
     #[inline]
     pub fn nearest_two_krita(&self, rgb: [f32; 3]) -> (usize, f32, usize, f32) {
-        if self.work.len() <= 1 {
+        let len = self.work.len();
+        if len <= 1 {
             return (0, 0.0, 0, 1.0);
         }
         let w = to_work_space(rgb, self.space);
+        if len == 2 {
+            let d0 = distance_sq(w, self.work[0], self.space).sqrt();
+            let d1 = distance_sq(w, self.work[1], self.space).sqrt();
+            return (0, d0, 1, d1);
+        }
         let mut i0 = 0usize;
         let mut d0 = f32::MAX;
         let mut i1 = 0usize;

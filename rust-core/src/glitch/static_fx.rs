@@ -108,56 +108,75 @@ fn eval_density_field(
     (d.clamp(0.0, 1.0), raw)
 }
 
-/// Separable O(W*H) 2D box blur with clamp boundary, used to construct true band-limited noise.
+/// Separable parallel O(W*H) 2D box blur with clamp boundary, used to construct true band-limited noise.
 fn box_blur_2d(src: &[f32], w: usize, h: usize, rx: usize, ry: usize) -> Vec<f32> {
     let n = w * h;
     if n == 0 || (rx == 0 && ry == 0) {
         return src.to_vec();
     }
 
-    // Horizontal pass
+    // Horizontal pass (parallel per row)
     let mut tmp = vec![0.0f32; n];
     if rx == 0 {
         tmp.copy_from_slice(src);
     } else {
         let win_x = (2 * rx + 1) as f32;
         let inv_x = 1.0 / win_x;
-        for y in 0..h {
-            let row = y * w;
-            let mut sum = 0.0f32;
-            for k in -(rx as isize)..=(rx as isize) {
-                let cx = k.clamp(0, w as isize - 1) as usize;
-                sum += src[row + cx];
-            }
-            for x in 0..w {
-                tmp[row + x] = sum * inv_x;
-                let rem = (x as isize - rx as isize).clamp(0, w as isize - 1) as usize;
-                let add = (x as isize + rx as isize + 1).clamp(0, w as isize - 1) as usize;
-                sum += src[row + add] - src[row + rem];
-            }
-        }
+        tmp.par_chunks_exact_mut(w)
+            .zip(src.par_chunks_exact(w))
+            .for_each(|(dst_row, src_row)| {
+                let mut sum = 0.0f32;
+                for k in -(rx as isize)..=(rx as isize) {
+                    let cx = k.clamp(0, w as isize - 1) as usize;
+                    sum += src_row[cx];
+                }
+                for x in 0..w {
+                    dst_row[x] = sum * inv_x;
+                    let rem = (x as isize - rx as isize).clamp(0, w as isize - 1) as usize;
+                    let add = (x as isize + rx as isize + 1).clamp(0, w as isize - 1) as usize;
+                    sum += src_row[add] - src_row[rem];
+                }
+            });
     }
 
-    // Vertical pass
+    // Vertical pass (row-major cache-friendly parallel sliding bands)
     if ry == 0 {
         return tmp;
     }
     let mut out = vec![0.0f32; n];
     let win_y = (2 * ry + 1) as f32;
     let inv_y = 1.0 / win_y;
-    for x in 0..w {
-        let mut sum = 0.0f32;
-        for k in -(ry as isize)..=(ry as isize) {
-            let cy = k.clamp(0, h as isize - 1) as usize;
-            sum += tmp[cy * w + x];
-        }
-        for y in 0..h {
-            out[y * w + x] = sum * inv_y;
-            let rem = (y as isize - ry as isize).clamp(0, h as isize - 1) as usize;
-            let add = (y as isize + ry as isize + 1).clamp(0, h as isize - 1) as usize;
-            sum += tmp[add * w + x] - tmp[rem * w + x];
-        }
-    }
+    let band_h = h.div_ceil(16).max(1);
+    out.par_chunks_mut(band_h * w)
+        .enumerate()
+        .for_each(|(bi, out_band)| {
+            let y0 = bi * band_h;
+            let bh = out_band.len() / w;
+            let mut col_sum = vec![0.0f32; w];
+            for k in -(ry as isize)..=(ry as isize) {
+                let cy = (y0 as isize + k).clamp(0, h as isize - 1) as usize;
+                let trow = &tmp[cy * w..(cy + 1) * w];
+                for x in 0..w {
+                    col_sum[x] += trow[x];
+                }
+            }
+            for ly in 0..bh {
+                let y = y0 + ly;
+                let orow = &mut out_band[ly * w..(ly + 1) * w];
+                for x in 0..w {
+                    orow[x] = col_sum[x] * inv_y;
+                }
+                if ly + 1 < bh {
+                    let rem = (y as isize - ry as isize).clamp(0, h as isize - 1) as usize;
+                    let add = (y as isize + ry as isize + 1).clamp(0, h as isize - 1) as usize;
+                    let rrow = &tmp[rem * w..(rem + 1) * w];
+                    let arow = &tmp[add * w..(add + 1) * w];
+                    for x in 0..w {
+                        col_sum[x] += arow[x] - rrow[x];
+                    }
+                }
+            }
+        });
     out
 }
 
@@ -499,11 +518,8 @@ pub fn apply_static(
         }
     }
 
-    // Parallel per-pixel synthesis into a clean per-pixel `(st_rgb, st_cov)` buffer (100% deterministic)
+    // Parallel in-place per-pixel synthesis + composite (eliminates 33 MB `out_static` + serial loop!)
     let w_usize = w as usize;
-    let mut out_static = vec![([0.0f32; 3], 0.0f32); n_px];
-    let dmg_ref = &frame.damage_mask;
-    let rgba_ref = &frame.rgba;
     let bl_ref = band_limited_plane.as_deref();
     let res_ref = residual_planes.as_ref();
 
@@ -515,25 +531,29 @@ pub fn apply_static(
     let theta2 = theta + (18.0 + 35.0 * (1.0 - anisotropy)).to_radians();
     let (sin_t2, cos_t2) = theta2.sin_cos();
 
-    out_static
-        .par_chunks_mut(w_usize)
+    frame.rgba[..n_px]
+        .par_chunks_exact_mut(w_usize)
+        .zip(frame.emission[..n_px].par_chunks_exact_mut(w_usize))
+        .zip(frame.signal[..n_px].par_chunks_exact_mut(w_usize))
+        .zip(frame.damage_mask[..n_px].par_chunks_exact_mut(w_usize))
         .enumerate()
-        .for_each(|(y_u, row_out)| {
+        .for_each(|(y_u, (((rgba_row, em_row), sig_row), dmg_row))| {
             let y = y_u as u32;
             let py = y as f32 + 0.5;
             let row_off = y_u * w_usize;
             let rq = ((y as f32 / row_step).floor() as usize).min(n_rows_q - 1);
 
             for x in 0..w {
-                let idx = row_off + x as usize;
-                let src_a = rgba_ref[idx][3].clamp(0.0, 1.0);
+                let xu = x as usize;
+                let idx = row_off + xu;
+                let src_a = rgba_row[xu][3].clamp(0.0, 1.0);
                 let alpha_gate = if gen_cov { 1.0 } else { src_a };
                 if alpha_gate <= 1e-5 {
                     continue;
                 }
 
                 let dmg_gate = if use_dmg > 1e-4 {
-                    let dm = dmg_ref[idx].clamp(0.0, 1.0);
+                    let dm = dmg_row[xu].clamp(0.0, 1.0);
                     1.0 * (1.0 - use_dmg) + dm * use_dmg
                 } else {
                     1.0
@@ -758,58 +778,53 @@ pub fn apply_static(
                 let cb = ((carrier_n * channel_corr + nb * (1.0 - channel_corr)) / ch_norm) * swatch[2] * scale;
 
                 let eff_cov = (cov * amount * alpha_gate * dmg_gate).clamp(0.0, 1.0);
-                row_out[x as usize] = ([cr, cg, cb], eff_cov);
-            }
-        });
-
-    // Composite static buffer onto frame respecting `placement`, `alpha_policy`, and HDR without double-counting
-    for i in 0..n_px {
-        let (st_rgb, eff_cov) = out_static[i];
-        if eff_cov <= 1e-6 {
-            continue;
-        }
-
-        let pos_sig = [st_rgb[0].max(0.0), st_rgb[1].max(0.0), st_rgb[2].max(0.0)];
-        frame.signal[i][0] += pos_sig[0];
-        frame.signal[i][1] += pos_sig[1];
-        frame.signal[i][2] += pos_sig[2];
-        frame.damage_mask[i] = frame.damage_mask[i].max(eff_cov).clamp(0.0, 1.0);
-
-        match placement {
-            "separate_emission" => {
-                frame.emission[i][0] = (frame.emission[i][0] + pos_sig[0]).min(64.0);
-                frame.emission[i][1] = (frame.emission[i][1] + pos_sig[1]).min(64.0);
-                frame.emission[i][2] = (frame.emission[i][2] + pos_sig[2]).min(64.0);
-            }
-            "replace" => {
-                let inv_c = 1.0 - eff_cov;
-                for ch in 0..3 {
-                    let sdr = pos_sig[ch].min(eff_cov);
-                    let hdr = (pos_sig[ch] - sdr).max(0.0);
-                    frame.rgba[i][ch] = frame.rgba[i][ch] * inv_c + sdr;
-                    frame.emission[i][ch] = (frame.emission[i][ch] * inv_c + hdr).min(64.0);
+                if eff_cov <= 1e-6 {
+                    continue;
                 }
-                if gen_cov {
-                    frame.rgba[i][3] = (frame.rgba[i][3] * inv_c + eff_cov).clamp(0.0, 1.0);
-                }
-            }
-            // "overlay" (default) | "inside_injection"
-            _ => {
-                for ch in 0..3 {
-                    let v = (frame.rgba[i][ch] + st_rgb[ch]).max(0.0);
-                    if v > 1.0 && frame.rgba[i][ch] <= 1.0 {
-                        // Partition newly generated over-range energy into emission without double-counting
-                        frame.rgba[i][ch] = 1.0;
-                        frame.emission[i][ch] = (frame.emission[i][ch] + (v - 1.0)).min(64.0);
-                    } else {
-                        frame.rgba[i][ch] = v;
+
+                let st_rgb = [cr, cg, cb];
+                let pos_sig = [st_rgb[0].max(0.0), st_rgb[1].max(0.0), st_rgb[2].max(0.0)];
+                sig_row[xu][0] += pos_sig[0];
+                sig_row[xu][1] += pos_sig[1];
+                sig_row[xu][2] += pos_sig[2];
+                dmg_row[xu] = dmg_row[xu].max(eff_cov).clamp(0.0, 1.0);
+
+                match placement {
+                    "separate_emission" => {
+                        em_row[xu][0] = (em_row[xu][0] + pos_sig[0]).min(64.0);
+                        em_row[xu][1] = (em_row[xu][1] + pos_sig[1]).min(64.0);
+                        em_row[xu][2] = (em_row[xu][2] + pos_sig[2]).min(64.0);
+                    }
+                    "replace" => {
+                        let inv_c = 1.0 - eff_cov;
+                        for ch in 0..3 {
+                            let sdr = pos_sig[ch].min(eff_cov);
+                            let hdr = (pos_sig[ch] - sdr).max(0.0);
+                            rgba_row[xu][ch] = rgba_row[xu][ch] * inv_c + sdr;
+                            em_row[xu][ch] = (em_row[xu][ch] * inv_c + hdr).min(64.0);
+                        }
+                        if gen_cov {
+                            rgba_row[xu][3] = (rgba_row[xu][3] * inv_c + eff_cov).clamp(0.0, 1.0);
+                        }
+                    }
+                    _ => {
+                        for ch in 0..3 {
+                            let v = (rgba_row[xu][ch] + st_rgb[ch]).max(0.0);
+                            if v > 1.0 && rgba_row[xu][ch] <= 1.0 {
+                                rgba_row[xu][ch] = 1.0;
+                                em_row[xu][ch] = (em_row[xu][ch] + (v - 1.0)).min(64.0);
+                            } else {
+                                rgba_row[xu][ch] = v;
+                            }
+                        }
+                        if gen_cov {
+                            let peak = pos_sig[0].max(pos_sig[1]).max(pos_sig[2]).min(1.0);
+                            rgba_row[xu][3] = rgba_row[xu][3]
+                                .max(eff_cov.min(peak.max(eff_cov * 0.5)))
+                                .clamp(0.0, 1.0);
+                        }
                     }
                 }
-                if gen_cov {
-                    let peak = pos_sig[0].max(pos_sig[1]).max(pos_sig[2]).min(1.0);
-                    frame.rgba[i][3] = frame.rgba[i][3].max(eff_cov.min(peak.max(eff_cov * 0.5))).clamp(0.0, 1.0);
-                }
             }
-        }
-    }
+        });
 }

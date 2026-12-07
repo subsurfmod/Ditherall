@@ -297,46 +297,39 @@ pub fn apply_channel_desync(
 
     // Optional region mask (`region_only >= 0.5` or `coverage < 1.0`)
     let region_only = module.param("region_only", 0.0) >= 0.5;
-    let region_mask: Option<Vec<f32>> = if region_only {
-        let has_damage = frame.damage_mask.iter().any(|&v| v > 1e-4);
-        if has_damage {
-            Some(
-                frame
-                    .damage_mask
-                    .iter()
-                    .map(|&v| v.clamp(0.0, 1.0))
-                    .collect(),
-            )
-        } else {
-            let fallback_cov = if coverage >= 0.999 { 0.35 } else { coverage };
-            let rmap = build_region_map(
-                w,
-                h,
-                &RegionLayoutParams {
-                    kind: RegionLayoutKind::RectGrid,
-                    block_w: 32,
-                    block_h: 16,
-                    coverage: fallback_cov,
-                    clustering: 0.55,
-                    seed: mod_seed,
-                    epoch,
-                    ref_height: ref_h,
-                    ..RegionLayoutParams::default()
-                },
-                None,
-                None,
-            );
-            Some(
-                (0..n_px)
-                    .into_par_iter()
-                    .map(|i| {
-                        let x = (i as u32) % w;
-                        let y = (i as u32) / w;
-                        if rmap.is_selected_px(x, y) { 1.0 } else { 0.0 }
-                    })
-                    .collect(),
-            )
-        }
+    let use_existing_dmg_mask =
+        region_only && frame.damage_mask.par_iter().any(|&v| v > 1e-4);
+    let region_mask: Option<Vec<f32>> = if use_existing_dmg_mask {
+        None
+    } else if region_only {
+        let fallback_cov = if coverage >= 0.999 { 0.35 } else { coverage };
+        let rmap = build_region_map(
+            w,
+            h,
+            &RegionLayoutParams {
+                kind: RegionLayoutKind::RectGrid,
+                block_w: 32,
+                block_h: 16,
+                coverage: fallback_cov,
+                clustering: 0.55,
+                seed: mod_seed,
+                epoch,
+                ref_height: ref_h,
+                ..RegionLayoutParams::default()
+            },
+            None,
+            None,
+        );
+        Some(
+            (0..n_px)
+                .into_par_iter()
+                .map(|i| {
+                    let x = (i as u32) % w;
+                    let y = (i as u32) / w;
+                    if rmap.is_selected_px(x, y) { 1.0 } else { 0.0 }
+                })
+                .collect(),
+        )
     } else if coverage < 0.999 {
         let rmap = build_region_map(
             w,
@@ -419,7 +412,11 @@ pub fn apply_channel_desync(
             for x in 0..w as usize {
                 let idx = row_base + x;
                 let orig = orig_slice[idx];
-                let m = mask_ref.map_or(1.0, |rm| rm[idx]);
+                let m = if use_existing_dmg_mask {
+                    row_dmg[x].clamp(0.0, 1.0)
+                } else {
+                    mask_ref.map_or(1.0, |rm| rm[idx])
+                };
                 let wet = amount * m;
                 if wet <= 1e-6 {
                     row_out[x] = orig;
