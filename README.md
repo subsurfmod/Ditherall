@@ -119,7 +119,7 @@
   ```bash
   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh
   ```
-- **Windows 10/11 (x64):** Download the **Ditherall** installer (`Ditherall-3.2.0-win64-Setup.exe`), single-file portable launcher (`Ditherall-3.2.0-win64-Portable.exe`), or portable archive (`Ditherall-3.2.0-win64-Portable.zip`) from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest).
+- **Windows 10/11 (x64):** Download the **Ditherall** portable archive (`Ditherall-3.2.0-win64-Portable.zip`) from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest), extract, and run `Ditherall.exe` (no admin rights or installer required).
 - **From source:** `./run.sh` (requires Rust, LÖVE 11.5, and FFmpeg).
 
 ## User Manual
