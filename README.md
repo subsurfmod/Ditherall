@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/subsurfmod/Undithered/releases/latest"><strong>Download Releases</strong></a> ·
+  <a href="https://github.com/subsurfmod/Ditherall/releases/latest"><strong>Download Releases</strong></a> ·
   <a href="docs/user-manual.html"><strong>User Manual (HTML)</strong></a>
 </p>
 
@@ -117,9 +117,9 @@
 
 - **Linux (`apt`, `dnf`, `pacman`, or `flatpak` — auto-detected & SHA-256 verified Ditherall installer):**
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/subsurfmod/Ditherall/main/install.sh | sh
   ```
-- **Windows 10/11 (x64):** Download the **Ditherall** portable archive (`Ditherall-3.2.0-win64-Portable.zip`) from [GitHub Releases](https://github.com/subsurfmod/Undithered/releases/latest), extract, and run `Ditherall.exe` (no admin rights or installer required).
+- **Windows 10/11 (x64):** Download the **Ditherall** portable archive (`Ditherall-3.2.0-win64-Portable.zip`) from [GitHub Releases](https://github.com/subsurfmod/Ditherall/releases/latest), extract, and run `Ditherall.exe` (no admin rights or installer required).
 - **From source:** `./run.sh` (requires Rust, LÖVE 11.5, and FFmpeg).
 
 ## User Manual

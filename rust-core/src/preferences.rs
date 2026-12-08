@@ -163,7 +163,7 @@ pub struct GeneralPrefs {
     pub auto_check_updates: bool,
     /// "stable" | "prerelease"
     pub update_channel: String,
-    /// GitHub `owner/repo` slug for release checks (default "subsurfmod/Undithered")
+    /// GitHub `owner/repo` slug for release checks (default "subsurfmod/Ditherall")
     pub update_repo: String,
 }
 

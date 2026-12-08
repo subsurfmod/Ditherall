@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Ditherall
+GenericName=Dithering & Signal Art Studio
+Comment=Non-destructive dithering, Modulation Studio, 33 color systems, procedural electronic material synthesis, and multi-track video NLE
+Exec=ditherall %F
+Icon=ditherall
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;AudioVideo;Video;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;video/mp4;video/x-matroska;video/webm;
+StartupNotify=true
+StartupWMClass=ditherall
+PrefersNonDefaultGPU=true

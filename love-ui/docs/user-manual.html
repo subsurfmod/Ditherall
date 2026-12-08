@@ -460,7 +460,7 @@ th {
       <div class="card">
         <h4>Linux (APT / DNF / Pacman / Flatpak)</h4>
         <p>Auto-detects your package manager and verifies SHA-256 checksums:</p>
-        <pre><code>curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh</code></pre>
+        <pre><code>curl -fsSL https://raw.githubusercontent.com/subsurfmod/Ditherall/main/install.sh | sh</code></pre>
         <p>Override with <code>DITHERALL_METHOD=apt|dnf|pacman|flatpak</code> (legacy <code>UNDITHERED_METHOD</code> also supported) or download packages directly from GitHub Releases.</p>
       </div>
       <div class="card">
@@ -472,8 +472,8 @@ th {
       </div>
       <div class="card">
         <h4>Build From Source</h4>
-        <pre><code>git clone https://github.com/subsurfmod/Undithered.git
-cd Undithered
+        <pre><code>git clone https://github.com/subsurfmod/Ditherall.git
+cd Ditherall
 ./run.sh          # builds Rust core &amp; launches UI
 ./run.sh --rebuild</code></pre>
         <p>Requires Rust (<code>cargo</code>), LÖVE 11.5 (<code>love</code>), FFmpeg/ffprobe (video/audio), and <code>zenity</code> (Linux dialogs).</p>

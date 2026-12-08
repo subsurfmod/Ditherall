@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Ditherall Linux Installer (APT / DNF / Pacman / Flatpak)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Ditherall/main/install.sh | sh
 # Optional overrides (legacy UNDITHERED_* variables also supported):
 #   DITHERALL_VERSION=v3.2.0  DITHERALL_METHOD=apt|dnf|pacman|flatpak  DITHERALL_DRY_RUN=1
 
 set -eu
 
-REPO="subsurfmod/Undithered"
+REPO="subsurfmod/Ditherall"
 ARCH="$(uname -m)"
 
 if [ "$ARCH" != "x86_64" ]; then
@@ -54,10 +54,10 @@ if [ -z "$METHOD" ]; then
 fi
 
 case "$METHOD" in
-    apt)     FILE="undithered_${VER}-1_amd64.deb" ;;
-    dnf)     FILE="undithered-${VER}-1.x86_64.rpm" ;;
-    pacman)  FILE="undithered-${VER}-1-x86_64.pkg.tar.zst" ;;
-    flatpak) FILE="Undithered-${VER}-x86_64.flatpak" ;;
+    apt)     FILE="ditherall_${VER}-1_amd64.deb" ;;
+    dnf)     FILE="ditherall-${VER}-1.x86_64.rpm" ;;
+    pacman)  FILE="ditherall-${VER}-1-x86_64.pkg.tar.zst" ;;
+    flatpak) FILE="Ditherall-${VER}-x86_64.flatpak" ;;
     *)
         echo "Error: Unsupported DITHERALL_METHOD '$METHOD' (use apt, dnf, pacman, or flatpak)." >&2
         exit 1
@@ -130,9 +130,9 @@ case "$METHOD" in
         ;;
     flatpak)
         flatpak install --user -y "$TMPDIR/$FILE"
-        echo "Done! Launch with: flatpak run io.github.subsurfmod.Undithered"
+        echo "Done! Launch with: flatpak run io.github.subsurfmod.Ditherall"
         exit 0
         ;;
 esac
 
-echo "Done! Launch Ditherall from your app menu or run: undithered"
+echo "Done! Launch Ditherall from your app menu or run: ditherall"

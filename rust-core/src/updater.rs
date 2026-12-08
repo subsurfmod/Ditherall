@@ -1,6 +1,6 @@
 //! Automatic Compiled-Release Updater for Ditherall.
 //!
-//! - Silent non-blocking startup check against GitHub Releases (`subsurfmod/Undithered`).
+//! - Silent non-blocking startup check against GitHub Releases (`subsurfmod/Ditherall`).
 //! - Semantic version comparison (`v3.2.0` vs latest release tag).
 //! - Platform & package-format detection (Linux: Flatpak / DNF `.rpm` / APT `.deb` / Pacman `.pkg.tar.zst` /
 //!   portable `.tar.gz`; Windows: `-win64-Setup.exe` / `-win64-Portable.zip`).
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_UPDATE_REPO: &str = "subsurfmod/Undithered";
+pub const DEFAULT_UPDATE_REPO: &str = "subsurfmod/Ditherall";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
