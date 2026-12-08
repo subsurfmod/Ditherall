@@ -16,7 +16,7 @@ Welcome.wizard = {
     fps_num = 30,
     fps_den = 1,
     duration_frames = 150,
-    transparent_bg = false,
+    transparent_bg = true,
     load_sample = false,
 }
 
@@ -98,7 +98,7 @@ function Welcome.draw(x, y, w, h, state, dispatch)
     -- Header
     love.graphics.setFont(UI.fonts.title)
     UI.set_color(UI.theme.text)
-    love.graphics.print("UNDITHERED STUDIO", ox, cy)
+    love.graphics.print("DITHERALL", ox, cy)
     love.graphics.setFont(UI.fonts.xs)
     UI.set_color(UI.theme.text_dim)
     local sub_max = (state.status and state.status.has_user_media) and math.max(100, inner_w - 232) or inner_w

@@ -908,6 +908,10 @@ pub fn try_build_gpu_op(
                     ColorSpace::LinearRgb => 2,
                     ColorSpace::Srgb => 3,
                     ColorSpace::Redmean => 4,
+                    // Extended perceptual/atlas color systems (NCS, Munsell, Ostwald, PCCS, DIN 6164,
+                    // OSA-UCS, CIELUV, JzAzBz, CAM16-UCS, HSLuv, ICtCp, RYB, YCbCr) evaluate via
+                    // exact CompiledPalette 32x32x32 RGB555 LUT on CPU for bit-accurate matching.
+                    _ => return None,
                 },
                 exact_quant: d.exact_quant,
                 channel_decorrelate: d.channel_decorrelate,
@@ -1706,7 +1710,7 @@ fn try_init_device_from_adapter(adapter: &wgpu::Adapter) -> Result<GpuDeviceStat
         let lost_flag = Arc::clone(&device_lost);
         device.on_uncaptured_error(Box::new(move |err| {
             lost_flag.store(true, Ordering::Relaxed);
-            eprintln!("[Undithered GPU] uncaptured device error (falling back safely): {err}");
+            eprintln!("[Ditherall GPU] uncaptured device error (falling back safely): {err}");
         }));
     }
 

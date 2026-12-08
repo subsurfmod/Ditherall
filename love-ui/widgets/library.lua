@@ -52,6 +52,7 @@ local EFFECT_SEARCH_TAGS = {
     ChromaticAberration = "chromatic aberration rgb split lens fringe analog color bleed prism",
     GlitchSlice         = "glitch slice tear digital corrupt databend shift",
     AdvancedGlitch      = "glitch cyberpunk signal injection macroblock datamosh overload blackout disintegrate reveal hud corrupt fragment packet loss static desync spectral bit damage raster",
+    ElectronicMaterial  = "electronic material spectral orb seamless loop gabor noise raster weave moire deflection silhouette rescan crt display hdr",
     Blackwall           = "blackwall gateway cyberpunk 2077 canto songbird kiroshi prism crimson plasma fire neural breach silhouette corruption firewall spires magenta",
     VhsWarp             = "vhs analog color bleed tape tracking wobble static noise retro video",
     VhsOverlay          = "vhs overlay osd camcorder vcr timestamp date rec play timecode battery viewfinder retro tape",
@@ -320,16 +321,18 @@ local function build_items(view, state)
                 stage_tags = table.concat(parts, " ")
             end
             local stage_chain = (#stage_names > 0) and table.concat(stage_names, " -> ") or ""
-            if matches_tokens(tokens, pr.name, pr.preset_id, pr.description, pr.category, stage_tags, "preset stack look") then
+            local is_comp_preset = (pr.kind == "composition")
+            if matches_tokens(tokens, pr.name, pr.preset_id, pr.description, pr.category, stage_tags, is_comp_preset and "composition assetless preset spectral orb seamless loop" or "preset stack look") then
                 items[#items + 1] = {
                     key = "preset:" .. tostring(pr.preset_id or pr.name),
                     group = "presets",
                     preset_id = tostring(pr.preset_id or pr.name),
                     name = pr.name or pr.preset_id or "Preset",
-                    badge = string.format("%d FX", st_n),
-                    sub = (stage_chain ~= "") and stage_chain or string.format("Preset · %d stage(s)", st_n),
+                    badge = is_comp_preset and "COMP" or string.format("%d FX", st_n),
+                    is_composition = is_comp_preset,
+                    sub = is_comp_preset and "Assetless Procedural Composition" or ((stage_chain ~= "") and stage_chain or string.format("Preset · %d stage(s)", st_n)),
                     desc = (pr.description and pr.description ~= "") and pr.description or string.format("Multi-stage preset (%d effect stage(s)).", st_n),
-                    compat = (stage_chain ~= "") and ("Stack: " .. stage_chain) or "Choose Append (keeps existing FX) or Replace (swaps target FX stack)",
+                    compat = is_comp_preset and "Zero assets required · Click Image or Video to create full editable composition" or ((stage_chain ~= "") and ("Stack: " .. stage_chain) or "Choose Append (keeps existing FX) or Replace (swaps target FX stack)"),
                     raw = pr,
                 }
             end
@@ -374,6 +377,12 @@ local function commit_item(item, target, dispatch, mode)
             kind = "Dither",
             algo_id = item.algo_id,
             label = item.name,
+        })
+    elseif item.group == "presets" and item.is_composition then
+        dispatch("em.create_composition", {
+            preset_id = item.preset_id,
+            open_in_video = true,
+            add_to_video = true,
         })
     elseif item.group == "presets" then
         dispatch("preset.apply_v2", {
@@ -637,7 +646,14 @@ function Library.draw(x, y, w, h, state, dispatch, explicit_target)
                 end
 
                 -- Explicit per-row action buttons
-                if it.group == "presets" then
+                if it.group == "presets" and it.is_composition then
+                    if UI.button("lib_comp_img_" .. it.preset_id, "Img", ix + list_inner_w - 84, cy + 8, 39, 24, { ghost = true, tooltip = "Create editable procedural composition & open in Image workspace", font = UI.fonts.xs, align = "center" }) then
+                        dispatch("em.create_composition", { preset_id = it.preset_id, open_in_video = false, add_to_video = true })
+                    end
+                    if UI.button("lib_comp_vid_" .. it.preset_id, "Vid", ix + list_inner_w - 42, cy + 8, 39, 24, { accent = true, tooltip = "Create editable procedural composition & open animated in Video timeline", font = UI.fonts.xs, align = "center" }) then
+                        dispatch("em.create_composition", { preset_id = it.preset_id, open_in_video = true, add_to_video = true })
+                    end
+                elseif it.group == "presets" then
                     if is_confirm then
                         -- Inline two-step Replace confirmation (UX-34)
                         love.graphics.setFont(UI.fonts.xs)

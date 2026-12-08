@@ -35,6 +35,7 @@ pub fn mod_e(a: f32, m: f32) -> f32 {
 pub enum FieldChannel {
     #[default]
     Luma,
+    LinearLuma,
     SignedLuma,
     Red,
     Green,
@@ -51,6 +52,9 @@ pub enum FieldCombine {
     Replace,
     Min,
     Max,
+    Subtract,
+    Difference,
+    DivideSafe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -63,41 +67,106 @@ pub enum FieldAddress {
     Zero,
 }
 
-/// Typed spatial modulation binding attached to an `EffectLayer` parameter (SYN-003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldFilter {
+    #[default]
+    Nearest,
+    Linear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldCoordSpace {
+    #[default]
+    Project,
+    LayerLocal,
+    SourceUv,
+    CarrierLocal,
+    OutputPx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldReduction {
+    #[default]
+    None,
+    Mean,
+    Percentile90,
+    Max,
+    Centroid,
+    MotionEnergy,
+}
+
+/// Typed spatial modulation route attached to an `EffectLayer` parameter (SYN-003, CC-06..CC-08).
+/// Multiple routes targeting the same `param_id` evaluate in exact serialized order!
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FieldBinding {
+    /// Stable opaque route ID (survives reorder/rename/duplication — CC-04).
+    pub id: String,
     /// Target canonical parameter id (e.g. `"spread"`, `"threshold_bias"`, `"phase_turns"`, `"gain"`, `"strength"`).
     pub param_id: String,
+    /// Optional structured PropertyRef targeting nested subobjects (e.g. ModulationStudio carriers).
+    pub target_ref: Option<crate::creative_control::PropertyRef>,
     /// Source ImageLayer ID in the active composition (`0` = current effect input image).
     pub source_layer_id: u64,
+    /// Optional named intermediate source port (e.g. `"input_luma"`, `"edge_sobel"`, `"carrier:c_a:waveform"`).
+    pub source_port: String,
     pub channel: FieldChannel,
+    pub coord_space: FieldCoordSpace,
+    pub filter: FieldFilter,
     pub in_min: f32,
     pub in_max: f32,
     pub out_min: f32,
     pub out_max: f32,
+    pub out_of_range: crate::creative_control::OutOfRangePolicy,
+    pub response_curve: Option<crate::creative_control::ResponseCurve>,
+    pub gain: f32,
+    pub offset: f32,
     pub invert: bool,
-    /// Modulation strength; `0.0` MUST be exact identity (R03).
+    /// Modulation strength; `0.0` MUST be exact identity (R03 / CC-T08).
     pub strength: f32,
     pub combine: FieldCombine,
     pub address: FieldAddress,
+    /// Optional separate route mask source layer (`0` = unmasked, full influence).
+    pub mask_source_id: u64,
+    pub time_domain: String,
+    pub delay_frames: u32,
+    /// Explicit spatial-to-uniform reduction policy (never accidentally single-pixel!).
+    pub reduction: FieldReduction,
+    pub debug_name: String,
     pub enabled: bool,
 }
 
 impl Default for FieldBinding {
     fn default() -> Self {
         Self {
+            id: "route_1".into(),
             param_id: "spread".into(),
+            target_ref: None,
             source_layer_id: 0,
+            source_port: String::new(),
             channel: FieldChannel::Luma,
+            coord_space: FieldCoordSpace::Project,
+            filter: FieldFilter::Linear,
             in_min: 0.0,
             in_max: 1.0,
             out_min: -1.0,
             out_max: 1.0,
+            out_of_range: crate::creative_control::OutOfRangePolicy::Clamp,
+            response_curve: None,
+            gain: 1.0,
+            offset: 0.0,
             invert: false,
             strength: 0.5,
             combine: FieldCombine::Add,
             address: FieldAddress::Clamp,
+            mask_source_id: 0,
+            time_domain: "composition".into(),
+            delay_frames: 0,
+            reduction: FieldReduction::None,
+            debug_name: String::new(),
             enabled: true,
         }
     }
@@ -135,6 +204,12 @@ impl ScalarField {
             let a = rgba[p + 3] as f32 * (1.0 / 255.0);
             *dst = match channel {
                 FieldChannel::Luma => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+                FieldChannel::LinearLuma => {
+                    let lr = crate::color::srgb_to_linear(r);
+                    let lg = crate::color::srgb_to_linear(g);
+                    let lb = crate::color::srgb_to_linear(b);
+                    0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+                }
                 FieldChannel::SignedLuma => (0.2126 * r + 0.7152 * g + 0.0722 * b) * 2.0 - 1.0,
                 FieldChannel::Red => r,
                 FieldChannel::Green => g,
@@ -186,50 +261,258 @@ impl ScalarField {
         let sy = ((y as f32 + 0.5) * self.height as f32 / dst_h.max(1) as f32).floor() as i32;
         self.sample_px(sx, sy, address)
     }
+
+    /// Sample aligned with explicit pixel-center bilinear or nearest filter (`CC-08`, `CC-T12`).
+    #[inline]
+    pub fn sample_aligned_filtered(
+        &self,
+        x: u32,
+        y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        address: FieldAddress,
+        filter: FieldFilter,
+    ) -> f32 {
+        if filter == FieldFilter::Nearest || (self.width == dst_w && self.height == dst_h) {
+            return self.sample_aligned(x, y, dst_w, dst_h, address);
+        }
+        let fx = (x as f32 + 0.5) * self.width as f32 / dst_w.max(1) as f32 - 0.5;
+        let fy = (y as f32 + 0.5) * self.height as f32 / dst_h.max(1) as f32 - 0.5;
+        let x0 = fx.floor() as i32;
+        let y0 = fy.floor() as i32;
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+        let c00 = self.sample_px(x0, y0, address);
+        let c10 = self.sample_px(x0 + 1, y0, address);
+        let c01 = self.sample_px(x0, y0 + 1, address);
+        let c11 = self.sample_px(x0 + 1, y0 + 1, address);
+        let top = c00 + (c10 - c00) * tx;
+        let bot = c01 + (c11 - c01) * tx;
+        finite_guard(top + (bot - top) * ty, 0.0)
+    }
+
+    /// Explicit spatial-to-uniform scalar reduction (`CC-08`, `CC-T13`) — never accidentally samples 1 pixel!
+    pub fn reduce(&self, mode: FieldReduction) -> f32 {
+        if self.data.is_empty() {
+            return 0.0;
+        }
+        match mode {
+            FieldReduction::None | FieldReduction::Mean => {
+                let sum: f64 = self.data.iter().map(|&v| finite_guard(v, 0.0) as f64).sum();
+                (sum / self.data.len() as f64) as f32
+            }
+            FieldReduction::Max => {
+                self.data
+                    .iter()
+                    .fold(f32::NEG_INFINITY, |acc, &v| acc.max(finite_guard(v, 0.0)))
+            }
+            FieldReduction::Percentile90 => {
+                let step = (self.data.len() / 4096).max(1);
+                let mut samp: Vec<f32> = self
+                    .data
+                    .iter()
+                    .step_by(step)
+                    .map(|&v| finite_guard(v, 0.0))
+                    .collect();
+                samp.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let idx = ((samp.len() as f32 * 0.90) as usize).min(samp.len().saturating_sub(1));
+                samp.get(idx).copied().unwrap_or(0.0)
+            }
+            FieldReduction::Centroid => {
+                let w = self.width.max(1) as f64;
+                let mut wx = 0.0f64;
+                let mut wsum = 0.0f64;
+                for (i, &v) in self.data.iter().enumerate() {
+                    let wt = finite_guard(v, 0.0).max(0.0) as f64;
+                    let x = (i as u32 % self.width.max(1)) as f64 / w;
+                    wx += x * wt;
+                    wsum += wt;
+                }
+                if wsum > 1e-9 { (wx / wsum) as f32 } else { 0.5 }
+            }
+            FieldReduction::MotionEnergy => {
+                let sum_sq: f64 = self
+                    .data
+                    .iter()
+                    .map(|&v| {
+                        let f = finite_guard(v, 0.0) as f64;
+                        f * f
+                    })
+                    .sum();
+                (sum_sq / self.data.len() as f64).sqrt() as f32
+            }
+        }
+    }
 }
 
-/// Map of resolved layer RGBA buffers available for spatial field bindings during effect evaluation.
-pub type FieldSourceMap<'a> = HashMap<u64, (&'a [u8], u32, u32)>;
-
-/// Evaluate a single `FieldBinding` at one sample using the exact §2.4 contract (R03–R06).
+/// Evaluate a single `FieldBinding` at one sample with optional route mask (`CC-06`, `CC-07`, `CC-T08..T11`).
 #[inline]
-pub fn evaluate_field_binding(base: f32, raw_m: f32, b: &FieldBinding) -> f32 {
-    if !b.enabled || b.strength.abs() <= 1e-6 {
+pub fn evaluate_field_binding_masked(base: f32, raw_m: f32, mask_val: f32, b: &FieldBinding) -> f32 {
+    let eff_s = finite_guard(b.strength, 0.0) * finite_guard(mask_val, 1.0).clamp(0.0, 1.0);
+    if !b.enabled || eff_s.abs() <= 1e-6 {
         return base;
     }
     let m = finite_guard(raw_m, 0.0);
     let span = b.in_max - b.in_min;
-    // Equal endpoints -> deterministic step policy, zero division-by-zero (R06)
-    let mut u = if span.abs() <= 1e-6 {
+    let raw_u = if span.abs() <= 1e-6 {
         if m >= b.in_min { 1.0 } else { 0.0 }
     } else {
-        ((m - b.in_min) / span).clamp(0.0, 1.0)
+        (m - b.in_min) / span
+    };
+    let mut u = match b.out_of_range {
+        crate::creative_control::OutOfRangePolicy::Clamp => raw_u.clamp(0.0, 1.0),
+        crate::creative_control::OutOfRangePolicy::Extrapolate => raw_u,
+        crate::creative_control::OutOfRangePolicy::Wrap => raw_u.rem_euclid(1.0),
+        crate::creative_control::OutOfRangePolicy::Mirror => {
+            let p = raw_u.rem_euclid(2.0);
+            if p > 1.0 { 2.0 - p } else { p }
+        }
     };
     if b.invert {
         u = 1.0 - u;
     }
-    let q = b.out_min + (b.out_max - b.out_min) * u;
-    let s = finite_guard(b.strength, 0.0);
+    if let Some(ref curve) = b.response_curve {
+        u = curve.evaluate(u);
+    }
+    let g = finite_guard(b.gain, 1.0);
+    let off = finite_guard(b.offset, 0.0);
+    let q = (b.out_min + (b.out_max - b.out_min) * u) * g + off;
     let out = match b.combine {
-        FieldCombine::Add => base + s * q,
-        FieldCombine::Multiply => base * (1.0 + s * (q - 1.0)),
+        FieldCombine::Add => base + eff_s * q,
+        FieldCombine::Subtract => base - eff_s * q,
+        FieldCombine::Multiply => base * (1.0 + eff_s * (q - 1.0)),
         FieldCombine::Replace => {
-            let t = s.clamp(0.0, 1.0);
+            let t = eff_s.clamp(0.0, 1.0);
             base + (q - base) * t
         }
         FieldCombine::Min => {
-            let t = s.clamp(0.0, 1.0);
+            let t = eff_s.clamp(0.0, 1.0);
             base + (base.min(q) - base) * t
         }
         FieldCombine::Max => {
-            let t = s.clamp(0.0, 1.0);
+            let t = eff_s.clamp(0.0, 1.0);
             base + (base.max(q) - base) * t
+        }
+        FieldCombine::Difference => {
+            let t = eff_s.clamp(0.0, 1.0);
+            base + ((base - q).abs() - base) * t
+        }
+        FieldCombine::DivideSafe => {
+            let denom = if q.abs() < 1e-4 {
+                if q < 0.0 { -1e-4 } else { 1e-4 }
+            } else {
+                q
+            };
+            let t = eff_s.clamp(0.0, 1.0);
+            base + ((base / denom) - base) * t
         }
     };
     finite_guard(out, base)
 }
 
-/// Resolve the first active `FieldBinding` targeting `param_id` into a `(ScalarField, &FieldBinding)` pair.
+/// Evaluate a single `FieldBinding` at one sample using the exact §4.2 contract (`CC-T08..T10`).
+#[inline]
+pub fn evaluate_field_binding(base: f32, raw_m: f32, b: &FieldBinding) -> f32 {
+    evaluate_field_binding_masked(base, raw_m, 1.0, b)
+}
+
+/// Resolved ordered stack of multiple `FieldBinding` routes targeting one parameter (`CC-06`, `CC-T08`, `CC-T14`).
+pub struct ResolvedRoute<'a> {
+    pub binding: &'a FieldBinding,
+    pub field: ScalarField,
+    pub mask_field: Option<ScalarField>,
+    pub reduced_scalar: Option<f32>,
+}
+
+pub struct ParamRouteStack<'a> {
+    pub routes: Vec<ResolvedRoute<'a>>,
+    pub broken_sources: Vec<String>,
+}
+
+impl<'a> ParamRouteStack<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    /// Evaluate the entire ordered route stack at `(x, y)` feeding each route's output into the next (`CC-T08`).
+    #[inline]
+    pub fn evaluate_at(&self, base: f32, x: u32, y: u32, dst_w: u32, dst_h: u32) -> f32 {
+        let mut val = base;
+        for r in &self.routes {
+            let raw_m = match r.reduced_scalar {
+                Some(s) => s,
+                None => r.field.sample_aligned_filtered(x, y, dst_w, dst_h, r.binding.address, r.binding.filter),
+            };
+            let mask_v = match r.mask_field {
+                Some(ref mf) => mf.sample_aligned_filtered(x, y, dst_w, dst_h, FieldAddress::Clamp, FieldFilter::Linear),
+                None => 1.0,
+            };
+            val = evaluate_field_binding_masked(val, raw_m, mask_v, r.binding);
+        }
+        val
+    }
+}
+
+/// Map of `source_layer_id -> (rgba8_pixels, width, height)` passed to multi-route field resolvers.
+pub type FieldSourceMap<'a> = HashMap<u64, (&'a [u8], u32, u32)>;
+
+/// Resolve ALL active `FieldBinding`s targeting `param_id` in exact serialized order (`CC-06`, `CC-T08`, `CC-T14`).
+/// Missing source layers are recorded in `broken_sources` while preserving prior unmodulated values!
+pub fn resolve_param_field_stack<'a>(
+    bindings: &'a [FieldBinding],
+    param_id: &str,
+    self_rgba: &[u8],
+    w: u32,
+    h: u32,
+    sources: Option<&FieldSourceMap<'_>>,
+) -> ParamRouteStack<'a> {
+    let mut routes = Vec::new();
+    let mut broken_sources = Vec::new();
+    for b in bindings.iter().filter(|fb| fb.param_id == param_id) {
+        if !b.enabled || b.strength.abs() <= 1e-6 {
+            continue;
+        }
+        let field_opt = if b.source_layer_id == 0 {
+            Some(ScalarField::from_rgba(self_rgba, w, h, b.channel))
+        } else if let Some(map) = sources {
+            map.get(&b.source_layer_id)
+                .map(|&(src_rgba, sw, sh)| ScalarField::from_rgba(src_rgba, sw, sh, b.channel))
+        } else {
+            None
+        };
+        let Some(field) = field_opt else {
+            broken_sources.push(format!(
+                "route '{}': missing source_layer_id {}",
+                b.id, b.source_layer_id
+            ));
+            continue;
+        };
+        let mask_field = if b.mask_source_id > 0 {
+            sources
+                .and_then(|m| m.get(&b.mask_source_id))
+                .map(|&(m_rgba, mw, mh)| ScalarField::from_rgba(m_rgba, mw, mh, FieldChannel::Alpha))
+        } else {
+            None
+        };
+        let reduced_scalar = if b.reduction != FieldReduction::None {
+            Some(field.reduce(b.reduction))
+        } else {
+            None
+        };
+        routes.push(ResolvedRoute {
+            binding: b,
+            field,
+            mask_field,
+            reduced_scalar,
+        });
+    }
+    ParamRouteStack {
+        routes,
+        broken_sources,
+    }
+}
+
+/// Resolve the first active `FieldBinding` targeting `param_id` (legacy compatibility helper; prefer `resolve_param_field_stack`).
 pub fn resolve_param_field<'a>(
     bindings: &'a [FieldBinding],
     param_id: &str,
@@ -238,18 +521,8 @@ pub fn resolve_param_field<'a>(
     h: u32,
     sources: Option<&FieldSourceMap<'_>>,
 ) -> Option<(ScalarField, &'a FieldBinding)> {
-    let b = bindings
-        .iter()
-        .find(|fb| fb.enabled && fb.strength.abs() > 1e-6 && fb.param_id == param_id)?;
-    if b.source_layer_id == 0 {
-        return Some((ScalarField::from_rgba(self_rgba, w, h, b.channel), b));
-    }
-    if let Some(map) = sources {
-        if let Some(&(src_rgba, sw, sh)) = map.get(&b.source_layer_id) {
-            return Some((ScalarField::from_rgba(src_rgba, sw, sh, b.channel), b));
-        }
-    }
-    None
+    let stack = resolve_param_field_stack(bindings, param_id, self_rgba, w, h, sources);
+    stack.routes.into_iter().next().map(|r| (r.field, r.binding))
 }
 
 // ============================================================================
@@ -1176,7 +1449,7 @@ impl ImageSurface {
                 let b = finite_guard(self.rgba_f32[o + 2], 0.0);
                 let a = finite_guard(self.rgba_f32[o + 3], 1.0);
                 *dst = match channel {
-                    FieldChannel::Luma => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+                    FieldChannel::Luma | FieldChannel::LinearLuma => 0.2126 * r + 0.7152 * g + 0.0722 * b,
                     FieldChannel::SignedLuma => (0.2126 * r + 0.7152 * g + 0.0722 * b) * 2.0 - 1.0,
                     FieldChannel::Red => r,
                     FieldChannel::Green => g,
@@ -1332,7 +1605,13 @@ pub fn apply_effect_layer_f32(
         }
         crate::nle::EffectKind::Vignette => {
             let strength = finite_guard(nums.get("strength").copied().unwrap_or(0.5), 0.5).clamp(0.0, 2.0);
-            let softness = finite_guard(nums.get("softness").copied().unwrap_or(0.5), 0.5).clamp(0.05, 2.0);
+            // Canonical registry key is `feather` (with legacy `softness` fallback!)
+            let feather = finite_guard(
+                nums.get("feather").or_else(|| nums.get("softness")).copied().unwrap_or(0.5),
+                0.5,
+            )
+            .clamp(0.05, 2.0);
+            let radius = finite_guard(nums.get("radius").copied().unwrap_or(0.75), 0.75).clamp(0.1, 2.0);
             let cx = finite_guard(nums.get("center_x").copied().unwrap_or(0.5), 0.5);
             let cy = finite_guard(nums.get("center_y").copied().unwrap_or(0.5), 0.5);
             let wi = w.max(1) as f32;
@@ -1341,7 +1620,7 @@ pub fn apply_effect_layer_f32(
                 let x = (i as u32 % w.max(1)) as f32 / wi - cx;
                 let y = (i as u32 / w.max(1)) as f32 / hi - cy;
                 let d = (x * x + y * y).sqrt() * 2.0;
-                let fall = (1.0 - ((d - (1.0 - softness)) / softness.max(1e-4)).clamp(0.0, 1.0) * strength).max(0.0);
+                let fall = (1.0 - ((d - (radius - feather * 0.5)) / feather.max(1e-4)).clamp(0.0, 1.0) * strength).max(0.0);
                 px[0] *= fall;
                 px[1] *= fall;
                 px[2] *= fall;
@@ -1353,8 +1632,15 @@ pub fn apply_effect_layer_f32(
             let bias = finite_guard(nums.get("bias").copied().unwrap_or(0.0), 0.0).clamp(-4.0, 4.0);
             let rails = finite_guard(nums.get("rails").or_else(|| nums.get("range")).copied().unwrap_or(1.0), 1.0).clamp(0.05, 8.0);
             let levels = finite_guard(nums.get("levels").copied().unwrap_or(8.0), 8.0);
-            let thresh_lo = finite_guard(nums.get("thresh_lo").copied().unwrap_or(0.0), 0.0);
-            let thresh_hi = finite_guard(nums.get("thresh_hi").copied().unwrap_or(0.5), 0.5);
+            // Canonical registry keys are `threshold_lo` / `threshold_hi` (with `thresh_*` alias fallback!)
+            let thresh_lo = finite_guard(
+                nums.get("threshold_lo").or_else(|| nums.get("thresh_lo")).copied().unwrap_or(0.0),
+                0.0,
+            );
+            let thresh_hi = finite_guard(
+                nums.get("threshold_hi").or_else(|| nums.get("thresh_hi")).copied().unwrap_or(0.5),
+                0.5,
+            );
             let softness = finite_guard(nums.get("softness").copied().unwrap_or(0.05), 0.05);
             let stages = finite_guard(nums.get("stages").copied().unwrap_or(1.0), 1.0).round().clamp(1.0, 6.0) as usize;
             out.precision = SurfacePrecision::F32SignedField;
@@ -1369,9 +1655,20 @@ pub fn apply_effect_layer_f32(
             });
         }
         crate::nle::EffectKind::SignalMixer => {
-            let mode = strs.get("mode").map(|s| s.as_str()).unwrap_or("add");
-            let gain_a = finite_guard(nums.get("gain_a").copied().unwrap_or(1.0), 1.0);
-            let gain_b = finite_guard(nums.get("gain_b").copied().unwrap_or(0.5), 0.5);
+            // Canonical registry keys: `op`, `level_a`, `level_b` (with `mode`/`gain_a`/`gain_b` alias fallback!)
+            let mode = strs
+                .get("op")
+                .or_else(|| strs.get("mode"))
+                .map(|s| s.as_str())
+                .unwrap_or("add");
+            let gain_a = finite_guard(
+                nums.get("level_a").or_else(|| nums.get("gain_a")).copied().unwrap_or(1.0),
+                1.0,
+            );
+            let gain_b = finite_guard(
+                nums.get("level_b").or_else(|| nums.get("gain_b")).copied().unwrap_or(0.5),
+                0.5,
+            );
             let bias = finite_guard(nums.get("bias").copied().unwrap_or(0.0), 0.0);
             let mix = finite_guard(nums.get("mix").copied().unwrap_or(0.5), 0.5).clamp(0.0, 1.0);
             out.precision = SurfacePrecision::F32SignedField;
@@ -1598,6 +1895,7 @@ mod tests {
             combine: FieldCombine::Add,
             address: FieldAddress::Clamp,
             enabled: true,
+            ..FieldBinding::default()
         });
 
         let mut doc_uniform = ImageDocument {

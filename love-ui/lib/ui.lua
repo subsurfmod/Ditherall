@@ -2263,4 +2263,48 @@ function UI.draw_error_dialog(W, H, dispatch)
     return true
 end
 
+-- Shared preference-aware studio transparency checkerboard (used by Image, Video & Source viewports)
+UI._checker_cache = {}
+function UI.draw_checkerboard(x, y, w, h, prefs)
+    if w <= 0 or h <= 0 then return end
+    local vp = prefs and prefs.viewer
+    local sz_key = (vp and vp.checker_size) or "medium"
+    local st_key = (vp and vp.checker_style) or "dark"
+    local half = (sz_key == "small" and 6) or (sz_key == "large" and 16) or 10
+    local tile = half * 2
+    local key = st_key .. "_" .. tostring(half)
+    local entry = UI._checker_cache[key]
+    if not entry then
+        local c1, c2
+        if st_key == "light" then
+            c1 = { 0.86, 0.86, 0.88 }
+            c2 = { 0.72, 0.72, 0.75 }
+        elseif st_key == "black" then
+            c1 = { 0.08, 0.085, 0.10 }
+            c2 = { 0.13, 0.135, 0.155 }
+        else
+            -- Crisp neutral studio checkerboard clearly distinguishable from black artwork
+            c1 = { 0.22, 0.23, 0.25 }
+            c2 = { 0.31, 0.32, 0.35 }
+        end
+        local data = love.image.newImageData(tile, tile)
+        for py = 0, tile - 1 do
+            for px = 0, tile - 1 do
+                local even = (math.floor(px / half) + math.floor(py / half)) % 2 == 0
+                local c = even and c1 or c2
+                data:setPixel(px, py, c[1], c[2], c[3], 1.0)
+            end
+        end
+        local img = love.graphics.newImage(data)
+        img:setWrap("repeat", "repeat")
+        img:setFilter("nearest", "nearest")
+        local quad = love.graphics.newQuad(0, 0, tile, tile, tile, tile)
+        entry = { img = img, quad = quad }
+        UI._checker_cache[key] = entry
+    end
+    entry.quad:setViewport(0, 0, math.max(1, w), math.max(1, h))
+    love.graphics.setColor(1, 1, 1, 1)
+    love.graphics.draw(entry.img, entry.quad, x, y)
+end
+
 return UI

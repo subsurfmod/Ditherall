@@ -1,0 +1,88 @@
+{
+  "gpu_info": {
+    "configured_backend": "auto",
+    "configured_adapter": "auto",
+    "active_backend": "gpu",
+    "active_adapter": "NVIDIA GeForce RTX 3050 Laptop GPU",
+    "active_api": "Vulkan",
+    "adapters": [
+      {
+        "index": 0,
+        "name": "AMD Radeon Graphics (RADV RENOIR)",
+        "backend": "Vulkan",
+        "device_type": "Integrated GPU",
+        "vendor": 4098,
+        "is_hardware": true,
+        "driver": "radv",
+        "driver_info": "Mesa 26.2.7",
+        "compute_capable": true,
+        "init_error": ""
+      },
+      {
+        "index": 1,
+        "name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+        "backend": "Vulkan",
+        "device_type": "Discrete GPU",
+        "vendor": 4318,
+        "is_hardware": true,
+        "driver": "NVIDIA",
+        "driver_info": "620.70.06",
+        "compute_capable": true,
+        "init_error": ""
+      },
+      {
+        "index": 2,
+        "name": "llvmpipe (LLVM 23.1.5, 256 bits)",
+        "backend": "Vulkan",
+        "device_type": "Software Rasterizer",
+        "vendor": 65541,
+        "is_hardware": false,
+        "driver": "llvmpipe",
+        "driver_info": "Mesa 26.2.7 (LLVM 23.1.5)",
+        "compute_capable": true,
+        "init_error": ""
+      }
+    ],
+    "diagnostics": "Vulkan \u00b7 620.70.06 (2 hardware GPUs detected)."
+  },
+  "benchmarks": [
+    {
+      "label": "720p",
+      "w": 1280,
+      "h": 720,
+      "gpu_backend": "gpu_wgpu",
+      "gpu_total_ms": 266.87,
+      "cpu_total_ms": 331.49,
+      "gpu_cpu_mae_u8": 0.0
+    },
+    {
+      "label": "1080p",
+      "w": 1920,
+      "h": 1080,
+      "gpu_backend": "gpu_wgpu",
+      "gpu_total_ms": 413.22,
+      "cpu_total_ms": 426.03,
+      "gpu_cpu_mae_u8": 0.0
+    },
+    {
+      "label": "1080x1440",
+      "w": 1080,
+      "h": 1440,
+      "gpu_backend": "gpu_wgpu",
+      "gpu_total_ms": 247.59,
+      "cpu_total_ms": 284.64,
+      "gpu_cpu_mae_u8": 0.0
+    },
+    {
+      "label": "4K",
+      "w": 3840,
+      "h": 2160,
+      "gpu_backend": "gpu_wgpu",
+      "gpu_total_ms": 1830.62,
+      "cpu_total_ms": 1772.06,
+      "gpu_cpu_mae_u8": 0.001
+    }
+  ],
+  "loop_frame_0_vs_120_mae": 0.0,
+  "preset_count": 9
+}

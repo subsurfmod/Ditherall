@@ -2,9 +2,12 @@
 //! and all 53 Dither Engine algorithms (Audit §3.1 & Modulation Spec §7.3).
 //! Exported in `ds_get_catalog_json()` so Lua UI never duplicates ranges, units, or conditions.
 
+use crate::creative_control::{
+    infer_param_capabilities, ParamCapabilities, ValueKind, CREATIVE_CONTROL_VERSION,
+};
 use serde::{Deserialize, Serialize};
 
-pub const CATALOG_SCHEMA_VERSION: u32 = 2;
+pub const CATALOG_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChoiceOption {
@@ -40,6 +43,16 @@ pub struct ParamSpec {
     pub advanced: bool,
     pub show_when: Option<ParamCondition>,
     pub help: String,
+    #[serde(default)]
+    pub value_kind: ValueKind,
+    #[serde(default)]
+    pub capabilities: ParamCapabilities,
+    #[serde(default)]
+    pub scale_with_resolution: bool,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub spatial_disabled_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,6 +97,11 @@ fn p_float(
         advanced,
         show_when: None,
         help: help.into(),
+        value_kind: ValueKind::Float,
+        capabilities: ParamCapabilities::default(),
+        scale_with_resolution: unit == "px",
+        aliases: Vec::new(),
+        spatial_disabled_reason: None,
     }
 }
 
@@ -132,6 +150,11 @@ fn p_int(
         advanced,
         show_when: None,
         help: help.into(),
+        value_kind: ValueKind::Float,
+        capabilities: ParamCapabilities::default(),
+        scale_with_resolution: unit == "px",
+        aliases: Vec::new(),
+        spatial_disabled_reason: None,
     }
 }
 
@@ -161,6 +184,11 @@ fn p_bool(
         advanced,
         show_when: None,
         help: help.into(),
+        value_kind: ValueKind::Bool,
+        capabilities: ParamCapabilities::default(),
+        scale_with_resolution: false,
+        aliases: Vec::new(),
+        spatial_disabled_reason: None,
     }
 }
 
@@ -197,6 +225,11 @@ fn p_choice(
         advanced,
         show_when: None,
         help: help.into(),
+        value_kind: ValueKind::Choice,
+        capabilities: ParamCapabilities::default(),
+        scale_with_resolution: false,
+        aliases: Vec::new(),
+        spatial_disabled_reason: None,
     }
 }
 
@@ -219,6 +252,11 @@ fn p_seed(id: &str, label: &str, group: &str, def: &str, advanced: bool, help: &
         advanced,
         show_when: None,
         help: help.into(),
+        value_kind: ValueKind::Seed,
+        capabilities: ParamCapabilities::default(),
+        scale_with_resolution: false,
+        aliases: Vec::new(),
+        spatial_disabled_reason: None,
     }
 }
 
@@ -241,6 +279,11 @@ fn p_text(id: &str, label: &str, group: &str, def: &str, advanced: bool, help: &
         advanced,
         show_when: None,
         help: help.into(),
+        value_kind: ValueKind::Text,
+        capabilities: ParamCapabilities::default(),
+        scale_with_resolution: false,
+        aliases: Vec::new(),
+        spatial_disabled_reason: None,
     }
 }
 
@@ -252,9 +295,28 @@ fn with_cond(mut p: ParamSpec, key: &str, vals: &[&str]) -> ParamSpec {
     p
 }
 
+fn populate_schema_capabilities(schemas: &mut [EffectSchema]) {
+    let _ = CREATIVE_CONTROL_VERSION;
+    for sc in schemas.iter_mut() {
+        for p in sc.params.iter_mut() {
+            let (vk, caps) = infer_param_capabilities(&p.kind, &p.id, &sc.kind);
+            p.value_kind = vk;
+            p.capabilities = caps;
+            p.scale_with_resolution = p.unit == "px";
+            p.spatial_disabled_reason = caps.unsupported_spatial_reason().map(|s| s.to_string());
+        }
+    }
+}
+
 pub fn cached_effect_schemas() -> &'static [EffectSchema] {
     static SCHEMAS: std::sync::OnceLock<Vec<EffectSchema>> = std::sync::OnceLock::new();
-    SCHEMAS.get_or_init(build_effect_schemas_inner).as_slice()
+    SCHEMAS
+        .get_or_init(|| {
+            let mut v = build_effect_schemas_inner();
+            populate_schema_capabilities(&mut v);
+            v
+        })
+        .as_slice()
 }
 
 pub fn build_effect_schemas() -> Vec<EffectSchema> {
@@ -648,11 +710,11 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("green_offset", "Green Offset", "Shift", 0.0, -16.0, 16.0, "px", true, "Independent green channel shift"),
                 with_cond(
                     p_float("center_x", "Center X", "Lens", 0.5, 0.0, 1.0, "", true, "Optical axis X for radial dispersion"),
-                    "mode", &["radial", "tangential", "barrel"],
+                    "mode", &["radial", "tangential"],
                 ),
                 with_cond(
                     p_float("center_y", "Center Y", "Lens", 0.5, 0.0, 1.0, "", true, "Optical axis Y for radial dispersion"),
-                    "mode", &["radial", "tangential", "barrel"],
+                    "mode", &["radial", "tangential"],
                 ),
                 p_choice("border", "Border", "Quality", "clamp", &[
                     ("clamp", "Clamp"),
@@ -1958,10 +2020,10 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_bool("reg_marks", "Registration Marks", "Print", false, false, "Stamp corner print registration crosshairs"),
             ],
         },
-        // 45. OKLCH / Palette Cycle / .cube 3D LUT Color Lab (SYN-025)
+        // 45. Color Systems / OKLCH / Palette Cycle / .cube 3D LUT Color Lab (SYN-025)
         EffectSchema {
             kind: "ColorLab".into(),
-            label: "OKLCH / 3D LUT / Cycle".into(),
+            label: "Color Systems & 3D LUT".into(),
             category: "Color & Tone".into(),
             renderer_version: 2,
             supports_mask: true,
@@ -1969,11 +2031,64 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
             supports_history: false,
             has_basic_toggle: false,
             params: vec![
-                p_float("hue_shift", "OKLCH Hue", "OKLCH", 0.0, -180.0, 180.0, "deg", false, "Perceptually uniform OKLCH hue rotation"),
-                p_float("chroma_mul", "OKLCH Chroma", "OKLCH", 1.0, 0.0, 2.5, "x", false, "Perceptual chroma scaling"),
-                p_float("lightness_add", "OKLCH Lightness", "OKLCH", 0.0, -0.5, 0.5, "", false, "Perceptual lightness offset"),
+                p_choice("color_system", "Color System", "Color System", "oklch", &[
+                    ("oklch", "OKLCH (Perceptual Polar)"),
+                    ("oklab", "OKLab (Perceptual Uniform)"),
+                    ("ncs", "NCS (Natural / Novel Color System)"),
+                    ("munsell", "Munsell Color System (H V/C)"),
+                    ("ostwald", "Ostwald Color System (24-Hue W/B/C)"),
+                    ("pccs", "PCCS (Practical Color Co-ordinate)"),
+                    ("din6164", "DIN 6164 (T:S:D Standard)"),
+                    ("osa_ucs", "OSA-UCS (Rhombohedral L,j,g)"),
+                    ("ral_classic", "RAL Classic (Industrial Swatches)"),
+                    ("pantone_spot", "Spot / Process Coated Atlas"),
+                    ("ryb", "RYB (Painter's Subtractive Wheel)"),
+                    ("cielab", "CIELAB (CIE 1976 L*a*b*)"),
+                    ("cielch", "CIELCHab (CIE Polar Lab)"),
+                    ("cieluv", "CIELUV (CIE 1976 L*u*v*)"),
+                    ("cielchuv", "CIELCHuv (CIE Polar Luv)"),
+                    ("ciexyz", "CIE 1931 XYZ (D65)"),
+                    ("ciexyy", "CIE xyY Chromaticity"),
+                    ("jzazbz", "JzAzBz (HDR Uniform)"),
+                    ("jzczhz", "JzCzHz (HDR Polar)"),
+                    ("cam16_ucs", "CAM16-UCS (Color Appearance)"),
+                    ("hsluv", "HSLuv (Gamut-Uniform HSL)"),
+                    ("hpluv", "HPLuv (Pastel-Uniform HSL)"),
+                    ("ictcp", "ICtCp (Dolby / BT.2100 HDR)"),
+                    ("hwb", "HWB (Hue-Whiteness-Blackness)"),
+                    ("hsv", "HSV / HSB (Cylinder)"),
+                    ("hsl", "HSL (Bi-Cone)"),
+                    ("cmyk", "CMYK (4-Ink Subtractive)"),
+                    ("ycbcr", "YCbCr (Rec.709 Luma-Chroma)"),
+                    ("yiq", "YIQ (NTSC Opponent)"),
+                    ("yuv", "YUV (PAL / BT.601)"),
+                    ("display_p3", "Display P3 (Wide Gamut)"),
+                    ("rec2020", "Rec.2020 (UHD Wide Gamut)"),
+                    ("acescg", "ACEScg (Cinema Linear)"),
+                ], false, "Active perceptual, artistic, industrial, or wide-gamut color system"),
+                p_float("hue_shift", "Hue / Axis-1", "Color System", 0.0, -180.0, 180.0, "deg", false, "Hue rotation inside the active Color System wheel"),
+                p_float("chroma_mul", "Chroma / Sat", "Color System", 1.0, 0.0, 2.5, "x", false, "Chroma / Chromaticness / Saturation scaling"),
+                p_float("lightness_add", "Value / Light", "Color System", 0.0, -0.5, 0.5, "", false, "Value / Lightness / Whiteness-vs-Blackness shift"),
+                p_float("atlas_snap", "Atlas Chip Snap", "Atlas & Harmony", 0.0, 0.0, 1.0, "", false, "Snap colors to discrete chips (NCS / Munsell / Ostwald / PCCS / DIN / OSA-UCS / RAL)"),
+                p_choice("atlas_density", "Atlas Grid", "Atlas & Harmony", "standard", &[
+                    ("coarse", "Coarse (10-12 Hue)"),
+                    ("standard", "Standard Atlas (24-40 Hue)"),
+                    ("fine", "Fine Atlas (40-80 Hue)"),
+                ], false, "Quantization chip grid resolution for Atlas Snap"),
+                p_choice("harmony_mode", "Color Harmony", "Atlas & Harmony", "none", &[
+                    ("none", "None (Preserve Hues)"),
+                    ("complementary", "Complementary (2-Spoke)"),
+                    ("split_complementary", "Split-Complementary"),
+                    ("triadic", "Triadic (3-Spoke)"),
+                    ("tetradic", "Tetradic / Square (4-Spoke)"),
+                    ("analogous", "Analogous (±30°)"),
+                    ("monochromatic", "Monochromatic (Single Hue)"),
+                ], false, "Pull hues into a harmony scheme inside the chosen Color System wheel"),
+                p_float("harmony_anchor", "Harmony Key Hue", "Atlas & Harmony", 0.0, 0.0, 360.0, "deg", false, "Anchor hue angle for Color Harmony"),
+                p_float("harmony_mix", "Harmony Strength", "Atlas & Harmony", 0.0, 0.0, 1.0, "", false, "Blend strength of in-system Color Harmony remapping"),
                 p_float("cycle_turns", "Color Cycle", "Animation", 0.0, -4.0, 4.0, "turns", false, "Seamless periodic hue cycling in exact turns"),
                 p_float("hist_stretch", "Auto Histogram", "Tone", 0.0, 0.0, 1.0, "", false, "Dynamic range histogram stretch mix"),
+                p_text("lut_path", "3D LUT (.cube) Path", "LUT", "", true, "Optional .cube 3D LUT file path"),
                 p_float("lut_strength", "3D LUT Mix", "LUT", 1.0, 0.0, 1.0, "", false, "Blend strength when a .cube 3D LUT path is set"),
             ],
         },
@@ -2177,6 +2292,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_bool("abs_output", "Absolute Value", "Output", false, false, "Rectify negative responses into positive magnitudes"),
                 p_bool("correlate", "Correlate (No Flip)", "Kernel", false, false, "Disable mathematical kernel flip (correlation mode)"),
                 p_int("passes", "Sequential Passes", "Kernel", 1, 1, 5, "", false, "Repeat convolution N times"),
+                p_text("kernel_csv", "Custom Kernel CSV", "Kernel", "", true, "Optional custom matrix rows separated by ';' and values by ',' (overrides preset when non-empty)"),
             ],
         },
         // 52. Transfer Function / Nonlinear Shaper (§6, DSP-03)
@@ -2213,6 +2329,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("signed", "Signed Bipolar [-1..1]"),
                 ], false, "Domain convention before transfer evaluation"),
                 p_float("gain", "Gain / Drive", "Curve", 1.5, 0.05, 10.0, "x", false, "Slope or pre-fold drive"),
+                p_text("curve_points", "Custom Curve Points", "Curve", "", true, "Comma-separated x:y knots for custom_curve mode (e.g. 0:0,0.5:0.8,1:1)"),
                 p_float("gamma", "Power Exponent", "Curve", 1.0, 0.05, 8.0, "", false, "Exponent p for Power Gamma"),
                 p_float("pivot", "Contrast Pivot", "Curve", 0.5, 0.0, 1.0, "", false, "Fulcrum point for Pivot Contrast"),
                 p_float("thresh_lo", "Threshold Low", "Thresholds", 0.35, 0.0, 1.0, "", false, "Lower cutoff / solarize fold / hysteresis OFF"),
@@ -2342,6 +2459,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("radial_ripple", "Radial Phase Ripple"),
                     ("luma_contrast", "Pivot Contrast Formula"),
                 ], false, "Bounded AST-compiled per-pixel mathematical formula"),
+                p_text("formula", "Custom Formula AST", "Formula", "", true, "Optional sandboxed expression using u, v, r, g, b, l, t, p1, p2, p3"),
                 p_float("p1", "Param p1 (Freq)", "Variables", 12.0, 0.1, 128.0, "", false, "Variable p1 / frequency in formula"),
                 p_float("p2", "Param p2 (Phase)", "Variables", 0.0, -4.0, 4.0, "turns", false, "Variable p2 / phase in formula"),
                 p_float("p3", "Param p3 (Depth)", "Variables", 1.5, -8.0, 8.0, "", false, "Variable p3 / depth or gain in formula"),
@@ -2559,6 +2677,128 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_int("hold_frames", "Flicker Hold", "Timing", 2, 1, 30, "f", true, "Frames held between digital glitch seed jumps"),
                 p_seed("seed", "Seed", "Timing", "2077", true, "Deterministic Blackwall pattern seed"),
                 p_bool("lock_seed", "Lock to Seed", "Timing", false, true, "Freeze temporal animation across video frames"),
+            ],
+        },
+        // 65. Procedural Electronic Material Synthesis (EM-01..EM-24)
+        EffectSchema {
+            kind: "ElectronicMaterial".into(),
+            label: "Electronic Material Synthesis".into(),
+            category: "Signal & Glitch".into(),
+            renderer_version: 2,
+            supports_mask: true,
+            supports_gradient: false,
+            supports_history: true,
+            has_basic_toggle: false,
+            params: vec![
+                p_choice("preset_id", "Preset", "Electronic Material", "electronic_material.granular_spectral_surface.v1", &[
+                    ("electronic_material.granular_spectral_surface.v1", "Granular Spectral Surface"),
+                    ("electronic_material.raster_weave_chromatic.v1", "Raster Weave — Chromatic"),
+                    ("electronic_material.spectral_silhouette.v1", "Spectral Silhouette"),
+                    ("electronic_material.analog_raster_breakdown.v1", "Analog Raster Breakdown"),
+                    ("electronic_material.optical_rescan_material.v1", "Optical Rescan Material"),
+                    ("electronic_material.red_green_electronic.v1", "Red-Green Electronic Material"),
+                    ("electronic_material.clean_spectral_display.v1", "Clean Spectral Display"),
+                    ("electronic_material.spectral_orb.v1", "Spectral Orb (576f Comp)"),
+                    ("electronic_material.seamless_orb.v1", "Seamless Orb (120f Comp)"),
+                    ("electronic_material.optical_feedback_orb.v1", "Optical Feedback Orb (Comp)"),
+                ], false, "Built-in Electronic Material preset template"),
+                p_choice("probe", "Output / Probe", "Electronic Material", "combined", &[
+                    ("combined", "Combined"),
+                    ("foreground", "FG Branch"),
+                    ("background", "BG Branch"),
+                    ("mask", "Shape Mask"),
+                    ("sdf", "Signed Distance Field"),
+                    ("fg_phase", "FG Carrier Phase"),
+                    ("grain", "Structured Grain"),
+                    ("quant_error", "Quantization Error"),
+                    ("silhouettes", "Silhouettes Only"),
+                    ("raster_weave", "Raster Weave"),
+                    ("beam_emission", "Beam HDR Emission"),
+                    ("analog_signal", "Analog Signal"),
+                    ("pre_rescan_hdr", "Pre-Rescan HDR"),
+                ], false, "Live intermediate signal probe (exports always render Combined)"),
+                p_choice("quality", "Quality Tier", "Electronic Material", "normal", &[
+                    ("draft", "Draft"),
+                    ("normal", "Normal"),
+                    ("high", "High"),
+                ], false, "Gabor & sampling fidelity tier"),
+                p_choice("mode", "Material Mode", "Electronic Material", "recolor", &[
+                    ("recolor", "Recolor Object"),
+                    ("replace_fill", "Replace Object Fill"),
+                    ("blend", "Blend"),
+                    ("generate", "Generate Shape"),
+                ], false, "How synthesized material combines with your object/image"),
+                p_float("material_amount", "Material Amount", "Master", 1.0, 0.0, 1.0, "", false, "Master wet/dry material mix"),
+                p_float("fg_phase_offset", "FG Phase Offset", "Master", 0.0, -2.0, 2.0, "turns", false, "Non-destructive FG spectral phase offset"),
+                p_float("bg_phase_offset", "BG Phase Offset", "Master", 0.0, -2.0, 2.0, "turns", false, "Non-destructive BG spectral phase offset"),
+                p_float("fg_speed_multiplier", "FG Speed", "Master", 1.0, -2.0, 2.0, "x", false, "Foreground clock multiplier"),
+                p_float("bg_speed_multiplier", "BG Speed", "Master", 1.0, -2.0, 2.0, "x", false, "Background clock multiplier"),
+                p_float("texture_amount", "Texture Character", "Master", 1.0, 0.0, 2.0, "", false, "Master granular texture, quantization & pit/sparkle intensity"),
+                p_float("texture_directional", "Directional Gabor", "Master", 1.0, 0.0, 2.0, "", false, "Anisotropic Gabor & directional weave strength"),
+                p_float("silhouette_distance", "Rim Displacement", "Master", 1.0, 0.0, 2.0, "x", false, "Scale silhouette copy orbit offsets"),
+                p_float("silhouette_visibility", "Silhouette Visibility", "Master", 1.0, 0.0, 1.0, "", false, "Master opacity for chromatic & dark silhouettes"),
+                p_float("raster_amount", "Raster Interference", "Master", 1.0, 0.0, 2.0, "", false, "Master Raster Weave & beam amplitude"),
+                p_float("breakdown_amount", "Breakdown Amount", "Master", 1.0, 0.0, 1.0, "", false, "Scales opening raster overload, overdrive & terminal scan collapse"),
+                p_float("glare_amount", "Optical Glare", "Master", 1.0, 0.0, 2.0, "", false, "Scales shared linear HDR fine & wide glare"),
+                p_float("rescan_amount", "Virtual Rescan", "Master", 1.0, 0.0, 1.0, "", false, "Virtual display phosphor mask & camera homography rescan mix"),
+            ],
+        },
+        // 68. Modulation Studio — Programmable Multi-Carrier Signal Synthesis (§7–§8, CC-13..CC-17)
+        EffectSchema {
+            kind: "ModulationStudio".into(),
+            label: "Modulation Studio".into(),
+            category: "Signal & Synthesis".into(),
+            renderer_version: 2,
+            supports_mask: true,
+            supports_gradient: true,
+            supports_history: false,
+            has_basic_toggle: true,
+            params: vec![
+                p_choice("preset_id", "Studio Preset", "Macros", "emissive_lattice", &[
+                    ("emissive_lattice", "Emissive Lattice — Spectral Silhouette"),
+                    ("cross_carrier_weave", "Cross-Carrier Weave"),
+                    ("clean_phosphor_lines", "Clean Phosphor Lines"),
+                    ("granular_electric_surface", "Granular Electric Surface"),
+                    ("adaptive_fm_engraving", "Adaptive FM Engraving"),
+                    ("radial_signal_lattice", "Radial Signal Lattice"),
+                    ("chromatic_interference", "Chromatic Interference"),
+                    ("experimental_grid_mismatch", "Experimental Grid Mismatch"),
+                    ("tonal_pattern_study", "Tonal Pattern Study"),
+                ], false, "Editable multi-carrier preset template (all carriers and macros remain independently editable)"),
+                p_choice("guide_source", "Primary Guide Source", "Macros", "input_luma", &[
+                    ("input_luma", "Input Linear Luma"),
+                    ("input_alpha", "Input Alpha Silhouette"),
+                    ("input_max", "Max RGB Channel"),
+                    ("edge_sobel", "Sobel Edge Magnitude"),
+                    ("demo_silhouette", "Procedural Demo Silhouette"),
+                ], false, "Signal driving carrier modulation and tonal bands"),
+                p_choice("diagnostic", "Diagnostic Output Port", "Diagnostics", "final", &[
+                    ("final", "Final Composite"),
+                    ("raw_guide", "Raw Guide Field"),
+                    ("phase", "Primary Carrier Phase"),
+                    ("local_freq", "Local Frequency / Gradient"),
+                    ("waveform", "Carrier Waveform"),
+                    ("coverage", "Combined Coverage"),
+                    ("threshold", "Stochastic Threshold"),
+                    ("density", "Granular Density"),
+                    ("dropout", "Dropout Mask"),
+                    ("band_weights", "Tonal Band Weights (RGB)"),
+                    ("emission", "Pre-Glare HDR Emission"),
+                    ("glare", "Optical Glare Only"),
+                    ("route_contrib", "Active Route Contribution"),
+                ], true, "Inspect any intermediate port without altering downstream render state"),
+                p_float("coarse_density", "Coarse Density", "Macros", 1.0, 0.2, 4.0, "x", false, "Macro: scales Carrier A period inversely without affecting B/C/D"),
+                p_float("lattice_density", "Lattice Density", "Macros", 1.0, 0.25, 4.0, "x", false, "Macro: scales Carrier B diagonal lattice periods"),
+                p_float("lattice_angle", "Lattice Angle", "Macros", 0.0, -90.0, 90.0, "deg", false, "Macro: rotates crossed Carrier B lattice preserving relative angle"),
+                p_float("grain_structure", "Grain Structure", "Macros", 1.0, 0.3, 4.0, "x", false, "Macro: scales Carrier C stochastic decision cell size independently of noise"),
+                p_float("solid_crossover", "Solid Crossover", "Macros", 0.0, -0.4, 0.4, "", false, "Macro: translates Carrier D solid highlight crossover endpoints together"),
+                p_float("color_temp", "Color Temperature", "Macros", 0.0, -1.0, 1.0, "", false, "Macro: shifts independent stage palette hues warm/cool"),
+                p_float("phase_motion", "Phase Motion", "Macros", 1.0, -3.0, 3.0, "x", false, "Macro: multiplies carrier phase motion routes"),
+                p_float("pattern_warp", "Pattern Warp", "Macros", 1.0, 0.0, 3.0, "x", false, "Macro: scales carrier guide PM/FM warp depth"),
+                p_float("optical_spread", "Optical Spread", "Macros", 1.0, 0.0, 3.0, "x", false, "Macro: scales multiscale Glare radii relative to authored weights"),
+                p_float("emission_gain", "Master Emission", "Macros", 1.0, 0.0, 3.0, "x", false, "Macro: scales all carrier linear HDR emission gains"),
+                p_float("texture_balance", "Texture Balance (B/C)", "Macros", 0.5, 0.0, 1.0, "", false, "Macro: balances Diamond Lattice (B) vs Stochastic Granular (C) band weights"),
+                p_bool("experimental_sampling", "Experimental Sampling", "Sampling", false, true, "Enable intentional aliasing, nearest sampling, and controlled grid mismatch"),
             ],
         },
     ]

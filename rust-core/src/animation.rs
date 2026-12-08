@@ -1948,6 +1948,8 @@ fn effect_kind_name(kind: EffectKind) -> &'static str {
         EffectKind::RecursiveSilhouettes => "RecursiveSilhouettes",
         EffectKind::AdvancedGlitch => "AdvancedGlitch",
         EffectKind::Blackwall => "Blackwall",
+        EffectKind::ElectronicMaterial => "ElectronicMaterial",
+        EffectKind::ModulationStudio => "ModulationStudio",
         EffectKind::Unknown => "Unknown",
     }
 }

@@ -322,10 +322,19 @@ pub fn normalize_spectral_param_id(raw: &str) -> Option<&'static str> {
         "wide_weight" | "glow.wide_weight" => Some("wide_weight"),
         "exposure_ev" | "glow.exposure_ev" | "glow_exposure_ev" => Some("exposure_ev"),
         "phase_speed_rad_s" => Some("phase_speed_rad_s"),
+        "fine_angle_deg" => Some("fine_angle_deg"),
+        "fine_phase_speed_rad_s" => Some("fine_phase_speed_rad_s"),
+        "coarse_attenuation" => Some("coarse_attenuation"),
+        "coarse_whitening_scale" => Some("coarse_whitening_scale"),
+        "fine_disp_scale" => Some("fine_disp_scale"),
         "noise_speed_px_s" => Some("noise_speed_px_s"),
         _ => None,
     }
 }
+
+fn default_coarse_attenuation() -> f32 { 0.75 }
+fn default_coarse_whitening_scale() -> f32 { 0.45 }
+fn default_fine_disp_scale() -> f32 { 0.75 }
 
 /// Complete typed settings for Spectral Phosphor Modulation.
 /// Lengths are expressed in reference pixels (at 800 px height) unless `absolute_pixels` is true.
@@ -341,9 +350,24 @@ pub struct SpectralSettings {
     pub background_spacing_px: f32,
     pub highlight_spacing_px: f32,
     pub angle_deg: f32,
+    /// Optional independent fine-carrier angle for DualCarrier v2 (`None` = share `angle_deg` for exact legacy parity).
+    #[serde(default)]
+    pub fine_angle_deg: Option<f32>,
     pub phase_offset_rad: f32,
     /// Optional independent fine-carrier phase offset for dual-carrier integer-cycle loops (MOT02).
     pub fine_phase_offset_rad: f32,
+    /// Optional independent fine-carrier phase speed for DualCarrier v2 (`None` = share `phase_speed_rad_s`).
+    #[serde(default)]
+    pub fine_phase_speed_rad_s: Option<f32>,
+    /// Coarse carrier attenuation under fine carrier gate (default `0.75` for exact legacy `1.0 - 0.75 * fine_gate`).
+    #[serde(default = "default_coarse_attenuation")]
+    pub coarse_attenuation: f32,
+    /// Coarse carrier core whitening multiplier (default `0.45`).
+    #[serde(default = "default_coarse_whitening_scale")]
+    pub coarse_whitening_scale: f32,
+    /// Fine carrier noise displacement multiplier (default `0.75`).
+    #[serde(default = "default_fine_disp_scale")]
+    pub fine_disp_scale: f32,
     pub phase_amplitude_rad: f32,
     pub coarse_phase_amplitude_rad: f32,
     pub fine_phase_amplitude_rad: f32,
@@ -410,8 +434,13 @@ impl Default for SpectralSettings {
             background_spacing_px: 64.0,
             highlight_spacing_px: 4.5,
             angle_deg: 0.0,
+            fine_angle_deg: None,
             phase_offset_rad: 0.0,
             fine_phase_offset_rad: 0.0,
+            fine_phase_speed_rad_s: None,
+            coarse_attenuation: 0.75,
+            coarse_whitening_scale: 0.45,
+            fine_disp_scale: 0.75,
             phase_amplitude_rad: 8.0,
             coarse_phase_amplitude_rad: 3.0,
             fine_phase_amplitude_rad: 8.0,
@@ -495,6 +524,9 @@ impl SpectralSettings {
             ("core_whitening", self.core_whitening),
             ("color_gamma", self.color_gamma),
             ("phase_speed_rad_s", self.phase_speed_rad_s),
+            ("coarse_attenuation", self.coarse_attenuation),
+            ("coarse_whitening_scale", self.coarse_whitening_scale),
+            ("fine_disp_scale", self.fine_disp_scale),
             ("noise_speed_px_s", self.noise_speed_px_s),
             ("guide.black", self.guide.black),
             ("guide.white", self.guide.white),
@@ -515,6 +547,16 @@ impl SpectralSettings {
         for (name, val) in floats {
             if !val.is_finite() {
                 return Err(format!("Spectral parameter '{}' must be finite (got {})", name, val));
+            }
+        }
+        if let Some(v) = self.fine_angle_deg {
+            if !v.is_finite() {
+                return Err(format!("Spectral parameter 'fine_angle_deg' must be finite (got {})", v));
+            }
+        }
+        if let Some(v) = self.fine_phase_speed_rad_s {
+            if !v.is_finite() {
+                return Err(format!("Spectral parameter 'fine_phase_speed_rad_s' must be finite (got {})", v));
             }
         }
         if self.gradient.is_empty() {
@@ -546,6 +588,15 @@ impl SpectralSettings {
         s.background_spacing_px = sanitize_f32(s.background_spacing_px, 64.0, 2.0, 256.0);
         s.highlight_spacing_px = sanitize_f32(s.highlight_spacing_px, 4.5, 2.0, 64.0);
         s.angle_deg = sanitize_f32(s.angle_deg, 0.0, -3600.0, 3600.0).rem_euclid(360.0);
+        s.fine_angle_deg = s
+            .fine_angle_deg
+            .map(|v| sanitize_f32(v, s.angle_deg, -3600.0, 3600.0).rem_euclid(360.0));
+        s.fine_phase_speed_rad_s = s
+            .fine_phase_speed_rad_s
+            .map(|v| sanitize_f32(v, s.phase_speed_rad_s, -40.0, 40.0));
+        s.coarse_attenuation = sanitize_f32(s.coarse_attenuation, 0.75, 0.0, 1.0);
+        s.coarse_whitening_scale = sanitize_f32(s.coarse_whitening_scale, 0.45, 0.0, 2.0);
+        s.fine_disp_scale = sanitize_f32(s.fine_disp_scale, 0.75, 0.0, 2.0);
         // Wrap phase offsets modulo TAU so unwrapped multi-turn animation curves NEVER clip at +/-PI (MOT02!)
         s.phase_offset_rad = if s.phase_offset_rad.is_finite() {
             s.phase_offset_rad.rem_euclid(std::f32::consts::TAU)
@@ -687,6 +738,11 @@ impl SpectralSettings {
             "wide_weight" => (self.glow.wide_weight as f64, 0.0, 2.0),
             "exposure_ev" => (self.glow.exposure_ev as f64, -4.0, 4.0),
             "phase_speed_rad_s" => (self.phase_speed_rad_s as f64, -40.0, 40.0),
+            "fine_angle_deg" => (self.fine_angle_deg.unwrap_or(self.angle_deg) as f64, 0.0, 360.0),
+            "fine_phase_speed_rad_s" => (self.fine_phase_speed_rad_s.unwrap_or(self.phase_speed_rad_s) as f64, -40.0, 40.0),
+            "coarse_attenuation" => (self.coarse_attenuation as f64, 0.0, 1.0),
+            "coarse_whitening_scale" => (self.coarse_whitening_scale as f64, 0.0, 2.0),
+            "fine_disp_scale" => (self.fine_disp_scale as f64, 0.0, 2.0),
             "noise_speed_px_s" => (self.noise_speed_px_s as f64, -240.0, 240.0),
             _ => return None,
         };
@@ -748,6 +804,11 @@ impl SpectralSettings {
             "wide_weight" => { let c = vf.clamp(0.0, 2.0); self.glow.wide_weight = c; c }
             "exposure_ev" => { let c = vf.clamp(-4.0, 4.0); self.glow.exposure_ev = c; c }
             "phase_speed_rad_s" => { let c = vf.clamp(-40.0, 40.0); self.phase_speed_rad_s = c; c }
+            "fine_angle_deg" => { self.fine_angle_deg = Some(vf); vf }
+            "fine_phase_speed_rad_s" => { let c = vf.clamp(-40.0, 40.0); self.fine_phase_speed_rad_s = Some(c); c }
+            "coarse_attenuation" => { let c = vf.clamp(0.0, 1.0); self.coarse_attenuation = c; c }
+            "coarse_whitening_scale" => { let c = vf.clamp(0.0, 2.0); self.coarse_whitening_scale = c; c }
+            "fine_disp_scale" => { let c = vf.clamp(0.0, 2.0); self.fine_disp_scale = c; c }
             "noise_speed_px_s" => { let c = vf.clamp(-240.0, 240.0); self.noise_speed_px_s = c; c }
             _ => return None,
         };
@@ -765,8 +826,13 @@ impl SpectralSettings {
         if let Some(v) = get_f("background_spacing_px") { self.background_spacing_px = v; }
         if let Some(v) = get_f("highlight_spacing_px") { self.highlight_spacing_px = v; }
         if let Some(v) = get_f("angle_deg") { self.angle_deg = v; }
+        if let Some(v) = get_f("fine_angle_deg") { self.fine_angle_deg = Some(v); }
         if let Some(v) = get_f("phase_offset_rad") { self.phase_offset_rad = v; }
         if let Some(v) = get_f("fine_phase_offset_rad") { self.fine_phase_offset_rad = v; }
+        if let Some(v) = get_f("fine_phase_speed_rad_s") { self.fine_phase_speed_rad_s = Some(v); }
+        if let Some(v) = get_f("coarse_attenuation") { self.coarse_attenuation = v; }
+        if let Some(v) = get_f("coarse_whitening_scale") { self.coarse_whitening_scale = v; }
+        if let Some(v) = get_f("fine_disp_scale") { self.fine_disp_scale = v; }
         if let Some(v) = get_f("phase_amplitude_rad") { self.phase_amplitude_rad = v; }
         if let Some(v) = get_f("coarse_phase_amplitude_rad") { self.coarse_phase_amplitude_rad = v; }
         if let Some(v) = get_f("fine_phase_amplitude_rad") { self.fine_phase_amplitude_rad = v; }
@@ -2800,7 +2866,11 @@ fn render_spectral_validated(
     let oy = hi as f64 * 0.5;
     let time_phase = (s.phase_speed_rad_s as f64 * ctx.time_seconds).rem_euclid(std::f64::consts::TAU);
     let base_phase_offset = (s.phase_offset_rad as f64 + time_phase).rem_euclid(std::f64::consts::TAU);
-    let fine_phase_offset = (s.phase_offset_rad as f64 + s.fine_phase_offset_rad as f64 + time_phase).rem_euclid(std::f64::consts::TAU);
+    let fine_time_phase = match s.fine_phase_speed_rad_s {
+        Some(spd) => (spd as f64 * ctx.time_seconds).rem_euclid(std::f64::consts::TAU),
+        None => time_phase,
+    };
+    let fine_phase_offset = (s.phase_offset_rad as f64 + s.fine_phase_offset_rad as f64 + fine_time_phase).rem_euclid(std::f64::consts::TAU);
 
     // 3. Correlated Noise Streams (row-cached wander + jitter + dropout)
     let base_seed = parse_seed_u64(&s.seed, 42);
@@ -3011,6 +3081,17 @@ fn render_spectral_validated(
             let mut fine_phase = vec![0.0f64; n];
             let c_amp = s.coarse_phase_amplitude_rad as f64;
             let f_amp = s.fine_phase_amplitude_rad as f64;
+            let has_fine_angle = s.fine_angle_deg.is_some();
+            let (fnx, fny) = match s.fine_angle_deg {
+                Some(ang) => {
+                    let frad = (ang as f64).to_radians();
+                    (-frad.sin(), frad.cos())
+                }
+                None => (nx, ny),
+            };
+            let fine_disp_scale = s.fine_disp_scale as f64;
+            let coarse_atten = s.coarse_attenuation;
+            let coarse_white_scale = s.coarse_whitening_scale;
             coarse_phase
                 .par_chunks_exact_mut(wi)
                 .zip(fine_phase.par_chunks_exact_mut(wi))
@@ -3018,15 +3099,17 @@ fn render_spectral_validated(
                 .for_each(|(y, (crow, frow))| {
                     let dy = (y as f64 + 0.5) - oy;
                     let base_y = dy * ny;
+                    let fine_base_y = dy * fny;
                     let off_y = y * wi;
                     for x in 0..wi {
                         let i = off_y + x;
                         let dx = (x as f64 + 0.5) - ox;
                         let n_coord = dx * nx + base_y;
+                        let f_coord = if has_fine_angle { dx * fnx + fine_base_y } else { n_coord };
                         let l = guide[i] as f64;
                         let d = if has_disp { disp_px[i] as f64 } else { 0.0 };
                         crow[x] = omega_bg * (n_coord + d) + c_amp * l + base_phase_offset;
-                        frow[x] = omega_fg * (n_coord + d * 0.75) + f_amp * l + fine_phase_offset;
+                        frow[x] = omega_fg * (f_coord + d * fine_disp_scale) + f_amp * l + fine_phase_offset;
                     }
                 });
 
@@ -3072,8 +3155,8 @@ fn render_spectral_validated(
                                 } else {
                                     coarse_grad.sample(l)
                                 };
-                                let coarse_gain = s.background_trace_gain * (1.0 - 0.75 * fine_gate) * cov_c;
-                                let w_c = s.core_whitening * 0.45 * cov_c * cov_c * cov_c;
+                                let coarse_gain = s.background_trace_gain * (1.0 - coarse_atten * fine_gate) * cov_c;
+                                let w_c = s.core_whitening * coarse_white_scale * cov_c * cov_c * cov_c;
                                 out_e[0] += (coarse_col[0] * (1.0 - w_c) + w_c) * coarse_gain;
                                 out_e[1] += (coarse_col[1] * (1.0 - w_c) + w_c) * coarse_gain;
                                 out_e[2] += (coarse_col[2] * (1.0 - w_c) + w_c) * coarse_gain;
@@ -3121,8 +3204,8 @@ fn render_spectral_validated(
                             } else {
                                 coarse_grad.sample(l)
                             };
-                            let coarse_gain = s.background_trace_gain * (1.0 - 0.75 * fine_gate) * cov_c;
-                            let w_c = s.core_whitening * 0.45 * cov_c * cov_c * cov_c;
+                            let coarse_gain = s.background_trace_gain * (1.0 - coarse_atten * fine_gate) * cov_c;
+                            let w_c = s.core_whitening * coarse_white_scale * cov_c * cov_c * cov_c;
                             out_e[0] += (coarse_col[0] * (1.0 - w_c) + w_c) * coarse_gain;
                             out_e[1] += (coarse_col[1] * (1.0 - w_c) + w_c) * coarse_gain;
                             out_e[2] += (coarse_col[2] * (1.0 - w_c) + w_c) * coarse_gain;

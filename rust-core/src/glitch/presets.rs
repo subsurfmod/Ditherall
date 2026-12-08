@@ -2835,7 +2835,7 @@ pub fn build_glitch_preset_v2_records() -> Vec<PresetRecord> {
                 revision: 1,
                 name: meta.name,
                 description: meta.description,
-                author: "Undithered".to_string(),
+                author: "Ditherall".to_string(),
                 kind: PresetKind::Effect,
                 builtin: true,
                 favorite: false,

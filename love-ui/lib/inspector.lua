@@ -7,14 +7,63 @@ local json = require("lib.json")
 
 local Inspector = {}
 Inspector._text_inputs = {}
+Inspector._search_inputs = {}
 
 Inspector.state = {
     advanced_by_key = {},
+    depth_by_key = {},   -- [key] = "basic" | "advanced" | "expert"
+    search_by_key = {},  -- [key] = string filter in Advanced/Expert
     selected_stop = 1,
     mask_open = false,
     grad_open = true,
     group_open = {},
 }
+
+function Inspector.get_depth(key)
+    local d = Inspector.state.depth_by_key[key]
+    if d == "basic" or d == "advanced" or d == "expert" then
+        return d
+    end
+    return (Inspector.state.advanced_by_key[key] == true) and "advanced" or "basic"
+end
+
+function Inspector.set_depth(key, depth)
+    if depth ~= "basic" and depth ~= "advanced" and depth ~= "expert" then
+        depth = "basic"
+    end
+    Inspector.state.depth_by_key[key] = depth
+    Inspector.state.advanced_by_key[key] = (depth ~= "basic")
+end
+
+function Inspector.handle_text(t)
+    local fid = UI.focused_input_id
+    if fid and Inspector._search_inputs[fid] then
+        local sk = Inspector._search_inputs[fid]
+        local cur = Inspector.state.search_by_key[sk] or ""
+        Inspector.state.search_by_key[sk] = UI.text_edit_insert(fid, cur, t)
+        return true
+    end
+    return false
+end
+
+function Inspector.handle_key(key)
+    local fid = UI.focused_input_id
+    if fid and Inspector._search_inputs[fid] then
+        local sk = Inspector._search_inputs[fid]
+        local cur = Inspector.state.search_by_key[sk] or ""
+        local nt, handled, _, cancelled = UI.text_edit_key(fid, cur, key)
+        if cancelled then
+            UI.focused_input_id = nil
+            return true
+        end
+        if nt ~= cur then
+            Inspector.state.search_by_key[sk] = nt
+            return true
+        end
+        if handled then return true end
+    end
+    return false
+end
 
 local FLORAL_STOPS = {
     { id = "stop_1", position = 0.00, srgb = { 255, 173, 36 } },
@@ -572,29 +621,94 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
     -- Index schema defaults so `show_when` evaluates accurately even before defaults are explicitly stored
     local default_strs = {}
     local adv_count = 0
+    local adv_modified = false
     for _, p in ipairs(schema.params) do
         if p.default_str ~= nil then default_strs[p.id] = p.default_str end
         if p.advanced and param_allowed(p) and not (p.show_when and p.show_when.values and p.show_when.values[1] == "__legacy__") then
             adv_count = adv_count + 1
+            if not adv_modified then
+                if p.kind == "choice" or p.kind == "text" or p.kind == "seed" then
+                    local sv = layer.string_params[p.id]
+                    if sv ~= nil and sv ~= "" and p.default_str ~= nil and tostring(sv) ~= tostring(p.default_str) then
+                        adv_modified = true
+                    end
+                elseif p.kind == "bool" then
+                    local nv = layer.params[p.id]
+                    if nv ~= nil and p.default_num ~= nil then
+                        local b_cur = (nv == true) or (type(nv) == "number" and nv >= 0.5)
+                        local b_def = (p.default_num >= 0.5)
+                        if b_cur ~= b_def then adv_modified = true end
+                    end
+                else
+                    local nv = layer.params[p.id]
+                    if type(nv) == "number" and type(p.default_num) == "number" and math.abs(nv - p.default_num) > 1e-4 then
+                        adv_modified = true
+                    end
+                end
+            end
         end
     end
 
     local adv_key = "layer_" .. tostring(layer.id)
-    local show_adv = Inspector.state.advanced_by_key[adv_key] == true
+    local depth = Inspector.get_depth(adv_key)
+    local show_adv = (depth ~= "basic")
+    local show_exp = (depth == "expert")
 
-    if adv_count > 0 then
-        local bw = math.floor((w - 6) * 0.44)
-        local adv_w = w - bw - 6
-        local adv_lbl = (adv_w < 110) and ("Adv (+" .. tostring(adv_count) .. ")") or ("Advanced (+" .. tostring(adv_count) .. ")")
-        if UI.button(adv_key .. "_bas", "Basic", x, cy, bw, 22, { active = not show_adv, ghost = show_adv, font = UI.fonts.xs, align = "center" }) then
-            Inspector.state.advanced_by_key[adv_key] = false
-            show_adv = false
+    -- 3-Depth Inspector Bar: [Basic] [Adv (+N)] [Expert] (compact-safe at 100/150/200% scale)
+    if adv_count > 0 or callbacks.open_modulation then
+        local b1_w = math.floor((w - 8) * 0.28)
+        local b3_w = math.floor((w - 8) * 0.28)
+        local b2_w = math.max(56, w - b1_w - b3_w - 8)
+        local star = (not show_adv and adv_modified) and "*" or ""
+        local adv_lbl
+        if adv_count > 0 then
+            adv_lbl = (b2_w < 102)
+                and ("Adv" .. star .. "(+" .. tostring(adv_count) .. ")")
+                or  ("Adv" .. star .. " (+" .. tostring(adv_count) .. ")")
+        else
+            adv_lbl = "Adv" .. star
         end
-        if UI.button(adv_key .. "_adv", adv_lbl, x + bw + 6, cy, adv_w, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
-            Inspector.state.advanced_by_key[adv_key] = true
-            show_adv = true
+        local adv_tip = adv_modified and "Hidden advanced parameters differ from defaults" or "Show all advanced parameters & search"
+        if UI.button(adv_key .. "_bas", "Basic", x, cy, b1_w, 22, { active = (depth == "basic"), ghost = (depth ~= "basic"), font = UI.fonts.xs, align = "center" }) then
+            Inspector.set_depth(adv_key, "basic")
+            depth = "basic"; show_adv = false; show_exp = false
         end
-        cy = cy + 28
+        if UI.button(adv_key .. "_adv", adv_lbl, x + b1_w + 4, cy, b2_w, 22, { active = (depth == "advanced"), ghost = (depth ~= "advanced"), font = UI.fonts.xs, align = "center", tooltip = adv_tip }) then
+            Inspector.set_depth(adv_key, "advanced")
+            depth = "advanced"; show_adv = true; show_exp = false
+        end
+        if UI.button(adv_key .. "_exp", "Expert", x + b1_w + 4 + b2_w + 4, cy, b3_w, 22, { active = (depth == "expert"), ghost = (depth ~= "expert"), font = UI.fonts.xs, align = "center", tooltip = "Show all parameters, capability hints & modulation badges" }) then
+            Inspector.set_depth(adv_key, "expert")
+            depth = "expert"; show_adv = true; show_exp = true
+        end
+        cy = cy + 27
+    end
+
+    -- Optional quick property search filter in Advanced / Expert depth
+    local search_q = ""
+    if show_adv and #schema.params >= 5 then
+        local s_uid = adv_key .. "_q"
+        Inspector._search_inputs[s_uid] = adv_key
+        local cur_q = Inspector.state.search_by_key[adv_key] or ""
+        local _, cleared = UI.text_box(s_uid, cur_q, "Filter params…", x, cy, w, 22, { font = UI.fonts.xs })
+        if cleared then
+            Inspector.state.search_by_key[adv_key] = ""
+            cur_q = ""
+        end
+        search_q = tostring(cur_q):lower():gsub("^%s+", ""):gsub("%s+$", "")
+        cy = cy + 26
+    end
+
+    local function matches_search(p)
+        if search_q == "" then return true end
+        local lbl = tostring(p.label or ""):lower()
+        local pid = tostring(p.id or ""):lower()
+        local grp = tostring(p.group or ""):lower()
+        local hlp = tostring(p.help or ""):lower()
+        return lbl:find(search_q, 1, true) ~= nil
+            or pid:find(search_q, 1, true) ~= nil
+            or grp:find(search_q, 1, true) ~= nil
+            or hlp:find(search_q, 1, true) ~= nil
     end
 
     local function get_str(key)
@@ -605,9 +719,12 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
         return ""
     end
 
+    local open_mod_fn = callbacks.open_modulation
+    local route_count_fn = callbacks.route_count_fn
+
     local cur_group = nil
     for _, p in ipairs(schema.params) do
-        if param_allowed(p) and (show_adv or not p.advanced) and check_condition(p.show_when, get_str) then
+        if param_allowed(p) and (show_adv or not p.advanced) and check_condition(p.show_when, get_str) and matches_search(p) then
             if p.group and p.group ~= cur_group then
                 cur_group = p.group
                 love.graphics.setFont(UI.fonts.xs)
@@ -827,7 +944,34 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                 if eval_info_fn then
                     ev_txt, ev_num = eval_info_fn(layer, p.id, shown, is_int)
                 end
-                local nv, c, h, kfc, drvc = UI.slider(uid, p.label, shown, p.min, p.max, x, cy, w, {
+
+                -- Contextual [~] Spatial Modulation affordance (CC-10, CC-T20)
+                local has_mod_slot = (open_mod_fn ~= nil)
+                local cap_field = (type(p.capabilities) == "table" and p.capabilities.field) or "pointwise"
+                local mod_disabled = (cap_field == "none")
+                local r_cnt, r_broken = 0, false
+                if has_mod_slot and route_count_fn then
+                    local rc_v, rb_v = route_count_fn(layer, p.id)
+                    r_cnt = tonumber(rc_v) or 0
+                    r_broken = (rb_v == true)
+                end
+                local mod_lbl = "~"
+                if r_broken and r_cnt > 0 then
+                    mod_lbl = "~" .. tostring(r_cnt) .. "!"
+                elseif r_broken then
+                    mod_lbl = "~!"
+                elseif r_cnt > 0 then
+                    mod_lbl = "~" .. tostring(r_cnt)
+                end
+                local mod_w = has_mod_slot and math.max(22, UI.fonts.xs:getWidth(mod_lbl) + 8) or 0
+                local slider_w = has_mod_slot and math.max(72, w - mod_w - 3) or w
+                local help_txt = p.help
+                if show_exp and type(p.capabilities) == "table" then
+                    local meta = string.format("[%s · %s]", tostring(p.capabilities.field or "pointwise"), tostring(p.capabilities.rate or "field"))
+                    help_txt = (help_txt and help_txt ~= "") and (help_txt .. " " .. meta) or meta
+                end
+
+                local nv, c, h, kfc, drvc = UI.slider(uid, p.label, shown, p.min, p.max, x, cy, slider_w, {
                     default = def,
                     int = is_int,
                     log = (p.scale == "log"),
@@ -836,10 +980,32 @@ function Inspector.draw_layer_params(layer, schema, x, y, w, callbacks)
                     drv_state = dstate,
                     eval_text = ev_txt,
                     eval_value = ev_num,
-                    help = p.help,
+                    help = help_txt,
                 })
+
+                if has_mod_slot then
+                    local mod_x = x + slider_w + 3
+                    local mod_tip = mod_disabled
+                        and tostring(p.spatial_disabled_reason or "Uniform/structural parameter cannot vary per pixel")
+                        or (r_broken and ("Spatial routes on " .. tostring(p.label) .. " (broken source link!)")
+                            or ("Spatial modulation routes for " .. tostring(p.label) .. (r_cnt > 0 and (" (" .. tostring(r_cnt) .. " active)") or "")))
+                    if UI.button(uid .. "_mod", mod_lbl, mod_x, cy, mod_w, 17, {
+                        active = (not mod_disabled) and (r_cnt > 0) and (not r_broken),
+                        danger = (not mod_disabled) and r_broken,
+                        ghost = (r_cnt == 0 and not r_broken) or mod_disabled,
+                        disabled = mod_disabled,
+                        font = UI.fonts.xs,
+                        align = "center",
+                        tooltip = mod_tip,
+                    }) then
+                        if not mod_disabled then
+                            open_mod_fn(layer, p, { x = mod_x, y = cy, w = mod_w, h = 17 })
+                        end
+                    end
+                end
+
                 if drvc and open_drv_fn then
-                    open_drv_fn(layer, p.id, p.label, p.min, p.max, def, { x = x + w - 22, y = cy, w = 22, h = 22 }, format_unit_suffix(p.unit))
+                    open_drv_fn(layer, p.id, p.label, p.min, p.max, def, { x = x + slider_w - 22, y = cy, w = 22, h = 22 }, format_unit_suffix(p.unit))
                 elseif kfc then
                     local kf_val = (kstate == "key" or kstate == "track") and ((type(ev_num) == "number") and ev_num or shown) or shown
                     toggle_kf_fn(layer, p.id, kf_val)
@@ -936,16 +1102,17 @@ function Inspector.draw_spectral_dither(spec, schema, x, y, w, palette_colors, c
     end
 
     local adv_key = "dither_spectral_" .. id_tag
-    local show_adv = Inspector.state.advanced_by_key[adv_key] == true
+    local sp_depth = Inspector.get_depth(adv_key)
+    local show_adv = (sp_depth ~= "basic")
     local bw = math.floor((w - 6) * 0.44)
     local adv_w = w - bw - 6
     local adv_lbl = (adv_w < 110) and ("Adv (+" .. tostring(adv_count) .. ")") or ("Advanced (+" .. tostring(adv_count) .. ")")
     if UI.button(id_tag .. "_bas", "Basic", x, cy, bw, 22, { active = not show_adv, ghost = show_adv, font = UI.fonts.xs, align = "center" }) then
-        Inspector.state.advanced_by_key[adv_key] = false
+        Inspector.set_depth(adv_key, "basic")
         show_adv = false
     end
     if UI.button(id_tag .. "_adv", adv_lbl, x + bw + 6, cy, adv_w, 22, { active = show_adv, ghost = not show_adv, font = UI.fonts.xs, align = "center" }) then
-        Inspector.state.advanced_by_key[adv_key] = true
+        Inspector.set_depth(adv_key, "advanced")
         show_adv = true
     end
     cy = cy + 28

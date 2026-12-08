@@ -23,6 +23,7 @@ pub enum PresetKind {
     Effect,
     #[default]
     EffectStack,
+    Composition,
     PaletteGradient,
     Animation,
     ExportProfile,
@@ -777,7 +778,7 @@ pub fn builtin_preset_records() -> Vec<PresetRecord> {
                 revision: 1,
                 name: sp.name,
                 description: sp.description,
-                author: "Undithered".to_string(),
+                author: "Ditherall".to_string(),
                 kind: if stages.len() > 1 {
                     PresetKind::EffectStack
                 } else {
@@ -811,7 +812,182 @@ pub fn builtin_preset_records() -> Vec<PresetRecord> {
     records.extend(crate::glitch::presets::build_glitch_preset_v2_records());
     records.push(build_blackwall_breach_preset());
     records.extend(build_19_glitch_dither_hybrid_presets());
+    records.extend(build_electronic_material_preset_records());
+    records.extend(build_modulation_studio_preset_records());
     records
+}
+
+/// Flagship `Emissive Lattice — Spectral Silhouette` + 8 companion Modulation Studio presets (§8, CC-17).
+fn build_modulation_studio_preset_records() -> Vec<PresetRecord> {
+    crate::modulation_studio::modulation_studio_presets()
+        .iter()
+        .map(|spec| {
+            let settings = crate::modulation_studio::modulation_studio_preset_by_id(spec.id);
+            let mut l = EffectLayer::new(1, EffectKind::ModulationStudio);
+            l.name = spec.name.to_string();
+            l.string_params.insert("preset_id".into(), spec.id.to_string());
+            l.modulation_studio = Some(settings);
+            let mut tags = vec!["builtin".into(), "modulation_studio".into(), "creative_control".into()];
+            if spec.id == "emissive_lattice" {
+                tags.push("flagship".into());
+                tags.push("loop".into());
+            }
+            PresetRecord {
+                format: PRESET_FORMAT_TAG.to_string(),
+                schema_version: PRESET_SCHEMA_VERSION,
+                preset_id: format!("ms_{}", spec.id),
+                revision: 1,
+                name: spec.name.to_string(),
+                description: spec.description.to_string(),
+                author: "Ditherall".into(),
+                kind: PresetKind::Effect,
+                builtin: true,
+                favorite: spec.id == "emissive_lattice",
+                tags,
+                requires_temporal: false,
+                origin: None,
+                stages: vec![RecipeStage {
+                    local_id: "ms_main".into(),
+                    layer: l,
+                    unknown_kind_raw: None,
+                    unknown_raw_json: None,
+                }],
+                macros: vec![
+                    PresetMacro {
+                        id: "coarse_density".into(),
+                        label: "Coarse Density".into(),
+                        min: 0.2,
+                        max: 4.0,
+                        default: 1.0,
+                        value: 1.0,
+                        bindings: vec![MacroBinding {
+                            effect_local_id: "ms_main".into(),
+                            parameter: "coarse_density".into(),
+                            curve: MacroCurve::Linear,
+                            out_min: 0.2,
+                            out_max: 4.0,
+                        }],
+                    },
+                    PresetMacro {
+                        id: "fine_density".into(),
+                        label: "Fine Density".into(),
+                        min: 0.25,
+                        max: 4.0,
+                        default: 1.0,
+                        value: 1.0,
+                        bindings: vec![MacroBinding {
+                            effect_local_id: "ms_main".into(),
+                            parameter: "fine_density".into(),
+                            curve: MacroCurve::Linear,
+                            out_min: 0.25,
+                            out_max: 4.0,
+                        }],
+                    },
+                    PresetMacro {
+                        id: "emission_boost".into(),
+                        label: "Emission Boost".into(),
+                        min: 0.0,
+                        max: 3.0,
+                        default: 1.0,
+                        value: 1.0,
+                        bindings: vec![MacroBinding {
+                            effect_local_id: "ms_main".into(),
+                            parameter: "emission_boost".into(),
+                            curve: MacroCurve::Linear,
+                            out_min: 0.0,
+                            out_max: 3.0,
+                        }],
+                    },
+                ],
+            }
+        })
+        .collect()
+}
+
+/// All 10 Procedural Electronic Material Synthesis presets (§16, §17, §18):
+/// - Composition presets: Spectral Orb (576f), Seamless Orb (120f loop), Optical Feedback Orb
+/// - Reusable material presets: Granular Spectral Surface, Raster Weave — Chromatic,
+///   Spectral Silhouette, Analog Raster Breakdown, Optical Rescan Material,
+///   Red-Green Electronic Material, Clean Spectral Display.
+fn build_electronic_material_preset_records() -> Vec<PresetRecord> {
+    crate::electronic_material::builtin_electronic_material_presets()
+        .into_iter()
+        .map(|spec| {
+            let mut l = EffectLayer::new(1, EffectKind::ElectronicMaterial);
+            l.name = spec.display_name.clone();
+            spec.settings.sync_to_params_map(&mut l.params);
+            l.string_params.insert("preset_id".into(), spec.id.clone());
+            l.electronic_material = Some(spec.settings.clone());
+
+            let mut tags = vec!["builtin".into(), "electronic_material".into()];
+            if spec.is_composition {
+                tags.push("composition".into());
+                tags.push("assetless".into());
+            }
+            if spec.seamless_loop {
+                tags.push("loop".into());
+            }
+
+            PresetRecord {
+                format: PRESET_FORMAT_TAG.to_string(),
+                schema_version: PRESET_SCHEMA_VERSION,
+                preset_id: spec.id.clone(),
+                revision: 1,
+                name: spec.display_name,
+                description: spec.description,
+                author: "Ditherall".into(),
+                kind: if spec.is_composition {
+                    PresetKind::Composition
+                } else {
+                    PresetKind::Effect
+                },
+                builtin: true,
+                favorite: spec.id == crate::electronic_material::PRESET_SPECTRAL_ORB_ID
+                    || spec.id == crate::electronic_material::PRESET_SEAMLESS_ORB_ID,
+                tags,
+                requires_temporal: spec.settings.feedback.enabled,
+                origin: None,
+                stages: vec![RecipeStage {
+                    local_id: "em_main".into(),
+                    layer: l,
+                    unknown_kind_raw: None,
+                    unknown_raw_json: None,
+                }],
+                macros: vec![
+                    PresetMacro {
+                        id: "texture_amount".into(),
+                        label: "Texture Character".into(),
+                        min: 0.0,
+                        max: 2.0,
+                        default: spec.settings.masters.texture_amount,
+                        value: spec.settings.masters.texture_amount,
+                        bindings: vec![MacroBinding {
+                            effect_local_id: "em_main".into(),
+                            parameter: "texture_amount".into(),
+                            curve: MacroCurve::Linear,
+                            out_min: 0.0,
+                            out_max: 2.0,
+                        }],
+                    },
+                    PresetMacro {
+                        id: "breakdown_amount".into(),
+                        label: "Breakdown Amount".into(),
+                        min: 0.0,
+                        max: 1.0,
+                        default: spec.settings.masters.breakdown_amount,
+                        value: spec.settings.masters.breakdown_amount,
+                        bindings: vec![MacroBinding {
+                            effect_local_id: "em_main".into(),
+                            parameter: "breakdown_amount".into(),
+                            curve: MacroCurve::Linear,
+                            out_min: 0.0,
+                            out_max: 1.0,
+                        }],
+                    },
+                ],
+            }
+        })
+        .collect()
 }
 
 fn build_spectral_portrait_preset() -> PresetRecord {
@@ -861,7 +1037,7 @@ fn build_spectral_portrait_preset() -> PresetRecord {
         revision: 1,
         name: "Spectral Portrait (Orange/Violet)".into(),
         description: "Dual-carrier PM scanline portrait with harmonic wavefolding and burnt-orange / violet spectral encoding.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -951,7 +1127,7 @@ fn build_three_carrier_interference_preset() -> PresetRecord {
         revision: 1,
         name: "3-Carrier Geometric Interference".into(),
         description: "Mirror-symmetric oscillator ring-modulated against an orthogonal carrier, wavefolded into iridescent geometric bands.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1011,7 +1187,7 @@ fn build_smooth_spectral_bands_preset() -> PresetRecord {
         revision: 1,
         name: "Smooth Spectral Bands".into(),
         description: "Bandwidth-smoothed spiral phase carrier encoded into continuous chromatic spectral ribbons.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1051,7 +1227,7 @@ fn build_circuit_bent_portrait_preset() -> PresetRecord {
         revision: 1,
         name: "Circuit-Bent Portrait".into(),
         description: "Overdriven analog rail burn, horizontal sync tearing, chroma delay, and NTSC composite demodulation.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1090,7 +1266,7 @@ fn build_organic_mirrored_signal_preset() -> PresetRecord {
         revision: 1,
         name: "Organic Mirrored Signal".into(),
         description: "Swirled 6-fold kaleidoscope mirror routed into sine wavefolding and perceptual OKLCH color enhancement.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1128,7 +1304,7 @@ fn build_keyed_synthetic_bg_preset() -> PresetRecord {
         revision: 1,
         name: "Keyed Synthetic BG".into(),
         description: "Soft luma-keyed foreground composited onto a live synthetic wave backdrop with analog broadcast glue.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1159,7 +1335,7 @@ fn build_risograph_poster_preset() -> PresetRecord {
         revision: 1,
         name: "Risograph 3-Plate Poster".into(),
         description: "Fluorescent Pink, Medium Blue, and Yellow soy-ink overprint with drum misregistration and registration marks.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::Effect,
         builtin: true,
         favorite: false,
@@ -1188,7 +1364,7 @@ fn build_flow_banknote_engraving_preset() -> PresetRecord {
         revision: 1,
         name: "Flow-Field Banknote Engraving".into(),
         description: "RK2 streamlines aligned to image structure tensors with shadow crosshatching and vector SVG export parity.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::Effect,
         builtin: true,
         favorite: false,
@@ -1234,7 +1410,7 @@ fn build_dsp_directional_electronic_preset() -> PresetRecord {
         revision: 1,
         name: "DSP Directional Electronic Texture".into(),
         description: "Dual-scale PM carrier, Haar wavelet detail isolation, wavefold shaping, and spectral encoding (§14.1).".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1279,7 +1455,7 @@ fn build_dsp_digital_spectral_glitch_preset() -> PresetRecord {
         revision: 1,
         name: "DSP Digital Spectral Glitch".into(),
         description: "Deterministic bit-plane shift, 8x8 DCT-II band gain, and conjugate 2-D FFT frequency notch (§14.4).".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1315,7 +1491,7 @@ fn build_dsp_recursive_sdf_outlines_preset() -> PresetRecord {
         revision: 1,
         name: "DSP Recursive SDF Outlines".into(),
         description: "Exact 2-pass Chamfer signed distance field contoured into glowing chromatic silhouette rings (§14.3).".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1351,7 +1527,7 @@ fn build_15_optical_glare_presets() -> Vec<PresetRecord> {
             revision: 1,
             name: name.into(),
             description: desc.into(),
-            author: "Undithered".into(),
+            author: "Ditherall".into(),
             kind: PresetKind::Effect,
             builtin: true,
             favorite: false,
@@ -1475,7 +1651,7 @@ fn build_blackwall_breach_preset() -> PresetRecord {
         revision: 1,
         name: "Blackwall Breach".into(),
         description: "Cyberpunk 2077 Blackwall Gateway: dedicated custom-math Kiroshi radial prism dispersion, top/bottom crimson & neon-magenta surge streaks, plus subject-targeted obsidian/crimson digital corruption blocks, rising firewall spires & molten plasma embers.".into(),
-        author: "Undithered".into(),
+        author: "Ditherall".into(),
         kind: PresetKind::EffectStack,
         builtin: true,
         favorite: false,
@@ -1649,7 +1825,7 @@ fn build_19_glitch_dither_hybrid_presets() -> Vec<PresetRecord> {
             revision: 1,
             name: name.into(),
             description: desc.into(),
-            author: "Undithered".into(),
+            author: "Ditherall".into(),
             kind: PresetKind::EffectStack,
             builtin: true,
             favorite: false,
@@ -2267,12 +2443,14 @@ mod tests {
         for pr in &builtins {
             let warns = pr.validate().unwrap_or_else(|e| panic!("Preset {} invalid: {e}", pr.preset_id));
             assert!(warns.is_empty(), "Preset {} warnings: {:?}", pr.preset_id, warns);
-            assert_eq!(
-                pr.kind,
-                if pr.stages.len() > 1 { PresetKind::EffectStack } else { PresetKind::Effect },
-                "Preset {} kind mismatch",
-                pr.preset_id
-            );
+            if pr.kind != PresetKind::Composition {
+                assert_eq!(
+                    pr.kind,
+                    if pr.stages.len() > 1 { PresetKind::EffectStack } else { PresetKind::Effect },
+                    "Preset {} kind mismatch",
+                    pr.preset_id
+                );
+            }
             for st in &pr.stages {
                 assert!(
                     !st.layer.name.starts_with("Dither: "),
@@ -2295,7 +2473,7 @@ mod tests {
     #[test]
     fn builtin_catalog_reaches_100_presets_and_hybrids_modify_pixels() {
         let builtins = builtin_preset_records();
-        assert_eq!(builtins.len(), 101, "expected 101 built-in presets (incl. Blackwall Breach)");
+        assert_eq!(builtins.len(), 120, "expected 120 built-in presets (incl. Blackwall Breach + 10 Electronic Material + 9 Modulation Studio)");
         let mut ids = HashSet::new();
         for p in &builtins {
             assert!(ids.insert(p.preset_id.clone()), "duplicate preset_id: {}", p.preset_id);

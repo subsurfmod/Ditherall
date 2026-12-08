@@ -1,4 +1,4 @@
-//! Standalone high-performance Undithered CLI (`dither-cli`)
+//! Standalone high-performance Ditherall CLI (`dither-cli`)
 //! Shares the exact same Rust renderer, v2 Preset recipes, ImageDocument compositor,
 //! and multi-track NLE engine as the Love2D Studio UI.
 
@@ -27,9 +27,9 @@ use std::time::Instant;
 fn print_help() {
     println!(
         concat!(
-            "Undithered CLI v",
+            "Ditherall CLI v",
             env!("CARGO_PKG_VERSION"),
-            r#" (Rust Core — 53 Algorithms, 62 Layered Effects, 53 v2 Recipes)
+            r#" (Rust Core — 53 Algorithms, 68 Layered Effects, 120 Presets, 33 Color Systems)
 
 USAGE:
   dither-cli --version

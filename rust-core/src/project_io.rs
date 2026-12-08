@@ -674,7 +674,7 @@ pub fn validate_nle_graph(
 pub fn validate_dith_project(proj: &DithProjectFile) -> Result<Vec<String>, String> {
     if proj.schema_version > DITH_SCHEMA_VERSION {
         return Err(format!(
-            "Project schema_version {} is newer than supported version {} — please upgrade Undithered",
+            "Project schema_version {} is newer than supported version {} — please upgrade Ditherall",
             proj.schema_version, DITH_SCHEMA_VERSION
         ));
     }
@@ -957,6 +957,7 @@ pub fn parse_project_str_staged(
         (p, None, "dith_v3".to_string())
     } else if obj.contains_key("nle")
         || obj.contains_key("image_config")
+        || obj.get("app").and_then(|v| v.as_str()) == Some("Ditherall")
         || obj.get("app").and_then(|v| v.as_str()) == Some("Undithered")
     {
         // Legacy `.undither` v1 / v2 migration: preserve BOTH image AND video state cleanly!
@@ -1056,7 +1057,7 @@ pub fn parse_project_str_staged(
         ));
         (p, Some(schema_ver), format!("undither_v{schema_ver}"))
     } else {
-        return Err("Unrecognized file format: expected Undithered .dith or .undither project".into());
+        return Err("Unrecognized file format: expected Ditherall .dith or legacy .undither project".into());
     };
 
     if proj.nle.image_stack_mode == ImageStackMode::LegacySinglePipeline

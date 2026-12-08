@@ -1,10 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Undithered Studio Linux Installer (APT / DNF / Pacman / Flatpak)
+# Ditherall Linux Installer (APT / DNF / Pacman / Flatpak)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh
-# Optional overrides:
-#   UNDITHERED_VERSION=v3.0.0  UNDITHERED_METHOD=apt|dnf|pacman|flatpak  UNDITHERED_DRY_RUN=1
+# Optional overrides (legacy UNDITHERED_* variables also supported):
+#   DITHERALL_VERSION=v3.2.0  DITHERALL_METHOD=apt|dnf|pacman|flatpak  DITHERALL_DRY_RUN=1
 
 set -eu
 
@@ -22,20 +22,21 @@ if ! command -v curl >/dev/null 2>&1; then
     exit 1
 fi
 
-# Resolve latest release tag from GitHub (or honor UNDITHERED_VERSION)
-if [ -n "${UNDITHERED_VERSION:-}" ]; then
-    TAG="$UNDITHERED_VERSION"
+# Resolve latest release tag from GitHub (or honor DITHERALL_VERSION / UNDITHERED_VERSION)
+REQ_VERSION="${DITHERALL_VERSION:-${UNDITHERED_VERSION:-}}"
+if [ -n "$REQ_VERSION" ]; then
+    TAG="$REQ_VERSION"
 else
     TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         | head -n 1)"
-    TAG="${TAG:-v3.0.0}"
+    TAG="${TAG:-v3.2.0}"
 fi
 VER="${TAG#v}"
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"
 
-# Detect package manager (or honor UNDITHERED_METHOD)
-METHOD="${UNDITHERED_METHOD:-}"
+# Detect package manager (or honor DITHERALL_METHOD / UNDITHERED_METHOD)
+METHOD="${DITHERALL_METHOD:-${UNDITHERED_METHOD:-}}"
 if [ -z "$METHOD" ]; then
     if command -v apt-get >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then
         METHOD="apt"
@@ -58,7 +59,7 @@ case "$METHOD" in
     pacman)  FILE="undithered-${VER}-1-x86_64.pkg.tar.zst" ;;
     flatpak) FILE="Undithered-${VER}-x86_64.flatpak" ;;
     *)
-        echo "Error: Unsupported UNDITHERED_METHOD '$METHOD' (use apt, dnf, pacman, or flatpak)." >&2
+        echo "Error: Unsupported DITHERALL_METHOD '$METHOD' (use apt, dnf, pacman, or flatpak)." >&2
         exit 1
         ;;
 esac
@@ -66,16 +67,17 @@ esac
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT INT TERM
 
-echo "Installing Undithered Studio $TAG via $METHOD ($FILE)..."
+echo "Installing Ditherall $TAG via $METHOD ($FILE)..."
 curl -fL --progress-bar "$BASE_URL/$FILE" -o "$TMPDIR/$FILE"
 
-if [ "${UNDITHERED_ALLOW_UNVERIFIED:-0}" != "1" ]; then
+ALLOW_UNVERIFIED="${DITHERALL_ALLOW_UNVERIFIED:-${UNDITHERED_ALLOW_UNVERIFIED:-0}}"
+if [ "$ALLOW_UNVERIFIED" != "1" ]; then
     if ! command -v sha256sum >/dev/null 2>&1; then
-        echo "Error: 'sha256sum' is required to verify download integrity (set UNDITHERED_ALLOW_UNVERIFIED=1 to bypass)." >&2
+        echo "Error: 'sha256sum' is required to verify download integrity (set DITHERALL_ALLOW_UNVERIFIED=1 to bypass)." >&2
         exit 1
     fi
     if ! curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMPDIR/SHA256SUMS.txt"; then
-        echo "Error: Failed to download SHA256SUMS.txt for $TAG (set UNDITHERED_ALLOW_UNVERIFIED=1 to bypass)." >&2
+        echo "Error: Failed to download SHA256SUMS.txt for $TAG (set DITHERALL_ALLOW_UNVERIFIED=1 to bypass)." >&2
         exit 1
     fi
     EXPECTED="$(grep "  $FILE\$" "$TMPDIR/SHA256SUMS.txt" | awk '{print $1}' | head -n 1 || true)"
@@ -93,7 +95,8 @@ if [ "${UNDITHERED_ALLOW_UNVERIFIED:-0}" != "1" ]; then
     echo "Verified SHA-256 checksum."
 fi
 
-if [ "${UNDITHERED_DRY_RUN:-0}" = "1" ]; then
+DRY_RUN="${DITHERALL_DRY_RUN:-${UNDITHERED_DRY_RUN:-0}}"
+if [ "$DRY_RUN" = "1" ]; then
     echo "Dry run complete: downloaded and verified $TMPDIR/$FILE ($METHOD)."
     exit 0
 fi
@@ -132,4 +135,4 @@ case "$METHOD" in
         ;;
 esac
 
-echo "Done! Launch Undithered Studio from your app menu or run: undithered"
+echo "Done! Launch Ditherall from your app menu or run: undithered"

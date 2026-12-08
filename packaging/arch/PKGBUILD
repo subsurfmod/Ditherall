@@ -1,8 +1,8 @@
-# Maintainer: Undithered Maintainers <maintainers@undithered.local>
+# Maintainer: Ditherall Maintainers <maintainers@ditherall.local>
 pkgname=undithered
-pkgver=3.1.0
+pkgver=3.2.0
 pkgrel=1
-pkgdesc="Non-destructive dithering, spectral phosphor, video NLE & seamless loop studio"
+pkgdesc="Ditherall — Non-destructive dithering, Modulation Studio, 33 Color Systems, video NLE & seamless loop studio"
 arch=('x86_64')
 url="https://github.com/subsurfmod/Undithered"
 license=('GPL-3.0-or-later')

@@ -1,5 +1,5 @@
 -- Advanced Glitch & Signal Corruption Inspector (`G-013`, `G-026`, §17.1)
--- Clean monochrome monospace UI matching Undithered's exact aesthetic (`lib/ui.lua`).
+-- Clean monochrome monospace UI matching Ditherall's exact aesthetic (`lib/ui.lua`).
 -- Stable module IDs (`m.id`), animatable paths (`master_mix`, `macro.<id>`, `mod.<mid>.<pid>`),
 -- unknown-module preservation (`GLT-063`), mode-aware compact/advanced module controls,
 -- event tracks + baking, failure stages, shared glare, and diagnostics/output view.
@@ -1518,7 +1518,7 @@ local function draw_module_body(m, g, fx, fx_ctx, x, cy, w, state, dispatch, ani
     if m.kind == "unknown" then
         local rk = tostring(m.unknown_kind_raw or "unknown")
         local msg = "Unsupported module '" .. rk .. "' (v" .. tostring(m.version or 1)
-            .. ") preserved intact as disabled placeholder (GLT-063). Do not remove if round-tripping to newer Undithered builds."
+            .. ") preserved intact as disabled placeholder (GLT-063). Do not remove if round-tripping to newer Ditherall builds."
         love.graphics.setFont(UI.fonts.xs)
         local _, lines = UI.fonts.xs:getWrap(msg, math.max(40, w - 12))
         local bh = math.max(32, #lines * (UI.fonts.xs:getHeight() + 2) + 12)

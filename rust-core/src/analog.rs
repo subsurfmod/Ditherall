@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::render_core::RenderContext;
-use crate::signal::{evaluate_field_binding, finite_guard, resolve_param_field, FieldBinding, FieldSourceMap};
+use crate::signal::{finite_guard, resolve_param_field_stack, FieldBinding, FieldSourceMap};
 
 #[inline]
 fn sample_bilinear_rgba(src: &[u8], w: u32, h: u32, fx: f32, fy: f32, wrap: bool) -> [f32; 4] {
@@ -72,14 +72,15 @@ pub fn fx_analog_filter(
     let ring_decay = nums.get("ring_decay").copied().unwrap_or(0.62).clamp(0.1, 0.92);
     let axis = strs.get("axis").map(|s| s.as_str()).unwrap_or("horizontal");
 
-    let ring_map = resolve_param_field(bindings, "ringing", src_rgba, w, h, sources);
+    let ring_stack = resolve_param_field_stack(bindings, "ringing", src_rgba, w, h, sources);
+    let has_ring_routes = !ring_stack.is_empty();
 
     // Zero-bypass fast path when neutral
     if (bandwidth - 1.0).abs() < 1e-4
         && (slew_up - 1.0).abs() < 1e-4
         && (slew_down - 1.0).abs() < 1e-4
         && ringing.abs() < 1e-4
-        && ring_map.is_none()
+        && !has_ring_routes
     {
         return src_rgba.to_vec();
     }
@@ -150,8 +151,8 @@ pub fn fx_analog_filter(
                         src_rgba[idx + 1] as f32 / 255.0,
                         src_rgba[idx + 2] as f32 / 255.0,
                     ]);
-                    let rv = if let Some((ref rf, rb)) = ring_map {
-                        evaluate_field_binding(ringing, rf.sample_aligned(x as u32, y as u32, w, h, rb.address), rb)
+                    let rv = if has_ring_routes {
+                        ring_stack.evaluate_at(ringing, x as u32, y as u32, w, h)
                     } else {
                         ringing
                     };
@@ -181,8 +182,8 @@ pub fn fx_analog_filter(
                     src_rgba[idx + 1] as f32 / 255.0,
                     src_rgba[idx + 2] as f32 / 255.0,
                 ]);
-                let rv = if let Some((ref rf, rb)) = ring_map {
-                    evaluate_field_binding(ringing, rf.sample_aligned(x as u32, y as u32, w, h, rb.address), rb)
+                let rv = if has_ring_routes {
+                    ring_stack.evaluate_at(ringing, x as u32, y as u32, w, h)
                 } else {
                     ringing
                 };
@@ -223,7 +224,7 @@ pub fn fx_analog_circuit_bend(
     }
 
     let recipe = strs.get("recipe").map(|s| s.as_str()).unwrap_or("custom");
-    // Recipe defaults only fill when recipe != "custom"; explicit sliders override if recipe == "custom"
+    // Recipe defaults fill unmodified sliders; explicit user slider edits are ALWAYS honored (CC-22)!
     let (def_burn, def_smear, def_ring, def_sync, def_cdelay, def_xtalk) = match recipe {
         "clean_bypass" => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
         "warm_tube_burn" => (0.45, 0.22, 0.18, 0.0, 2.5, 0.14),
@@ -232,48 +233,30 @@ pub fn fx_analog_circuit_bend(
         "heavy_circuit_bend" => (0.78, 0.55, 0.72, 26.0, 9.0, 0.48),
         _ => (0.35, 0.25, 0.30, 8.0, 4.0, 0.18),
     };
+    let resolve_fault = |key: &str, recipe_def: f32, schema_def: f32| -> f32 {
+        if recipe == "custom" {
+            nums.get(key).copied().unwrap_or(recipe_def)
+        } else {
+            match nums.get(key).copied() {
+                Some(v) if v.is_finite() && (v - schema_def).abs() > 1e-5 => v,
+                _ => recipe_def,
+            }
+        }
+    };
 
-    let rail_burn = if recipe == "custom" {
-        nums.get("rail_burn").copied().unwrap_or(def_burn)
-    } else {
-        def_burn
-    }
-    .clamp(0.0, 1.5);
-    let smear = if recipe == "custom" {
-        nums.get("smear").copied().unwrap_or(def_smear)
-    } else {
-        def_smear
-    }
-    .clamp(0.0, 0.96);
-    let ringing = if recipe == "custom" {
-        nums.get("ringing").copied().unwrap_or(def_ring)
-    } else {
-        def_ring
-    }
-    .clamp(0.0, 1.5);
-    let sync_jitter = if recipe == "custom" {
-        nums.get("sync_jitter").copied().unwrap_or(def_sync)
-    } else {
-        def_sync
-    }
-    .clamp(0.0, 128.0);
-    let chroma_delay = if recipe == "custom" {
-        nums.get("chroma_delay").copied().unwrap_or(def_cdelay)
-    } else {
-        def_cdelay
-    }
-    .clamp(-32.0, 32.0);
-    let crosstalk = if recipe == "custom" {
-        nums.get("crosstalk").copied().unwrap_or(def_xtalk)
-    } else {
-        def_xtalk
-    }
-    .clamp(0.0, 1.0);
-    let seed = nums.get("seed").copied().unwrap_or(42.0) as u64;
+    let rail_burn = resolve_fault("rail_burn", def_burn, 0.35).clamp(0.0, 1.5);
+    let smear = resolve_fault("smear", def_smear, 0.25).clamp(0.0, 0.96);
+    let ringing = resolve_fault("ringing", def_ring, 0.30).clamp(0.0, 1.5);
+    let sync_jitter = resolve_fault("sync_jitter", def_sync, 8.0).clamp(0.0, 128.0);
+    let chroma_delay = resolve_fault("chroma_delay", def_cdelay, 4.0).clamp(-32.0, 32.0);
+    let crosstalk = resolve_fault("crosstalk", def_xtalk, 0.18).clamp(0.0, 1.0);
+    let seed = crate::creative_control::read_seed_param(nums, strs, "seed", 42);
     let phase = nums.get("phase_turns").copied().unwrap_or(0.0);
 
-    let burn_map = resolve_param_field(bindings, "rail_burn", src_rgba, w, h, sources);
-    let sync_map = resolve_param_field(bindings, "sync_jitter", src_rgba, w, h, sources);
+    let burn_stack = resolve_param_field_stack(bindings, "rail_burn", src_rgba, w, h, sources);
+    let sync_stack = resolve_param_field_stack(bindings, "sync_jitter", src_rgba, w, h, sources);
+    let has_burn_routes = !burn_stack.is_empty();
+    let has_sync_routes = !sync_stack.is_empty();
 
     // Exact bit-identical bypass when every fault is zero (R21!)
     if rail_burn <= 1e-6
@@ -282,8 +265,8 @@ pub fn fx_analog_circuit_bend(
         && sync_jitter <= 1e-6
         && chroma_delay.abs() <= 1e-6
         && crosstalk <= 1e-6
-        && burn_map.is_none()
-        && sync_map.is_none()
+        && !has_burn_routes
+        && !has_sync_routes
     {
         return src_rgba.to_vec();
     }
@@ -305,12 +288,8 @@ pub fn fx_analog_circuit_bend(
         let mut prev_prev_luma = 0.0f32;
 
         for x in 0..wi {
-            let local_shift = if let Some((ref sf, sb)) = sync_map {
-                let s_eff = evaluate_field_binding(
-                    sync_jitter,
-                    sf.sample_aligned(x as u32, y as u32, w, h, sb.address),
-                    sb,
-                );
+            let local_shift = if has_sync_routes {
+                let s_eff = sync_stack.evaluate_at(sync_jitter, x as u32, y as u32, w, h);
                 s_eff * (rnd * tear_gate + 0.35 * band_wave)
             } else {
                 base_shift
@@ -376,13 +355,8 @@ pub fn fx_analog_circuit_bend(
             }
 
             // Rail burn / overdriven diode saturation
-            let local_burn = if let Some((ref bf, bb)) = burn_map {
-                evaluate_field_binding(
-                    rail_burn,
-                    bf.sample_aligned(x as u32, y as u32, w, h, bb.address),
-                    bb,
-                )
-                .clamp(0.0, 2.0)
+            let local_burn = if has_burn_routes {
+                burn_stack.evaluate_at(rail_burn, x as u32, y as u32, w, h).clamp(0.0, 2.0)
             } else {
                 rail_burn
             };
@@ -429,10 +403,17 @@ pub fn fx_composite_video(
     let saturation = nums.get("saturation").copied().unwrap_or(1.0).clamp(0.0, 2.5);
     let noise_amt = nums.get("noise").copied().unwrap_or(0.03).clamp(0.0, 0.4);
     let phase_turns = nums.get("phase_turns").copied().unwrap_or(0.0);
+    let lock_phase = nums.get("lock_phase").copied().unwrap_or(0.0) >= 0.5;
+    let seed = crate::creative_control::read_seed_param(nums, strs, "seed", 0);
 
     let is_pal = standard == "pal";
     let hue_rad = hue_shift_deg.to_radians();
-    let frame_phase = (ctx.frame_idx as f32) * (if is_pal { 0.25 } else { 0.5 }) + phase_turns;
+    let frame_phase = if lock_phase {
+        phase_turns
+    } else {
+        (ctx.frame_idx as f32) * (if is_pal { 0.25 } else { 0.5 }) + phase_turns
+    };
+    let frame_salt = if lock_phase { 0u64 } else { ctx.frame_idx as u64 };
 
     let mut out = vec![0u8; n * 4];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
@@ -451,7 +432,10 @@ pub fn fx_composite_video(
             let v = (r - yv) * 0.877 * saturation * pal_v_sign;
             let ang = ((x as f32) * subcarrier_cycles + line_phase) * std::f32::consts::TAU;
             // Deterministic RF snow
-            let mut hsh = ((x as u64).wrapping_mul(0x9E37_79B9)) ^ ((y as u64).wrapping_mul(0xBF58_476D)) ^ (ctx.frame_idx as u64);
+            let mut hsh = ((x as u64).wrapping_mul(0x9E37_79B9))
+                ^ ((y as u64).wrapping_mul(0xBF58_476D))
+                ^ frame_salt
+                ^ seed;
             hsh ^= hsh >> 29;
             hsh = hsh.wrapping_mul(0x94D0_49BB_1331_11EB);
             let rf = (((hsh >> 40) as f32 / 16777215.0) * 2.0 - 1.0) * noise_amt;
@@ -533,9 +517,13 @@ pub fn fx_geometric_warp(
     let disp_x = nums.get("disp_x").copied().unwrap_or(24.0);
     let disp_y = nums.get("disp_y").copied().unwrap_or(24.0);
     let beam_gain = nums.get("beam_gain").copied().unwrap_or(1.4).clamp(0.2, 5.0);
+    let center_x = finite_guard(nums.get("center_x").copied().unwrap_or(0.5), 0.5).clamp(-0.5, 1.5);
+    let center_y = finite_guard(nums.get("center_y").copied().unwrap_or(0.5), 0.5).clamp(-0.5, 1.5);
 
-    let dx_map = resolve_param_field(bindings, "disp_x", src_rgba, w, h, sources);
-    let dy_map = resolve_param_field(bindings, "disp_y", src_rgba, w, h, sources);
+    let dx_stack = resolve_param_field_stack(bindings, "disp_x", src_rgba, w, h, sources);
+    let dy_stack = resolve_param_field_stack(bindings, "disp_y", src_rgba, w, h, sources);
+    let has_dx_routes = !dx_stack.is_empty();
+    let has_dy_routes = !dy_stack.is_empty();
 
     if mode == "xy_oscilloscope" {
         // Vector XY oscilloscope trace plotting scanline (R-G, B-Luma) Lissajous phosphor scatter!
@@ -580,6 +568,8 @@ pub fn fx_geometric_warp(
 
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
+    let cx_px = w as f32 * center_x;
+    let cy_px = h as f32 * center_y;
     let ref_r = half_w.min(half_h).max(1.0);
     let rot_rad = angle_deg.to_radians();
     let sector = std::f32::consts::TAU / segments;
@@ -589,8 +579,8 @@ pub fn fx_geometric_warp(
         for x in 0..wi {
             let (sx, sy, wrap) = match mode {
                 "polar_to_cart" => {
-                    let dx = (x as f32 + 0.5 - half_w) / ref_r;
-                    let dy = (y as f32 + 0.5 - half_h) / ref_r;
+                    let dx = (x as f32 + 0.5 - cx_px) / ref_r;
+                    let dy = (y as f32 + 0.5 - cy_px) / ref_r;
                     let r = (dx.hypot(dy) / zoom).clamp(0.0, 1.5);
                     let th = (dy.atan2(dx) + rot_rad + r * swirl).rem_euclid(std::f32::consts::TAU);
                     ((th / std::f32::consts::TAU) * w as f32, r * h as f32, true)
@@ -600,7 +590,7 @@ pub fn fx_geometric_warp(
                     let v = (y as f32 + 0.5) / h.max(1) as f32;
                     let ang = u * std::f32::consts::TAU + rot_rad + v * swirl;
                     let rad = (v / zoom) * ref_r;
-                    (half_w + ang.cos() * rad, half_h + ang.sin() * rad, false)
+                    (cx_px + ang.cos() * rad, cy_px + ang.sin() * rad, false)
                 }
                 "raster_displace" => {
                     let si = (y * wi + x) * 4;
@@ -608,13 +598,13 @@ pub fn fx_geometric_warp(
                         + 0.7152 * src_rgba[si + 1] as f32
                         + 0.0722 * src_rgba[si + 2] as f32)
                         / 255.0;
-                    let ox = if let Some((ref fx_f, fx_b)) = dx_map {
-                        evaluate_field_binding(disp_x, fx_f.sample_aligned(x as u32, y as u32, w, h, fx_b.address), fx_b)
+                    let ox = if has_dx_routes {
+                        dx_stack.evaluate_at(disp_x, x as u32, y as u32, w, h)
                     } else {
                         (luma * 2.0 - 1.0) * disp_x
                     };
-                    let oy = if let Some((ref fy_f, fy_b)) = dy_map {
-                        evaluate_field_binding(disp_y, fy_f.sample_aligned(x as u32, y as u32, w, h, fy_b.address), fy_b)
+                    let oy = if has_dy_routes {
+                        dy_stack.evaluate_at(disp_y, x as u32, y as u32, w, h)
                     } else {
                         ((src_rgba[si] as f32 - src_rgba[si + 2] as f32) / 255.0) * disp_y
                     };
@@ -622,14 +612,14 @@ pub fn fx_geometric_warp(
                 }
                 _ => {
                     // "kaleidoscope"
-                    let dx = (x as f32 + 0.5 - half_w) / zoom;
-                    let dy = (y as f32 + 0.5 - half_h) / zoom;
+                    let dx = (x as f32 + 0.5 - cx_px) / zoom;
+                    let dy = (y as f32 + 0.5 - cy_px) / zoom;
                     let r = dx.hypot(dy);
                     let mut th = (dy.atan2(dx) + rot_rad + (r / ref_r) * swirl).rem_euclid(sector);
                     if th > sector * 0.5 {
                         th = sector - th;
                     }
-                    (half_w + th.cos() * r, half_h + th.sin() * r, false)
+                    (cx_px + th.cos() * r, cy_px + th.sin() * r, false)
                 }
             };
             let px = sample_bilinear_rgba(src_rgba, w, h, sx, sy, wrap);

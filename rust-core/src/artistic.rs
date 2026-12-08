@@ -183,6 +183,26 @@ pub fn extract_flow_engraving_polylines(
     crosshatch: bool,
     dark_ink: [u8; 3],
 ) -> Vec<VectorPolyline> {
+    extract_flow_engraving_polylines_ex(
+        src_rgba, w, h, spacing, max_steps, crosshatch, dark_ink, 0.42, 90.0, 1.0,
+    )
+}
+
+/// Extended structure-tensor RK2 streamline extractor with configurable stroke-width ratio
+/// and independent secondary crosshatch angle/weight (CC-18 / CC-T38).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_flow_engraving_polylines_ex(
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    spacing: f32,
+    max_steps: usize,
+    crosshatch: bool,
+    dark_ink: [u8; 3],
+    stroke_width_ratio: f32,
+    hatch_angle_2_deg: f32,
+    hatch_weight_2: f32,
+) -> Vec<VectorPolyline> {
     let wi = w as usize;
     let hi = h as usize;
     if wi < 2 || hi < 2 || src_rgba.len() < wi * hi * 4 {
@@ -190,6 +210,31 @@ pub fn extract_flow_engraving_polylines(
     }
     let (luma, tangents) = compute_luma_and_tangents(src_rgba, w, h);
     let sp = spacing.clamp(3.0, 48.0);
+    let sw_ratio = if stroke_width_ratio.is_finite() {
+        stroke_width_ratio.clamp(0.08, 1.5)
+    } else {
+        0.42
+    };
+    let sw_cap_base = if (sw_ratio - 0.42).abs() < 1e-6 {
+        sp * 0.55
+    } else {
+        (sp * sw_ratio * 1.35).max(0.6)
+    };
+    let hatch_ang2 = if hatch_angle_2_deg.is_finite() {
+        hatch_angle_2_deg
+    } else {
+        90.0
+    };
+    let hatch_w2 = if hatch_weight_2.is_finite() {
+        hatch_weight_2.clamp(0.0, 2.5)
+    } else {
+        1.0
+    };
+    let exact_ortho2 = (hatch_ang2 - 90.0).abs() < 1e-4;
+    let (c2, s2) = {
+        let r = hatch_ang2.to_radians();
+        (r.cos(), r.sin())
+    };
     let cell = (sp * 0.65).max(2.0);
     let inv_cell = 1.0 / cell;
     let gw = ((w as f32 / cell).ceil() as usize).max(1);
@@ -199,11 +244,17 @@ pub fn extract_flow_engraving_polylines(
 
     let wi_m1_i = wi as i32 - 1;
     let hi_m1_i = hi as i32 - 1;
-    let sample_dir = |fx: f32, fy: f32, ortho: bool| -> [f32; 2] {
+    let sample_dir = |fx: f32, fy: f32, secondary: bool| -> [f32; 2] {
         let ix = (fx.round() as i32).clamp(0, wi_m1_i) as usize;
         let iy = (fy.round() as i32).clamp(0, hi_m1_i) as usize;
         let [tx, ty] = tangents[iy * wi + ix];
-        if ortho { [-ty, tx] } else { [tx, ty] }
+        if !secondary {
+            [tx, ty]
+        } else if exact_ortho2 {
+            [-ty, tx]
+        } else {
+            [tx * c2 - ty * s2, tx * s2 + ty * c2]
+        }
     };
     let sample_luma = |fx: f32, fy: f32| -> f32 {
         let ix = (fx as i32).clamp(0, wi_m1_i) as usize;
@@ -211,12 +262,13 @@ pub fn extract_flow_engraving_polylines(
         luma[iy * wi + ix]
     };
 
-    let mut trace_pass = |ortho: bool, luma_thresh: f32| {
+    let mut trace_pass = |secondary: bool, luma_thresh: f32, weight_mul: f32| {
         occupied.fill(false);
         let step_px = (sp * 0.45).clamp(1.5, 6.0);
         let half_step = step_px * 0.5;
         let max_x = (w - 1) as f32;
         let max_y = (h - 1) as f32;
+        let pass_cap = (sw_cap_base * weight_mul.max(0.25)).max(0.6);
         let mut sy = sp * 0.5;
         while sy < h as f32 {
             let mut sx = sp * 0.5;
@@ -228,19 +280,19 @@ pub fn extract_flow_engraving_polylines(
                     let mut pts = Vec::with_capacity(max_steps + 1);
                     let mut cx = sx;
                     let mut cy = sy;
-                    let mut prev_dir = sample_dir(cx, cy, ortho);
+                    let mut prev_dir = sample_dir(cx, cy, secondary);
                     let mut l_acc = l0;
                     pts.push([cx, cy]);
                     occupied[gy * gw + gx] = true;
                     for _ in 0..max_steps {
-                        let mut d1 = sample_dir(cx, cy, ortho);
+                        let mut d1 = sample_dir(cx, cy, secondary);
                         if d1[0] * prev_dir[0] + d1[1] * prev_dir[1] < 0.0 {
                             d1 = [-d1[0], -d1[1]];
                         }
                         // RK2 midpoint
                         let mx = cx + d1[0] * half_step;
                         let my = cy + d1[1] * half_step;
-                        let mut d2 = sample_dir(mx, my, ortho);
+                        let mut d2 = sample_dir(mx, my, secondary);
                         if d2[0] * d1[0] + d2[1] * d1[1] < 0.0 {
                             d2 = [-d2[0], -d2[1]];
                         }
@@ -267,7 +319,8 @@ pub fn extract_flow_engraving_polylines(
                     }
                     if pts.len() >= 2 {
                         let avg_l = l_acc / pts.len() as f32;
-                        let sw = ((1.0 - avg_l).clamp(0.08, 1.0) * (sp * 0.42)).clamp(0.6, sp * 0.55);
+                        let sw = ((1.0 - avg_l).clamp(0.08, 1.0) * (sp * sw_ratio) * weight_mul)
+                            .clamp(0.6, pass_cap);
                         lines.push(VectorPolyline {
                             points: pts,
                             stroke_width: sw,
@@ -281,9 +334,9 @@ pub fn extract_flow_engraving_polylines(
         }
     };
 
-    trace_pass(false, 0.92);
-    if crosshatch {
-        trace_pass(true, 0.42);
+    trace_pass(false, 0.92, 1.0);
+    if crosshatch && hatch_w2 > 1e-4 {
+        trace_pass(true, 0.42, hatch_w2);
     }
     lines
 }
@@ -435,6 +488,9 @@ pub fn fx_flow_engraving(
     let spacing = nums.get("spacing").copied().unwrap_or(7.0).clamp(3.0, 40.0);
     let max_steps = nums.get("stroke_len").copied().unwrap_or(28.0).clamp(4.0, 120.0) as usize;
     let crosshatch = nums.get("crosshatch").copied().unwrap_or(1.0) >= 0.5;
+    let stroke_width_ratio = nums.get("stroke_width_ratio").copied().unwrap_or(0.42);
+    let hatch_angle_2 = nums.get("hatch_angle_2").copied().unwrap_or(90.0);
+    let hatch_weight_2 = nums.get("hatch_weight_2").copied().unwrap_or(1.0);
     let style = strs.get("style").map(|s| s.as_str()).unwrap_or("banknote");
     let (bg, ink) = match style {
         "blueprint" => ([16, 36, 86], [225, 240, 255]),
@@ -442,7 +498,18 @@ pub fn fx_flow_engraving(
         "copperplate" => ([242, 232, 212], [46, 26, 18]),
         _ => ([244, 240, 230], [20, 24, 30]), // "banknote"
     };
-    let lines = extract_flow_engraving_polylines(src_rgba, w, h, spacing, max_steps, crosshatch, ink);
+    let lines = extract_flow_engraving_polylines_ex(
+        src_rgba,
+        w,
+        h,
+        spacing,
+        max_steps,
+        crosshatch,
+        ink,
+        stroke_width_ratio,
+        hatch_angle_2,
+        hatch_weight_2,
+    );
     rasterize_polylines(w, h, bg, &lines, src_rgba)
 }
 
@@ -540,6 +607,8 @@ pub fn fx_topographic_contours(
     let levels = nums.get("levels").copied().unwrap_or(10.0).clamp(2.0, 32.0);
     let line_width = nums.get("line_width").copied().unwrap_or(0.10).clamp(0.02, 0.45);
     let band_fill = nums.get("band_fill").copied().unwrap_or(0.65).clamp(0.0, 1.0);
+    let phase_offset = finite_guard(nums.get("phase_offset").copied().unwrap_or(0.0), 0.0);
+    let has_phase_offset = phase_offset.abs() > 1e-6;
     let palette = strs.get("palette").map(|s| s.as_str()).unwrap_or("cartographic");
 
     let inv255 = 1.0f32 / 255.0;
@@ -573,11 +642,15 @@ pub fn fx_topographic_contours(
             let gx = lc[(x + 1).min(wi - 1)] - lc[x.saturating_sub(1)];
             let gy = ld[x] - lu[x];
             let gmag = (gx * gx + gy * gy).sqrt().max(0.008);
-            let scaled = luma * levels;
+            let scaled = luma * levels + phase_offset;
             let frac = (scaled - scaled.round()).abs();
             let dist_px = frac / (gmag * levels).max(0.05);
             let is_line = (1.0 - (dist_px * inv_lw).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let band = (scaled.floor() * inv_levels).clamp(0.0, 1.0);
+            let band = if has_phase_offset {
+                (scaled.floor() * inv_levels).rem_euclid(1.0)
+            } else {
+                (scaled.floor() * inv_levels).clamp(0.0, 1.0)
+            };
 
             let (bg, ink) = match pal_kind {
                 1 => (
@@ -808,100 +881,182 @@ pub fn fx_artistic_mosaic(
             out
         }
         "anisotropic_kuwahara" => {
-            // 4-quadrant Kuwahara oil-paint edge-preserving filter (SYN-023)
-            // O(1)-per-pixel separable sliding box-sums computed per 32-row strip (low memory, exact border clamping)
+            // 4-quadrant Kuwahara oil-paint edge-preserving filter (SYN-023 / CC-18)
+            // Rotates the 4 sampling quadrants by `angle_deg` for genuine anisotropic brushstroke
+            // orientation; retains the O(1) separable sliding box-sum fast path when axis-aligned.
             let rad = (detail / 4.0).round().clamp(2.0, 7.0) as usize;
             let k_len = rad + 1;
             let inv_area = 1.0f32 / (k_len * k_len) as f32;
-            let kw = wi + rad;
-            const STRIP_H: usize = 32;
+            let ang_mod = finite_guard(angle_deg, 0.0).rem_euclid(90.0);
+            let axis_aligned = ang_mod < 1e-3 || (90.0 - ang_mod) < 1e-3;
             let mut out = vec![0u8; n * 4];
-            out.par_chunks_mut(STRIP_H * wi * 4).enumerate().for_each(|(strip_idx, strip_out)| {
-                let y0 = strip_idx * STRIP_H;
-                let sh = strip_out.len() / (wi * 4);
-                let h_rows = sh + 2 * rad;
-                let mut hsum = vec![[0.0f32; 5]; h_rows * kw];
-                let mut row_feat = vec![[0.0f32; 5]; wi];
+            if axis_aligned {
+                let kw = wi + rad;
+                const STRIP_H: usize = 32;
+                out.par_chunks_mut(STRIP_H * wi * 4).enumerate().for_each(|(strip_idx, strip_out)| {
+                    let y0 = strip_idx * STRIP_H;
+                    let sh = strip_out.len() / (wi * 4);
+                    let h_rows = sh + 2 * rad;
+                    let mut hsum = vec![[0.0f32; 5]; h_rows * kw];
+                    let mut row_feat = vec![[0.0f32; 5]; wi];
 
-                for hr in 0..h_rows {
-                    let sy = (y0 as i32 + hr as i32 - rad as i32).clamp(0, hi as i32 - 1) as usize;
-                    let srow = &src_rgba[sy * wi * 4..(sy + 1) * wi * 4];
+                    for hr in 0..h_rows {
+                        let sy = (y0 as i32 + hr as i32 - rad as i32).clamp(0, hi as i32 - 1) as usize;
+                        let srow = &src_rgba[sy * wi * 4..(sy + 1) * wi * 4];
+                        for x in 0..wi {
+                            let o = x * 4;
+                            let r = srow[o] as f32;
+                            let g = srow[o + 1] as f32;
+                            let b = srow[o + 2] as f32;
+                            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            row_feat[x] = [r, g, b, l, l * l];
+                        }
+                        let dst = &mut hsum[hr * kw..(hr + 1) * kw];
+                        let f0 = row_feat[0];
+                        let scale0 = k_len as f32;
+                        let mut acc = [f0[0] * scale0, f0[1] * scale0, f0[2] * scale0, f0[3] * scale0, f0[4] * scale0];
+                        dst[0] = acc;
+                        for k in 1..kw {
+                            let x_add = k.min(wi - 1);
+                            let x_sub = (k as i32 - k_len as i32).clamp(0, wi as i32 - 1) as usize;
+                            let fa = row_feat[x_add];
+                            let fs = row_feat[x_sub];
+                            acc[0] += fa[0] - fs[0];
+                            acc[1] += fa[1] - fs[1];
+                            acc[2] += fa[2] - fs[2];
+                            acc[3] += fa[3] - fs[3];
+                            acc[4] += fa[4] - fs[4];
+                            dst[k] = acc;
+                        }
+                    }
+
+                    let v_rows = sh + rad;
+                    let mut vsum = vec![[0.0f32; 5]; v_rows * kw];
+                    for hr in 0..k_len {
+                        let hr_row = &hsum[hr * kw..(hr + 1) * kw];
+                        for k in 0..kw {
+                            vsum[k][0] += hr_row[k][0];
+                            vsum[k][1] += hr_row[k][1];
+                            vsum[k][2] += hr_row[k][2];
+                            vsum[k][3] += hr_row[k][3];
+                            vsum[k][4] += hr_row[k][4];
+                        }
+                    }
+                    for m in 1..v_rows {
+                        let prev_off = (m - 1) * kw;
+                        let cur_off = m * kw;
+                        let add_row = &hsum[(m + rad) * kw..(m + rad + 1) * kw];
+                        let sub_row = &hsum[(m - 1) * kw..m * kw];
+                        for k in 0..kw {
+                            let p = vsum[prev_off + k];
+                            let a = add_row[k];
+                            let s = sub_row[k];
+                            vsum[cur_off + k] = [
+                                p[0] + a[0] - s[0],
+                                p[1] + a[1] - s[1],
+                                p[2] + a[2] - s[2],
+                                p[3] + a[3] - s[3],
+                                p[4] + a[4] - s[4],
+                            ];
+                        }
+                    }
+
+                    for ly in 0..sh {
+                        let y = y0 + ly;
+                        let row = &mut strip_out[ly * wi * 4..(ly + 1) * wi * 4];
+                        let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+                        let vt = &vsum[ly * kw..(ly + 1) * kw];
+                        let vb = &vsum[(ly + rad) * kw..(ly + rad + 1) * kw];
+                        for x in 0..wi {
+                            let qs = [vt[x], vt[x + rad], vb[x], vb[x + rad]];
+                            let mut best_var = f32::INFINITY;
+                            let mut best_rgb = [0.0f32; 3];
+                            for q in qs {
+                                let ml = q[3] * inv_area;
+                                let var = (q[4] * inv_area - ml * ml).max(0.0);
+                                if var < best_var {
+                                    best_var = var;
+                                    best_rgb = [q[0] * inv_area, q[1] * inv_area, q[2] * inv_area];
+                                }
+                            }
+                            let o = x * 4;
+                            row[o] = best_rgb[0].clamp(0.0, 255.0) as u8;
+                            row[o + 1] = best_rgb[1].clamp(0.0, 255.0) as u8;
+                            row[o + 2] = best_rgb[2].clamp(0.0, 255.0) as u8;
+                            row[o + 3] = srow[o + 3];
+                        }
+                    }
+                });
+            } else {
+                // Rotated 4-quadrant anisotropic Kuwahara oriented along `angle_deg`
+                let ang_rad = finite_guard(angle_deg, 18.0).to_radians();
+                let (ca, sa) = (ang_rad.cos(), ang_rad.sin());
+                let rad_i = rad as i32;
+                let mut q_taps: [Vec<(i32, i32)>; 4] = [
+                    Vec::with_capacity(k_len * k_len),
+                    Vec::with_capacity(k_len * k_len),
+                    Vec::with_capacity(k_len * k_len),
+                    Vec::with_capacity(k_len * k_len),
+                ];
+                let ranges = [
+                    (-rad_i, 0, -rad_i, 0),
+                    (0, rad_i, -rad_i, 0),
+                    (-rad_i, 0, 0, rad_i),
+                    (0, rad_i, 0, rad_i),
+                ];
+                for (qi, &(u0, u1, v0, v1)) in ranges.iter().enumerate() {
+                    for v in v0..=v1 {
+                        let vf = v as f32;
+                        for u in u0..=u1 {
+                            let uf = u as f32;
+                            let dx = (uf * ca - vf * sa).round() as i32;
+                            let dy = (uf * sa + vf * ca).round() as i32;
+                            q_taps[qi].push((dx, dy));
+                        }
+                    }
+                }
+                let mut feat = vec![[0.0f32; 4]; n];
+                feat.par_chunks_exact_mut(wi).enumerate().for_each(|(y, frow)| {
+                    let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
                     for x in 0..wi {
                         let o = x * 4;
                         let r = srow[o] as f32;
                         let g = srow[o + 1] as f32;
                         let b = srow[o + 2] as f32;
                         let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        row_feat[x] = [r, g, b, l, l * l];
+                        frow[x] = [r, g, b, l];
                     }
-                    let dst = &mut hsum[hr * kw..(hr + 1) * kw];
-                    // Initial window k = 0: covers [-rad..=0] clamped -> (rad + 1) * row_feat[0]
-                    let f0 = row_feat[0];
-                    let scale0 = k_len as f32;
-                    let mut acc = [f0[0] * scale0, f0[1] * scale0, f0[2] * scale0, f0[3] * scale0, f0[4] * scale0];
-                    dst[0] = acc;
-                    for k in 1..kw {
-                        let x_add = k.min(wi - 1);
-                        let x_sub = (k as i32 - k_len as i32).clamp(0, wi as i32 - 1) as usize;
-                        let fa = row_feat[x_add];
-                        let fs = row_feat[x_sub];
-                        acc[0] += fa[0] - fs[0];
-                        acc[1] += fa[1] - fs[1];
-                        acc[2] += fa[2] - fs[2];
-                        acc[3] += fa[3] - fs[3];
-                        acc[4] += fa[4] - fs[4];
-                        dst[k] = acc;
-                    }
-                }
-
-                let v_rows = sh + rad;
-                let mut vsum = vec![[0.0f32; 5]; v_rows * kw];
-                // Row m = 0: sum hsum[0..k_len]
-                for hr in 0..k_len {
-                    let hr_row = &hsum[hr * kw..(hr + 1) * kw];
-                    for k in 0..kw {
-                        vsum[k][0] += hr_row[k][0];
-                        vsum[k][1] += hr_row[k][1];
-                        vsum[k][2] += hr_row[k][2];
-                        vsum[k][3] += hr_row[k][3];
-                        vsum[k][4] += hr_row[k][4];
-                    }
-                }
-                for m in 1..v_rows {
-                    let prev_off = (m - 1) * kw;
-                    let cur_off = m * kw;
-                    let add_row = &hsum[(m + rad) * kw..(m + rad + 1) * kw];
-                    let sub_row = &hsum[(m - 1) * kw..m * kw];
-                    for k in 0..kw {
-                        let p = vsum[prev_off + k];
-                        let a = add_row[k];
-                        let s = sub_row[k];
-                        vsum[cur_off + k] = [
-                            p[0] + a[0] - s[0],
-                            p[1] + a[1] - s[1],
-                            p[2] + a[2] - s[2],
-                            p[3] + a[3] - s[3],
-                            p[4] + a[4] - s[4],
-                        ];
-                    }
-                }
-
-                for ly in 0..sh {
-                    let y = y0 + ly;
-                    let row = &mut strip_out[ly * wi * 4..(ly + 1) * wi * 4];
+                });
+                let wi_m1 = wi as i32 - 1;
+                let hi_m1 = hi as i32 - 1;
+                out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
+                    let yi = y as i32;
                     let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
-                    let vt = &vsum[ly * kw..(ly + 1) * kw];
-                    let vb = &vsum[(ly + rad) * kw..(ly + rad + 1) * kw];
                     for x in 0..wi {
-                        let qs = [vt[x], vt[x + rad], vb[x], vb[x + rad]];
+                        let xi = x as i32;
                         let mut best_var = f32::INFINITY;
                         let mut best_rgb = [0.0f32; 3];
-                        for q in qs {
-                            let ml = q[3] * inv_area;
-                            let var = (q[4] * inv_area - ml * ml).max(0.0);
+                        for taps in &q_taps {
+                            let mut sr = 0.0f32;
+                            let mut sg = 0.0f32;
+                            let mut sb = 0.0f32;
+                            let mut sl = 0.0f32;
+                            let mut sl2 = 0.0f32;
+                            for &(dx, dy) in taps {
+                                let sx = (xi + dx).clamp(0, wi_m1) as usize;
+                                let sy = (yi + dy).clamp(0, hi_m1) as usize;
+                                let f = feat[sy * wi + sx];
+                                sr += f[0];
+                                sg += f[1];
+                                sb += f[2];
+                                sl += f[3];
+                                sl2 += f[3] * f[3];
+                            }
+                            let ml = sl * inv_area;
+                            let var = (sl2 * inv_area - ml * ml).max(0.0);
                             if var < best_var {
                                 best_var = var;
-                                best_rgb = [q[0] * inv_area, q[1] * inv_area, q[2] * inv_area];
+                                best_rgb = [sr * inv_area, sg * inv_area, sb * inv_area];
                             }
                         }
                         let o = x * 4;
@@ -910,8 +1065,8 @@ pub fn fx_artistic_mosaic(
                         row[o + 2] = best_rgb[2].clamp(0.0, 255.0) as u8;
                         row[o + 3] = srow[o + 3];
                     }
-                }
-            });
+                });
+            }
             out
         }
         "moire_interference" => {
@@ -1389,7 +1544,11 @@ fn load_cached_cube_lut(lut_path: &str) -> Option<std::sync::Arc<CubeLut3D>> {
     Some(parsed)
 }
 
-/// 5. `ColorLab` (SYN-025 / R18–R19): OKLCH Hue/Chroma/Lightness, Indexed Color Cycling, `.cube` 3D LUT & Auto-Contrast.
+/// 5. `ColorLab` (SYN-025 / R18–R19 + Multi-Color-Systems Engine):
+/// Supports 33 color systems (NCS, Munsell, Ostwald, PCCS, DIN 6164, OSA-UCS, RAL Classic,
+/// Spot/Pantone, RYB, OKLCH/OKLab, CIELAB/CIELCH, CIELUV/CIELCHuv, CIE XYZ/xyY, JzAzBz/JzCzHz,
+/// CAM16-UCS, HSLuv/HPLuv, ICtCp, HWB, HSV, HSL, CMYK, YCbCr, YIQ, YUV, Display P3, Rec.2020, ACEScg),
+/// in-system color harmonies, atlas chip quantization, `.cube` 3D LUT & Auto-Contrast.
 pub fn fx_color_lab(
     src_rgba: &[u8],
     w: u32,
@@ -1397,12 +1556,27 @@ pub fn fx_color_lab(
     nums: &HashMap<String, f32>,
     strs: &HashMap<String, String>,
 ) -> Vec<u8> {
+    use crate::color_systems::{
+        transform_pixel_in_system, AtlasDensity, ColorHarmonyMode, ColorSystemId,
+    };
+
     let wi = w as usize;
     let hi = h as usize;
     let n = wi * hi;
     if n == 0 || src_rgba.len() < n * 4 {
         return src_rgba.to_vec();
     }
+    let sys_str = strs.get("color_system").map(|s| s.as_str()).unwrap_or("oklch");
+    let color_sys = ColorSystemId::from_str_id(sys_str);
+    let harmony_mode = ColorHarmonyMode::from_str_id(
+        strs.get("harmony_mode").map(|s| s.as_str()).unwrap_or("none"),
+    );
+    let harmony_anchor = nums.get("harmony_anchor").copied().unwrap_or(0.0);
+    let harmony_mix = nums.get("harmony_mix").copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let atlas_snap = nums.get("atlas_snap").copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    let atlas_density = AtlasDensity::from_str_id(
+        strs.get("atlas_density").map(|s| s.as_str()).unwrap_or("standard"),
+    );
     let hue_shift = nums.get("hue_shift").copied().unwrap_or(0.0);
     let chroma_mul = nums.get("chroma_mul").copied().unwrap_or(1.0).clamp(0.0, 2.5);
     let lightness_add = nums.get("lightness_add").copied().unwrap_or(0.0).clamp(-0.5, 0.5);
@@ -1417,27 +1591,49 @@ pub fn fx_color_lab(
         None
     };
 
-    // Optional percentile luminance stretch bounds
+    // Optional percentile luminance stretch bounds (skip fully transparent pixels!)
     let (lo_l, hi_l) = if hist_stretch > 1e-4 {
         let mut mn = 1.0f32;
         let mut mx = 0.0f32;
+        let mut any_opaque = false;
         for px in src_rgba.chunks_exact(4).step_by((n / 8192).max(1)) {
+            if px[3] == 0 {
+                continue;
+            }
+            any_opaque = true;
             let l = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
             mn = mn.min(l);
             mx = mx.max(l);
         }
-        (mn, mx.max(mn + 0.05))
+        if any_opaque {
+            (mn, mx.max(mn + 0.05))
+        } else {
+            (0.0, 1.0)
+        }
     } else {
         (0.0, 1.0)
     };
 
-    let rot_rad = (hue_shift + cycle_turns * 360.0).to_radians();
+    let total_hue_deg = hue_shift + cycle_turns * 360.0;
+    let fast_oklch_path = matches!(color_sys, ColorSystemId::OkLch | ColorSystemId::OkLab)
+        && harmony_mode == ColorHarmonyMode::None
+        && atlas_snap <= 1e-4;
+    let rot_rad = total_hue_deg.to_radians();
     let (cr, sr) = (rot_rad.cos(), rot_rad.sin());
 
     let mut out = vec![0u8; n * 4];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
         for x in 0..wi {
             let si = (y * wi + x) * 4;
+            let a_u8 = src_rgba[si + 3];
+            let o = x * 4;
+            if a_u8 == 0 {
+                row[o] = 0;
+                row[o + 1] = 0;
+                row[o + 2] = 0;
+                row[o + 3] = 0;
+                continue;
+            }
             let mut r = src_rgba[si] as f32 / 255.0;
             let mut g = src_rgba[si + 1] as f32 / 255.0;
             let mut b = src_rgba[si + 2] as f32 / 255.0;
@@ -1450,23 +1646,37 @@ pub fn fx_color_lab(
                 r = s(r); g = s(g); b = s(b);
             }
 
-            // Fast OKLab / OKLCH perceptual rotation + chroma scaling
-            let [l0, a0, b0] = crate::color::srgb_to_oklab(r, g, b);
-            let l1 = (l0 + lightness_add).clamp(0.0, 1.0);
-            let a1 = (a0 * cr - b0 * sr) * chroma_mul;
-            let b1 = (a0 * sr + b0 * cr) * chroma_mul;
-            // OKLab -> linear RGB -> sRGB
-            let l_ = (l1 + 0.39633778 * a1 + 0.21580376 * b1).powi(3);
-            let m_ = (l1 - 0.10556135 * a1 - 0.06385417 * b1).powi(3);
-            let s_ = (l1 - 0.08948418 * a1 - 1.2914855 * b1).powi(3);
-            let lr = 4.0767417 * l_ - 3.3077116 * m_ + 0.23096994 * s_;
-            let lg = -1.268438 * l_ + 2.6097574 * m_ - 0.3413194 * s_;
-            let lb = -0.0041960863 * l_ - 0.7034186 * m_ + 1.7076147 * s_;
-            let mut rgb = [
-                crate::color::linear_to_srgb_u8(finite_guard(lr, 0.0)) as f32 / 255.0,
-                crate::color::linear_to_srgb_u8(finite_guard(lg, 0.0)) as f32 / 255.0,
-                crate::color::linear_to_srgb_u8(finite_guard(lb, 0.0)) as f32 / 255.0,
-            ];
+            let mut rgb = if fast_oklch_path {
+                // Fast OKLab / OKLCH perceptual rotation + chroma scaling (exact backward compatibility)
+                let [l0, a0, b0] = crate::color::srgb_to_oklab(r, g, b);
+                let l1 = (l0 + lightness_add).clamp(0.0, 1.0);
+                let a1 = (a0 * cr - b0 * sr) * chroma_mul;
+                let b1 = (a0 * sr + b0 * cr) * chroma_mul;
+                let l_ = (l1 + 0.39633778 * a1 + 0.21580376 * b1).powi(3);
+                let m_ = (l1 - 0.10556135 * a1 - 0.06385417 * b1).powi(3);
+                let s_ = (l1 - 0.08948418 * a1 - 1.2914855 * b1).powi(3);
+                let lr = 4.0767417 * l_ - 3.3077116 * m_ + 0.23096994 * s_;
+                let lg = -1.268438 * l_ + 2.6097574 * m_ - 0.3413194 * s_;
+                let lb = -0.0041960863 * l_ - 0.7034186 * m_ + 1.7076147 * s_;
+                [
+                    crate::color::linear_to_srgb_u8(finite_guard(lr, 0.0)) as f32 / 255.0,
+                    crate::color::linear_to_srgb_u8(finite_guard(lg, 0.0)) as f32 / 255.0,
+                    crate::color::linear_to_srgb_u8(finite_guard(lb, 0.0)) as f32 / 255.0,
+                ]
+            } else {
+                transform_pixel_in_system(
+                    [r, g, b],
+                    color_sys,
+                    total_hue_deg,
+                    chroma_mul,
+                    lightness_add,
+                    harmony_mode,
+                    harmony_anchor,
+                    harmony_mix,
+                    atlas_snap,
+                    atlas_density,
+                )
+            };
 
             if let Some(ref l3d) = lut {
                 let mapped = l3d.sample(rgb);
@@ -1475,11 +1685,10 @@ pub fn fx_color_lab(
                 }
             }
 
-            let o = x * 4;
             row[o] = (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             row[o + 1] = (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             row[o + 2] = (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            row[o + 3] = src_rgba[si + 3];
+            row[o + 3] = a_u8;
         }
     });
     out

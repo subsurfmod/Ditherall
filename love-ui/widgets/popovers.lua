@@ -1,4 +1,4 @@
--- Anchored Popover & Compact Workflow Dialog Manager for Undithered Studio
+-- Anchored Popover & Compact Workflow Dialog Manager for Ditherall
 -- Implements 6 anchored popovers / compact workflow dialogs in the exact dark monochrome monospace aesthetic:
 --   1. Popovers.open_effect_picker(anchor, frozen_target, state)      -- Unified 31 Effects + 53 Dither Algorithms
 --   2. Popovers.open_algo_picker(anchor, frozen_target, current_algo) -- In-place Dither algorithm switch

@@ -4,8 +4,8 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
 
-  <name>Undithered Studio</name>
-  <summary>GPU-accelerated dithering, spectral phosphor, and video FX studio</summary>
+  <name>Ditherall</name>
+  <summary>GPU-accelerated dithering, Modulation Studio, 33 Color Systems, and video FX studio</summary>
 
   <developer id="io.github.subsurfmod">
     <name>subsurfmod</name>
@@ -15,21 +15,24 @@
 
   <description>
     <p>
-      Undithered Studio is a non-destructive creative workstation for ordered dithering,
-      error diffusion, halftone print screens, spectral phosphor synthesis, retro CRT/VHS
-      signal processing, multi-track video editing, and seamless loop animation.
+      Ditherall is a non-destructive creative workstation for ordered dithering,
+      error diffusion, programmable Modulation Studio synthesis, 33 Color Systems,
+      halftone print screens, procedural electronic material synthesis, retro CRT/VHS
+      signal processing, true-alpha compositing, multi-track video editing, and
+      seamless loop animation.
     </p>
     <p>
       Powered by a Rust compute engine with Vulkan GPU acceleration and automatic
-      multi-threaded CPU fallback, Undithered lets you stack and keyframe individual
-      effects cleanly across still images, multi-layer compositions, and video timelines.
+      multi-threaded CPU fallback, Ditherall lets you stack, spatially modulate, and
+      keyframe individual effects cleanly across still images, transparent RGBA
+      compositions, and video timelines.
     </p>
     <ul>
-      <li>53 dithering, halftone, stipple, engraving, and spectral phosphor algorithms</li>
-      <li>31 stackable, keyframeable, and audio-reactive FX layers with 13 linear-light blend modes</li>
-      <li>27 built-in presets that unpack into editable individual FX stages</li>
+      <li>53 dithering, halftone, stipple, engraving, and spectral phosphor algorithms + 33 Color Systems</li>
+      <li>68 stackable, keyframeable, spatially modulatable, and audio-reactive FX layers with 13 linear-light blend modes</li>
+      <li>120 built-in presets including Modulation Studio Emissive Lattice &amp; unpacked multi-stage FX recipes</li>
       <li>Live GPU compute acceleration (Vulkan) with instant Software (CPU) switching and GPU device selection</li>
-      <li>Multi-track NLE video workspace with seamless loop certification and PNG, WebP, GIF, H.264, and FFV1 export</li>
+      <li>Multi-track NLE video workspace with transparent stage, seamless loop certification, and true-alpha PNG, WebP, TIFF, WebM VP9, ProRes 4444, FFV1, GIF, and H.264 export</li>
     </ul>
   </description>
 
@@ -86,6 +89,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="3.2.0" date="2026-12-08">
+      <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v3.2.0</url>
+      <description>
+        <p>Ditherall v3.2.0 introduces Creative Control &amp; Programmable Effects (Modulation Studio with flagship Emissive Lattice — Spectral Silhouette and 8 companion presets, 3-depth progressive Inspector, multi-route Contextual Modulation Popover, draggable Response Curve Editor, and 13 diagnostic inspection ports), a 33 Color Systems engine (NCS, Munsell, Ostwald, PCCS, DIN 6164, OSA-UCS, RAL Classic, OKLCH, CAM16-UCS, and more), Transparent Checkerboard Stage &amp; True Alpha Exporting (RGBA PNG/WebP/TIFF, WebM VP9 yuva420p, ProRes 4444, FFV1, Animated WebP/GIF), 68 composable FX layers, 120 built-in presets, and the SHA-256 verified Automatic Compiled-Release Updater.</p>
+      </description>
+    </release>
     <release version="3.1.0" date="2026-12-08">
       <url type="details">https://github.com/subsurfmod/Undithered/releases/tag/v3.1.0</url>
       <description>

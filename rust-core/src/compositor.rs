@@ -237,6 +237,12 @@ pub enum ImageLayerContent {
         phase_turns: f32,
         #[serde(default)]
         speed_hz: f32,
+        /// Per-generator typed numeric parameters (`CC-21`, `CC-T42`).
+        #[serde(default)]
+        params: HashMap<String, f32>,
+        /// Per-generator typed string/enum parameters (`CC-21`, `CC-T42`).
+        #[serde(default)]
+        string_params: HashMap<String, String>,
     },
     /// Processes the accumulated lower composite, then mixes back by opacity × mask.
     Adjustment,
@@ -1112,77 +1118,485 @@ pub fn render_generator_rgba_with_phase(
     scale: f32,
     phase_turns: f32,
 ) -> Vec<u8> {
-    if kind == GeneratorKind::OpticalTestCard {
-        return crate::modular::render_optical_test_card_rgba(w, h);
+    let empty_nums: HashMap<String, f32> = HashMap::new();
+    let empty_strs: HashMap<String, String> = HashMap::new();
+    render_generator_rgba_ex(w, h, kind, seed, scale, phase_turns, &empty_nums, &empty_strs)
+}
+
+#[inline]
+fn gen_hash_u64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn gen_hash_2d(ix: i32, iy: i32, seed: u64) -> f32 {
+    let h = gen_hash_u64(
+        seed ^ (ix as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (iy as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+    );
+    ((h >> 40) as f32) * (1.0 / 16_777_215.0)
+}
+
+#[inline]
+fn gen_smooth_noise_2d(x: f32, y: f32, seed: u64) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let v00 = gen_hash_2d(ix, iy, seed);
+    let v10 = gen_hash_2d(ix + 1, iy, seed);
+    let v01 = gen_hash_2d(ix, iy + 1, seed);
+    let v11 = gen_hash_2d(ix + 1, iy + 1, seed);
+    let a = v00 + (v10 - v00) * ux;
+    let b = v01 + (v11 - v01) * ux;
+    a + (b - a) * uy
+}
+
+#[inline]
+fn gen_fbm_2d(x: f32, y: f32, seed: u64, octaves: u32, lacunarity: f32, gain: f32) -> f32 {
+    let mut sum = 0.0f32;
+    let mut norm = 0.0f32;
+    let mut amp = 1.0f32;
+    let mut freq = 1.0f32;
+    for oct in 0..octaves.clamp(1, 8) {
+        sum += amp * gen_smooth_noise_2d(x * freq, y * freq, seed.wrapping_add(oct as u64 * 1013));
+        norm += amp;
+        amp *= gain;
+        freq *= lacunarity;
     }
+    sum / norm.max(1e-6)
+}
+
+#[inline]
+fn gen_voronoi(x: f32, y: f32, seed: u64, jitter: f32, metric: &str) -> (f32, f32, f32) {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let mut f1 = 1e9f32;
+    let mut f2 = 1e9f32;
+    let mut best_id = 0.0f32;
+    let j = jitter.clamp(0.0, 1.0);
+    let base_off = 0.5 * (1.0 - j);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let cx = ix + dx;
+            let cy = iy + dy;
+            let jx = gen_hash_2d(cx, cy, seed ^ 0xA5A5_1234);
+            let jy = gen_hash_2d(cx, cy, seed ^ 0x5A5A_4321);
+            let px = cx as f32 + base_off + j * jx;
+            let py = cy as f32 + base_off + j * jy;
+            let ddx = (px - x).abs();
+            let ddy = (py - y).abs();
+            let d = match metric {
+                "manhattan" => ddx + ddy,
+                "chebyshev" => ddx.max(ddy),
+                _ => ddx.hypot(ddy),
+            };
+            if d < f1 {
+                f2 = f1;
+                f1 = d;
+                best_id = gen_hash_2d(cx, cy, seed ^ 0x1357_9BDF);
+            } else if d < f2 {
+                f2 = d;
+            }
+        }
+    }
+    (f1, f2, best_id)
+}
+
+/// Extended procedural generator renderer honoring per-generator typed parameters (`CC-21`, `CC-T42`).
+/// When `params` and `string_params` are empty, preserves bit-exact parity with legacy output.
+#[allow(clippy::too_many_arguments)]
+pub fn render_generator_rgba_ex(
+    w: u32,
+    h: u32,
+    kind: GeneratorKind,
+    seed: u64,
+    scale: f32,
+    phase_turns: f32,
+    params: &HashMap<String, f32>,
+    string_params: &HashMap<String, String>,
+) -> Vec<u8> {
+    let has_custom = !params.is_empty() || !string_params.is_empty();
     let safe_scale = if scale.is_finite() { scale } else { 16.0 };
     let safe_phase = if phase_turns.is_finite() { phase_turns } else { 0.0 };
-    if let Some(ext) = crate::signal::render_extended_generator_rgba(w, h, kind, seed, safe_scale, safe_phase as f64) {
-        return ext;
+
+    if !has_custom {
+        if kind == GeneratorKind::OpticalTestCard {
+            return crate::modular::render_optical_test_card_rgba(w, h);
+        }
+        if let Some(ext) = crate::signal::render_extended_generator_rgba(
+            w,
+            h,
+            kind,
+            seed,
+            safe_scale,
+            safe_phase as f64,
+        ) {
+            return ext;
+        }
+    } else if kind == GeneratorKind::OpticalTestCard {
+        return crate::modular::render_optical_test_card_rgba(w, h);
     }
+
     let wi = w as usize;
     let hi = h as usize;
     let mut out = vec![0u8; wi * hi * 4];
     if wi == 0 || hi == 0 {
         return out;
     }
-    let cell = (safe_scale.clamp(2.0, 256.0) as u32).max(2);
+
+    if !has_custom {
+        // Legacy classic-5 fast path (bit-identical to prior `render_generator_rgba_with_phase`)
+        let cell = (safe_scale.clamp(2.0, 256.0) as u32).max(2);
+        let inv_w = 1.0 / (w.max(1) as f32);
+        let inv_h = 1.0 / (h.max(1) as f32);
+        out.par_chunks_exact_mut(wi * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let yu = y as u32;
+                let ny = y as f32 * inv_h;
+                for x in 0..wi {
+                    let xu = x as u32;
+                    let nx = x as f32 * inv_w;
+                    let idx = x * 4;
+                    let rgba: [u8; 4] = match kind {
+                        GeneratorKind::ColorBars => {
+                            const BARS: [[u8; 3]; 7] = [
+                                [235, 235, 235],
+                                [235, 235, 16],
+                                [16, 235, 235],
+                                [16, 235, 16],
+                                [235, 16, 235],
+                                [235, 16, 16],
+                                [16, 16, 235],
+                            ];
+                            let b = ((nx * 7.0) as usize).min(6);
+                            [BARS[b][0], BARS[b][1], BARS[b][2], 255]
+                        }
+                        GeneratorKind::Checker => {
+                            let on = ((xu / cell) + (yu / cell)) % 2 == 0;
+                            let v = if on { 235 } else { 20 };
+                            [v, v, v, 255]
+                        }
+                        GeneratorKind::Noise => {
+                            let mut hsh = seed
+                                ^ ((xu as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                ^ ((yu as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                            hsh ^= hsh >> 30;
+                            hsh = hsh.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                            hsh ^= hsh >> 27;
+                            let v = (hsh & 0xFF) as u8;
+                            [v, v, v, 255]
+                        }
+                        GeneratorKind::LumaRamp => {
+                            let v = (nx * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                            [v, v, v, 255]
+                        }
+                        GeneratorKind::RadialEdge => {
+                            let dx = nx - 0.5;
+                            let dy = ny - 0.5;
+                            let d = (dx * dx + dy * dy).sqrt();
+                            let v = if d < 0.34 {
+                                ((1.0 - d / 0.34) * 255.0) as u8
+                            } else {
+                                0
+                            };
+                            [v, v, v, 255]
+                        }
+                        _ => [0, 0, 0, 255],
+                    };
+                    row[idx..idx + 4].copy_from_slice(&rgba);
+                }
+            });
+        return out;
+    }
+
+    // Parameterized generator path honoring all typed GeneratorSchema parameters (`CC-21`, `CC-T42`)
+    let p_num = |key: &str, default: f32| -> f32 {
+        params
+            .get(key)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+    };
+    let p_str = |key: &str, default: &'static str| -> &str {
+        string_params
+            .get(key)
+            .map(|s| s.as_str())
+            .unwrap_or(default)
+    };
+
+    let eff_scale = p_num("scale", safe_scale);
+    let eff_phase = p_num("phase_turns", safe_phase);
+    let phi = crate::signal::phase_fract(eff_phase as f64) as f32;
+    let circ_x = (phi * std::f32::consts::TAU).cos() * 0.85;
+    let circ_y = (phi * std::f32::consts::TAU).sin() * 0.85;
     let inv_w = 1.0 / (w.max(1) as f32);
     let inv_h = 1.0 / (h.max(1) as f32);
+    let min_dim = (w.min(h).max(1)) as f32;
+    let inv_min = 1.0 / min_dim;
+    let half_w = w as f32 * 0.5;
+    let half_h = h as f32 * 0.5;
+
+    let angle_deg = p_num("angle_deg", 0.0);
+    let (cos_a, sin_a) = {
+        let r = angle_deg.to_radians();
+        (r.cos(), r.sin())
+    };
+    let aspect = p_num("aspect", 1.0).clamp(0.1, 10.0);
+    let contrast = p_num("contrast", 1.0).clamp(0.0, 3.0);
+    let saturation = p_num("saturation", 1.0).clamp(0.0, 2.0);
+    let center_x = p_num("center_x", 0.5);
+    let center_y = p_num("center_y", 0.5);
+    let radius = p_num("radius", 0.34).clamp(0.01, 2.0);
+    let feather = p_num("feather", 0.18).clamp(0.0, 1.0);
+    let waveform = p_str("waveform", "sine");
+    let duty = p_num("duty", 0.5).clamp(0.02, 0.98);
+    let amplitude = p_num("amplitude", 1.0).clamp(0.0, 2.0);
+    let repeat_mode = p_str("repeat_mode", "clamp");
+    let gamma = p_num("gamma", 1.0).clamp(0.1, 8.0);
+    let anisotropy = p_num("anisotropy", 1.0).clamp(0.1, 8.0);
+    let octaves = p_num("octaves", 4.0).round().clamp(1.0, 8.0) as u32;
+    let lacunarity = p_num("lacunarity", 2.0).clamp(1.1, 4.0);
+    let gain = p_num("gain", 0.5).clamp(0.05, 0.95);
+    let jitter = p_num("jitter", 0.85).clamp(0.0, 1.0);
+    let voronoi_feature = p_str("feature", "f2_minus_f1");
+    let voronoi_metric = p_str("metric", "euclidean");
+    let arms = p_num("arms", 2.0).round().clamp(1.0, 16.0);
+    let stroke_width = p_num("stroke_width", 0.08).clamp(0.005, 0.45);
+    let softness = p_num("softness", 0.07).clamp(0.002, 0.4);
+    let fold_gain = p_num("fold_gain", 1.6).clamp(0.25, 8.0);
+    let (ca_i, sa_i) = {
+        let r = p_num("angle_a", 45.0).to_radians();
+        (r.cos(), r.sin())
+    };
+    let (cb_i, sb_i) = {
+        let r = p_num("angle_b", -45.0).to_radians();
+        (r.cos(), r.sin())
+    };
+    let freq = (eff_scale / 4.0).clamp(0.25, 64.0);
+    let noise_grain = p_num("scale", 1.0).clamp(1.0, 32.0);
+    let noise_seed = if phi.abs() > 1e-6 {
+        seed ^ ((phi * 65536.0).round() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    } else {
+        seed
+    };
+    let checker_cell = eff_scale.clamp(2.0, 256.0);
+    let checker_contrast = p_num("contrast", 0.85).clamp(0.0, 1.0);
+    let ramp_reps = p_num("scale", 1.0).clamp(0.1, 32.0);
+    let sig_ramp_ang = p_num("angle_deg", (seed % 360) as f32).to_radians();
+    let (sr_ca, sr_sa) = (sig_ramp_ang.cos(), sig_ramp_ang.sin());
+    let sig_ramp_cyc = if params.contains_key("scale") {
+        eff_scale.clamp(0.1, 64.0)
+    } else {
+        (freq * 0.25).max(0.5)
+    };
+    let color_bar_scale = p_num("scale", 1.0).clamp(0.25, 8.0);
+    let plasma_sat = p_num("saturation", 0.85).clamp(0.0, 1.0);
+    let radial_pulse = if phi.abs() > 1e-6 {
+        1.0 + 0.15 * (phi * std::f32::consts::TAU).sin()
+    } else {
+        1.0
+    };
+    let eff_radius = (radius * radial_pulse).max(0.005);
+
     out.par_chunks_exact_mut(wi * 4)
         .enumerate()
         .for_each(|(y, row)| {
-            let yu = y as u32;
-            let ny = y as f32 * inv_h;
+            let ny = (y as f32 + 0.5) * inv_h;
+            let cy = (y as f32 + 0.5 - half_h) * inv_min;
+            let py_c = y as f32 - half_h;
             for x in 0..wi {
-                let xu = x as u32;
-                let nx = x as f32 * inv_w;
+                let nx = (x as f32 + 0.5) * inv_w;
+                let cx = (x as f32 + 0.5 - half_w) * inv_min;
+                let px_c = x as f32 - half_w;
                 let idx = x * 4;
                 let rgba: [u8; 4] = match kind {
                     GeneratorKind::ColorBars => {
-                        const BARS: [[u8; 3]; 7] = [
-                            [235, 235, 235],
-                            [235, 235, 16],
-                            [16, 235, 235],
-                            [16, 235, 16],
-                            [235, 16, 235],
-                            [235, 16, 16],
-                            [16, 16, 235],
+                        const BARS: [[f32; 3]; 7] = [
+                            [235.0, 235.0, 235.0],
+                            [235.0, 235.0, 16.0],
+                            [16.0, 235.0, 235.0],
+                            [16.0, 235.0, 16.0],
+                            [235.0, 16.0, 235.0],
+                            [235.0, 16.0, 16.0],
+                            [16.0, 16.0, 235.0],
                         ];
-                        let b = ((nx * 7.0) as usize).min(6);
-                        [BARS[b][0], BARS[b][1], BARS[b][2], 255]
+                        let u = (nx * color_bar_scale + phi).rem_euclid(1.0);
+                        let b = ((u * 7.0) as usize).min(6);
+                        let [r, g, bl] = BARS[b];
+                        let l = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+                        [
+                            (l + (r - l) * saturation + 0.5).clamp(0.0, 255.0) as u8,
+                            (l + (g - l) * saturation + 0.5).clamp(0.0, 255.0) as u8,
+                            (l + (bl - l) * saturation + 0.5).clamp(0.0, 255.0) as u8,
+                            255,
+                        ]
                     }
                     GeneratorKind::Checker => {
-                        let on = ((xu / cell) + (yu / cell)) % 2 == 0;
-                        let v = if on { 235 } else { 20 };
+                        let rx = (px_c * cos_a + py_c * sin_a) / checker_cell + phi * 2.0;
+                        let ry = (-px_c * sin_a + py_c * cos_a) / (checker_cell * aspect) + phi * 2.0;
+                        let on = ((rx.floor() as i32) + (ry.floor() as i32)).rem_euclid(2) == 0;
+                        let half_amp = 0.4215 * checker_contrast;
+                        let v_norm = if on { 0.5 + half_amp } else { 0.5 - half_amp };
+                        let v = (v_norm * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                         [v, v, v, 255]
                     }
                     GeneratorKind::Noise => {
-                        let mut hsh = seed
-                            ^ ((xu as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                            ^ ((yu as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-                        hsh ^= hsh >> 30;
-                        hsh = hsh.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                        hsh ^= hsh >> 27;
-                        let v = (hsh & 0xFF) as u8;
+                        let gx = (x as f32 / noise_grain).floor() as u64;
+                        let gy = (y as f32 / noise_grain).floor() as u64;
+                        let hsh = gen_hash_u64(
+                            noise_seed
+                                ^ gx.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ gy.wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                        );
+                        let raw = ((hsh & 0xFF) as f32) * (1.0 / 255.0);
+                        let v_norm = ((raw - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                        let v = (v_norm * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                         [v, v, v, 255]
                     }
                     GeneratorKind::LumaRamp => {
-                        let v = (nx * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        let t = ((nx - 0.5) * cos_a + (ny - 0.5) * sin_a) * ramp_reps + 0.5 + phi;
+                        let u = match repeat_mode {
+                            "repeat" => t.rem_euclid(1.0),
+                            "mirror" => {
+                                let m = t.rem_euclid(2.0);
+                                if m <= 1.0 { m } else { 2.0 - m }
+                            }
+                            _ => t.clamp(0.0, 1.0),
+                        };
+                        let v = (u * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                         [v, v, v, 255]
                     }
                     GeneratorKind::RadialEdge => {
-                        let dx = nx - 0.5;
-                        let dy = ny - 0.5;
+                        let dx = (nx - center_x) * aspect;
+                        let dy = ny - center_y;
                         let d = (dx * dx + dy * dy).sqrt();
-                        let v = if d < 0.34 {
-                            ((1.0 - d / 0.34) * 255.0) as u8
+                        let cov = if feather <= 1e-5 {
+                            if d <= eff_radius { 1.0 } else { 0.0 }
                         } else {
-                            0
+                            let inner = (eff_radius - feather).max(0.0);
+                            let t = ((d - inner) / (eff_radius - inner).max(1e-5)).clamp(0.0, 1.0);
+                            let smooth = t * t * (3.0 - 2.0 * t);
+                            1.0 - smooth
                         };
+                        let v = (cov * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                         [v, v, v, 255]
                     }
-                    _ => [0, 0, 0, 255],
+                    GeneratorKind::Wave => {
+                        let proj = cx * cos_a + cy * sin_a;
+                        let s = crate::signal::signed_wave((proj * freq + phi) as f64, waveform, duty)
+                            * amplitude
+                            * 0.5
+                            + 0.5;
+                        let v = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::SignalRamp => {
+                        let s = (cx * sr_ca + cy * sr_sa) * sig_ramp_cyc + 0.5 + phi;
+                        let u = (s - s.floor()).clamp(0.0, 1.0).powf(gamma);
+                        let v = (u * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::SmoothNoise => {
+                        let rx = (cx * cos_a + cy * sin_a) * freq * anisotropy + circ_x;
+                        let ry = (-cx * sin_a + cy * cos_a) * freq / anisotropy + circ_y;
+                        let n = gen_smooth_noise_2d(rx, ry, seed);
+                        let v = (n * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::FractalNoise => {
+                        let n = gen_fbm_2d(
+                            cx * freq * anisotropy + circ_x,
+                            cy * freq / anisotropy + circ_y,
+                            seed,
+                            octaves,
+                            lacunarity,
+                            gain,
+                        );
+                        let v = (n * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::Voronoi => {
+                        let (f1, f2, cid) = gen_voronoi(
+                            cx * freq + circ_x,
+                            cy * freq + circ_y,
+                            seed,
+                            jitter,
+                            voronoi_metric,
+                        );
+                        let val = match voronoi_feature {
+                            "f1" => f1.clamp(0.0, 1.0),
+                            "cell_id" => cid.clamp(0.0, 1.0),
+                            _ => ((f2 - f1) * 1.6).clamp(0.0, 1.0),
+                        };
+                        let v = (val * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::Plasma => {
+                        let a = ((cx * freq + phi) * std::f32::consts::TAU).sin();
+                        let b = ((cy * freq * 0.8 - phi) * std::f32::consts::TAU).cos();
+                        let c = (((cx.hypot(cy) * freq * 1.1) + phi) * std::f32::consts::TAU).sin();
+                        let h_val = (a + b + c) * (1.0 / 6.0) + 0.5;
+                        let (r, g, bl) = crate::signal::hsv_to_rgb(h_val, plasma_sat, 0.92);
+                        let rc = ((r - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                        let gc = ((g - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                        let bc = ((bl - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
+                        [
+                            (rc * 255.0 + 0.5) as u8,
+                            (gc * 255.0 + 0.5) as u8,
+                            (bc * 255.0 + 0.5) as u8,
+                            255,
+                        ]
+                    }
+                    GeneratorKind::Spiral => {
+                        let dx = (x as f32 + 0.5 - center_x * w as f32) * inv_min;
+                        let dy = (y as f32 + 0.5 - center_y * h as f32) * inv_min;
+                        let r = dx.hypot(dy);
+                        let th = dy.atan2(dx) / std::f32::consts::TAU;
+                        let p = r * freq + th * arms + phi;
+                        let s = if r < 1e-4 {
+                            0.5
+                        } else {
+                            (p * std::f32::consts::TAU).sin() * 0.5 + 0.5
+                        };
+                        let v = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::Truchet => {
+                        let u = nx * freq * 2.0 + phi;
+                        let v_coord = ny * freq * 2.0 + phi;
+                        let gx = u.floor() as i32;
+                        let gy = v_coord.floor() as i32;
+                        let mut fx = u - gx as f32;
+                        let fy = v_coord - gy as f32;
+                        if gen_hash_2d(gx, gy, seed) > 0.5 {
+                            fx = 1.0 - fx;
+                        }
+                        let d1 = (fx.hypot(fy) - 0.5).abs();
+                        let d2 = ((1.0 - fx).hypot(1.0 - fy) - 0.5).abs();
+                        let d = d1.min(d2);
+                        let cov = 1.0 - ((d - stroke_width) / softness).clamp(0.0, 1.0);
+                        let v = (cov * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::Interference => {
+                        let pa = cx * ca_i + cy * sa_i;
+                        let pb = cx * cb_i + cy * sb_i;
+                        let a = ((pa * freq + phi) * std::f32::consts::TAU).sin();
+                        let b = ((pb * freq * 0.85 + phi * 2.0) * std::f32::consts::TAU).cos();
+                        let c = ((((cx.abs() + cy.abs()) * freq * 0.5) + phi) * std::f32::consts::TAU).sin();
+                        let s = crate::signal::fold_signal(fold_gain * (a * b + 0.35 * c)) * 0.5 + 0.5;
+                        let v = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    }
+                    GeneratorKind::OpticalTestCard => [0, 0, 0, 255],
                 };
                 row[idx..idx + 4].copy_from_slice(&rgba);
             }
@@ -2570,9 +2984,30 @@ pub fn render_image_document_ex(
                 cw,
                 ch,
             ),
-            ImageLayerContent::Generator { kind, seed, scale, phase_turns, speed_hz } => {
+            ImageLayerContent::Generator {
+                kind,
+                seed,
+                scale,
+                phase_turns,
+                speed_hz,
+                params,
+                string_params,
+            } => {
                 let eff_phase = *phase_turns + (*speed_hz * ctx.time_seconds as f32);
-                (render_generator_rgba_with_phase(cw, ch, *kind, *seed, *scale, eff_phase), cw, ch)
+                (
+                    render_generator_rgba_ex(
+                        cw,
+                        ch,
+                        *kind,
+                        *seed,
+                        *scale,
+                        eff_phase,
+                        params,
+                        string_params,
+                    ),
+                    cw,
+                    ch,
+                )
             }
         };
 

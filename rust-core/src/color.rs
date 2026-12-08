@@ -175,9 +175,23 @@ pub fn srgb_to_cielab(r: f32, g: f32, b: f32) -> [f32; 3] {
 /// Convert sRGB [0..1] to the active distance-matching color space coordinates.
 #[inline]
 pub fn to_work_space(rgb: [f32; 3], space: ColorSpace) -> [f32; 3] {
+    use crate::color_systems::{srgb_to_metric_3d, ColorSystemId};
     match space {
         ColorSpace::OkLab => srgb_to_oklab(rgb[0], rgb[1], rgb[2]),
         ColorSpace::CieLab => srgb_to_cielab(rgb[0], rgb[1], rgb[2]),
+        ColorSpace::CieLuv => srgb_to_metric_3d(rgb, ColorSystemId::CieLuv),
+        ColorSpace::Ncs => srgb_to_metric_3d(rgb, ColorSystemId::Ncs),
+        ColorSpace::Munsell => srgb_to_metric_3d(rgb, ColorSystemId::Munsell),
+        ColorSpace::Ostwald => srgb_to_metric_3d(rgb, ColorSystemId::Ostwald),
+        ColorSpace::Pccs => srgb_to_metric_3d(rgb, ColorSystemId::Pccs),
+        ColorSpace::Din6164 => srgb_to_metric_3d(rgb, ColorSystemId::Din6164),
+        ColorSpace::OsaUcs => srgb_to_metric_3d(rgb, ColorSystemId::OsaUcs),
+        ColorSpace::JzAzBz => srgb_to_metric_3d(rgb, ColorSystemId::JzAzBz),
+        ColorSpace::Cam16Ucs => srgb_to_metric_3d(rgb, ColorSystemId::Cam16Ucs),
+        ColorSpace::Hsluv => srgb_to_metric_3d(rgb, ColorSystemId::Hsluv),
+        ColorSpace::IctCp => srgb_to_metric_3d(rgb, ColorSystemId::IctCp),
+        ColorSpace::Ryb => srgb_to_metric_3d(rgb, ColorSystemId::Ryb),
+        ColorSpace::YCbCr => srgb_to_metric_3d(rgb, ColorSystemId::YCbCr),
         ColorSpace::LinearRgb => [
             srgb_to_linear(rgb[0]),
             srgb_to_linear(rgb[1]),

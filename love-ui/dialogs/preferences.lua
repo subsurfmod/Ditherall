@@ -539,7 +539,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
     -- =========================================================================
     if show_cat("general") then
         local g = d.general
-        if mq("general startup welcome last project blank recent confirm quit delete tips tooltip toast undo history coalesce dialog export import preferences") then
+        if mq("general startup welcome last project blank recent confirm quit delete tips tooltip toast undo history coalesce dialog export import preferences update updates software version release channel check download install") then
             py = section_header("Startup, Prompts & Undo", px, py, pw)
             local v, ch, hh = UI.switcher("pg_start", "On Startup", {
                 { value = "welcome",      label = "Welcome Screen" },
@@ -585,6 +585,52 @@ function PrefsDialog.draw(W, H, state, dispatch)
             py = py + ndhh + 6
 
             py = draw_path_row("pg_pdir", "Default Project Folder", g.default_project_dir, "OS Home / Documents", false, px, py, pw, function(np) g.default_project_dir = np end, dispatch)
+
+            py = section_header("Software Updates", px, py + 4, pw)
+            local upd = state and state.updater or {}
+            local cur_ver = tostring(upd.current_version or "3.2.0")
+            local inst_method = tostring(upd.install_method or "auto")
+            love.graphics.setFont(UI.fonts.xs)
+            UI.set_color(UI.theme.text_dim)
+            love.graphics.print(
+                UI.truncate(UI.fonts.xs, string.format("Installed Version: v%s  ·  Installer: %s", cur_ver, inst_method), pw),
+                px, py
+            )
+            py = py + 18
+
+            local ac_u, ac_uch, ac_uhh = UI.toggle("pg_auto_upd", "Check Silently for Updates on Startup", g.auto_check_updates ~= false, px, py, pw)
+            if ac_uch then g.auto_check_updates = ac_u end
+            py = py + ac_uhh + 4
+
+            local uch, uch_ch, uch_hh = UI.switcher("pg_upd_ch", "Release Channel", {
+                { value = "stable",     label = "Stable Releases" },
+                { value = "prerelease", label = "Pre-releases" },
+            }, g.update_channel or "stable", px, py, pw)
+            if uch_ch then g.update_channel = uch end
+            py = py + uch_hh + 6
+
+            local upd_status_txt = tostring(upd.message or "Not checked yet this session")
+            local upd_phase = tostring(upd.phase or "idle")
+            local status_col = (upd_phase == "error") and UI.theme.danger
+                or ((upd.update_available or upd_phase == "installed_restart_required") and UI.theme.accent or UI.theme.text_dim)
+            UI.set_color(status_col)
+            love.graphics.print(UI.truncate(UI.fonts.xs, upd_status_txt, pw), px, py)
+            py = py + 18
+
+            local busy_upd = (upd_phase == "checking" or upd_phase == "downloading" or upd_phase == "verifying" or upd_phase == "installing")
+            local has_avail = (upd.update_available == true or upd_phase == "installed_restart_required")
+            local chk_w = has_avail and math.floor((pw - 8) * 0.5) or pw
+            local chk_lbl = (upd_phase == "checking") and "Checking GitHub Releases…" or "Check for Updates Now"
+            if UI.button("pg_upd_chk", chk_lbl, px, py, chk_w, 25, { font = UI.fonts.xs, align = "center", disabled = busy_upd }) then
+                dispatch("updater.check", { silent = false, include_prerelease = (g.update_channel == "prerelease") })
+            end
+            if has_avail then
+                local act_lbl = (upd_phase == "installed_restart_required") and "View Restart Notice…" or ("Review & Install v" .. tostring(upd.latest_version or ""))
+                if UI.button("pg_upd_open", act_lbl, px + chk_w + 8, py, pw - chk_w - 8, 25, { primary = true, font = UI.fonts.xs, align = "center" }) then
+                    dispatch("updater.open")
+                end
+            end
+            py = py + 32
 
             py = section_header("Preferences Backup & Reset", px, py + 4, pw)
             local bw3 = math.floor((pw - 12) / 3)
@@ -890,7 +936,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
             local dgb, dgbch, dgbhh = UI.slider("pc_dgb", "Max Disk Cache Size", c.disk_cache_max_gb or 8, 1, 200, px, py, pw, { int = true, default = 8, suffix = " GB" })
             if dgbch then c.disk_cache_max_gb = math.floor(dgb) end
             py = py + dgbhh + 6
-            py = draw_path_row("pc_ddir", "Primary Disk Cache Folder", c.disk_cache_dir, cstats.disk_cache_dir or "XDG_CACHE_HOME/undithered", false, px, py, pw, function(np) c.disk_cache_dir = np end, dispatch)
+            py = draw_path_row("pc_ddir", "Primary Disk Cache Folder", c.disk_cache_dir, cstats.disk_cache_dir or "XDG_CACHE_HOME/ditherall", false, px, py, pw, function(np) c.disk_cache_dir = np end, dispatch)
             py = draw_path_row("pc_wdir", "Waveform Peaks Scratch Folder", c.waveform_cache_dir, "Inside Disk Cache", false, px, py, pw, function(np) c.waveform_cache_dir = np end, dispatch)
             py = draw_path_row("pc_pdir", "Proxy Media Scratch Folder", c.proxy_cache_dir, "Inside Disk Cache", false, px, py, pw, function(np) c.proxy_cache_dir = np end, dispatch)
             py = draw_path_row("pc_edir", "Export Temp Scratch Folder", c.export_temp_dir, "Alongside Export Target", false, px, py, pw, function(np) c.export_temp_dir = np end, dispatch)
@@ -1363,7 +1409,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
             local qv, qch, qhh = UI.slider("pr_quota", "Max Recovery Disk Quota", rc.max_quota_mb or 1024, 32, 16384, px, py, pw, { int = true, default = 1024, suffix = " MB" })
             if qch then rc.max_quota_mb = math.floor(qv) end; py = py + qhh + 6
 
-            py = draw_path_row("pr_dir", "Custom Recovery Folder", rc.custom_recovery_dir, cstats.recovery_dir or "XDG_STATE_HOME/undithered/recovery", false, px, py, pw, function(np) rc.custom_recovery_dir = np end, dispatch)
+            py = draw_path_row("pr_dir", "Custom Recovery Folder", rc.custom_recovery_dir, cstats.recovery_dir or "XDG_STATE_HOME/ditherall/recovery", false, px, py, pw, function(np) rc.custom_recovery_dir = np end, dispatch)
 
             local rec_info = string.format("Recovery folder: %d file(s) · %s", tonumber(cstats.recovery_files) or 0, format_bytes(cstats.recovery_bytes))
             love.graphics.setFont(UI.fonts.xs)
@@ -1556,10 +1602,10 @@ function PrefsDialog.draw(W, H, state, dispatch)
             py = draw_path_row("ptl_fp", "Custom ffprobe Binary Path", tl.ffprobe_path, "System PATH (ffprobe)", true, px, py, pw, function(np) tl.ffprobe_path = np end, dispatch)
 
             py = section_header("User Asset & Library Folders", px, py + 4, pw)
-            py = draw_path_row("ptl_lut", "Custom LUTs Folder (.cube)", tl.luts_dir, "XDG_CONFIG_HOME/undithered/luts", false, px, py, pw, function(np) tl.luts_dir = np end, dispatch)
-            py = draw_path_row("ptl_pre", "Custom Presets Folder", tl.presets_dir, "XDG_CONFIG_HOME/undithered/presets", false, px, py, pw, function(np) tl.presets_dir = np end, dispatch)
+            py = draw_path_row("ptl_lut", "Custom LUTs Folder (.cube)", tl.luts_dir, "XDG_CONFIG_HOME/ditherall/luts", false, px, py, pw, function(np) tl.luts_dir = np end, dispatch)
+            py = draw_path_row("ptl_pre", "Custom Presets Folder", tl.presets_dir, "XDG_CONFIG_HOME/ditherall/presets", false, px, py, pw, function(np) tl.presets_dir = np end, dispatch)
             py = draw_path_row("ptl_fnt", "Custom Fonts Folder (.ttf / .otf)", tl.fonts_dir, "System + Built-in Fonts", false, px, py, pw, function(np) tl.fonts_dir = np end, dispatch)
-            py = draw_path_row("ptl_mat", "Custom Dither Threshold Matrices Folder", tl.matrices_dir, "XDG_CONFIG_HOME/undithered/matrices", false, px, py, pw, function(np) tl.matrices_dir = np end, dispatch)
+            py = draw_path_row("ptl_mat", "Custom Dither Threshold Matrices Folder", tl.matrices_dir, "XDG_CONFIG_HOME/ditherall/matrices", false, px, py, pw, function(np) tl.matrices_dir = np end, dispatch)
 
             py = section_header("Logging & System Hardware Report", px, py + 4, pw)
             local lv, lch, lhh = UI.switcher("ptl_log", "Diagnostic Log Verbosity", {
@@ -1572,14 +1618,14 @@ function PrefsDialog.draw(W, H, state, dispatch)
 
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_muted)
-            love.graphics.print(UI.truncate(UI.fonts.xs, "Config Dir: " .. tostring(cstats.config_dir or "~/.config/undithered"), pw), px, py)
+            love.graphics.print(UI.truncate(UI.fonts.xs, "Config Dir: " .. tostring(cstats.config_dir or "~/.config/ditherall"), pw), px, py)
             py = py + 18
 
             local now_t = love.timer and love.timer.getTime() or 0
             local rep_lbl = (now_t < (PrefsDialog._report_copied_until or 0)) and "Hardware Report Copied!" or "Copy System & Hardware Report to Clipboard"
             if UI.button("ptl_rep", rep_lbl, px, py, pw, 26, { primary = true, font = UI.fonts.xs, align = "center" }) then
                 local report = table.concat({
-                    "Undithered Studio System Report",
+                    "Ditherall System Report",
                     "GPU Active: " .. tostring(ginfo.active_backend or "?") .. " — " .. tostring(ginfo.active_adapter or "?") .. " (" .. tostring(ginfo.active_api or "?") .. ")",
                     "Audio Active: " .. tostring(ainfo.active_driver or "?") .. " — " .. tostring(ainfo.active_device or "?") .. " (" .. tostring(ainfo.sample_rate or 0) .. " Hz / " .. tostring(ainfo.buffer_size or 0) .. " smp)",
                     "Audio Outputs: " .. table.concat(ainfo.output_devices or {}, ", "),

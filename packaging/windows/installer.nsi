@@ -1,11 +1,11 @@
-; Undithered Studio Windows 10+ (x64) NSIS Installer
+; Ditherall Windows 10+ (x64) NSIS Installer
 !include "MUI2.nsh"
 !include "WinVer.nsh"
 !include "x64.nsh"
 
-!define APP_NAME "Undithered Studio"
-!define APP_VERSION "3.1.0"
-!define APP_PUBLISHER "Undithered"
+!define APP_NAME "Ditherall"
+!define APP_VERSION "3.2.0"
+!define APP_PUBLISHER "Ditherall"
 !define APP_URL "https://github.com/subsurfmod/Undithered"
 !define APP_EXE "Undithered.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\UnditheredStudio"
@@ -13,12 +13,12 @@
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
 Unicode True
-InstallDir "$PROGRAMFILES64\Undithered Studio"
+InstallDir "$PROGRAMFILES64\Ditherall"
 InstallDirRegKey HKLM "Software\UnditheredStudio" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
-VIProductVersion "3.1.0.0"
+VIProductVersion "3.2.0.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Installer (Windows 10+ x64)"
@@ -54,7 +54,7 @@ Function .onInit
   SetRegView 64
 FunctionEnd
 
-Section "Undithered Studio (Required)" SecMain
+Section "Ditherall (Required)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*.*"
@@ -69,7 +69,7 @@ Section "Undithered Studio (Required)" SecMain
 
   ; Register .dith project file association
   WriteRegStr HKLM "Software\Classes\.dith" "" "Undithered.Project"
-  WriteRegStr HKLM "Software\Classes\Undithered.Project" "" "Undithered Studio Project"
+  WriteRegStr HKLM "Software\Classes\Undithered.Project" "" "Ditherall Project"
   WriteRegStr HKLM "Software\Classes\Undithered.Project\DefaultIcon" "" "$INSTDIR\undithered.ico"
   WriteRegStr HKLM "Software\Classes\Undithered.Project\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
 

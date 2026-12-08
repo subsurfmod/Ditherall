@@ -1,7 +1,7 @@
 Source: undithered
 Section: graphics
 Priority: optional
-Maintainer: Undithered Maintainers <maintainers@undithered.local>
+Maintainer: Ditherall Maintainers <maintainers@ditherall.local>
 Build-Depends: debhelper-compat (= 13), cargo, rustc, gcc
 Standards-Version: 4.6.2
 Homepage: https://github.com/subsurfmod/Undithered
@@ -10,7 +10,9 @@ Package: undithered
 Architecture: amd64
 Depends: love (>= 11.4), libc6 (>= 2.34), libgcc-s1
 Recommends: ffmpeg, libvulkan1
-Description: Non-destructive dithering, spectral phosphor, video NLE & loop studio
- Undithered Studio combines a parallel Rust dithering, spectral phosphor, and
- signal-processing engine (53 dithering/signal algorithms, 64 stackable effects,
- multi-track NLE, VHS/CRT synthesis, and exact seamless loop certification) with a LOVE 11.5 UI.
+Description: Ditherall — Non-destructive dithering, Modulation Studio, 33 Color Systems & video NLE
+ Ditherall combines a parallel Rust dithering, programmable Modulation Studio,
+ 33 Color Systems, procedural electronic material, and signal-processing engine
+ (53 dithering/signal algorithms, 68 stackable effects, 120 built-in presets,
+ true-alpha export, multi-track NLE, VHS/CRT synthesis, and exact seamless loop
+ certification) with a LOVE 11.5 UI.

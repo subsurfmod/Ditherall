@@ -13,7 +13,7 @@ use crate::signal::finite_guard;
 // 1. Optional Signal Graph Engine (SYN-037 / R14)
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GraphNode {
     pub id: String,
     pub kind: String,
@@ -21,7 +21,11 @@ pub struct GraphNode {
     #[serde(default)]
     pub params: HashMap<String, f32>,
     #[serde(default)]
+    pub string_params: HashMap<String, String>,
+    #[serde(default)]
     pub exposed_macros: Vec<String>,
+    #[serde(default)]
+    pub position: [f32; 2],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +191,19 @@ impl SignalGraph {
                     error: Some(format!(
                         "Unknown input socket '{}' on node '{}' ({})",
                         to_sock, to_node, to_kind
+                    )),
+                };
+            }
+            let src_type = crate::creative_control::PortType::from_socket_name(from_sock);
+            let dst_type = crate::creative_control::PortType::from_socket_name(to_sock);
+            if !src_type.is_compatible_with(dst_type) {
+                return GraphEvalPlan {
+                    ok: false,
+                    order: Vec::new(),
+                    delayed_edges,
+                    error: Some(format!(
+                        "Incompatible port types: {}.{} ({:?}) -> {}.{} ({:?})",
+                        from_node, from_sock, src_type, to_node, to_sock, dst_type
                     )),
                 };
             }
@@ -705,12 +722,47 @@ pub fn analyze_photosensitivity(frames: &[&[u8]], w: u32, h: u32, fps: f32) -> F
     analyze_photosensitivity_lumas(&lumas, fps, None)
 }
 
-/// Persistent runtime state for executing a `SignalGraph` with delayed feedback edges (`IMP-012` / `IMP-025` / `A33`).
-#[derive(Debug, Clone, Default)]
+/// Persistent runtime state for executing a `SignalGraph` with multi-frame delayed feedback (`CC-09`, `CC-T16`).
+#[derive(Debug, Clone)]
 pub struct GraphExecState {
-    /// Last frame's node outputs indexed by `node_id` for `delay_frames >= 1` edges.
+    /// Last frame's node outputs indexed by `node_id` (legacy compatibility mirror of delay=1).
     pub prev_outputs: HashMap<String, crate::signal::TypedSignalValue>,
+    /// Ring buffer of past frames per `node_id` (back = delay 1, back-k = delay k+1, capped at 64 frames).
+    pub history: HashMap<String, VecDeque<crate::signal::TypedSignalValue>>,
     pub frame_idx: u32,
+    pub fps: f64,
+}
+
+impl Default for GraphExecState {
+    fn default() -> Self {
+        Self {
+            prev_outputs: HashMap::new(),
+            history: HashMap::new(),
+            frame_idx: 0,
+            fps: 30.0,
+        }
+    }
+}
+
+impl GraphExecState {
+    pub fn reset_history(&mut self) {
+        self.prev_outputs.clear();
+        self.history.clear();
+        self.frame_idx = 0;
+    }
+
+    pub fn lookup_delayed(&self, node_id: &str, delay_frames: u32) -> Option<crate::signal::TypedSignalValue> {
+        let d = delay_frames.max(1) as usize;
+        if let Some(ring) = self.history.get(node_id) {
+            if ring.len() >= d {
+                return ring.get(ring.len() - d).cloned();
+            }
+            if let Some(oldest) = ring.front() {
+                return Some(oldest.clone());
+            }
+        }
+        self.prev_outputs.get(node_id).cloned()
+    }
 }
 
 /// Real typed multi-output `SignalGraph` executor (`IMP-012` / `IMP-025` / `SG-03` / `A33`).
@@ -747,7 +799,7 @@ pub fn execute_signal_graph(
         let resolve_edge = |e: &GraphEdge| -> Option<TypedSignalValue> {
             let from_id = e.from_node.trim();
             if e.delay_frames > 0 {
-                state.prev_outputs.get(from_id).cloned()
+                state.lookup_delayed(from_id, e.delay_frames)
             } else {
                 cur_outputs.get(from_id).cloned()
             }
@@ -787,15 +839,21 @@ pub fn execute_signal_graph(
         let val = match kind {
             "Source" | "Input" => TypedSignalValue::Image(source.clone()),
             "Output" | "Probe" => TypedSignalValue::Image(primary_img),
-            "Generator" | "Wave" | "SignalRamp" | "FractalNoise" | "Voronoi" | "Plasma" => {
+            "Generator" | "Wave" | "SignalRamp" | "SmoothNoise" | "FractalNoise" | "Voronoi"
+            | "Plasma" | "Spiral" | "Truchet" | "Interference" | "OpticalTestCard" => {
                 let scale = node.params.get("scale").copied().unwrap_or(16.0);
                 let phase = node.params.get("phase_turns").copied().unwrap_or(0.0);
-                let seed = node.params.get("seed").copied().unwrap_or(42.0) as u64;
+                let seed = crate::creative_control::read_seed_param(&node.params, &node.string_params, "seed", 42);
                 let gkind = match kind {
                     "SignalRamp" => crate::compositor::GeneratorKind::SignalRamp,
+                    "SmoothNoise" => crate::compositor::GeneratorKind::SmoothNoise,
                     "FractalNoise" => crate::compositor::GeneratorKind::FractalNoise,
                     "Voronoi" => crate::compositor::GeneratorKind::Voronoi,
                     "Plasma" => crate::compositor::GeneratorKind::Plasma,
+                    "Spiral" => crate::compositor::GeneratorKind::Spiral,
+                    "Truchet" => crate::compositor::GeneratorKind::Truchet,
+                    "Interference" => crate::compositor::GeneratorKind::Interference,
+                    "OpticalTestCard" => crate::compositor::GeneratorKind::OpticalTestCard,
                     _ => crate::compositor::GeneratorKind::Wave,
                 };
                 let rgba8 = crate::compositor::render_generator_rgba_with_phase(w, h, gkind, seed, scale, phase);
@@ -822,34 +880,85 @@ pub fn execute_signal_graph(
                 };
                 let mut fx = EffectLayer::new(1, ek);
                 fx.params = node.params.clone();
+                for (k, v) in &node.string_params {
+                    fx.string_params.insert(k.clone(), v.clone());
+                }
                 if kind == "Bloom" {
-                    fx.string_params.insert("glare_mode".into(), "multiscale".into());
+                    fx.string_params.entry("glare_mode".into()).or_insert_with(|| "multiscale".into());
                 } else if kind == "Add" {
-                    fx.string_params.insert("mode".into(), "add".into());
+                    fx.string_params.insert("op".into(), "add".into());
                 } else if kind == "Blend" || kind == "Composite" {
-                    fx.string_params.entry("mode".into()).or_insert_with(|| "crossfade".into());
+                    fx.string_params.entry("op".into()).or_insert_with(|| "crossfade".into());
                 }
                 TypedSignalValue::Image(apply_effect_layer_f32(&primary_img, &fx, secondary_img.as_ref()))
             }
             "CRT" => {
                 let mut fx = EffectLayer::new(1, EffectKind::CrtScanlines);
                 fx.params = node.params.clone();
+                for (k, v) in &node.string_params {
+                    fx.string_params.insert(k.clone(), v.clone());
+                }
                 let u8_in = primary_img.to_u8_srgb(false);
-                let ctx = crate::render_core::RenderContext::for_frame(state.frame_idx, 30.0, w, h);
+                let ctx = crate::render_core::RenderContext::for_frame(state.frame_idx, state.fps.max(1.0), w, h);
                 let u8_out = crate::nle::apply_effect_layers_v2(
                     &u8_in, w, h, &ctx, false, &crate::config::RenderConfig::default(), &[fx], None, None,
                 );
                 TypedSignalValue::Image(ImageSurface::from_u8_srgb(&u8_out, w, h))
             }
             _ => {
-                // Any other registered effect executes via v2 CPU pipeline cleanly
+                // Any other registered effect executes via v2 CPU pipeline cleanly, wiring param edges into FieldBindings!
                 if let Ok(ek) = serde_json::from_value::<EffectKind>(serde_json::Value::String(kind.to_string())) {
                     let mut fx = EffectLayer::new(1, ek);
                     fx.params = node.params.clone();
+                    for (k, v) in &node.string_params {
+                        fx.string_params.insert(k.clone(), v.clone());
+                    }
                     let u8_in = primary_img.to_u8_srgb(false);
-                    let ctx = crate::render_core::RenderContext::for_frame(state.frame_idx, 30.0, w, h);
-                    let u8_out = crate::nle::apply_effect_layers_v2(
-                        &u8_in, w, h, &ctx, false, &crate::config::RenderConfig::default(), &[fx], None, None,
+                    let mut field_bufs: Vec<(u64, Vec<u8>, u32, u32)> = Vec::new();
+                    let mut next_lid = 1000u64;
+                    for e in &incoming {
+                        let sock = e.to_socket.trim();
+                        if !matches!(sock, "in" | "input" | "in_a" | "a" | "src" | "feedback") {
+                            if let Some(val) = resolve_edge(e) {
+                                let img = val.as_image(w, h);
+                                let lid = next_lid;
+                                next_lid += 1;
+                                field_bufs.push((lid, img.to_u8_srgb(false), img.width, img.height));
+                                fx.field_bindings.push(crate::signal::FieldBinding {
+                                    id: format!("ge_{}_{}", e.from_node, sock),
+                                    param_id: sock.to_string(),
+                                    source_layer_id: lid,
+                                    strength: 1.0,
+                                    in_min: 0.0,
+                                    in_max: 1.0,
+                                    out_min: 0.0,
+                                    out_max: 1.0,
+                                    combine: crate::signal::FieldCombine::Add,
+                                    ..crate::signal::FieldBinding::default()
+                                });
+                            }
+                        }
+                    }
+                    let fmap: crate::signal::FieldSourceMap<'_> = field_bufs
+                        .iter()
+                        .map(|(lid, buf, bw, bh)| (*lid, (buf.as_slice(), *bw, *bh)))
+                        .collect();
+                    let ctx = crate::render_core::RenderContext::for_frame(state.frame_idx, state.fps.max(1.0), w, h);
+                    let u8_out = crate::nle::apply_effect_layers_v2_with_fields(
+                        &u8_in,
+                        w,
+                        h,
+                        &ctx,
+                        false,
+                        &crate::config::RenderConfig::default(),
+                        &[fx],
+                        None,
+                        None,
+                        &[],
+                        42,
+                        None,
+                        &[],
+                        Some(&fmap),
                     );
                     TypedSignalValue::Image(ImageSurface::from_u8_srgb(&u8_out, w, h))
                 } else {
@@ -860,6 +969,13 @@ pub fn execute_signal_graph(
         cur_outputs.insert(nid.clone(), val);
     }
 
+    for (nid, val) in &cur_outputs {
+        let ring = state.history.entry(nid.clone()).or_default();
+        ring.push_back(val.clone());
+        while ring.len() > 64 {
+            ring.pop_front();
+        }
+    }
     state.prev_outputs = cur_outputs.clone();
     state.frame_idx = state.frame_idx.saturating_add(1);
     Ok(cur_outputs)
@@ -874,8 +990,8 @@ mod tests {
         let mut g = SignalGraph {
             name: "Feedback Patch".into(),
             nodes: vec![
-                GraphNode { id: "osc".into(), kind: "SignalOscillator".into(), label: "Osc".into(), params: HashMap::new(), exposed_macros: vec![] },
-                GraphNode { id: "fold".into(), kind: "Wavefolder".into(), label: "Fold".into(), params: HashMap::new(), exposed_macros: vec![] },
+                GraphNode { id: "osc".into(), kind: "SignalOscillator".into(), label: "Osc".into(), ..GraphNode::default() },
+                GraphNode { id: "fold".into(), kind: "Wavefolder".into(), label: "Fold".into(), ..GraphNode::default() },
             ],
             edges: vec![
                 GraphEdge { from_node: "osc".into(), from_socket: "out".into(), to_node: "fold".into(), to_socket: "in".into(), delay_frames: 0 },

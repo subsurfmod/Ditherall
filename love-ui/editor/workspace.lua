@@ -854,8 +854,10 @@ local function draw_source_monitor(x, y, w, h, state, dispatch)
         if img then
             local sc = math.min((w - 16) / math.max(1, img:getWidth()), (vh - 12) / math.max(1, img:getHeight()))
             local dw, dh = img:getWidth() * sc, img:getHeight() * sc
+            local sx_img, sy_img = math.floor(x + (w - dw) * 0.5), math.floor(vy + (vh - dh) * 0.5)
+            UI.draw_checkerboard(sx_img, sy_img, dw, dh, state.prefs)
             love.graphics.setColor(1, 1, 1, 1)
-            love.graphics.draw(img, math.floor(x + (w - dw) * 0.5), math.floor(vy + (vh - dh) * 0.5), 0, sc, sc)
+            love.graphics.draw(img, sx_img, sy_img, 0, sc, sc)
         end
     else
         love.graphics.setFont(UI.fonts.xs)
@@ -1220,6 +1222,22 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
         VideoWS.show_scopes = not VideoWS.show_scopes
     end
     rx = rx - 3
+    local tr_on = state.nle and state.nle.transparent_stage == true
+    local alp_w = compact_hdr and 38 or 48
+    rx = rx - alp_w
+    if UI.button("pm_alpha_bg", compact_hdr and "Alp" or "Alpha", rx, y + 3, alp_w, 18, {
+        active = tr_on,
+        ghost = true,
+        font = UI.fonts.xs,
+        align = "center",
+        tooltip = tr_on and "Transparent Stage ON (checkerboard background + alpha-preserving preview/export). Click for Black Stage." or "Black Stage active. Click to switch to Transparent Checkerboard Stage.",
+    }) then
+        if state.nle then
+            state.nle.transparent_stage = not tr_on
+            dispatch("nle.commit_live")
+        end
+    end
+    rx = rx - 3
     local gzm_w = compact_hdr and 36 or 48
     rx = rx - gzm_w
     if UI.button("pm_gzm", compact_hdr and "Gzm" or "Gizmo", rx, y + 3, gzm_w, 18, { active = VideoWS.show_gizmo, ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Toggle on-canvas transform gizmo (drag to move, corners to scale, top knob to rotate)" }) then
@@ -1456,6 +1474,8 @@ local function draw_project_monitor(x, y, w, h, state, dispatch)
     UI.push_clip(x + 1, vy + 1, math.max(1, w - 2), math.max(1, vh - 2))
     if out_img and state.nle and state.nle.tracks then
         if has_clips then
+            -- Draw crisp transparency checkerboard beneath stage so transparent images/clips never sit on black!
+            UI.draw_checkerboard(img_x, img_y, dw, dh, state.prefs)
             love.graphics.setColor(1, 1, 1, 1)
             love.graphics.draw(out_img, img_x, img_y, 0, sc, sc)
 

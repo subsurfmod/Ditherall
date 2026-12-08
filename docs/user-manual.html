@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Undithered Studio v3.0.0 — Complete User Manual</title>
+<title>Ditherall v3.2.0 — Complete User Manual</title>
 <style>
 :root {
   --bg: #070d0c;
@@ -393,8 +393,8 @@ th {
 <aside class="sidebar">
   <div class="brand">
     <div>
-      <div class="brand-title">UNDITHERED STUDIO</div>
-      <div class="brand-sub">Complete User Manual · v3.0.0</div>
+      <div class="brand-title">DITHERALL</div>
+      <div class="brand-sub">Complete User Manual · v3.2.0</div>
     </div>
     <button class="theme-btn" id="theme-toggle" title="Toggle Dark / Light theme">Light</button>
   </div>
@@ -418,10 +418,16 @@ th {
     <a href="#vhs-warp" class="sub">VHS Analog Warp (6-Stage + 14 Presets)</a>
     <a href="#screen-shake" class="sub">Screen Shake &amp; Skew</a>
 
+    <div class="toc-group">v3.2.0 Studio Systems</div>
+    <a href="#creative-control">Creative Control &amp; Modulation Studio</a>
+    <a href="#color-systems">33 Color Systems Engine</a>
+    <a href="#transparent-alpha">Transparent Stage &amp; True Alpha Export</a>
+    <a href="#auto-updater">Automatic Software Updates</a>
+
     <div class="toc-group">Complete Reference</div>
-    <a href="#effects-ref">5. All 64 Composable FX Layers</a>
+    <a href="#effects-ref">5. All 68 Composable FX Layers</a>
     <a href="#algos-ref">6. All 53 Dithering &amp; Signal Modes</a>
-    <a href="#presets-palettes">7. Presets (53), Palettes (32) &amp; Transitions</a>
+    <a href="#presets-palettes">7. Presets (120), Palettes (32) &amp; Transitions</a>
     <a href="#export-cli">8. Export, Delivery &amp; Headless CLI</a>
     <a href="#prefs-gpu">9. Preferences, GPU Compute &amp; Live I/O</a>
     <a href="#shortcuts">10. Keyboard Shortcuts</a>
@@ -431,17 +437,18 @@ th {
 
 <main>
   <header class="hero" id="overview">
-    <h1>Undithered Studio v3.0.0 User Manual</h1>
+    <h1>Ditherall v3.2.0 User Manual</h1>
     <p class="lead">
-      Non-destructive Rust + LÖVE2D creative workstation for ordered dithering, error diffusion, spectral phosphor synthesis,
-      physical VHS &amp; CRT signal processing, mathematical DSP, multi-track video editing, and pixel-exact seamless loop animation —
+      Non-destructive Rust + LÖVE2D creative workstation for ordered dithering, error diffusion, programmable Modulation Studio synthesis,
+      33 Color Systems, procedural electronic material synthesis, true-alpha compositing &amp; export, physical VHS &amp; CRT signal processing,
+      mathematical DSP, multi-track video editing, and pixel-exact seamless loop animation —
       accelerated by Vulkan/DX12 GPU compute with automatic multi-threaded CPU fallback.
     </p>
     <div class="stat-grid">
-      <div class="stat-box"><div class="stat-val">64</div><div class="stat-lbl">Composable FX Layers</div></div>
+      <div class="stat-box"><div class="stat-val">68</div><div class="stat-lbl">Composable FX Layers</div></div>
       <div class="stat-box"><div class="stat-val">53</div><div class="stat-lbl">Dither &amp; Signal Modes</div></div>
-      <div class="stat-box"><div class="stat-val">53</div><div class="stat-lbl">Unpacked Multi-Stage Presets</div></div>
-      <div class="stat-box"><div class="stat-val">32</div><div class="stat-lbl">Built-in Color Palettes</div></div>
+      <div class="stat-box"><div class="stat-val">120</div><div class="stat-lbl">Built-in Presets</div></div>
+      <div class="stat-box"><div class="stat-val">33</div><div class="stat-lbl">Color Systems</div></div>
       <div class="stat-box"><div class="stat-val">13</div><div class="stat-lbl">Linear-Light Blend Modes</div></div>
       <div class="stat-box"><div class="stat-val">100%</div><div class="stat-lbl">Offline &amp; Open Source (GPLv3)</div></div>
     </div>
@@ -454,14 +461,14 @@ th {
         <h4>Linux (APT / DNF / Pacman / Flatpak)</h4>
         <p>Auto-detects your package manager and verifies SHA-256 checksums:</p>
         <pre><code>curl -fsSL https://raw.githubusercontent.com/subsurfmod/Undithered/main/install.sh | sh</code></pre>
-        <p>Override with <code>UNDITHERED_METHOD=apt|dnf|pacman|flatpak</code> or download packages directly from GitHub Releases.</p>
+        <p>Override with <code>DITHERALL_METHOD=apt|dnf|pacman|flatpak</code> (legacy <code>UNDITHERED_METHOD</code> also supported) or download packages directly from GitHub Releases.</p>
       </div>
       <div class="card">
         <h4>Windows 10 / 11 (x64)</h4>
         <ul>
-          <li><strong>Installer:</strong> <code>Undithered-3.0.0-win64-Setup.exe</code> (Start Menu, Desktop shortcut &amp; <code>.dith</code> file association)</li>
-          <li><strong>Single-File Portable:</strong> <code>Undithered-3.0.0-win64-Portable.exe</code> (no admin rights required)</li>
-          <li><strong>Portable Archive:</strong> <code>Undithered-3.0.0-win64-Portable.zip</code></li>
+          <li><strong>Installer:</strong> <code>Ditherall-3.2.0-win64-Setup.exe</code> (Start Menu, Desktop shortcut &amp; <code>.dith</code> file association)</li>
+          <li><strong>Single-File Portable:</strong> <code>Ditherall-3.2.0-win64-Portable.exe</code> (no admin rights required)</li>
+          <li><strong>Portable Archive:</strong> <code>Ditherall-3.2.0-win64-Portable.zip</code></li>
         </ul>
       </div>
       <div class="card">
@@ -494,7 +501,7 @@ cd Undithered
       <li><strong>Layer Types:</strong> <code>Media</code>, <code>Text</code>, <code>Solid</code>, <code>Gradient</code>, <code>Generator</code> (15 procedural generators: Plasma, Simplex/Worley/Voronoi, Sine/Grid, Optical Test Card, etc.), <code>Adjustment</code>, <code>Null</code>, <code>Group</code> folders, and nested <code>Pre-Comp</code> layers.</li>
       <li><strong>13 W3C Linear-Light Blend Modes:</strong> Normal, Multiply, Screen, Overlay, Add, Darken, Lighten, Difference, Subtract, SoftLight, HardLight, ColorDodge, and ColorBurn.</li>
       <li><strong>Masks &amp; Interactive Brush Masks:</strong> Every FX layer supports parametric Shape/Luma masks (feather, invert, range) and freehand interactive Brush Masks painted directly on the canvas.</li>
-      <li><strong>Inspector &amp; Spatial Field Maps:</strong> Every effect uses a <code>Basic | Advanced</code> schema inspector with numeric double-click entry, hover tooltips, locking, Solo/Bypass, and <strong>Spatial Field Map</strong> bindings that route any layer's luminance, color, or alpha to modulate effect parameters per pixel.</li>
+      <li><strong>Inspector &amp; Spatial Field Maps:</strong> Every effect uses a 3-depth <code>Basic | Advanced | Expert</code> schema inspector with numeric double-click entry, hover tooltips, locking, Solo/Bypass, and the per-parameter <strong>Contextual Modulation Popover (<code>~</code>)</strong> that stacks ordered <strong>Spatial Field Map</strong> bindings with an interactive Response Curve Editor.</li>
       <li><strong>Viewport Tools:</strong> Scroll-wheel zoom, drag pan, Fit (<kbd>0</kbd>), 100% 1:1 (<kbd>1</kbd>), draggable Before/After split compare (<kbd>\</kbd>), and live diagnostic Scopes (Histogram, Luma Waveform, RGB Parade, Vectorscope).</li>
       <li><strong>One-Click Video Handoff:</strong> Click <em>Send Editable Artwork → Video</em> or <em>Animate Artwork…</em> to link your live multi-layer composition directly onto the Video timeline. Editing the artwork updates every linked timeline clip automatically.</li>
     </ul>
@@ -521,7 +528,7 @@ cd Undithered
     </ul>
 
     <h3 id="ws-presets">2.4 PRESET LAB Workspace</h3>
-    <p>Browse all 53 built-in unpacked multi-stage recipes (plus your saved user presets and ★ favorites). Clicking a preset previews it live on your current image or sample card, exposes every stage for live editing or forking, and lets you <em>Insert After Selected</em> or <em>Replace Stack</em> cleanly onto your locked Image or Video target.</p>
+    <p>Browse all 120 built-in recipes — including unpacked multi-stage FX chains, Modulation Studio looks, Procedural Electronic Material compositions, and Glitch hybrids (plus your saved user presets and ★ favorites). Clicking a preset previews it live on your current image or sample card, exposes every stage for live editing or forking, and lets you <em>Insert After Selected</em> or <em>Replace Stack</em> cleanly onto your locked Image or Video target.</p>
   </section>
 
   <section id="animation">
@@ -539,13 +546,13 @@ cd Undithered
         </ul>
       </li>
       <li><strong>Blender-Style F-Curve Modifiers:</strong> Stack <code>Generator</code>, <code>Function</code>, <code>Cycles</code>, <code>Noise</code>, <code>Envelope</code>, <code>Limits</code>, <code>Stepped</code>, and <code>Expression</code> modifiers on any animated channel, or <em>Bake Channel</em> to explicit keys.</li>
-      <li><strong>Seamless Loop Certification:</strong> In <strong>Animation → Validate Seamless Loop</strong> (or the <em>Drivers &amp; Loop</em> tab), Undithered verifies mathematically and pixel-by-pixel that <code>frame 0 == virtual frame N</code> so your exported GIF, WebP, or MP4 loops invisibly.</li>
+      <li><strong>Seamless Loop Certification:</strong> In <strong>Animation → Validate Seamless Loop</strong> (or the <em>Drivers &amp; Loop</em> tab), Ditherall verifies mathematically and pixel-by-pixel that <code>frame 0 == virtual frame N</code> so your exported GIF, WebP, or MP4 loops invisibly.</li>
     </ul>
   </section>
 
   <section id="vhs-suite">
     <h2>4. Deep Dive: VHS, CRT &amp; Handheld Camera Suite</h2>
-    <p>Undithered Studio includes a dedicated analog tape &amp; camera suite engineered for real physical identity — stack <code>VHS Analog Warp</code> (physical magnetic tape degradation) → <code>VHS Camcorder Overlay</code> (authentic VCR/CCTV OSD + CRT finish) → <code>Screen Shake &amp; Skew</code> (organic handheld camera motion) for complete 80s/90s found-footage or broadcast looks.</p>
+    <p>Ditherall includes a dedicated analog tape &amp; camera suite engineered for real physical identity — stack <code>VHS Analog Warp</code> (physical magnetic tape degradation) → <code>VHS Camcorder Overlay</code> (authentic VCR/CCTV OSD + CRT finish) → <code>Screen Shake &amp; Skew</code> (organic handheld camera motion) for complete 80s/90s found-footage or broadcast looks.</p>
 
     <h3 id="vhs-overlay">4.1 VHS Camcorder Overlay (<code>VhsOverlay</code>)</h3>
     <ul>
@@ -588,8 +595,89 @@ cd Undithered
     </ul>
   </section>
 
+  <section id="creative-control">
+    <h2>Creative Control &amp; Modulation Studio (v3.2.0)</h2>
+    <p>Ditherall v3.2.0 introduces a unified Creative Control architecture across all 68 effects alongside <strong>Modulation Studio</strong> (<code>ModulationStudio</code>), a programmable multi-carrier signal synthesis engine with decoupled geometry, waveforms, true prefix-sum integrated FM vs coordinate warp, stochastic grain, and 3-band HDR optical glare.</p>
+    <div class="card-grid">
+      <div class="card searchable-item" data-search="three depth inspector basic advanced expert neutral macros modulation studio">
+        <h4>3-Depth Progressive Inspector</h4>
+        <ul>
+          <li><strong>Basic:</strong> Curated neutral-default macros (<code>1.0</code> scale / <code>0.0</code> offset) and instant preset selection for fast look sculpting.</li>
+          <li><strong>Advanced:</strong> Full decoupled per-carrier &amp; stage parameters plus the per-parameter <strong>Modulation (<code>~</code>)</strong> button.</li>
+          <li><strong>Expert:</strong> Diagnostic inspection ports, resolution-aware <code>SamplingSettings</code>, 3-band HDR glare/tonemap internals, and lossless <code>GroupPackage</code> JSON export/import.</li>
+        </ul>
+      </div>
+      <div class="card searchable-item" data-search="contextual modulation popover multi route stack response curve editor bezier monotone cubic broken link">
+        <h4>Contextual Modulation Popover &amp; Response Curve Editor</h4>
+        <ul>
+          <li><strong>Multi-Route Stack:</strong> Stack ordered <code>FieldBinding</code> routes per parameter choosing source layer, channel (<code>Luma</code>, <code>LinearLuma</code>, <code>SignedLuma</code>, <code>R/G/B/A</code>), combine op (<code>Add</code>, <code>Multiply</code>, <code>Replace</code>, <code>Min</code>, <code>Max</code>, <code>Subtract</code>, <code>Difference</code>, <code>DivideSafe</code>), filter (<code>Linear</code>/<code>Nearest</code>), and optional spatial mask.</li>
+          <li><strong>Interactive Response Curve Editor:</strong> Drag knots live, double-click to add, right-click to delete, switch <code>Linear</code> / <code>Hold</code> / <code>MonotoneCubic</code> / <code>Bezier</code> interpolation, and set <code>OutOfRangePolicy</code> (<code>Clamp</code>, <code>Wrap</code>, <code>Mirror</code>, <code>Extrapolate</code>).</li>
+          <li><strong>Broken-Link Safety:</strong> Missing source layers display an amber badge while safely preserving the prior parameter value.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card searchable-item" data-search="emissive lattice spectral silhouette flagship companion presets cross carrier weave phosphor lines granular electric adaptive fm engraving radial signal chromatic interference experimental grid tonal pattern">
+      <h4>Flagship Preset: <code>Emissive Lattice — Spectral Silhouette</code> &amp; 8 Companion Presets</h4>
+      <p>Works on any user photo, video, or transparent RGBA glyph (and ships as a 120-frame / 4.0 s seamless loop at <code>1080×1440</code> @ <code>30 fps</code>), combining <strong>Coarse Dotted Verticals</strong>, <strong>+45° / −45° Coral Diamond Lattice</strong>, <strong>Stochastic Blue-Noise Grain</strong>, and a luminous <code>#EDFF79</code> HDR core + 3-band optical glare controlled by 11 neutral-default macros.</p>
+      <p><strong>8 Companion Presets:</strong> <code>Cross-Carrier Weave</code>, <code>Clean Phosphor Lines</code>, <code>Granular Electric Surface</code>, <code>Adaptive FM Engraving</code>, <code>Radial Signal Lattice</code>, <code>Chromatic Interference</code>, <code>Experimental Grid Mismatch</code>, and <code>Tonal Pattern Study</code>.</p>
+    </div>
+
+    <div class="callout searchable-item" data-search="13 diagnostic inspection ports final guide_raw guide_conditioned carrier_phase carrier_frequency carrier_waveform carrier_coverage carrier_tonal_weight grain_threshold grain_density grain_dropout emission_pre_glare glare_only">
+      <strong>13 Diagnostic Inspection Ports (Expert Mode):</strong> Inspect live intermediate signals without altering your stack — <code>final</code>, <code>guide_raw</code>, <code>guide_conditioned</code>, <code>carrier_phase</code>, <code>carrier_frequency</code>, <code>carrier_waveform</code>, <code>carrier_coverage</code>, <code>carrier_tonal_weight</code>, <code>grain_threshold</code>, <code>grain_density</code>, <code>grain_dropout</code>, <code>emission_pre_glare</code>, and <code>glare_only</code>.
+    </div>
+  </section>
+
+  <section id="color-systems">
+    <h2>33 Color Systems Engine</h2>
+    <p>Ditherall expands perceptual palette quantization, color grading, and harmonic matching from 5 basic spaces to a full <strong>33 Color Systems</strong> engine spanning modern perceptual metrics, historical industrial standards, and print/display models.</p>
+    <div class="card-grid">
+      <div class="card searchable-item" data-search="color systems oklch oklab cielab cielch cam16 ucs jzazbz ictcp perceptual">
+        <h4>Perceptual &amp; Uniform Spaces</h4>
+        <p><code>OKLCH</code>, <code>OKLab</code>, <code>CIELAB</code>, <code>CIELCH</code>, <code>CIELUV</code>, <code>CAM16-UCS</code>, <code>JzAzBz</code>, <code>ICtCp</code>, <code>IPT</code>, <code>Hunter Lab</code>, <code>DIN99</code>, and <code>Redmean</code> for artifact-free dithering and gamut-aware tone matching.</p>
+      </div>
+      <div class="card searchable-item" data-search="color systems ncs munsell ostwald pccs din 6164 osa ucs ral classic industrial atlas">
+        <h4>Architectural, Industrial &amp; Historical Atlases</h4>
+        <p><code>NCS</code> (Natural Color System), <code>Munsell</code> (Hue/Value/Chroma), <code>Ostwald</code>, <code>PCCS</code> (Practical Color Co-ordinate System), <code>DIN 6164</code>, <code>OSA-UCS</code>, <code>RAL Classic</code>, plus spectral, cylindrical, and physical display/print spaces (<code>Linear RGB</code>, <code>sRGB</code>, <code>HSLuv</code>, <code>HCT</code>, <code>CMYK</code>, <code>YIQ</code>, <code>YUV</code>, <code>XYZ</code>, and more).</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="transparent-alpha">
+    <h2>Transparent Stage &amp; True Alpha Export</h2>
+    <p>Transparent images, PNG/WebP cutouts, vector shapes, and alpha-channeled video render over a crisp <strong>Transparent Checkerboard Stage</strong> instead of being flattened onto opaque black, with alpha preserved end-to-end across effects, compositing, and delivery.</p>
+    <div class="card-grid">
+      <div class="card searchable-item" data-search="transparent checkerboard stage alpha invariance rgba png webp tiff">
+        <h4>Transparent Viewport &amp; Still RGBA Export</h4>
+        <ul>
+          <li><strong>Checkerboard Stage:</strong> Automatically reveals true alpha transparency beneath unbacked media, procedural objects, and masks across both Image and Video viewports.</li>
+          <li><strong>True Alpha Still Formats:</strong> Lossless 8-bit &amp; 16-bit <strong>RGBA PNG</strong>, <strong>WebP</strong> (lossless/lossy with alpha), and <strong>TIFF</strong> (RGBA).</li>
+        </ul>
+      </div>
+      <div class="card searchable-item" data-search="true alpha video export webm vp9 yuva420p prores 4444 ffv1 animated webp gif">
+        <h4>True Alpha Video &amp; Loop Export</h4>
+        <ul>
+          <li><strong>WebM VP9 (<code>yuva420p</code>):</strong> Web-ready transparent video with full 8-bit alpha channel.</li>
+          <li><strong>Apple ProRes 4444 (<code>.mov</code>):</strong> Editorial mastering codec with straight/premultiplied alpha for NLE round-tripping.</li>
+          <li><strong>FFV1 (<code>.mkv</code>), Animated WebP &amp; GIF:</strong> Bit-exact lossless archive RGBA (<code>FFV1</code>) and transparent web loops (<strong>Animated WebP</strong> &amp; palette-transparent <strong>GIF</strong>).</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section id="auto-updater">
+    <h2>Automatic Software Updates</h2>
+    <p>Ditherall includes a built-in, zero-clutter compiled-release updater backed by GitHub Releases:</p>
+    <ul>
+      <li class="searchable-item" data-search="automatic updates silent startup check auto_check_updates offline"><strong>Silent Startup Check:</strong> Checks asynchronously on launch when enabled (default: <strong>ON</strong>) without slowing startup or showing error popups when offline.</li>
+      <li class="searchable-item" data-search="top bar update button cta zero clutter"><strong>Zero-Clutter Top Bar:</strong> The top-bar <code>Update vX.Y.Z</code> button appears <strong>only</strong> when a newer compiled release is available (or actively downloading, verifying, installing, or awaiting restart).</li>
+      <li class="searchable-item" data-search="preferences general software updates stable prerelease manual check"><strong>Preferences → General → Software Updates:</strong> Inspect your current build, switch between <code>Stable</code> and <code>Pre-release</code> channels, toggle silent checks, or click <em>Check for Updates Now</em> anytime.</li>
+      <li class="searchable-item" data-search="sha-256 verification sha256sums installer security"><strong>SHA-256 Cryptographic Verification:</strong> Every downloaded installer package (<code>.flatpak</code>, <code>.rpm</code>, <code>.deb</code>, <code>.pkg.tar.zst</code>, <code>.tar.gz</code>, or Windows <code>Setup.exe</code> / <code>Portable.zip</code>) is verified against the release <code>SHA256SUMS.txt</code> before execution.</li>
+    </ul>
+  </section>
+
   <section id="effects-ref">
-    <h2>5. Complete Reference — All 64 Composable FX Layers</h2>
+    <h2>5. Complete Reference — Composable FX Layers (68 Total)</h2>
     <p>Every effect below can be stacked in any order, blended with 13 linear-light modes, masked (shape, luma, or hand-painted brush mask), modulated by Spatial Field Maps, and keyframed or driven procedurally. Use the search box on the left to filter any effect or parameter instantly.</p>
     <div class="toolbar-row">
       <button class="btn-sm" onclick="toggleAllFx(true)">Expand All 64 Effects</button>
@@ -1877,7 +1965,7 @@ dither-cli benchmark 640 800</code></pre>
       <li><strong>Click Outside Search Bar:</strong> Clicking anywhere outside a search or text input immediately releases keyboard focus so transport and tool shortcuts respond right away.</li>
     </ul>
     <div class="callout">
-      <strong>License &amp; Attributions:</strong> Undithered Studio is free, open-source software licensed under <strong>GNU GPL-3.0-or-later</strong>.
+      <strong>License &amp; Attributions:</strong> Ditherall is free, open-source software licensed under <strong>GNU GPL-3.0-or-later</strong>.
       Portions of dithering mathematics derive from <strong>Krita</strong> (GPL-2.0-or-later) &amp; <strong>Pixman</strong> (MIT / ISC), and multi-track NLE design is informed by <strong>Shotcut</strong> (GPL-3.0-or-later). See <code>LICENSE</code> and <code>reference/</code> in the repository for verbatim upstream notices.
     </div>
   </section>
@@ -1887,7 +1975,7 @@ dither-cli benchmark 640 800</code></pre>
 (function() {
   const root = document.documentElement;
   const themeBtn = document.getElementById('theme-toggle');
-  const savedTheme = localStorage.getItem('undithered-manual-theme');
+  const savedTheme = localStorage.getItem('ditherall-manual-theme') || localStorage.getItem('undithered-manual-theme');
   if (savedTheme === 'light' || savedTheme === 'dark') {
     root.setAttribute('data-theme', savedTheme);
   }
@@ -1898,7 +1986,7 @@ dither-cli benchmark 640 800</code></pre>
   themeBtn.addEventListener('click', () => {
     const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
     root.setAttribute('data-theme', next);
-    localStorage.setItem('undithered-manual-theme', next);
+    localStorage.setItem('ditherall-manual-theme', next);
     syncBtn();
   });
 

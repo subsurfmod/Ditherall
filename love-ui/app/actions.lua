@@ -90,8 +90,9 @@ Actions.MENUS = {
     },
     {
         id = "effects", label = "Effects", items = {
-            { id = "fx.add_dither",          label = "Add Dither Engine Pass",               shortcut = "" },
-            { id = "fx.add_advanced_glitch", label = "Advanced Glitch & Signal Corruption",  shortcut = "" },
+            { id = "fx.add_dither",            label = "Add Dither Engine Pass",               shortcut = "" },
+            { id = "fx.add_modulation_studio", label = "Add Modulation Studio (Emissive Lattice)", shortcut = "" },
+            { id = "fx.add_advanced_glitch",   label = "Advanced Glitch & Signal Corruption",  shortcut = "" },
             { id = "fx.add_spectral",        label = "Add Spectral Phosphor Pass",           shortcut = "" },
             { id = "fx.add_rutt_etra",     label = "Add Rutt/Etra Scanlines",    shortcut = "" },
             { id = "fx.add_crt",           label = "Add CRT Scanlines",          shortcut = "" },
@@ -204,7 +205,40 @@ function Actions.draw_topbar(W, state, dispatch)
     local off_w = off_lbl and (f_xs:getWidth(off_lbl) + 12) or 0
     local dirty_pill_w = is_dirty and (f_xs:getWidth("*") + 12) or 0
 
-    local right_core_w = 6 + exp_w + 4 + cmd_w + (off_w > 0 and (4 + off_w) or 0) + 6
+    -- Top-bar Update CTA: ONLY visible when an update is available or actively downloading/installing/ready!
+    -- Otherwise completely hidden here and tucked away inside Preferences -> General -> Software Updates.
+    local upd = state and state.updater
+    local upd_phase = upd and upd.phase or "idle"
+    local show_upd_btn = upd and (not upd.dismissed) and (
+        upd.update_available == true
+        or upd_phase == "downloading"
+        or upd_phase == "verifying"
+        or upd_phase == "installing"
+        or upd_phase == "installed_restart_required"
+    )
+    local upd_lbl = nil
+    local upd_w = 0
+    if show_upd_btn then
+        local ver_tag = (upd.latest_version and upd.latest_version ~= "") and ("v" .. tostring(upd.latest_version)) or ""
+        if upd_phase == "downloading" then
+            local pct = math.floor((tonumber(upd.progress) or 0) * 100 + 0.5)
+            upd_lbl = ultra and (pct .. "%") or ("Updating " .. pct .. "%")
+        elseif upd_phase == "verifying" then
+            upd_lbl = ultra and "Ver…" or "Verifying…"
+        elseif upd_phase == "installing" then
+            upd_lbl = ultra and "Inst…" or "Installing…"
+        elseif upd_phase == "installed_restart_required" then
+            upd_lbl = ultra and "Restart" or ("Restart " .. ver_tag)
+        else
+            upd_lbl = ultra and "Upd" or (compact and ("Upd " .. ver_tag) or ("Update " .. ver_tag))
+        end
+        upd_w = math.max(ultra and 36 or 72, f_xs:getWidth(upd_lbl) + 14)
+    end
+
+    local right_core_w = 6 + exp_w + 4 + cmd_w
+        + (off_w > 0 and (4 + off_w) or 0)
+        + (upd_w > 0 and (4 + upd_w) or 0)
+        + 6
 
     -- 2. Measure WORKSPACE TABS (priority zone — never vanishes!)
     local tabs = ultra and {
@@ -230,7 +264,7 @@ function Actions.draw_topbar(W, state, dispatch)
 
     -- 3. Measure LEFT BRAND
     local brand_font = compact and f_xs or f_sm
-    local brand_lbl = ultra and "U" or (compact and "UND" or "UNDITHERED")
+    local brand_lbl = ultra and "D" or (compact and "DITH" or "DITHERALL")
     local brand_x = ultra and 5 or 8
     local brand_w = brand_font:getWidth(brand_lbl)
     local sep_x = brand_x + brand_w + (ultra and 5 or (compact and 7 or 10))
@@ -308,6 +342,17 @@ function Actions.draw_topbar(W, state, dispatch)
         if UI.button("top_relink", off_lbl, rx, 5, off_w, 26, { danger = true, font = f_xs, align = "center", tooltip = "Relink Missing Media" }) then
             Actions.open_menu = nil
             dispatch("media.relink")
+        end
+    end
+
+    if show_upd_btn and upd_lbl then
+        rx = rx - 4 - upd_w
+        local upd_tip = (upd_phase == "installed_restart_required")
+            and "Update installed — click for restart details"
+            or ("New release available: v" .. tostring(upd.latest_version or "?") .. " — click to review and install")
+        if UI.button("top_update_cta", upd_lbl, rx, 5, upd_w, 26, { active = true, font = f_xs, align = "center", tooltip = upd_tip }) then
+            Actions.open_menu = nil
+            dispatch("updater.open")
         end
     end
 

@@ -573,6 +573,11 @@ pub fn fx_rutt_etra_v2(
     let dy_cliff_px = spacing * (3.2 - 2.4 * (gap_break / 0.8).clamp(0.0, 1.0));
     let transparent_bg = p_f32(nums, "transparent_bg", 0.0) >= 0.5;
     let phase_turns = p_f32(nums, "phase_turns", 0.0).rem_euclid(1.0);
+    let cross_grid_ratio = p_f32(nums, "cross_grid_ratio", 1.35).clamp(0.25, 8.0);
+    let cross_grid_gain = p_f32(nums, "cross_grid_gain", 0.72).clamp(0.0, 2.0);
+    let bg_r = p_f32(nums, "bg_r", 5.0).clamp(0.0, 255.0);
+    let bg_g = p_f32(nums, "bg_g", 7.0).clamp(0.0, 255.0);
+    let bg_b = p_f32(nums, "bg_b", 12.0).clamp(0.0, 255.0);
 
     let grad_srgb: Vec<[f32; 3]> = if color_mode == RuttColorMode::Gradient {
         let default_stops = floral_spectral_stops();
@@ -767,11 +772,12 @@ pub fn fx_rutt_etra_v2(
 
     // Optional cross-grid vertical wireframes (parallel per column)
     let col_seg_lists: Vec<Vec<RuttSeg>> = if cross_grid {
-        let col_count = (wi_f / (spacing * 1.35)).ceil() as usize;
+        let col_spacing = spacing * cross_grid_ratio;
+        let col_count = (wi_f / col_spacing).ceil() as usize;
         (0..=col_count)
             .into_par_iter()
             .map(|c| {
-                let fx = (c as f32 * spacing * 1.35).clamp(0.0, wi_f - 1.0);
+                let fx = (c as f32 * col_spacing).clamp(0.0, wi_f - 1.0);
                 let x0 = (fx.floor() as usize).min(wi - 1);
                 let x1 = (x0 + 1).min(wi - 1);
                 let wx = fx - x0 as f32;
@@ -789,9 +795,9 @@ pub fn fx_rutt_etra_v2(
                                 && ((l - pl).abs() > cliff_thresh || (sy - py).abs() > dy_cliff_px);
                             if !cliff {
                                 let mut col = rutt_pick_color(color_mode, &grad_srgb, sc, l);
-                                col[0] *= 0.72;
-                                col[1] *= 0.72;
-                                col[2] *= 0.72;
+                                col[0] = (col[0] * cross_grid_gain).min(1.0);
+                                col[1] = (col[1] * cross_grid_gain).min(1.0);
+                                col[2] = (col[2] * cross_grid_gain).min(1.0);
                                 segs.push(RuttSeg { x0: px, y0: py, z0: pz, x1: fx, y1: sy, z1: sz, col });
                             }
                         }
@@ -852,7 +858,7 @@ pub fn fx_rutt_etra_v2(
     let bg_rgb = if transparent_bg {
         [0.0f32, 0.0, 0.0]
     } else {
-        [5.0f32 / 255.0, 7.0 / 255.0, 12.0 / 255.0]
+        [bg_r / 255.0, bg_g / 255.0, bg_b / 255.0]
     };
     let mut out_rgb = vec![bg_rgb; n];
     let mut out_a = if transparent_bg { vec![0.0f32; n] } else { Vec::new() };
@@ -1261,9 +1267,16 @@ pub fn fx_fm_am_wave_v2(
     let freq = p_f32(nums, "frequency", 0.35).clamp(0.03, 2.5);
     let fm_dev = p_f32(nums, "phase_mod", 2.8).clamp(0.0, 16.0);
     let pwm_mix = p_f32(nums, "pwm_mix", 0.65).clamp(0.0, 1.0);
+    let mod_mode = p_str(strs, "mod_mode", "pm");
+    let decoupled_angle = p_str(strs, "decoupled_angle", "false") == "true"
+        || (nums.contains_key("angle_deg") && nums.get("vertical").is_none_or(|&v| v < 0.5));
     let legacy_vert = p_f32(nums, "vertical", 1.0) >= 0.5;
     let angle_raw = p_f32(nums, "angle_deg", 0.0);
-    let angle_deg = if angle_raw.abs() < 1e-3 && legacy_vert { 90.0 } else { angle_raw };
+    let angle_deg = if !decoupled_angle && angle_raw.abs() < 1e-3 && legacy_vert {
+        90.0
+    } else {
+        angle_raw
+    };
     let osc = p_str(strs, "oscillator", "sine");
     let duty_min = p_f32(nums, "duty_min", 0.08).clamp(0.02, 0.50);
     let duty_max = p_f32(nums, "duty_max", 0.92).clamp(duty_min + 0.05, 0.98);
@@ -1290,8 +1303,146 @@ pub fn fx_fm_am_wave_v2(
     };
     let t_phase = (turns_wrapped * std::f64::consts::TAU) as f32;
 
-    let mut out = vec![0u8; src.len()];
     let inv255 = 1.0f32 / 255.0;
+    // Optional true cumulative frequency integration along the carrier propagation axis (CC-12)
+    let integrated_phase: Option<Vec<f64>> = if mod_mode == "true_fm" && wi > 0 && hi > 0 {
+        let mut luma_plane = vec![0.0f32; wi * hi];
+        luma_plane.par_chunks_exact_mut(wi).enumerate().for_each(|(y, lrow)| {
+            let srow = &src[y * wi * 4..(y + 1) * wi * 4];
+            for x in 0..wi {
+                let o = x * 4;
+                lrow[x] = luma_rec709(
+                    srow[o] as f32 * inv255,
+                    srow[o + 1] as f32 * inv255,
+                    srow[o + 2] as f32 * inv255,
+                );
+            }
+        });
+        let freq64 = freq as f64;
+        let dev64 = fm_dev as f64;
+        let inst_omega = |lv: f32| -> f64 {
+            (freq64 + (lv as f64 - 0.5) * dev64 * 0.18).max(0.01)
+        };
+        let mut ph = vec![0.0f64; wi * hi];
+        let a_norm = angle_deg.rem_euclid(360.0);
+        if a_norm < 1e-3 || (a_norm - 360.0).abs() < 1e-3 || (a_norm - 180.0).abs() < 1e-3 {
+            let flip = (a_norm - 180.0).abs() < 1e-3;
+            ph.par_chunks_exact_mut(wi).enumerate().for_each(|(y, prow)| {
+                let lrow = &luma_plane[y * wi..(y + 1) * wi];
+                let mut acc = 0.0f64;
+                let mut prev_w = inst_omega(if flip { lrow[wi - 1] } else { lrow[0] });
+                if flip {
+                    prow[wi - 1] = 0.0;
+                    for k in 1..wi {
+                        let ix = wi - 1 - k;
+                        let cw = inst_omega(lrow[ix]);
+                        acc += 0.5 * (prev_w + cw);
+                        prow[ix] = acc;
+                        prev_w = cw;
+                    }
+                } else {
+                    prow[0] = 0.0;
+                    for x in 1..wi {
+                        let cw = inst_omega(lrow[x]);
+                        acc += 0.5 * (prev_w + cw);
+                        prow[x] = acc;
+                        prev_w = cw;
+                    }
+                }
+                let mid = prow[wi / 2];
+                for v in prow.iter_mut() {
+                    *v -= mid;
+                }
+            });
+        } else if (a_norm - 90.0).abs() < 1e-3 || (a_norm - 270.0).abs() < 1e-3 {
+            let flip = (a_norm - 270.0).abs() < 1e-3;
+            let cols: Vec<Vec<f64>> = (0..wi)
+                .into_par_iter()
+                .map(|x| {
+                    let mut col = vec![0.0f64; hi];
+                    let mut acc = 0.0f64;
+                    let mut prev_w = inst_omega(luma_plane[(if flip { hi - 1 } else { 0 }) * wi + x]);
+                    for k in 1..hi {
+                        let iy = if flip { hi - 1 - k } else { k };
+                        let cw = inst_omega(luma_plane[iy * wi + x]);
+                        acc += 0.5 * (prev_w + cw);
+                        col[iy] = acc;
+                        prev_w = cw;
+                    }
+                    let mid = col[hi / 2];
+                    for v in &mut col {
+                        *v -= mid;
+                    }
+                    col
+                })
+                .collect();
+            ph.par_chunks_exact_mut(wi).enumerate().for_each(|(y, prow)| {
+                for x in 0..wi {
+                    prow[x] = cols[x][y];
+                }
+            });
+        } else {
+            let half_ext = ((wi as f64).hypot(hi as f64) * 0.5).ceil() + 3.0;
+            let gdim = (half_ext * 2.0) as usize + 1;
+            let cos_a = (angle_deg as f64).to_radians().cos();
+            let sin_a = (angle_deg as f64).to_radians().sin();
+            let ox64 = wi as f64 * 0.5;
+            let oy64 = hi as f64 * 0.5;
+            let rays: Vec<Vec<f64>> = (0..gdim)
+                .into_par_iter()
+                .map(|t_i| {
+                    let t_c = t_i as f64 - half_ext;
+                    let mut ray = vec![0.0f64; gdim];
+                    let mut prev_w = 0.0f64;
+                    let mut acc = 0.0f64;
+                    for s_i in 0..gdim {
+                        let s_c = s_i as f64 - half_ext;
+                        let sx = (ox64 + s_c * cos_a - t_c * sin_a - 0.5) as f32;
+                        let sy = (oy64 + s_c * sin_a + t_c * cos_a - 0.5) as f32;
+                        let lv = sample_f32_bilinear(&luma_plane, wi, hi, sx, sy);
+                        let cw = inst_omega(lv);
+                        if s_i == 0 {
+                            ray[0] = 0.0;
+                        } else {
+                            acc += 0.5 * (prev_w + cw);
+                            ray[s_i] = acc;
+                        }
+                        prev_w = cw;
+                    }
+                    let mid = ray[gdim / 2];
+                    for v in &mut ray {
+                        *v -= mid;
+                    }
+                    ray
+                })
+                .collect();
+            ph.par_chunks_exact_mut(wi).enumerate().for_each(|(y, prow)| {
+                let dy = y as f64 + 0.5 - oy64;
+                for x in 0..wi {
+                    let dx = x as f64 + 0.5 - ox64;
+                    let s_f = (dx * cos_a + dy * sin_a + half_ext).clamp(0.0, (gdim - 1) as f64);
+                    let t_f = (-dx * sin_a + dy * cos_a + half_ext).clamp(0.0, (gdim - 1) as f64);
+                    let s0 = s_f.floor() as usize;
+                    let t0 = t_f.floor() as usize;
+                    let s1 = (s0 + 1).min(gdim - 1);
+                    let t1 = (t0 + 1).min(gdim - 1);
+                    let fs = s_f - s0 as f64;
+                    let ft = t_f - t0 as f64;
+                    let v00 = rays[t0][s0];
+                    let v10 = rays[t0][s1];
+                    let v01 = rays[t1][s0];
+                    let v11 = rays[t1][s1];
+                    prow[x] = (v00 * (1.0 - fs) + v10 * fs) * (1.0 - ft)
+                        + (v01 * (1.0 - fs) + v11 * fs) * ft;
+                }
+            });
+        }
+        Some(ph)
+    } else {
+        None
+    };
+
+    let mut out = vec![0u8; src.len()];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
         let dy = y as f32 + 0.5 - oy;
         let srow = &src[y * wi * 4..(y + 1) * wi * 4];
@@ -1300,7 +1451,11 @@ pub fn fx_fm_am_wave_v2(
             let dx = x as f32 + 0.5 - ox;
             let coord = dx * nx + dy * ny;
             let l = luma_rec709(srow[o] as f32 * inv255, srow[o + 1] as f32 * inv255, srow[o + 2] as f32 * inv255);
-            let phi = coord * freq + l * fm_dev + t_phase;
+            let phi = if let Some(ref iph) = integrated_phase {
+                iph[y * wi + x] as f32 + t_phase
+            } else {
+                coord * freq + l * fm_dev + t_phase
+            };
             let cyc = (phi / TAU).rem_euclid(1.0); // [0, 1)
             let duty = duty_min + (duty_max - duty_min) * (0.5 * (1.0 - pwm_mix) + l * pwm_mix);
 
@@ -1344,8 +1499,146 @@ pub fn fx_fm_am_wave_v2(
     out
 }
 
-// ---------------------------------------------------------------------------
-// 5. Variable-Width Line Engraving (Audit §6.8 — rem_euclid fix + AA + Wobble + Crosshatch!)
+/// Decoupled V2 Modulation Wave (`CC-12`, `CC-T04`, `CC-T23`):
+/// Explicit `mode` (`"scanline" | "uv_warp" | "vertical_phosphor"`), continuous `angle_deg`,
+/// independent `freq`, `amp`, `threshold`, `warp`, `phase_turns`, and spatial `ParamRouteStack` support,
+/// leaving legacy `signal_fx::fx_modulation_wave_ex` 100% untouched!
+#[allow(clippy::too_many_arguments)]
+pub fn fx_modulation_wave_v2(
+    src_rgba: &[u8],
+    w: u32,
+    h: u32,
+    ctx: &RenderContext,
+    nums: &HashMap<String, f32>,
+    strs: &HashMap<String, String>,
+    bindings: &[crate::signal::FieldBinding],
+    field_sources: Option<&crate::signal::FieldSourceMap<'_>>,
+) -> Vec<u8> {
+    let wi = w as usize;
+    let hi = h as usize;
+    let n = wi.saturating_mul(hi);
+    if n == 0 || src_rgba.len() < n * 4 {
+        return src_rgba.to_vec();
+    }
+
+    let mode = p_str(strs, "mode", "scanline");
+    let angle_deg = p_f32(nums, "angle_deg", 0.0);
+    let freq = p_f32_alias(nums, "freq", "frequency", 0.45).clamp(0.02, 4.0);
+    let amp = p_f32_alias(nums, "amp", "amplitude", 8.0).clamp(0.0, 48.0);
+    let threshold = p_f32(nums, "threshold", 0.5).clamp(0.02, 0.98);
+    let warp = p_f32(nums, "warp", 0.5).clamp(0.0, 4.0);
+    let phase_turns = p_f32(nums, "phase_turns", 0.0);
+    let phase_speed = p_f32(nums, "phase_speed", 0.0);
+
+    let freq_stack = crate::signal::resolve_param_field_stack(bindings, "freq", src_rgba, w, h, field_sources);
+    let amp_stack = crate::signal::resolve_param_field_stack(bindings, "amp", src_rgba, w, h, field_sources);
+    let thresh_stack = crate::signal::resolve_param_field_stack(bindings, "threshold", src_rgba, w, h, field_sources);
+    let warp_stack = crate::signal::resolve_param_field_stack(bindings, "warp", src_rgba, w, h, field_sources);
+    let phase_stack = crate::signal::resolve_param_field_stack(bindings, "phase_turns", src_rgba, w, h, field_sources);
+
+    let has_freq = !freq_stack.is_empty();
+    let has_amp = !amp_stack.is_empty();
+    let has_thresh = !thresh_stack.is_empty();
+    let has_warp = !warp_stack.is_empty();
+    let has_phase = !phase_stack.is_empty();
+
+    let base_turns = if phase_speed.abs() <= 1e-7 {
+        (phase_turns as f64).rem_euclid(1.0)
+    } else {
+        ((phase_turns as f64) + (phase_speed as f64 * ctx.time_seconds)).rem_euclid(1.0)
+    };
+    let base_phase = (base_turns * std::f64::consts::TAU) as f32;
+
+    let rad = angle_deg.to_radians();
+    let ca = rad.cos();
+    let sa = rad.sin();
+    let ox = wi as f32 * 0.5;
+    let oy = hi as f32 * 0.5;
+    let inv255 = 1.0f32 / 255.0;
+    let dark = [8u8, 10u8, 12u8];
+    let light = [238u8, 242u8, 245u8];
+
+    let mut out = vec![0u8; n * 4];
+    out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, dst_row)| {
+        let dy = y as f32 + 0.5 - oy;
+        let srow = &src_rgba[y * wi * 4..(y + 1) * wi * 4];
+        for x in 0..wi {
+            let o = x * 4;
+            let dx = x as f32 + 0.5 - ox;
+            let xu = x as u32;
+            let yu = y as u32;
+            let l = luma_rec709(
+                srow[o] as f32 * inv255,
+                srow[o + 1] as f32 * inv255,
+                srow[o + 2] as f32 * inv255,
+            );
+            let f_loc = if has_freq { freq_stack.evaluate_at(freq, xu, yu, w, h).clamp(0.02, 4.0) } else { freq };
+            let a_loc = if has_amp { amp_stack.evaluate_at(amp, xu, yu, w, h).clamp(0.0, 48.0) } else { amp };
+            let t_loc = if has_thresh { thresh_stack.evaluate_at(threshold, xu, yu, w, h).clamp(0.02, 0.98) } else { threshold };
+            let w_loc = if has_warp { warp_stack.evaluate_at(warp, xu, yu, w, h).clamp(0.0, 4.0) } else { warp };
+            let ph_loc = if has_phase {
+                (phase_stack.evaluate_at(base_turns as f32, xu, yu, w, h).rem_euclid(1.0)) * TAU
+            } else {
+                base_phase
+            };
+
+            // Rotated coordinate pair: u_rot along carrier tangent, v_rot along carrier normal
+            let u_rot = dx * ca + dy * sa;
+            let v_rot = -dx * sa + dy * ca;
+
+            match mode {
+                "uv_warp" => {
+                    let wave = (v_rot * f_loc + l * a_loc + ph_loc).sin() * 0.5;
+                    let cross = (u_rot * f_loc * 0.5 + l * a_loc + ph_loc).cos();
+                    let off_u = wave * w_loc * 36.0;
+                    let off_v = cross * w_loc * 12.0;
+                    let sx = x as f32 + off_u * ca - off_v * sa;
+                    let sy = y as f32 + off_u * sa + off_v * ca;
+                    let px = sample_rgba_bilinear(src_rgba, w, h, sx, sy, BorderMode::Clamp);
+                    dst_row[o] = (px[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[o + 1] = (px[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[o + 2] = (px[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    dst_row[o + 3] = (px[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+                "vertical_phosphor" => {
+                    let line_freq = (f_loc * 1.45).clamp(0.18, 2.2);
+                    let disp_amp = (a_loc * 0.85).clamp(0.0, 28.0);
+                    let ripple_freq = (f_loc * 0.35).clamp(0.05, 0.6);
+                    let cutoff = (t_loc * 0.32).clamp(0.02, 0.45);
+                    if l <= cutoff {
+                        dst_row[o] = dark[0];
+                        dst_row[o + 1] = dark[1];
+                        dst_row[o + 2] = dark[2];
+                        dst_row[o + 3] = srow[o + 3];
+                    } else {
+                        let norm_l = ((l - cutoff) / (1.0 - cutoff).max(0.05)).clamp(0.0, 1.0);
+                        let fm_ripple = (v_rot * ripple_freq + l * disp_amp * 0.55 + ph_loc).sin() * (disp_amp * 0.38);
+                        let carrier = (u_rot * line_freq - norm_l * disp_amp + fm_ripple).sin() * 0.5 + 0.5;
+                        let dither_n = (krita_noise_2d(x as i32 / 2, y as i32 / 2, 0x51A1_C0DE) - 0.5) * 0.24 * (1.0 - norm_l);
+                        let duty = (0.72 - norm_l * 0.48 + dither_n).clamp(0.16, 0.92);
+                        let edge = ((carrier - duty) * 7.5 + 0.5).clamp(0.0, 1.0);
+                        let intensity = edge * (0.28 + 0.72 * norm_l.powf(0.75));
+                        dst_row[o] = (dark[0] as f32 * (1.0 - intensity) + light[0] as f32 * intensity) as u8;
+                        dst_row[o + 1] = (dark[1] as f32 * (1.0 - intensity) + light[1] as f32 * intensity) as u8;
+                        dst_row[o + 2] = (dark[2] as f32 * (1.0 - intensity) + light[2] as f32 * intensity) as u8;
+                        dst_row[o + 3] = srow[o + 3];
+                    }
+                }
+                _ => {
+                    // "scanline": continuous angled scanline modulation
+                    let wave = (v_rot * f_loc + l * a_loc + ph_loc).sin() * 0.5 + 0.5;
+                    let on = wave >= t_loc;
+                    let col = if on { light } else { dark };
+                    dst_row[o] = col[0];
+                    dst_row[o + 1] = col[1];
+                    dst_row[o + 2] = col[2];
+                    dst_row[o + 3] = srow[o + 3];
+                }
+            }
+        }
+    });
+    out
+}
 // ---------------------------------------------------------------------------
 
 pub fn fx_engraving_v2(

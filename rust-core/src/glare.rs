@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::color::{linear_to_srgb_u8, srgb_u8_to_linear};
 use crate::dsp::{fft_2d, C64};
 use crate::render_core::{tonemap_linear, RenderContext};
-use crate::signal::{evaluate_field_binding, finite_guard, resolve_param_field, FieldBinding, FieldSourceMap};
+use crate::signal::{finite_guard, resolve_param_field_stack, FieldBinding, FieldSourceMap};
 use crate::signal_fx::LayerTemporalState;
 
 /// Exact linear soft-knee highlight extractor (§3, G02–G06).
@@ -352,16 +352,31 @@ pub fn bloom_uses_glare_v3(nums: &HashMap<String, f32>, strs: &HashMap<String, S
     }
     let preview = strs.get("preview_view").map(|s| s.as_str()).unwrap_or("combined");
     let comp = strs.get("composite_mode").map(|s| s.as_str()).unwrap_or("add");
+    let extract = strs.get("extract_mode").map(|s| s.as_str()).unwrap_or("excess");
+    let tmode = strs.get("threshold_mode").map(|s| s.as_str()).unwrap_or("max_channel");
     let sgain = nums.get("source_gain_ev").copied().unwrap_or(0.0);
+    let hlim = nums.get("highlight_limit").copied().unwrap_or(0.0);
     let tr = nums.get("tint_r").copied().unwrap_or(1.0);
     let tg = nums.get("tint_g").copied().unwrap_or(1.0);
     let tb = nums.get("tint_b").copied().unwrap_or(1.0);
+    let custom_band_weights = nums.get("near_weight").is_some_and(|&v| (v - 0.55).abs() > 1e-3)
+        || nums.get("medium_weight").is_some_and(|&v| (v - 0.27).abs() > 1e-3)
+        || nums.get("air_weight").is_some_and(|&v| (v - 0.05).abs() > 1e-3);
+    let custom_radii = nums.contains_key("near_radius")
+        || nums.contains_key("medium_radius")
+        || nums.contains_key("wide_radius")
+        || nums.contains_key("air_radius");
     preview != "combined"
         || comp != "add"
+        || (extract != "excess" && extract != "luma")
+        || tmode == "channel_independent"
         || sgain.abs() > 1e-4
+        || hlim > 1e-4
         || (tr - 1.0).abs() > 1e-3
         || (tg - 1.0).abs() > 1e-3
         || (tb - 1.0).abs() > 1e-3
+        || custom_band_weights
+        || custom_radii
 }
 
 /// Master Optical Glare & HDR Light Processor (`EffectKind::Bloom` v3, GL-01..GL-14).
@@ -425,11 +440,14 @@ pub fn fx_glare_v3(
         nums.get("tint_b").copied().unwrap_or(1.0).clamp(0.0, 2.0),
     ];
 
-    let strength_map = resolve_param_field(bindings, "intensity", src_rgba, w, h, sources)
-        .or_else(|| resolve_param_field(bindings, "strength", src_rgba, w, h, sources));
+    let intensity_stack = resolve_param_field_stack(bindings, "intensity", src_rgba, w, h, sources);
+    let strength_stack = resolve_param_field_stack(bindings, "strength", src_rgba, w, h, sources);
+    let threshold_stack = resolve_param_field_stack(bindings, "threshold", src_rgba, w, h, sources);
+    let has_strength_routes = !intensity_stack.is_empty() || !strength_stack.is_empty();
+    let has_threshold_routes = !threshold_stack.is_empty();
 
     // G01: Zero strength (and no diagnostic view / exposure) MUST be exact bit-identical bypass!
-    if strength <= 1e-6 && strength_map.is_none() && exposure_ev.abs() <= 1e-5 && preview_view == "combined" && !glow_only {
+    if strength <= 1e-6 && !has_strength_routes && exposure_ev.abs() <= 1e-5 && preview_view == "combined" && !glow_only {
         return src_rgba.to_vec();
     }
 
@@ -474,9 +492,16 @@ pub fn fx_glare_v3(
             *sc = lin;
             // Premultiply by alpha before extraction so invisible RGB under alpha=0 cannot emit light!
             let emit_in = [lin[0] * a * gain_mul, lin[1] * a * gain_mul, lin[2] * a * gain_mul];
+            let loc_thresh = if has_threshold_routes {
+                let x = (i % wi) as u32;
+                let y = (i / wi) as u32;
+                threshold_stack.evaluate_at(threshold, x, y, w, h).clamp(0.0, 32.0)
+            } else {
+                threshold
+            };
             *hi_px = extract_highlight_linear(
                 emit_in,
-                threshold,
+                loc_thresh,
                 knee,
                 source_mode,
                 extract_mode,
@@ -777,27 +802,57 @@ pub fn fx_glare_v3(
             if w_sum <= 1e-6 {
                 vec![[0.0f32; 3]; n] // G11: all weights zero -> zero glare, no div0!
             } else {
+                let s0 = nums
+                    .get("near_radius")
+                    .or_else(|| nums.get("near_radius_px"))
+                    .copied()
+                    .map(|v| (finite_guard(v, 2.0) * res_scale).clamp(0.4, 24.0))
+                    .unwrap_or_else(|| {
+                        if mode == "phosphor" {
+                            (r_eff * 0.14).clamp(0.5, 3.0)
+                        } else {
+                            (r_eff * 0.25).clamp(0.6, 8.0)
+                        }
+                    });
+                let s1 = nums
+                    .get("medium_radius")
+                    .or_else(|| nums.get("medium_radius_px"))
+                    .copied()
+                    .map(|v| (finite_guard(v, 6.0) * res_scale * 0.5).clamp(0.6, 32.0))
+                    .unwrap_or_else(|| (r_eff * 0.45).clamp(1.0, 18.0));
+                let s2 = nums
+                    .get("wide_radius")
+                    .or_else(|| nums.get("wide_radius_px"))
+                    .copied()
+                    .map(|v| (finite_guard(v, 14.0) * res_scale * 0.25).clamp(0.8, 48.0))
+                    .unwrap_or_else(|| (r_eff * 0.85).clamp(1.5, 24.0));
+                let s3 = nums
+                    .get("air_radius")
+                    .or_else(|| nums.get("air_radius_px"))
+                    .copied()
+                    .map(|v| (finite_guard(v, 24.0) * res_scale * 0.125).clamp(1.0, 48.0))
+                    .unwrap_or_else(|| (r_eff * 1.35).clamp(2.0, 32.0));
+
                 let b0 = if w_near > 1e-5 {
-                    let s0 = if mode == "phosphor" { (r_eff * 0.14).clamp(0.5, 3.0) } else { (r_eff * 0.25).clamp(0.6, 8.0) };
                     Some(blur_linear_rgb(&highlights, wi, hi, s0))
                 } else {
                     None
                 };
                 let (d2, w2, h2) = downsample_2x(&highlights, wi, hi);
                 let b1 = if w_mid > 1e-5 {
-                    Some(upsample_bilinear(&blur_linear_rgb(&d2, w2, h2, (r_eff * 0.45).clamp(1.0, 18.0)), w2, h2, wi, hi))
+                    Some(upsample_bilinear(&blur_linear_rgb(&d2, w2, h2, s1), w2, h2, wi, hi))
                 } else {
                     None
                 };
                 let (d4, w4, h4) = downsample_2x(&d2, w2, h2);
                 let b2 = if w_wide > 1e-5 {
-                    Some(upsample_bilinear(&blur_linear_rgb(&d4, w4, h4, (r_eff * 0.85).clamp(1.5, 24.0)), w4, h4, wi, hi))
+                    Some(upsample_bilinear(&blur_linear_rgb(&d4, w4, h4, s2), w4, h4, wi, hi))
                 } else {
                     None
                 };
                 let (d8, w8, h8) = downsample_2x(&d4, w4, h4);
                 let b3 = if w_air > 1e-5 {
-                    Some(upsample_bilinear(&blur_linear_rgb(&d8, w8, h8, (r_eff * 1.35).clamp(2.0, 32.0)), w8, h8, wi, hi))
+                    Some(upsample_bilinear(&blur_linear_rgb(&d8, w8, h8, s3), w8, h8, wi, hi))
                 } else {
                     None
                 };
@@ -825,8 +880,18 @@ pub fn fx_glare_v3(
         .for_each(|(i, (px, ls_out))| {
             let x = (i % wi) as u32;
             let y = (i / wi) as u32;
-            let loc_s = if let Some((ref sf, sb)) = strength_map {
-                evaluate_field_binding(strength, sf.sample_aligned(x, y, w, h, sb.address), sb).max(0.0)
+            let loc_s = if has_strength_routes {
+                let s1 = if !intensity_stack.is_empty() {
+                    intensity_stack.evaluate_at(strength, x, y, w, h)
+                } else {
+                    strength
+                };
+                let s2 = if !strength_stack.is_empty() {
+                    strength_stack.evaluate_at(s1, x, y, w, h)
+                } else {
+                    s1
+                };
+                s2.max(0.0)
             } else {
                 strength
             };
@@ -997,12 +1062,40 @@ pub fn fx_glare_v3_f32(
 
     let glow: Vec<[f32; 3]> = match glare_mode {
         "streaks" | "starburst" => {
-            let count = (finite_guard(nums.get("streak_count").copied().unwrap_or(if glare_mode == "starburst" { 6.0 } else { 2.0 }), 2.0)
-                .round()
-                .clamp(1.0, 12.0)) as usize;
-            let base_ang = finite_guard(nums.get("streak_angle_deg").copied().unwrap_or(0.0), 0.0).to_radians();
-            let len_px = (finite_guard(nums.get("streak_length").copied().unwrap_or(64.0), 64.0) * res_scale).clamp(2.0, 240.0);
-            let decay = finite_guard(nums.get("streak_decay").copied().unwrap_or(0.92), 0.92).clamp(0.5, 0.995);
+            let def_rays = if glare_mode == "starburst" { 6.0 } else { 2.0 };
+            let count = finite_guard(
+                nums.get("ray_count")
+                    .or_else(|| nums.get("streak_count"))
+                    .copied()
+                    .unwrap_or(def_rays),
+                def_rays,
+            )
+            .round()
+            .clamp(1.0, 12.0) as usize;
+            let base_ang = finite_guard(
+                nums.get("ray_angle_deg")
+                    .or_else(|| nums.get("streak_angle_deg"))
+                    .copied()
+                    .unwrap_or(0.0),
+                0.0,
+            )
+            .to_radians();
+            let len_px = (finite_guard(
+                nums.get("ray_length")
+                    .or_else(|| nums.get("streak_length"))
+                    .copied()
+                    .unwrap_or(64.0),
+                64.0,
+            ) * res_scale)
+                .clamp(2.0, 240.0);
+            let decay = finite_guard(
+                nums.get("ray_decay")
+                    .or_else(|| nums.get("streak_decay"))
+                    .copied()
+                    .unwrap_or(0.92),
+                0.92,
+            )
+            .clamp(0.1, 0.995);
             let mut acc = vec![[0.0f32; 3]; n];
             let steps = (len_px.round() as usize).clamp(4, 64);
             let step_len = (len_px / steps as f32).max(1.0);
@@ -1038,10 +1131,37 @@ pub fn fx_glare_v3_f32(
             acc
         }
         "halation" => {
-            let spread = (finite_guard(nums.get("halation_spread").copied().unwrap_or(18.0), 18.0) * res_scale).clamp(1.0, 96.0);
-            let hr = blur_linear_rgb(&highlights, wi, hi, spread);
-            let hg = blur_linear_rgb(&highlights, wi, hi, (spread * 0.55).max(0.8));
-            let hb = blur_linear_rgb(&highlights, wi, hi, (spread * 0.25).max(0.6));
+            let spread_raw = nums
+                .get("halation_spread")
+                .copied()
+                .unwrap_or_else(|| nums.get("radius").copied().map(|r| r * 1.1).unwrap_or(18.0));
+            let spread = (finite_guard(spread_raw, 18.0) * res_scale).clamp(1.0, 96.0);
+            let edge_sens = nums
+                .get("edge_sensitivity")
+                .copied()
+                .map(|v| finite_guard(v, 0.60).clamp(0.0, 1.0));
+            let hal_src: Vec<[f32; 3]> = if let Some(es) = edge_sens {
+                let mut edge_emit = vec![[0.0f32; 3]; n];
+                edge_emit.par_chunks_exact_mut(wi).enumerate().for_each(|(y, row)| {
+                    for x in 0..wi {
+                        let i = y * wi + x;
+                        let h0 = highlights[i];
+                        let l0 = 0.2126 * h0[0] + 0.7152 * h0[1] + 0.0722 * h0[2];
+                        let lx = highlights[y * wi + (x + 1).min(wi - 1)];
+                        let ly = highlights[(y + 1).min(hi - 1) * wi + x];
+                        let gx = (0.2126 * lx[0] + 0.7152 * lx[1] + 0.0722 * lx[2]) - l0;
+                        let gy = (0.2126 * ly[0] + 0.7152 * ly[1] + 0.0722 * ly[2]) - l0;
+                        let emask = (1.0 - es) + es * (gx.hypot(gy) * 4.5).clamp(0.0, 1.0);
+                        row[x] = [h0[0] * emask, h0[1] * emask, h0[2] * emask];
+                    }
+                });
+                edge_emit
+            } else {
+                highlights.clone()
+            };
+            let hr = blur_linear_rgb(&hal_src, wi, hi, spread);
+            let hg = blur_linear_rgb(&hal_src, wi, hi, (spread * 0.55).max(0.8));
+            let hb = blur_linear_rgb(&hal_src, wi, hi, (spread * 0.25).max(0.6));
             (0..n)
                 .into_par_iter()
                 .map(|i| [hr[i][0] * 1.15, hg[i][1] * 0.42, hb[i][2] * 0.10])
@@ -1071,14 +1191,38 @@ pub fn fx_glare_v3_f32(
             if wsum <= 1e-6 {
                 vec![[0.0f32; 3]; n]
             } else {
+                let s_near = nums
+                    .get("near_radius")
+                    .or_else(|| nums.get("near_radius_px"))
+                    .copied()
+                    .map(|v| (finite_guard(v, 3.5) * res_scale).clamp(0.4, 24.0))
+                    .unwrap_or_else(|| (r_eff * 0.22).clamp(0.6, 12.0));
+                let s_mid = nums
+                    .get("medium_radius")
+                    .or_else(|| nums.get("medium_radius_px"))
+                    .copied()
+                    .map(|v| (finite_guard(v, 7.2) * res_scale * 0.5).clamp(0.6, 32.0))
+                    .unwrap_or_else(|| (r_eff * 0.45).clamp(1.0, 18.0));
+                let s_wide = nums
+                    .get("wide_radius")
+                    .or_else(|| nums.get("wide_radius_px"))
+                    .copied()
+                    .map(|v| (finite_guard(v, 14.4) * res_scale * 0.25).clamp(0.8, 48.0))
+                    .unwrap_or_else(|| (r_eff * 0.90).clamp(1.5, 24.0));
+                let s_air = nums
+                    .get("air_radius")
+                    .or_else(|| nums.get("air_radius_px"))
+                    .copied()
+                    .map(|v| (finite_guard(v, 24.0) * res_scale * 0.125).clamp(1.0, 48.0))
+                    .unwrap_or_else(|| (r_eff * 1.50).clamp(2.0, 32.0));
                 let inv = 1.0 / wsum;
                 let (d2, w2, h2) = downsample_2x(&highlights, wi, hi);
                 let (d4, w4, h4) = downsample_2x(&d2, w2, h2);
                 let (d8, w8, h8) = downsample_2x(&d4, w4, h4);
-                let mut b0 = blur_linear_rgb(&highlights, wi, hi, (r_eff * 0.22).clamp(0.6, 12.0));
-                let mut b1 = blur_linear_rgb(&d2, w2, h2, (r_eff * 0.45).clamp(1.0, 18.0));
-                let mut b2 = blur_linear_rgb(&d4, w4, h4, (r_eff * 0.90).clamp(1.5, 24.0));
-                let b3 = blur_linear_rgb(&d8, w8, h8, (r_eff * 1.50).clamp(2.0, 32.0));
+                let mut b0 = blur_linear_rgb(&highlights, wi, hi, s_near);
+                let mut b1 = blur_linear_rgb(&d2, w2, h2, s_mid);
+                let mut b2 = blur_linear_rgb(&d4, w4, h4, s_wide);
+                let b3 = blur_linear_rgb(&d8, w8, h8, s_air);
                 upsample_bilinear_accum(&mut b2, &b3, w8, h8, w4, h4, ww * inv, aw * inv);
                 upsample_bilinear_accum(&mut b1, &b2, w4, h4, w2, h2, mw * inv, 1.0);
                 upsample_bilinear_accum(&mut b0, &b1, w2, h2, wi, hi, nw * inv, 1.0);

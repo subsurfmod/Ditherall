@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Undithered Studio
+Name=Ditherall
 GenericName=Dithering & Signal Art Studio
-Comment=Non-destructive dithering, spectral phosphor synthesis, multi-track video NLE, and seamless loop studio
+Comment=Non-destructive dithering, programmable Modulation Studio, 33 Color Systems, true-alpha compositing, multi-track video NLE, and seamless loop studio
 Exec=undithered %F
 Icon=undithered
 Terminal=false

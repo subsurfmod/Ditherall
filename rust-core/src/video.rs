@@ -42,6 +42,8 @@ pub struct VideoExportOptions {
     pub fit_mode: String,
     /// Resampling filter when scaling: "smooth" | "nearest"
     pub sampling: String,
+    /// When true, empty canvas areas stay transparent `[0, 0, 0, 0]` for alpha-capable codecs/sequences
+    pub transparent_background: bool,
 }
 
 impl Default for VideoExportOptions {
@@ -59,6 +61,7 @@ impl Default for VideoExportOptions {
             export_fps: 0.0,
             fit_mode: "fit".to_string(),
             sampling: "smooth".to_string(),
+            transparent_background: false,
         }
     }
 }
@@ -1494,9 +1497,13 @@ pub fn render_video_sync(
                 ]);
             }
             "webp" => {
+                // Note: FFmpeg's `libwebp_anim` strips alpha on multi-frame streams; `libwebp` with
+                // `-pix_fmt yuva420p` + `-loop 0` writes valid animated WebP (`VP8X = 0x12`) with full alpha!
                 enc_args.extend([
                     "-c:v".to_string(),
-                    "libwebp_anim".to_string(),
+                    if opts.transparent_background { "libwebp" } else { "libwebp_anim" }.to_string(),
+                    "-pix_fmt".to_string(),
+                    if opts.transparent_background { "yuva420p" } else { "yuv420p" }.to_string(),
                     "-lossless".to_string(),
                     "0".to_string(),
                     "-quality".to_string(),
@@ -2015,15 +2022,21 @@ pub fn render_nle_video_sync(
 
         match opts.format.as_str() {
             "gif" => {
-                enc_args.extend([
-                    "-vf".to_string(),
-                    "split[s0][s1];[s0]scale='min(iw,480)':-1:flags=fast_bilinear,palettegen=max_colors=256:stats_mode=diff:reserve_transparent=0[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle".to_string(),
-                ]);
+                let gif_vf = if opts.transparent_background {
+                    "split[s0][s1];[s0]scale='min(iw,480)':-1:flags=fast_bilinear,palettegen=max_colors=255:stats_mode=diff:reserve_transparent=1:transparency_color=ffffff[p];[s1][p]paletteuse=dither=none:alpha_threshold=128:diff_mode=rectangle"
+                } else {
+                    "split[s0][s1];[s0]scale='min(iw,480)':-1:flags=fast_bilinear,palettegen=max_colors=256:stats_mode=diff:reserve_transparent=0[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle"
+                };
+                enc_args.extend(["-vf".to_string(), gif_vf.to_string()]);
             }
             "webp" => {
+                // Note: FFmpeg's `libwebp_anim` strips alpha on multi-frame streams; `libwebp` with
+                // `-pix_fmt yuva420p` + `-loop 0` writes valid animated WebP (`VP8X = 0x12`) with full alpha!
                 enc_args.extend([
                     "-c:v".to_string(),
-                    "libwebp_anim".to_string(),
+                    if opts.transparent_background { "libwebp" } else { "libwebp_anim" }.to_string(),
+                    "-pix_fmt".to_string(),
+                    if opts.transparent_background { "yuva420p" } else { "yuv420p" }.to_string(),
                     "-lossless".to_string(),
                     "0".to_string(),
                     "-quality".to_string(),
@@ -2032,15 +2045,80 @@ pub fn render_nle_video_sync(
                     "0".to_string(),
                 ]);
             }
-            "mkv_ffv1" => {
-                // Bit-exact lossless RGB master archive (Doc 3 §11.3, V20!)
+            "webm_vp9_alpha" => {
+                // WebM VP9 with full straight alpha (`yuva420p`, `-auto-alt-ref 0` required for alpha!)
+                enc_args.extend([
+                    "-c:v".to_string(),
+                    "libvpx-vp9".to_string(),
+                    "-pix_fmt".to_string(),
+                    "yuva420p".to_string(),
+                    "-auto-alt-ref".to_string(),
+                    "0".to_string(),
+                    "-crf".to_string(),
+                    opts.crf.clamp(4, 48).to_string(),
+                    "-b:v".to_string(),
+                    "0".to_string(),
+                    "-deadline".to_string(),
+                    "good".to_string(),
+                    "-cpu-used".to_string(),
+                    "2".to_string(),
+                ]);
+                if has_any_audio_mux {
+                    enc_args.extend([
+                        "-c:a".to_string(),
+                        "libopus".to_string(),
+                        "-b:a".to_string(),
+                        "160k".to_string(),
+                        "-shortest".to_string(),
+                    ]);
+                }
+            }
+            "mov_prores_4444" => {
+                // Apple ProRes 4444 (.mov) with 10-bit alpha channel (`yuva444p10le`)
+                enc_args.extend([
+                    "-c:v".to_string(),
+                    "prores_ks".to_string(),
+                    "-profile:v".to_string(),
+                    "4".to_string(),
+                    "-vendor".to_string(),
+                    "apl0".to_string(),
+                    "-bits_per_mb".to_string(),
+                    "8000".to_string(),
+                    "-pix_fmt".to_string(),
+                    "yuva444p10le".to_string(),
+                ]);
+                if has_any_audio_mux {
+                    enc_args.extend([
+                        "-c:a".to_string(),
+                        "pcm_s16le".to_string(),
+                        "-shortest".to_string(),
+                    ]);
+                }
+            }
+            "mkv_ffv1_alpha" => {
+                // Bit-exact lossless RGBA master archive (`ffv1 -pix_fmt bgra`)
                 enc_args.extend([
                     "-c:v".to_string(),
                     "ffv1".to_string(),
                     "-level".to_string(),
                     "3".to_string(),
                     "-pix_fmt".to_string(),
-                    "bgr0".to_string(),
+                    "bgra".to_string(),
+                ]);
+                if has_any_audio_mux {
+                    enc_args.extend(["-c:a".to_string(), "pcm_s16le".to_string(), "-shortest".to_string()]);
+                }
+            }
+            "mkv_ffv1" => {
+                // Bit-exact lossless RGB master archive (Doc 3 §11.3, V20!)
+                let pix = if opts.transparent_background { "bgra" } else { "bgr0" };
+                enc_args.extend([
+                    "-c:v".to_string(),
+                    "ffv1".to_string(),
+                    "-level".to_string(),
+                    "3".to_string(),
+                    "-pix_fmt".to_string(),
+                    pix.to_string(),
                 ]);
                 if has_any_audio_mux {
                     enc_args.extend(["-c:a".to_string(), "pcm_s16le".to_string(), "-shortest".to_string()]);
@@ -2119,6 +2197,7 @@ pub fn render_nle_video_sync(
         .map(|m| crate::timecode::RationalTime::from_frames(m.frame as i64, proj_rate).to_seconds())
         .collect();
 
+    let opaque_bg = !opts.transparent_background;
     // Temporal preroll when exporting a mid-sequence range `[start_f, end_f)` (Doc 3 §10.2, V15!)
     let mut temporal_caches = if has_temporal_fx {
         let mut video_cache: HashMap<String, VideoInfo> = HashMap::new();
@@ -2130,7 +2209,7 @@ pub fn render_nle_video_sync(
                 if cancel_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let (raw, cw, ch) = crate::nle::composite_nle_frame_full(
+                let (raw, cw, ch) = crate::nle::composite_nle_frame_ex(
                     &render_proj,
                     pf,
                     max_w,
@@ -2141,6 +2220,7 @@ pub fn render_nle_video_sync(
                     &mut streams,
                     Some(&mut temporal),
                     None,
+                    opaque_bg,
                 );
                 let ctx = RenderContext::for_frame(pf, proj_fps, cw, ch);
                 let _ = crate::nle::apply_effect_layers_v2_driven(
@@ -2199,6 +2279,11 @@ pub fn render_nle_video_sync(
                 return Ok(false);
             }
             if needs_reframe || cw != enc_w || ch != enc_h {
+                let pad_bg = if opts.transparent_background {
+                    [0, 0, 0, 0]
+                } else {
+                    [0, 0, 0, 255]
+                };
                 rgba = crate::compositor::rescale_frame_rgba(
                     &rgba,
                     cw,
@@ -2207,7 +2292,7 @@ pub fn render_nle_video_sync(
                     enc_h,
                     fit_mode,
                     sampling,
-                    [0, 0, 0, 255],
+                    pad_bg,
                 );
                 cw = enc_w;
                 ch = enc_h;
@@ -2264,7 +2349,7 @@ pub fn render_nle_video_sync(
                     let af = audio_ref
                         .get((timeline_f.saturating_sub(start_f)) as usize)
                         .copied();
-                    let (raw, cw, ch) = crate::nle::composite_nle_frame_full(
+                    let (raw, cw, ch) = crate::nle::composite_nle_frame_ex(
                         proj_ref,
                         timeline_f,
                         max_w,
@@ -2275,6 +2360,7 @@ pub fn render_nle_video_sync(
                         &mut p_streams,
                         None,
                         af,
+                        opaque_bg,
                     );
                     if cancel_flag.load(Ordering::Relaxed) || stop_ref.load(Ordering::Relaxed) {
                         break;
@@ -2557,7 +2643,7 @@ pub fn render_nle_video_sync(
                 let af = audio_analysis
                     .get((timeline_f.saturating_sub(start_f)) as usize)
                     .copied();
-                let (raw, cw, ch) = crate::nle::composite_nle_frame_full(
+                let (raw, cw, ch) = crate::nle::composite_nle_frame_ex(
                     &render_proj,
                     timeline_f,
                     max_w,
@@ -2568,6 +2654,7 @@ pub fn render_nle_video_sync(
                     &mut streams,
                     Some(&mut temporal),
                     af,
+                    opaque_bg,
                 );
                 let mut out = if !has_master_fx {
                     raw

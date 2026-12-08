@@ -138,11 +138,18 @@ ffi.cdef[[
 
     // Advanced Glitch & Signal Corruption services (G-013 / G-026)
     char* ds_glitch_command_json(DitherEngine* engine, const char* cmd_json);
+    // Procedural Electronic Material Synthesis services (EM-01..EM-24)
+    char* ds_em_command_json(DitherEngine* engine, const char* cmd_json);
     int ds_render_preset_draft_at_frame(DitherEngine* engine, const char* preset_json, int use_current_image, uint32_t frame_idx, uint32_t w, uint32_t h, uint8_t* dst_ptr, size_t dst_len);
 
     // Active RAM Preview Frame Cache (Video Editor smooth high-res playback)
     int ds_cache_next_frame(DitherEngine* engine, uint32_t range_start, uint32_t range_end);
     void ds_clear_preview_cache(DitherEngine* engine);
+    // Multi-Color-Systems notation inspector (NCS, Munsell, Ostwald, PCCS, DIN 6164, OSA-UCS, RAL, etc.)
+    char* ds_inspect_color_systems_json(uint8_t r, uint8_t g, uint8_t b);
+    // Automatic compiled-release updater & Programmable Modulation Studio
+    char* ds_updater_command_json(DitherEngine* engine, const char* cmd_json);
+    char* ds_modulation_studio_command_json(DitherEngine* engine, const char* cmd_json);
 ]]
 
 local function load_lib()
@@ -151,7 +158,7 @@ local function load_lib()
     local is_win = (ffi.os == "Windows")
     local lib_name = is_win and "dither_core.dll" or "libdither_core.so"
     local candidates = {}
-    local env_lib = os.getenv("UNDITHERED_LIB_PATH")
+    local env_lib = os.getenv("DITHERALL_LIB_PATH") or os.getenv("UNDITHERED_LIB_PATH")
     if env_lib and env_lib ~= "" then candidates[#candidates + 1] = env_lib end
     if is_win then
         if base_dir ~= "" then
@@ -175,6 +182,9 @@ local function load_lib()
             source_dir .. "/../rust-core/target/debug/libdither_core.so",
             source_dir .. "/libdither_core.so",
             "./rust-core/target/release/libdither_core.so",
+            "/app/lib/ditherall/libdither_core.so",
+            "/usr/lib64/ditherall/libdither_core.so",
+            "/usr/lib/ditherall/libdither_core.so",
             "/app/lib/undithered/libdither_core.so",
             "/app/lib/libdither_core.so",
             "/usr/lib64/undithered/libdither_core.so",
@@ -339,6 +349,58 @@ local function normalize_glitch_group(g)
     end
 end
 
+local function normalize_response_curve(rc)
+    if type(rc) ~= "table" then return end
+    if type(rc.knots) == "table" then json.array(rc.knots) end
+end
+
+local function normalize_field_bindings(list)
+    if type(list) ~= "table" then return end
+    json.array(list)
+    for _, fb in ipairs(list) do
+        if type(fb) == "table" then
+            if type(fb.response_curve) == "table" then
+                normalize_response_curve(fb.response_curve)
+            end
+            if type(fb.target_ref) == "table" and type(fb.target_ref.subobject) == "table" then
+                json.array(fb.target_ref.subobject)
+            end
+        end
+    end
+end
+
+local function normalize_modulation_studio(ms)
+    if type(ms) ~= "table" then return end
+    if type(ms.carriers) == "table" then
+        json.array(ms.carriers)
+        for _, c in ipairs(ms.carriers) do
+            if type(c) == "table" then
+                if type(c.color_srgb) == "table" then json.array(c.color_srgb) end
+                if type(c.response_curve) == "table" then normalize_response_curve(c.response_curve) end
+            end
+        end
+    end
+    if type(ms.macros) == "table" then
+        json.array(ms.macros)
+        for _, m in ipairs(ms.macros) do
+            if type(m) == "table" and type(m.targets) == "table" then
+                json.array(m.targets)
+                for _, t in ipairs(m.targets) do
+                    if type(t) == "table" then
+                        if type(t.curve) == "table" then normalize_response_curve(t.curve) end
+                        if type(t.target) == "table" and type(t.target.subobject) == "table" then
+                            json.array(t.target.subobject)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if type(ms.routes) == "table" then normalize_field_bindings(ms.routes) end
+    if type(ms.sampling) == "table" then json.object(ms.sampling) end
+    if type(ms.glare) == "table" then json.object(ms.glare) end
+end
+
 local function normalize_transition(tr)
     if type(tr) ~= "table" then return end
     if type(tr.color) == "table" then json.array(tr.color) end
@@ -346,7 +408,7 @@ local function normalize_transition(tr)
 end
 
 -- Belt-and-suspenders guard: guarantee every EffectLayer's typed map/array fields
--- (`params`, `string_params`, `field_bindings`, `glitch_group`) serialize with exact JSON shape (QA-002 / G-013).
+-- (`params`, `string_params`, `field_bindings`, `glitch_group`, `modulation_studio`) serialize with exact JSON shape (QA-002 / G-013 / CC-10).
 local function normalize_effect_list(list)
     if type(list) ~= "table" then return end
     for _, l in ipairs(list) do
@@ -355,7 +417,7 @@ local function normalize_effect_list(list)
             if type(l.string_params) == "table" then json.object(l.string_params) end
             if type(l.keyframes) == "table" then json.array(l.keyframes) end
             if type(l.gradient) == "table" then json.array(l.gradient) end
-            if type(l.field_bindings) == "table" then json.array(l.field_bindings) end
+            if type(l.field_bindings) == "table" then normalize_field_bindings(l.field_bindings) end
             if type(l.animated_channels) == "table" then
                 json.array(l.animated_channels)
                 for _, ch in ipairs(l.animated_channels) do
@@ -364,6 +426,9 @@ local function normalize_effect_list(list)
             end
             if type(l.glitch_group) == "table" then
                 normalize_glitch_group(l.glitch_group)
+            end
+            if type(l.modulation_studio) == "table" then
+                normalize_modulation_studio(l.modulation_studio)
             end
         end
     end
@@ -375,8 +440,13 @@ local function normalize_image_layers(layers)
     for _, il in ipairs(layers) do
         if type(il) == "table" then
             normalize_effect_list(il.effects)
-            if type(il.content) == "table" and il.content.type == "group" and type(il.content.children) == "table" then
-                normalize_image_layers(il.content.children)
+            if type(il.content) == "table" then
+                if il.content.type == "group" and type(il.content.children) == "table" then
+                    normalize_image_layers(il.content.children)
+                elseif il.content.type == "generator" then
+                    if type(il.content.params) == "table" then json.object(il.content.params) end
+                    if type(il.content.string_params) == "table" then json.object(il.content.string_params) end
+                end
             end
         end
     end
@@ -402,6 +472,12 @@ local function normalize_nle_shapes(nle)
                             normalize_effect_list(c.effects)
                             if type(c.transition_in) == "table" then
                                 normalize_transition(c.transition_in)
+                            end
+                            if type(c.generator_params) == "table" then json.object(c.generator_params) end
+                            if type(c.generator_string_params) == "table" then json.object(c.generator_string_params) end
+                            if type(c.content) == "table" then
+                                if type(c.content.params) == "table" then json.object(c.content.params) end
+                                if type(c.content.string_params) == "table" then json.object(c.content.string_params) end
                             end
                         end
                     end
@@ -436,13 +512,16 @@ local function normalize_preset_shapes(preset)
                 if type(l.string_params) == "table" then json.object(l.string_params) end
                 if type(l.keyframes) == "table" then json.array(l.keyframes) end
                 if type(l.gradient) == "table" then json.array(l.gradient) end
-                if type(l.field_bindings) == "table" then json.array(l.field_bindings) end
+                if type(l.field_bindings) == "table" then normalize_field_bindings(l.field_bindings) end
                 if type(l.animated_channels) == "table" then
                     json.array(l.animated_channels)
                     for _, ch in ipairs(l.animated_channels) do normalize_channel(ch) end
                 end
                 if type(l.glitch_group) == "table" then
                     normalize_glitch_group(l.glitch_group)
+                end
+                if type(l.modulation_studio) == "table" then
+                    normalize_modulation_studio(l.modulation_studio)
                 end
             end
         end
@@ -1120,6 +1199,13 @@ function Bridge:export_image_spec(spec_tbl)
     return take_json(C.ds_export_image_spec_json(self.ptr, payload))
 end
 
+function Bridge:inspect_color_systems(r, g, b)
+    local rr = math.max(0, math.min(255, math.floor((tonumber(r) or 0) + 0.5)))
+    local gg = math.max(0, math.min(255, math.floor((tonumber(g) or 0) + 0.5)))
+    local bb = math.max(0, math.min(255, math.floor((tonumber(b) or 0) + 0.5)))
+    return take_json(C.ds_inspect_color_systems_json(rr, gg, bb))
+end
+
 function Bridge:render_source_preview(source_key, frame_idx, w, h, rev_key)
     w = math.max(16, math.min(2048, math.floor(tonumber(w) or 480)))
     h = math.max(16, math.min(2048, math.floor(tonumber(h) or 270)))
@@ -1245,6 +1331,35 @@ function Bridge:glitch_command(cmd_tbl)
     return res
 end
 
+local READONLY_EM_OPS = {
+    list_presets = true,
+    get_settings = true,
+    get_telemetry = true,
+    benchmark = true,
+    render_frame_png = true,
+}
+
+function Bridge:em_command(cmd)
+    if type(cmd) ~= "table" then
+        return { ok = false, error = "Invalid Electronic Material command payload" }
+    end
+    local payload, enc_err = safe_encode_obj(cmd)
+    if not payload then
+        return { ok = false, error = "EM command encode error: " .. tostring(enc_err) }
+    end
+    local ok_sym, ptr = pcall(function()
+        return C.ds_em_command_json(self.ptr, payload)
+    end)
+    if not ok_sym then
+        return { ok = false, error = "EM backend symbol unavailable: " .. tostring(ptr) }
+    end
+    local res = take_json(ptr)
+    if res and res.ok and not READONLY_EM_OPS[cmd.op] then
+        self:sync_textures()
+    end
+    return res
+end
+
 function Bridge:cache_next_frame(range_start, range_end)
     local ok, ret = pcall(function()
         return C.ds_cache_next_frame(self.ptr, math.max(0, math.floor(range_start or 0)), math.max(0, math.floor(range_end or 0)))
@@ -1258,6 +1373,48 @@ end
 
 function Bridge:export_diagnostics()
     return take_json(C.ds_export_diagnostics_json(self.ptr))
+end
+
+function Bridge:updater_command(cmd)
+    local payload, enc_err = safe_encode_obj(cmd or { op = "status" })
+    if not payload then
+        return { ok = false, error = "Updater encode error: " .. tostring(enc_err) }
+    end
+    local ok_sym, ptr = pcall(function()
+        return C.ds_updater_command_json(self.ptr, payload)
+    end)
+    if not ok_sym then
+        return { ok = false, error = "Updater backend symbol unavailable: " .. tostring(ptr) }
+    end
+    return take_json(ptr) or { ok = false, error = "Empty updater response" }
+end
+
+local READONLY_MS_OPS = {
+    list_presets = true,
+    get_preset = true,
+    benchmark = true,
+    render_png = true,
+}
+
+function Bridge:modulation_studio_command(cmd)
+    if type(cmd) ~= "table" then
+        return { ok = false, error = "Invalid Modulation Studio command payload" }
+    end
+    local payload, enc_err = safe_encode_obj(cmd)
+    if not payload then
+        return { ok = false, error = "Modulation Studio encode error: " .. tostring(enc_err) }
+    end
+    local ok_sym, ptr = pcall(function()
+        return C.ds_modulation_studio_command_json(self.ptr, payload)
+    end)
+    if not ok_sym then
+        return { ok = false, error = "Modulation Studio backend symbol unavailable: " .. tostring(ptr) }
+    end
+    local res = take_json(ptr)
+    if res and res.ok and not READONLY_MS_OPS[cmd.op] then
+        self:sync_textures()
+    end
+    return res
 end
 
 return Bridge

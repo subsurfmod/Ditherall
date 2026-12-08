@@ -24,6 +24,9 @@ pub enum ExportProfileId {
     WebH264,
     High444H264,
     PixelPerfectMasterFfv1,
+    Ffv1AlphaMkv,
+    WebmVp9Alpha,
+    Prores4444Alpha,
     PngSequence,
     GifLoop,
     WebpLoop,
@@ -34,7 +37,9 @@ impl ExportProfileId {
     pub fn default_extension(self) -> &'static str {
         match self {
             ExportProfileId::WebH264 | ExportProfileId::High444H264 => "mp4",
-            ExportProfileId::PixelPerfectMasterFfv1 => "mkv",
+            ExportProfileId::PixelPerfectMasterFfv1 | ExportProfileId::Ffv1AlphaMkv => "mkv",
+            ExportProfileId::WebmVp9Alpha => "webm",
+            ExportProfileId::Prores4444Alpha => "mov",
             ExportProfileId::PngSequence => "png",
             ExportProfileId::GifLoop => "gif",
             ExportProfileId::WebpLoop => "webp",
@@ -46,12 +51,36 @@ impl ExportProfileId {
         !matches!(self, ExportProfileId::AudioWavOnly)
     }
 
+    pub fn supports_alpha(self) -> bool {
+        matches!(
+            self,
+            ExportProfileId::WebmVp9Alpha
+                | ExportProfileId::Prores4444Alpha
+                | ExportProfileId::Ffv1AlphaMkv
+                | ExportProfileId::PngSequence
+                | ExportProfileId::WebpLoop
+                | ExportProfileId::GifLoop
+        )
+    }
+
+    pub fn is_alpha_dedicated(self) -> bool {
+        matches!(
+            self,
+            ExportProfileId::WebmVp9Alpha
+                | ExportProfileId::Prores4444Alpha
+                | ExportProfileId::Ffv1AlphaMkv
+        )
+    }
+
     pub fn is_frame_exact(self) -> bool {
         matches!(
             self,
             ExportProfileId::WebH264
                 | ExportProfileId::High444H264
                 | ExportProfileId::PixelPerfectMasterFfv1
+                | ExportProfileId::Ffv1AlphaMkv
+                | ExportProfileId::WebmVp9Alpha
+                | ExportProfileId::Prores4444Alpha
                 | ExportProfileId::PngSequence
         )
     }
@@ -91,6 +120,30 @@ pub fn builtin_export_profiles() -> Vec<ExportProfileSpec> {
             description: "Bit-exact lossless RGB master archive + PCM audio".into(),
             extension: "mkv".into(),
             pix_fmt: "bgr0".into(),
+            lossless: true,
+        },
+        ExportProfileSpec {
+            id: ExportProfileId::WebmVp9Alpha,
+            label: "WebM VP9 + Alpha (Transparent)".into(),
+            description: "Web-ready transparent video (VP9 yuva420p) + Opus audio".into(),
+            extension: "webm".into(),
+            pix_fmt: "yuva420p".into(),
+            lossless: false,
+        },
+        ExportProfileSpec {
+            id: ExportProfileId::Prores4444Alpha,
+            label: "ProRes 4444 + Alpha (.mov)".into(),
+            description: "Broadcast 10-bit editing master with full straight alpha + PCM audio".into(),
+            extension: "mov".into(),
+            pix_fmt: "yuva444p10le".into(),
+            lossless: false,
+        },
+        ExportProfileSpec {
+            id: ExportProfileId::Ffv1AlphaMkv,
+            label: "FFV1 Lossless + Alpha (.mkv)".into(),
+            description: "Bit-exact lossless RGBA archive preserving full alpha + PCM audio".into(),
+            extension: "mkv".into(),
+            pix_fmt: "bgra".into(),
             lossless: true,
         },
         ExportProfileSpec {
@@ -473,6 +526,14 @@ pub fn verify_export_with_ffprobe_expected(path: &str, expect_audio: bool) -> Ex
                 has_video = true;
                 video_codec = s.get("codec_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 pix_fmt = s.get("pix_fmt").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let alpha_tag = s
+                    .get("tags")
+                    .and_then(|t| t.get("alpha_mode"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if alpha_tag == "1" && pix_fmt == "yuv420p" {
+                    pix_fmt = "yuva420p".to_string();
+                }
                 width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 frame_count = s
@@ -728,6 +789,8 @@ pub struct ExportJobSummary {
     pub elapsed_sec: f32,
     pub error: Option<String>,
     pub verification: Option<ExportVerification>,
+    #[serde(default)]
+    pub transparent_background: bool,
 }
 
 fn default_fit_mode_eq() -> String {
@@ -904,6 +967,8 @@ impl ExportQueue {
             elapsed_sec: 0.0,
             error: None,
             verification: None,
+            transparent_background: profile.is_alpha_dedicated()
+                || (profile.supports_alpha() && nle.transparent_stage),
         };
         self.jobs.push(QueuedJob {
             summary,
@@ -1040,6 +1105,9 @@ impl ExportQueue {
                                     ExportProfileId::WebH264
                                         | ExportProfileId::High444H264
                                         | ExportProfileId::PixelPerfectMasterFfv1
+                                        | ExportProfileId::Ffv1AlphaMkv
+                                        | ExportProfileId::WebmVp9Alpha
+                                        | ExportProfileId::Prores4444Alpha
                                 )
                                 && !job.nle_snapshot.effective_audio_tracks().is_empty()
                                 && job.nle_snapshot.effective_audio_tracks().iter().any(|t| {
@@ -1292,6 +1360,9 @@ impl ExportQueue {
                 ExportProfileId::PngSequence => "png_seq",
                 ExportProfileId::GifLoop => "gif",
                 ExportProfileId::WebpLoop => "webp",
+                ExportProfileId::WebmVp9Alpha => "webm_vp9_alpha",
+                ExportProfileId::Prores4444Alpha => "mov_prores_4444",
+                ExportProfileId::Ffv1AlphaMkv => "mkv_ffv1_alpha",
                 ExportProfileId::High444H264 => "mp4_x264_444",
                 ExportProfileId::PixelPerfectMasterFfv1 => "mkv_ffv1",
                 _ => {
@@ -1302,6 +1373,8 @@ impl ExportQueue {
                     }
                 }
             };
+            let transparent_bg = job.summary.profile.is_alpha_dedicated()
+                || (job.summary.transparent_background && job.summary.profile.supports_alpha());
             let opts = VideoExportOptions {
                 output_path: encode_dest,
                 format: fmt.to_string(),
@@ -1315,6 +1388,7 @@ impl ExportQueue {
                 export_fps: job.summary.fps,
                 fit_mode: job.summary.fit_mode.clone(),
                 sampling: job.summary.sampling.clone(),
+                transparent_background: transparent_bg,
             };
             let handle = spawn_nle_video_render(
                 job.nle_snapshot.clone(),
@@ -1333,6 +1407,12 @@ impl ExportQueue {
                 "precomp" => "precomp".into(),
                 _ => "sequence".into(),
             };
+        }
+    }
+
+    pub fn set_job_transparent_background(&mut self, job_id: u64, enabled: bool) {
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.summary.job_id == job_id) {
+            j.summary.transparent_background = enabled || j.summary.profile.is_alpha_dedicated();
         }
     }
 
@@ -1525,6 +1605,143 @@ mod tests {
         let fail_sum = queue.summaries().into_iter().find(|s| s.job_id == jid_fail).unwrap();
         assert_eq!(fail_sum.status, ExportJobStatus::Failed);
         assert_eq!(std::fs::read(&target_mkv).unwrap(), precious_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_image_auto_enables_alpha_stage_and_exports_true_alpha() {
+        let dir = std::env::temp_dir().join(format!("undithered_alpha_exp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Create a 64x64 RGBA PNG: transparent corners [0,0,0,0], opaque crimson square in center [220,40,60,255]
+        let src_png = dir.join("subject_no_bg.png");
+        let mut im = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 0]));
+        for y in 16..48 {
+            for x in 16..48 {
+                im.put_pixel(x, y, image::Rgba([220, 40, 60, 255]));
+            }
+        }
+        im.save(&src_png).unwrap();
+
+        // Adding a transparent PNG to an empty timeline must auto-enable `transparent_stage`!
+        let mut proj = NleProject::default();
+        let mut vc = HashMap::new();
+        let mut ic = HashMap::new();
+        proj.add_clip_from_path(0, src_png.to_str().unwrap(), 0, &mut vc, &mut ic).unwrap();
+        assert!(proj.transparent_stage, "Transparent PNG must auto-enable transparent_stage");
+
+        // 1. PNG Sequence RGBA must preserve exact alpha=0 corners & alpha=255 center
+        let png_dir = dir.join("seq_rgba");
+        let opts_png = VideoExportOptions {
+            output_path: png_dir.display().to_string(),
+            format: "png_seq".into(),
+            start_frame: 0,
+            end_frame: 3,
+            keep_audio: false,
+            export_width: 64,
+            export_height: 64,
+            export_fps: 30.0,
+            transparent_background: true,
+            ..VideoExportOptions::default()
+        };
+        crate::video::render_nle_video_sync(
+            &proj, &RenderConfig::default(), &opts_png, None,
+            &AtomicBool::new(false), &std::sync::atomic::AtomicU32::new(0), &std::sync::atomic::AtomicU32::new(0),
+        ).unwrap();
+        let decoded = image::open(png_dir.join("frame_000000.png")).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(2, 2).0[3], 0, "Exported PNG corner must be transparent (alpha=0)");
+        assert_eq!(decoded.get_pixel(32, 32).0[3], 255, "Exported PNG subject center must be opaque");
+
+        // 2. WebM VP9 + Alpha (`yuva420p`)
+        let webm_path = dir.join("alpha_vp9.webm");
+        let opts_webm = VideoExportOptions {
+            output_path: webm_path.display().to_string(),
+            format: "webm_vp9_alpha".into(),
+            crf: 28,
+            start_frame: 0,
+            end_frame: 3,
+            keep_audio: false,
+            export_width: 64,
+            export_height: 64,
+            export_fps: 30.0,
+            transparent_background: true,
+            ..VideoExportOptions::default()
+        };
+        crate::video::render_nle_video_sync(
+            &proj, &RenderConfig::default(), &opts_webm, None,
+            &AtomicBool::new(false), &std::sync::atomic::AtomicU32::new(0), &std::sync::atomic::AtomicU32::new(0),
+        ).unwrap();
+        let ver_webm = verify_export_against_spec(webm_path.to_str().unwrap(), ExportProfileId::WebmVp9Alpha, 64, 64, 3, false);
+        assert!(ver_webm.verified, "WebM VP9 Alpha verification failed: {:?}", ver_webm);
+        assert_eq!(ver_webm.pix_fmt, "yuva420p");
+
+        // 3. ProRes 4444 + Alpha (`yuva444p10le`)
+        let mov_path = dir.join("alpha_prores4444.mov");
+        let opts_mov = VideoExportOptions {
+            output_path: mov_path.display().to_string(),
+            format: "mov_prores_4444".into(),
+            start_frame: 0,
+            end_frame: 3,
+            keep_audio: false,
+            export_width: 64,
+            export_height: 64,
+            export_fps: 30.0,
+            transparent_background: true,
+            ..VideoExportOptions::default()
+        };
+        crate::video::render_nle_video_sync(
+            &proj, &RenderConfig::default(), &opts_mov, None,
+            &AtomicBool::new(false), &std::sync::atomic::AtomicU32::new(0), &std::sync::atomic::AtomicU32::new(0),
+        ).unwrap();
+        let ver_mov = verify_export_against_spec(mov_path.to_str().unwrap(), ExportProfileId::Prores4444Alpha, 64, 64, 3, false);
+        assert!(ver_mov.verified, "ProRes 4444 Alpha verification failed: {:?}", ver_mov);
+        assert!(ver_mov.pix_fmt.starts_with("yuva444p"), "Expected yuva444p* ProRes 4444 alpha, got {}", ver_mov.pix_fmt);
+
+        // 4. FFV1 Lossless + Alpha (`bgra`)
+        let mkv_path = dir.join("alpha_ffv1.mkv");
+        let opts_mkv = VideoExportOptions {
+            output_path: mkv_path.display().to_string(),
+            format: "mkv_ffv1_alpha".into(),
+            start_frame: 0,
+            end_frame: 3,
+            keep_audio: false,
+            export_width: 64,
+            export_height: 64,
+            export_fps: 30.0,
+            transparent_background: true,
+            ..VideoExportOptions::default()
+        };
+        crate::video::render_nle_video_sync(
+            &proj, &RenderConfig::default(), &opts_mkv, None,
+            &AtomicBool::new(false), &std::sync::atomic::AtomicU32::new(0), &std::sync::atomic::AtomicU32::new(0),
+        ).unwrap();
+        let ver_mkv = verify_export_against_spec(mkv_path.to_str().unwrap(), ExportProfileId::Ffv1AlphaMkv, 64, 64, 3, false);
+        assert!(ver_mkv.verified, "FFV1 Alpha verification failed: {:?}", ver_mkv);
+        assert_eq!(ver_mkv.pix_fmt, "bgra");
+
+        // 5. Animated WebP with Alpha (VP8X alpha flag)
+        let webp_path = dir.join("alpha_loop.webp");
+        let opts_webp = VideoExportOptions {
+            output_path: webp_path.display().to_string(),
+            format: "webp".into(),
+            start_frame: 0,
+            end_frame: 3,
+            keep_audio: false,
+            export_width: 64,
+            export_height: 64,
+            export_fps: 30.0,
+            transparent_background: true,
+            ..VideoExportOptions::default()
+        };
+        crate::video::render_nle_video_sync(
+            &proj, &RenderConfig::default(), &opts_webp, None,
+            &AtomicBool::new(false), &std::sync::atomic::AtomicU32::new(0), &std::sync::atomic::AtomicU32::new(0),
+        ).unwrap();
+        let ver_webp = verify_export_against_spec(webp_path.to_str().unwrap(), ExportProfileId::WebpLoop, 64, 64, 3, false);
+        assert!(ver_webp.verified, "WebP Alpha verification failed: {:?}", ver_webp);
+        assert_eq!(ver_webp.pix_fmt, "yuva420p");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

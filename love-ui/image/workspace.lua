@@ -66,28 +66,6 @@ ImageWS._vp_rect = nil
 ImageWS._img_w = 0
 ImageWS._img_h = 0
 
--- Cached subtle dark checkerboard pattern for transparent artwork (UX-15)
-local checker_img = nil
-local checker_quad = nil
-local function get_checkerboard()
-    if checker_img then return checker_img, checker_quad end
-    local tile = 16
-    local half = 8
-    local data = love.image.newImageData(tile, tile)
-    for py = 0, tile - 1 do
-        for px = 0, tile - 1 do
-            local a = (math.floor(px / half) + math.floor(py / half)) % 2 == 0
-            local v = a and 0.125 or 0.175
-            data:setPixel(px, py, v, v, v + 0.012, 1.0)
-        end
-    end
-    checker_img = love.graphics.newImage(data)
-    checker_img:setWrap("repeat", "repeat")
-    checker_img:setFilter("nearest", "nearest")
-    checker_quad = love.graphics.newQuad(0, 0, tile, tile, tile, tile)
-    return checker_img, checker_quad
-end
-
 local function clamp(v, lo, hi)
     if hi < lo then return lo end
     if v < lo then return lo end
@@ -1423,11 +1401,8 @@ function ImageWS.draw(x, y, w, h, state, dispatch)
 
             UI.push_clip(vx, vy, vw, vh)
 
-            -- UX-15: Real alternating subtle dark checkerboard behind transparent artwork!
-            local cb_img, cb_quad = get_checkerboard()
-            cb_quad:setViewport(0, 0, math.max(1, dw), math.max(1, dh))
-            love.graphics.setColor(1, 1, 1, 1)
-            love.graphics.draw(cb_img, cb_quad, dx, dy)
+            -- UX-15: Crisp preference-aware studio transparency checkerboard behind artwork without background!
+            UI.draw_checkerboard(dx, dy, dw, dh, state.prefs)
 
             if ImageWS.compare_variant == "split" and orig_img then
                 local sx = math.floor(dx + dw * ImageWS.compare_split)

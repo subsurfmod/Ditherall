@@ -27,6 +27,7 @@ Deliver._last_single_pc_id = nil
 Deliver.crf = 18
 Deliver.keep_audio = true
 Deliver.use_work_area = false
+Deliver.transparent_bg = false
 Deliver.res_preset = "native" -- "native" | "4k" | "1440p" | "1080p" | "720p" | "480p" | "vert_1080" | "square_1080" | "half" | "double" | "custom"
 Deliver.custom_w = 1920
 Deliver.custom_h = 1080
@@ -48,30 +49,54 @@ Deliver.queue_filter = "all" -- "all" | "active" | "failed" | "done"
 Deliver.selected_job_id = nil
 Deliver._copied_until = 0
 
+local ALPHA_PROFILES = {
+    webm_vp9_alpha = true,
+    prores_4444_alpha = true,
+    ffv1_alpha_mkv = true,
+    png_sequence = true,
+    webp_loop = true,
+    gif_loop = true,
+}
+
+local ALPHA_DEDICATED_PROFILES = {
+    webm_vp9_alpha = true,
+    prores_4444_alpha = true,
+    ffv1_alpha_mkv = true,
+}
+
 local LOOP_PROFILES = {
-    { value = "gif_loop",     label = "Animated GIF",    ext = "gif" },
-    { value = "webp_loop",    label = "Animated WebP",   ext = "webp" },
-    { value = "web_h264",     label = "MP4 H.264 Loop",  ext = "mp4" },
-    { value = "high444_h264", label = "MP4 4:4:4 Sharp", ext = "mp4" },
-    { value = "png_sequence", label = "PNG Seq (0..N-1)",ext = "png" },
+    { value = "gif_loop",          label = "Animated GIF (Alpha)", ext = "gif" },
+    { value = "webp_loop",         label = "Animated WebP (Alpha)",ext = "webp" },
+    { value = "webm_vp9_alpha",    label = "WebM VP9 + Alpha",     ext = "webm" },
+    { value = "prores_4444_alpha", label = "ProRes 4444 + Alpha",  ext = "mov" },
+    { value = "ffv1_alpha_mkv",    label = "FFV1 Lossless + Alpha",ext = "mkv" },
+    { value = "png_sequence",      label = "PNG Seq RGBA (0..N-1)",ext = "png" },
+    { value = "web_h264",          label = "MP4 H.264 Loop",       ext = "mp4" },
+    { value = "high444_h264",      label = "MP4 4:4:4 Sharp",      ext = "mp4" },
 }
 
 local VID_PROFILES = {
-    { value = "web_h264",                  label = "Web H.264 (4:2:0)",  ext = "mp4" },
-    { value = "high444_h264",              label = "Sharp Lines (4:4:4)",ext = "mp4" },
-    { value = "pixel_perfect_master_ffv1", label = "FFV1 Lossless MKV",  ext = "mkv" },
-    { value = "png_sequence",              label = "PNG Sequence RGBA",  ext = "png" },
-    { value = "audio_wav_only",            label = "Audio Mixdown WAV",  ext = "wav" },
+    { value = "web_h264",                  label = "Web H.264 (4:2:0)",     ext = "mp4" },
+    { value = "high444_h264",              label = "Sharp Lines (4:4:4)",   ext = "mp4" },
+    { value = "webm_vp9_alpha",            label = "WebM VP9 + Alpha",      ext = "webm" },
+    { value = "prores_4444_alpha",         label = "ProRes 4444 + Alpha",   ext = "mov" },
+    { value = "ffv1_alpha_mkv",            label = "FFV1 Lossless + Alpha", ext = "mkv" },
+    { value = "pixel_perfect_master_ffv1", label = "FFV1 Lossless MKV",     ext = "mkv" },
+    { value = "png_sequence",              label = "PNG Sequence RGBA",     ext = "png" },
+    { value = "audio_wav_only",            label = "Audio Mixdown WAV",     ext = "wav" },
 }
 
 local PRECOMP_PROFILES = {
-    { value = "web_h264",                  label = "Web H.264 (4:2:0)",  ext = "mp4" },
-    { value = "high444_h264",              label = "Sharp Lines (4:4:4)",ext = "mp4" },
-    { value = "pixel_perfect_master_ffv1", label = "FFV1 Lossless MKV",  ext = "mkv" },
-    { value = "png_sequence",              label = "PNG Sequence RGBA",  ext = "png" },
-    { value = "gif_loop",                  label = "Animated GIF",       ext = "gif" },
-    { value = "webp_loop",                 label = "Animated WebP",      ext = "webp" },
-    { value = "audio_wav_only",            label = "Audio Mixdown WAV",  ext = "wav" },
+    { value = "web_h264",                  label = "Web H.264 (4:2:0)",     ext = "mp4" },
+    { value = "high444_h264",              label = "Sharp Lines (4:4:4)",   ext = "mp4" },
+    { value = "webm_vp9_alpha",            label = "WebM VP9 + Alpha",      ext = "webm" },
+    { value = "prores_4444_alpha",         label = "ProRes 4444 + Alpha",   ext = "mov" },
+    { value = "ffv1_alpha_mkv",            label = "FFV1 Lossless + Alpha", ext = "mkv" },
+    { value = "pixel_perfect_master_ffv1", label = "FFV1 Lossless MKV",     ext = "mkv" },
+    { value = "png_sequence",              label = "PNG Sequence RGBA",     ext = "png" },
+    { value = "gif_loop",                  label = "Animated GIF (Alpha)",  ext = "gif" },
+    { value = "webp_loop",                 label = "Animated WebP (Alpha)", ext = "webp" },
+    { value = "audio_wav_only",            label = "Audio Mixdown WAV",     ext = "wav" },
 }
 
 local function precomp_clip_dur(c)
@@ -273,14 +298,18 @@ end
 
 local PROFILE_CHROMA_NOTE = {
     png                       = "RGBA Lossless · Full alpha preserved (unless flattened)",
-    jpeg                      = "YUV 4:2:0 Lossy · Flattened matte, fine 1px dither may soften",
-    webp                      = "WebP Lossy/Lossless · Supports alpha channel",
-    gif_loop                  = "PAL8 256-color palette · Animated loop",
-    webp_loop                 = "YUVA 4:2:0 · High-color animated WebP loop",
-    web_h264                  = "H.264 yuv420p (4:2:0) · Subsampled chroma (fine 1px dither may soften)",
-    high444_h264              = "H.264 yuv444p (4:4:4) · Full chroma resolution for crisp 1px lines",
+    webp                      = "WebP RGBA · Supports full straight alpha transparency",
+    tiff                      = "TIFF RGBA Lossless · Full alpha channel preserved",
+    jpeg                      = "YUV 4:2:0 Lossy · Flattened matte, no transparency",
+    gif_loop                  = "PAL8 256-color palette · Supports transparent background",
+    webp_loop                 = "YUVA 4:2:0 · High-color animated WebP with alpha",
+    webm_vp9_alpha            = "VP9 yuva420p (.webm) · Web-ready transparent video + Opus audio",
+    prores_4444_alpha         = "ProRes 4444 yuva444p10le (.mov) · 10-bit alpha broadcast master",
+    ffv1_alpha_mkv            = "FFV1 BGRA (.mkv) · Bit-exact lossless RGBA archive with alpha",
+    web_h264                  = "H.264 yuv420p (4:2:0) · Opaque (use WebM VP9/ProRes 4444 for alpha)",
+    high444_h264              = "H.264 yuv444p (4:4:4) · Full chroma crisp lines (opaque)",
     pixel_perfect_master_ffv1 = "FFV1 BGR0 Bit-Exact Lossless · Zero chroma subsampling",
-    png_sequence              = "PNG RGBA Sequence · Bit-exact lossless per frame",
+    png_sequence              = "PNG RGBA Sequence · Bit-exact lossless per frame with alpha",
     audio_wav_only            = "PCM S16LE 48 kHz Stereo · Lossless audio mixdown",
 }
 
@@ -334,6 +363,9 @@ function Deliver.show(state)
     Deliver.spec_scroll = 0
     Deliver.queue_scroll = 0
     Deliver.detail_scroll = 0
+    local is_tr = (state.nle and state.nle.transparent_stage == true)
+        or (state.nle and state.nle.image_doc and state.nle.image_doc.background_rgba and (state.nle.image_doc.background_rgba[4] or 0) == 0)
+    Deliver.transparent_bg = (is_tr == true)
     if state.workspace_tab == "video" and state.nle and state.nle.tracks then
         local has_clips = false
         for _, tr in ipairs(state.nle.tracks) do
@@ -368,19 +400,67 @@ function Deliver.close()
     Deliver.open = false
 end
 
+local function build_pipeline_summary(state, preserves_alpha)
+    local gi = state and state.gpu_info or {}
+    local st = state and state.status or {}
+    local backend
+    if gi.active_backend == "gpu" then
+        local api = tostring(gi.active_api or "Vulkan")
+        backend = "GPU " .. api
+    else
+        backend = "CPU Deterministic"
+    end
+    local precision = "8-bit RGBA"
+    if st.src_is_hdr == true then
+        precision = "Linear f32 HDR"
+    elseif (tonumber(st.src_bit_depth) or 8) >= 16 then
+        precision = "16-bit"
+    else
+        -- Check if an HDR-capable linear effect (ModulationStudio / SpectralPhosphor / ElectronicMaterial / Bloom) is active
+        local nle = state and state.nle
+        local has_hdr_fx = false
+        local function scan_hdr(list)
+            for _, fx in ipairs(list or {}) do
+                if type(fx) == "table" and fx.enabled ~= false then
+                    if fx.kind == "ModulationStudio" or fx.kind == "SpectralPhosphor" or fx.kind == "ElectronicMaterial" then
+                        has_hdr_fx = true
+                        return
+                    end
+                end
+            end
+        end
+        if nle then
+            scan_hdr(nle.effect_layers)
+            scan_hdr(nle.image_effect_layers)
+            if not has_hdr_fx and nle.image_doc then
+                scan_hdr(nle.image_doc.master_fx)
+                for _, l in ipairs(nle.image_doc.layers or {}) do
+                    if not has_hdr_fx then scan_hdr(l.effects) end
+                end
+            end
+        end
+        if has_hdr_fx then
+            precision = "Linear f32 HDR"
+        end
+    end
+    local alpha_txt = preserves_alpha and "Straight RGBA Alpha" or "Flattened Opaque"
+    return backend .. " · " .. precision .. " · " .. alpha_txt
+end
+
 local function draw_preflight_summary(x, y, w, info)
     local f = UI.fonts.xs
     love.graphics.setFont(f)
     local lh = f:getHeight() + 3
 
     local rows = {
-        { k = "Source: ",   v = info.source,  col = UI.theme.text },
-        { k = "Output: ",   v = info.output,  col = UI.theme.accent or UI.theme.text },
-        { k = "Range: ",    v = info.range,   col = UI.theme.text },
-        { k = "Frames: ",   v = info.frames,  col = UI.theme.text },
-        { k = "Format: ",   v = info.chroma,  col = info.chroma_warn and UI.theme.warn or UI.theme.text_dim },
-        { k = "Media: ",    v = info.media,   col = info.media_err and UI.theme.danger or UI.theme.accent },
-        { k = "Loop Cert: ",v = info.loop,    col = info.loop_col or UI.theme.text_dim },
+        { k = "Source: ",   v = info.source,   col = UI.theme.text },
+        { k = "Output: ",   v = info.output,   col = UI.theme.accent or UI.theme.text },
+        { k = "Range: ",    v = info.range,    col = UI.theme.text },
+        { k = "Frames: ",   v = info.frames,   col = UI.theme.text },
+        { k = "Format: ",   v = info.chroma,   col = info.chroma_warn and UI.theme.warn or UI.theme.text_dim },
+        { k = "Pipeline: ", v = info.pipeline, col = info.pipeline_col or UI.theme.accent or UI.theme.text_dim },
+        { k = "Media: ",    v = info.media,    col = info.media_err and UI.theme.danger or UI.theme.accent },
+        { k = "Loop Cert: ",v = info.loop,     col = info.loop_col or UI.theme.text_dim },
     }
     if info.flash and info.flash ~= "" then
         rows[#rows + 1] = { k = "Flash QA: ", v = info.flash, col = info.flash_col or UI.theme.text_dim }
@@ -447,7 +527,7 @@ function Deliver.draw(W, H, state, dispatch)
         and string.format("Pre-Comps (%d)", #all_precomps)
         or "Pre-Comps"
     local mode_tabs = {
-        { id = "image",   label = (mw < 690) and "Still Image" or "Image Still (PNG / JPEG / WebP)" },
+        { id = "image",   label = (mw < 690) and "Still Image" or "Image Still (PNG / WebP / TIFF)" },
         { id = "loop",    label = (mw < 690) and "Seamless Loop" or "Seamless Loop (0..N-1)" },
         { id = "video",   label = (mw < 690) and "Video Sequence" or "Video Sequence (Multi-Track)" },
         { id = "precomp", label = pc_tab_lbl },
@@ -517,8 +597,9 @@ function Deliver.draw(W, H, state, dispatch)
     if Deliver.mode == "image" then
         local v, ch, hh = UI.switcher("del_ifmt", "Still Image Format", {
             { value = "png",  label = "PNG (Alpha)" },
-            { value = "jpeg", label = "JPEG (Flattened)" },
-            { value = "webp", label = "WebP" },
+            { value = "webp", label = "WebP (Alpha)" },
+            { value = "tiff", label = "TIFF (Alpha)" },
+            { value = "jpeg", label = "JPEG (Matte)" },
         }, Deliver.img_fmt, lx, ly, lw)
         if ch then Deliver.img_fmt = v end
         ly = ly + hh + 6
@@ -528,7 +609,7 @@ function Deliver.draw(W, H, state, dispatch)
             if qch then Deliver.img_quality = math.floor(qv) end
             ly = ly + qhh + 6
         end
-        if Deliver.img_fmt == "jpeg" or Deliver.img_fmt == "png" then
+        if Deliver.img_fmt == "jpeg" or Deliver.img_fmt == "png" or Deliver.img_fmt == "webp" or Deliver.img_fmt == "tiff" then
             local fv, fch, fhh = UI.toggle("del_flat", "Flatten Transparency onto Matte BG", Deliver.img_flatten or Deliver.img_fmt == "jpeg", lx, ly, lw)
             if fch and Deliver.img_fmt ~= "jpeg" then Deliver.img_flatten = fv end
             ly = ly + fhh + 4
@@ -559,6 +640,8 @@ function Deliver.draw(W, H, state, dispatch)
         preflight.frames = "1 still frame"
         preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.img_fmt] or Deliver.img_fmt:upper()
         preflight.chroma_warn = (Deliver.img_fmt == "jpeg")
+        local img_alpha = not (Deliver.img_flatten or Deliver.img_fmt == "jpeg")
+        preflight.pipeline = build_pipeline_summary(state, img_alpha)
 
         ly = ly + 4
         ly = ly + draw_preflight_summary(lx, ly, lw, preflight) + 10
@@ -595,7 +678,7 @@ function Deliver.draw(W, H, state, dispatch)
         if sv_ch then Deliver.svg_mode = sv_m end
         ly = ly + sv_h + 4
 
-        local title_stem = ((state.status and state.status.title) or "undithered"):gsub("[^%w%-%_]", "_")
+        local title_stem = ((state.status and state.status.title) or "ditherall"):gsub("[^%w%-%_]", "_")
         local stack_exp = (lw < 300)
         local half_bw = math.floor((lw - 6) * 0.5)
         local svg_w = stack_exp and lw or half_bw
@@ -721,9 +804,23 @@ function Deliver.draw(W, H, state, dispatch)
         ly = ly + 30
 
     elseif Deliver.mode == "loop" then
-        local v, ch, hh = UI.switcher("del_lprof", "Loop Delivery Format", LOOP_PROFILES, Deliver.loop_profile, lx, ly, lw)
-        if ch then Deliver.loop_profile = v end
+        local v, ch, hh = UI.select_list("del_lprof", "Loop Delivery Format", LOOP_PROFILES, Deliver.loop_profile, lx, ly, lw)
+        if ch then
+            Deliver.loop_profile = v
+            if ALPHA_DEDICATED_PROFILES[v] then Deliver.transparent_bg = true end
+        end
         ly = ly + hh + 6
+
+        local l_can_alpha = ALPHA_PROFILES[Deliver.loop_profile] == true
+        local l_alpha_val = ALPHA_DEDICATED_PROFILES[Deliver.loop_profile] or (Deliver.transparent_bg and l_can_alpha)
+        local ltv, ltch, lth = UI.toggle("del_lalpha", "Transparent Background (Preserve Alpha)", l_alpha_val, lx, ly, lw)
+        if ltch then
+            Deliver.transparent_bg = ltv
+            if ltv and not l_can_alpha then
+                Deliver.loop_profile = "webm_vp9_alpha"
+            end
+        end
+        ly = ly + lth + 4
 
         local cv, cch, chh = UI.slider("del_lcrf", "Quality (CRF — lower is sharper)", Deliver.crf, 8, 32, lx, ly, lw, { int = true, default = 18 })
         if cch then Deliver.crf = math.floor(cv) end
@@ -789,6 +886,8 @@ function Deliver.draw(W, H, state, dispatch)
         preflight.frames = string.format("%d frames", est_f)
         preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.loop_profile] or Deliver.loop_profile
         preflight.chroma_warn = (Deliver.loop_profile == "web_h264")
+        local loop_alpha = ALPHA_DEDICATED_PROFILES[Deliver.loop_profile] or (Deliver.transparent_bg and ALPHA_PROFILES[Deliver.loop_profile] == true)
+        preflight.pipeline = build_pipeline_summary(state, loop_alpha)
         preflight.loop = loop_cert
         preflight.loop_col = loop_col
 
@@ -807,6 +906,7 @@ function Deliver.draw(W, H, state, dispatch)
                 end_frame = ef,
                 fps = comp_fps,
                 keep_audio = false,
+                transparent_background = ALPHA_DEDICATED_PROFILES[Deliver.loop_profile] or (Deliver.transparent_bg and ALPHA_PROFILES[Deliver.loop_profile] == true),
             })
         end
         ly = ly + 38
@@ -890,11 +990,27 @@ function Deliver.draw(W, H, state, dispatch)
             end
 
             -- Full Export Controls for single or batch Pre-Comp render
-            local pprof, pch, phh = UI.switcher("del_pc_prof", "Output Format / Profile", PRECOMP_PROFILES, Deliver.precomp_profile, lx, ly, lw)
-            if pch then Deliver.precomp_profile = pprof end
+            local pprof, pch, phh = UI.select_list("del_pc_prof", "Output Format / Profile", PRECOMP_PROFILES, Deliver.precomp_profile, lx, ly, lw)
+            if pch then
+                Deliver.precomp_profile = pprof
+                if ALPHA_DEDICATED_PROFILES[pprof] then Deliver.transparent_bg = true end
+            end
             ly = ly + phh + 6
 
-            if Deliver.precomp_profile == "web_h264" or Deliver.precomp_profile == "high444_h264" or Deliver.precomp_profile == "webp_loop" then
+            if Deliver.precomp_profile ~= "audio_wav_only" then
+                local pc_can_alpha = ALPHA_PROFILES[Deliver.precomp_profile] == true
+                local pc_alpha_val = ALPHA_DEDICATED_PROFILES[Deliver.precomp_profile] or (Deliver.transparent_bg and pc_can_alpha)
+                local ptv, ptch, pth = UI.toggle("del_pc_alpha", "Transparent Background (Preserve Alpha)", pc_alpha_val, lx, ly, lw)
+                if ptch then
+                    Deliver.transparent_bg = ptv
+                    if ptv and not pc_can_alpha then
+                        Deliver.precomp_profile = "webm_vp9_alpha"
+                    end
+                end
+                ly = ly + pth + 4
+            end
+
+            if Deliver.precomp_profile == "web_h264" or Deliver.precomp_profile == "high444_h264" or Deliver.precomp_profile == "webp_loop" or Deliver.precomp_profile == "webm_vp9_alpha" then
                 local cv, cch, chh = UI.slider("del_pc_crf", "Encoder Quality (CRF — lower is sharper)", Deliver.crf, 8, 34, lx, ly, lw, { int = true, default = 18 })
                 if cch then Deliver.crf = math.floor(cv) end
                 ly = ly + chh + 6
@@ -1002,6 +1118,8 @@ function Deliver.draw(W, H, state, dispatch)
                 or string.format("%dx%d · %s", out_w, out_h, scale_desc)
             preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.precomp_profile] or Deliver.precomp_profile
             preflight.chroma_warn = (Deliver.precomp_profile == "web_h264")
+            local pc_alpha = ALPHA_DEDICATED_PROFILES[Deliver.precomp_profile] or (Deliver.transparent_bg and ALPHA_PROFILES[Deliver.precomp_profile] == true)
+            preflight.pipeline = build_pipeline_summary(state, pc_alpha)
             preflight.loop = "Isolated Pre-Comp (Self-Contained)"
             preflight.loop_col = UI.theme.accent
 
@@ -1047,17 +1165,34 @@ function Deliver.draw(W, H, state, dispatch)
                     fps = eff_fps,
                     keep_audio = Deliver.precomp_keep_audio or is_audio_only,
                     hardware_encoder = Deliver.precomp_hw or "auto",
+                    transparent_background = ALPHA_DEDICATED_PROFILES[Deliver.precomp_profile] or (Deliver.transparent_bg and ALPHA_PROFILES[Deliver.precomp_profile] == true),
                 })
             end
             ly = ly + 38
         end
 
     else -- "video"
-        local v, ch, hh = UI.switcher("del_vprof", "Video Delivery Profile", VID_PROFILES, Deliver.vid_profile, lx, ly, lw)
-        if ch then Deliver.vid_profile = v end
+        local v, ch, hh = UI.select_list("del_vprof", "Video Delivery Profile", VID_PROFILES, Deliver.vid_profile, lx, ly, lw)
+        if ch then
+            Deliver.vid_profile = v
+            if ALPHA_DEDICATED_PROFILES[v] then Deliver.transparent_bg = true end
+        end
         ly = ly + hh + 6
 
-        if Deliver.vid_profile == "web_h264" or Deliver.vid_profile == "high444_h264" then
+        if Deliver.vid_profile ~= "audio_wav_only" then
+            local v_can_alpha = ALPHA_PROFILES[Deliver.vid_profile] == true
+            local v_alpha_val = ALPHA_DEDICATED_PROFILES[Deliver.vid_profile] or (Deliver.transparent_bg and v_can_alpha)
+            local vtv, vtch, vth = UI.toggle("del_valpha", "Transparent Background (Preserve Alpha)", v_alpha_val, lx, ly, lw)
+            if vtch then
+                Deliver.transparent_bg = vtv
+                if vtv and not v_can_alpha then
+                    Deliver.vid_profile = "webm_vp9_alpha"
+                end
+            end
+            ly = ly + vth + 4
+        end
+
+        if Deliver.vid_profile == "web_h264" or Deliver.vid_profile == "high444_h264" or Deliver.vid_profile == "webm_vp9_alpha" then
             local cv, cch, chh = UI.slider("del_vcrf", "Encoder Quality (CRF)", Deliver.crf, 8, 34, lx, ly, lw, { int = true, default = 18 })
             if cch then Deliver.crf = math.floor(cv) end
             ly = ly + chh + 6
@@ -1166,6 +1301,8 @@ function Deliver.draw(W, H, state, dispatch)
         preflight.frames = string.format("%d frames", est_f)
         preflight.chroma = PROFILE_CHROMA_NOTE[Deliver.vid_profile] or Deliver.vid_profile
         preflight.chroma_warn = (Deliver.vid_profile == "web_h264")
+        local vid_alpha = ALPHA_DEDICATED_PROFILES[Deliver.vid_profile] or (Deliver.transparent_bg and ALPHA_PROFILES[Deliver.vid_profile] == true)
+        preflight.pipeline = build_pipeline_summary(state, vid_alpha)
         if rep then
             preflight.loop = tostring(rep.certification or "unknown"):upper()
             preflight.loop_col = (rep.certification == "exact_seamless") and UI.theme.accent or UI.theme.warn
@@ -1186,6 +1323,7 @@ function Deliver.draw(W, H, state, dispatch)
                 end_frame = ef,
                 fps = seq_fps,
                 keep_audio = Deliver.keep_audio,
+                transparent_background = ALPHA_DEDICATED_PROFILES[Deliver.vid_profile] or (Deliver.transparent_bg and ALPHA_PROFILES[Deliver.vid_profile] == true),
             })
         end
         ly = ly + 38

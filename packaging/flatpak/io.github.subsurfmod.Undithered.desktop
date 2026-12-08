@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Undithered Studio
+Name=Ditherall
 GenericName=Dithering and Signal FX Studio
-Comment=GPU-accelerated dithering, spectral phosphor, and video FX studio
+Comment=GPU-accelerated dithering, Modulation Studio, 33 Color Systems, true-alpha compositing, and video FX studio
 Exec=undithered %F
 Icon=io.github.subsurfmod.Undithered
 Terminal=false

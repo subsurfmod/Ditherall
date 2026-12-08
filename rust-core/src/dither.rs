@@ -650,9 +650,55 @@ fn dither_ordered_parallel(
     out
 }
 
-/// Spatial field-modulated dithering (SYN-003 / R03 & R04).
+/// Validate a custom error-diffusion kernel for strict causal ordering and finite weights (`CC-18` / `CC-T38`).
+///
+/// Every tap `(dx, dy, weight)` must point strictly ahead of the current pixel in the active `ScanOrder`:
+/// - `LeftToRight` / `Serpentine`: `dy > 0 || (dy == 0 && dx > 0)` (serpentine mirrors `dx` on odd rows)
+/// - `RightToLeft`: `dy > 0 || (dy == 0 && dx < 0)`
+/// - `Column`: `dx > 0 || (dx == 0 && dy > 0)`
+pub fn validate_causal_diffusion_kernel(
+    weights: &[(i32, i32, f32)],
+    scan_order: crate::config::ScanOrder,
+) -> Result<(), String> {
+    if weights.is_empty() {
+        return Err("Diffusion kernel must contain at least one tap".into());
+    }
+    let mut sum_abs = 0.0f32;
+    for &(dx, dy, weight) in weights {
+        if !weight.is_finite() {
+            return Err(format!(
+                "Diffusion tap ({dx}, {dy}) has non-finite weight"
+            ));
+        }
+        if dx == 0 && dy == 0 {
+            return Err(
+                "Diffusion kernel cannot reference current pixel (0, 0)".into(),
+            );
+        }
+        let is_causal = match scan_order {
+            crate::config::ScanOrder::LeftToRight | crate::config::ScanOrder::Serpentine => {
+                dy > 0 || (dy == 0 && dx > 0)
+            }
+            crate::config::ScanOrder::RightToLeft => dy > 0 || (dy == 0 && dx < 0),
+            crate::config::ScanOrder::Column => dx > 0 || (dx == 0 && dy > 0),
+        };
+        if !is_causal {
+            return Err(format!(
+                "Non-causal diffusion tap ({dx}, {dy}) for scan order {scan_order:?}"
+            ));
+        }
+        sum_abs += weight.abs();
+    }
+    if !sum_abs.is_finite() || sum_abs <= 1e-6 {
+        return Err("Diffusion kernel weights must have finite non-zero magnitude".into());
+    }
+    Ok(())
+}
+
+/// Spatial field-modulated dithering (SYN-003 / R03 & R04 / CC-18).
 /// - When no active `"spread"` / `"threshold_bias"` binding exists (or strength == 0), delegates
 ///   directly to `apply_dithering_with_ctx` for exact identity (`R03`) and zero overhead.
+/// - Evaluates stacked `ParamRouteStack` bindings in exact serialized order per pixel (`CC-18`).
 /// - For ordered / halftone / threshold algorithms, evaluates `spread` and `threshold_bias` per pixel
 ///   using the exact same kernel as `dither_ordered_parallel` so a constant field is bit-identical
 ///   to scalar uniform dithering (`R04`).
@@ -669,12 +715,25 @@ pub fn apply_dithering_with_fields(
     bindings: &[crate::signal::FieldBinding],
     sources: Option<&crate::signal::FieldSourceMap<'_>>,
 ) -> Vec<u8> {
-    let spread_map = crate::signal::resolve_param_field(bindings, "spread", src_rgba, w, h, sources)
-        .or_else(|| crate::signal::resolve_param_field(bindings, "spread_mul", src_rgba, w, h, sources));
-    let bias_map = crate::signal::resolve_param_field(bindings, "threshold_bias", src_rgba, w, h, sources)
-        .or_else(|| crate::signal::resolve_param_field(bindings, "bias_add", src_rgba, w, h, sources));
+    let spread_stack =
+        crate::signal::resolve_param_field_stack(bindings, "spread", src_rgba, w, h, sources);
+    let spread_mul_stack =
+        crate::signal::resolve_param_field_stack(bindings, "spread_mul", src_rgba, w, h, sources);
+    let bias_stack = crate::signal::resolve_param_field_stack(
+        bindings,
+        "threshold_bias",
+        src_rgba,
+        w,
+        h,
+        sources,
+    );
+    let bias_add_stack =
+        crate::signal::resolve_param_field_stack(bindings, "bias_add", src_rgba, w, h, sources);
 
-    if spread_map.is_none() && bias_map.is_none() {
+    let has_spread = !spread_stack.is_empty() || !spread_mul_stack.is_empty();
+    let has_bias = !bias_stack.is_empty() || !bias_add_stack.is_empty();
+
+    if !has_spread && !has_bias {
         return apply_dithering_with_ctx(src_rgba, w, h, cfg, palette, ctx, custom_pattern, temporal_state);
     }
 
@@ -707,21 +766,22 @@ pub fn apply_dithering_with_fields(
         let mut mod_buf = src_rgba.to_vec();
         mod_buf.par_chunks_exact_mut(row_bytes).enumerate().for_each(|(y, row)| {
             for x in 0..wi {
-                let local_bias = if let Some((ref bf, bb)) = bias_map {
-                    crate::signal::evaluate_field_binding(
-                        0.0,
-                        bf.sample_aligned(x as u32, y as u32, w, h, bb.address),
-                        bb,
-                    )
-                } else {
-                    0.0
-                };
-                let local_spread_delta = if let Some((ref sf, sb)) = spread_map {
-                    let s_eff = crate::signal::evaluate_field_binding(
-                        cfg.spread,
-                        sf.sample_aligned(x as u32, y as u32, w, h, sb.address),
-                        sb,
-                    );
+                let mut local_bias = 0.0f32;
+                if !bias_stack.is_empty() {
+                    local_bias += bias_stack.evaluate_at(0.0, x as u32, y as u32, w, h);
+                }
+                if !bias_add_stack.is_empty() {
+                    local_bias += bias_add_stack.evaluate_at(0.0, x as u32, y as u32, w, h);
+                }
+                let local_spread_delta = if has_spread {
+                    let mut s_eff = if !spread_stack.is_empty() {
+                        spread_stack.evaluate_at(cfg.spread, x as u32, y as u32, w, h)
+                    } else {
+                        cfg.spread
+                    };
+                    if !spread_mul_stack.is_empty() {
+                        s_eff *= spread_mul_stack.evaluate_at(1.0, x as u32, y as u32, w, h);
+                    }
                     let t = sample_threshold(x as i32, y as i32, cfg, frame_idx, custom_pattern);
                     (t - 0.5) * (s_eff - cfg.spread)
                 } else {
@@ -749,26 +809,25 @@ pub fn apply_dithering_with_fields(
         .for_each(|(y, dst_row)| {
             let src_row = &src_rgba[y * row_bytes..(y + 1) * row_bytes];
             for x in 0..w as usize {
-                let local_spread = if let Some((ref sf, sb)) = spread_map {
-                    let raw = sf.sample_aligned(x as u32, y as u32, w, h, sb.address);
-                    if sb.param_id == "spread_mul" {
-                        (cfg.spread * crate::signal::evaluate_field_binding(1.0, raw, sb)).clamp(0.0, 2.5)
-                    } else {
-                        crate::signal::evaluate_field_binding(cfg.spread, raw, sb).clamp(0.0, 2.5)
-                    }
+                let mut local_spread = if !spread_stack.is_empty() {
+                    spread_stack.evaluate_at(cfg.spread, x as u32, y as u32, w, h)
                 } else {
                     cfg.spread
                 };
-                let local_bias = if let Some((ref bf, bb)) = bias_map {
-                    let raw = bf.sample_aligned(x as u32, y as u32, w, h, bb.address);
-                    if bb.param_id == "bias_add" {
-                        (cfg.threshold_bias + crate::signal::evaluate_field_binding(0.0, raw, bb)).clamp(-1.0, 1.0)
-                    } else {
-                        crate::signal::evaluate_field_binding(cfg.threshold_bias, raw, bb).clamp(-1.0, 1.0)
-                    }
+                if !spread_mul_stack.is_empty() {
+                    local_spread *= spread_mul_stack.evaluate_at(1.0, x as u32, y as u32, w, h);
+                }
+                let local_spread = local_spread.clamp(0.0, 2.5);
+
+                let mut local_bias = if !bias_stack.is_empty() {
+                    bias_stack.evaluate_at(cfg.threshold_bias, x as u32, y as u32, w, h)
                 } else {
                     cfg.threshold_bias
                 };
+                if !bias_add_stack.is_empty() {
+                    local_bias += bias_add_stack.evaluate_at(0.0, x as u32, y as u32, w, h);
+                }
+                let local_bias = local_bias.clamp(-1.0, 1.0);
 
                 let o = x * 4;
                 let rgb = [

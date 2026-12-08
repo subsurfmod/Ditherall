@@ -1,4 +1,4 @@
--- Undithered Studio v0.4 — Modular Desktop Creative Suite
+-- Ditherall v3.2.0 — Modular Desktop Creative Suite
 -- Workspaces: HOME (Welcome) | IMAGE (3-Pane Layers) | VIDEO (Kdenlive NLE) | MOTION (AE Comps & Curves) | PRESETS
 -- Authoritative Rust Core via LuaJIT FFI (`libdither_core.so`) + `.dith` v3 atomic persistence & recovery.
 
@@ -18,6 +18,7 @@ local Inspector       = require("widgets.inspector")
 local GlitchInspector = require("widgets.glitch_inspector")
 local SchemaInsp      = require("lib.inspector")
 local Popovers    = require("widgets.popovers")
+local ModulationPopover = require("widgets.modulation_popover")
 local Labs        = require("widgets.studio_labs")
 local ImageWS     = require("image.workspace")
 local VideoWS     = require("editor.workspace")
@@ -73,6 +74,13 @@ local state = {
     toast_err         = false,
     toast_timer       = 0.0,
     allow_quit_now    = false,
+
+    -- Automatic compiled-release updater (silent startup check + top-bar only when available)
+    updater           = nil,
+    updater_modal_open = false,
+    updater_poll_accum = 0.0,
+    updater_manual_check = false,
+    updater_last_phase = "idle",
 }
 
 local function notify(msg, is_err)
@@ -92,7 +100,7 @@ local function refresh_state(skip_nle)
     state.export_queue = state.bridge:get_export_queue() or {}
     local t = (state.status.title or "Untitled")
     local dirty_s = state.status.dirty and " *" or ""
-    love.window.setTitle("Undithered Studio — " .. t .. dirty_s)
+    love.window.setTitle("Ditherall — " .. t .. dirty_s)
 end
 
 local function refresh_home_lists()
@@ -727,7 +735,7 @@ local function do_save_project(force_as, after_cb)
     local path = (not force_as) and state.status and state.status.project_path or ""
     if path == "" then
         local def_name = ((state.status and state.status.title) or "Untitled") .. ".dith"
-        local picked, err = Dialogs.save_file("Save Undithered Project", def_name, "Undithered Project", "*.dith")
+        local picked, err = Dialogs.save_file("Save Ditherall Project", def_name, "Ditherall Project", "*.dith")
         if err then
             UI.show_error_dialog("Save Dialog Failed", err, { retry_action = force_as and "project.save_as" or "project.save" })
             return
@@ -822,7 +830,7 @@ dispatch = function(action, payload)
         end)
     elseif action == "project.open" then
         Modals.request_dirty_guard(is_dirty, "Opening another project will close the current project.", function()
-            local path, err = Dialogs.open_file("Open Undithered Project", "Undithered Projects", "*.dith *.undither")
+            local path, err = Dialogs.open_file("Open Ditherall Project", "Ditherall Projects", "*.dith *.undither")
             if err then UI.show_error_dialog("Open Project Failed", err, { retry_action = "project.open" })
             elseif path then do_open_project_path(path) end
         end)
@@ -1663,6 +1671,7 @@ dispatch = function(action, payload)
 
     -- Legacy/Menu Effect Add Wrappers (routed cleanly through explicit target validation!)
     elseif action == "fx.add_kind" or action == "fx.add_dither" or action == "fx.add_spectral"
+        or action == "fx.add_modulation_studio"
         or action == "fx.add_advanced_glitch"
         or action == "fx.add_rutt_etra" or action == "fx.add_crt" or action == "fx.add_vhs_overlay"
         or action == "fx.add_screen_shake" or action == "fx.add_bloom" or action == "fx.add_grain"
@@ -1678,6 +1687,7 @@ dispatch = function(action, payload)
         if action == "fx.add_dither_algo" then kind, algo_id = "Dither", payload
         elseif action == "fx.add_spectral" then kind, algo_id = "Dither", "SpectralPhosphor"
         elseif action == "fx.add_dither" then kind, algo_id = "Dither", "Bayer4"
+        elseif action == "fx.add_modulation_studio" then kind = "ModulationStudio"
         elseif action == "fx.add_advanced_glitch" then kind = "AdvancedGlitch"
         elseif action == "fx.add_rutt_etra" then kind = "RuttEtra"
         elseif action == "fx.add_crt" then kind = "CrtScanlines"
@@ -1770,6 +1780,81 @@ dispatch = function(action, payload)
             end
         elseif res and (res.error or res.message) then
             notify(tostring(res.error or res.message), true)
+        end
+        return res
+    elseif action == "em.create_composition" and type(payload) == "table" then
+        local open_vid = payload.open_in_video ~= false
+        local res = state.bridge:em_command({
+            op = "create_composition",
+            preset_id = payload.preset_id or "electronic_material.spectral_orb.v1",
+            open_in_video = open_vid,
+            add_to_video = payload.add_to_video ~= false,
+        })
+        if res and res.ok then
+            state.playing = false
+            local init_f = tonumber(res.initial_preview_frame) or 165
+            state.current_frame = init_f
+            state.has_user_media = true
+            switch_workspace(open_vid and "video" or "image", true)
+            if res.layer_id then ImageWS.selected_layer_id = res.layer_id end
+            if res.clip_id then KTimeline.selected_clip_id = res.clip_id end
+            if res.effect_id then
+                Inspector.selected_fx_id = res.effect_id
+                if Inspector.expanded then Inspector.expanded[res.effect_id] = true end
+            end
+            state.bridge:seek_video_frame(init_f)
+            refresh_state(true)
+            notify("Created " .. tostring(res.display_name or res.preset_id) .. " (" .. tostring(res.duration_frames or 576) .. "f, paused @" .. tostring(init_f) .. "f)")
+        else
+            notify(tostring(res and (res.error or res.message) or "Failed to create Electronic Material composition"), true)
+        end
+        return res
+    elseif action == "em.apply_preset" and type(payload) == "table" then
+        local res = state.bridge:em_command({
+            op = "apply_preset",
+            comp_id = payload.comp_id,
+            scope = payload.scope,
+            owner_id = payload.owner_id or 0,
+            effect_id = payload.effect_id,
+            preset_id = payload.preset_id,
+        })
+        if res and res.ok then
+            refresh_state(false)
+            notify("Applied Electronic Material preset: " .. tostring(payload.preset_id or ""))
+        else
+            notify(tostring(res and (res.error or res.message) or "Failed to apply Electronic Material preset"), true)
+        end
+        return res
+    elseif action == "em.make_variation" and type(payload) == "table" then
+        local res = state.bridge:em_command({
+            op = "make_variation",
+            comp_id = payload.comp_id,
+            scope = payload.scope,
+            owner_id = payload.owner_id or 0,
+            effect_id = payload.effect_id,
+        })
+        if res and res.ok then
+            refresh_state(false)
+            notify("Electronic Material seed variation -> " .. tostring(res.seed or ""))
+        else
+            notify(tostring(res and (res.error or res.message) or "Failed to generate variation"), true)
+        end
+        return res
+    elseif action == "em.freeze_frame" and type(payload) == "table" then
+        local res = state.bridge:em_command({
+            op = "freeze_frame",
+            comp_id = payload.comp_id,
+            scope = payload.scope,
+            owner_id = payload.owner_id or 0,
+            effect_id = payload.effect_id,
+            frame = payload.frame,
+        })
+        if res and res.ok then
+            refresh_state(false)
+            local f = tonumber(res.freeze_frame) or -1
+            notify(f >= 0 and ("Froze Electronic Material at frame " .. tostring(f)) or "Unfroze Electronic Material (live timeline)")
+        else
+            notify(tostring(res and (res.error or res.message) or "Failed to freeze frame"), true)
         end
         return res
     elseif action == "fx.reveal_in_inspector" and type(payload) == "table" then
@@ -3487,6 +3572,50 @@ dispatch = function(action, payload)
         switch_workspace("image", true)
         notify("Loaded Studio Sample Pattern")
 
+    -- Automatic Compiled-Release Updater
+    elseif action == "updater.open" then
+        if state.bridge and state.bridge.updater_command then
+            local r = state.bridge:updater_command({ op = "status" })
+            if r and r.status then state.updater = r.status end
+        end
+        state.updater_modal_open = true
+    elseif action == "updater.close" then
+        state.updater_modal_open = false
+    elseif action == "updater.check" then
+        if state.bridge and state.bridge.updater_command then
+            local opts = type(payload) == "table" and payload or {}
+            local silent = opts.silent == true
+            state.updater_manual_check = not silent
+            local r = state.bridge:updater_command({
+                op = "check",
+                silent = silent,
+                include_prerelease = opts.include_prerelease,
+            })
+            if r and r.status then state.updater = r.status end
+            if not silent then notify("Checking GitHub Releases for updates…") end
+        end
+    elseif action == "updater.install" then
+        if state.bridge and state.bridge.updater_command then
+            local r = state.bridge:updater_command({ op = "install" })
+            if r and r.status then state.updater = r.status end
+            if r and r.ok then
+                notify("Downloading and verifying compiled update…")
+            else
+                notify(tostring(r and r.error or "Failed to start update install"), true)
+            end
+        end
+    elseif action == "updater.dismiss" then
+        if state.bridge and state.bridge.updater_command then
+            local r = state.bridge:updater_command({ op = "dismiss" })
+            if r and r.status then state.updater = r.status end
+        end
+        state.updater_modal_open = false
+    elseif action == "updater.open_release" then
+        local url = state.updater and state.updater.release_url
+        if url and url ~= "" and love.system and love.system.openURL then
+            love.system.openURL(url)
+        end
+
     -- Preferences (PREF-01: never mutates open project!)
     elseif action == "prefs.open" then
         if state.bridge and state.bridge.get_gpu_info then
@@ -3536,7 +3665,7 @@ dispatch = function(action, payload)
         local mb = ((r and tonumber(r.freed_bytes)) or 0) / (1024 * 1024)
         notify(string.format("Purged %s cache (freed %.1f MB)", which:upper(), mb))
     elseif action == "prefs.export_json" then
-        local outp, err = Dialogs.save_file("Export Preferences JSON", "undithered_preferences.json", "JSON", "*.json")
+        local outp, err = Dialogs.save_file("Export Preferences JSON", "ditherall_preferences.json", "JSON", "*.json")
         if err then
             notify(err, true)
         elseif outp and state.bridge then
@@ -3638,7 +3767,16 @@ dispatch = function(action, payload)
             end
         end
     elseif action == "delivery.enqueue_video" and payload then
-        local ext_map = { gif_loop = "gif", webp_loop = "webp", png_sequence = "png", pixel_perfect_master_ffv1 = "mkv", audio_wav_only = "wav" }
+        local ext_map = {
+            gif_loop = "gif",
+            webp_loop = "webp",
+            webm_vp9_alpha = "webm",
+            prores_4444_alpha = "mov",
+            ffv1_alpha_mkv = "mkv",
+            png_sequence = "png",
+            pixel_perfect_master_ffv1 = "mkv",
+            audio_wav_only = "wav",
+        }
         local ext = ext_map[payload.profile] or "mp4"
         local def = ((state.status and state.status.title) or "render") .. "." .. ext
         local path, err = Dialogs.save_file("Choose Export Output File", def, ext:upper() .. " File", "*." .. ext)
@@ -3660,7 +3798,16 @@ dispatch = function(action, payload)
             end
         end
     elseif action == "delivery.enqueue_precomps" and type(payload) == "table" and type(payload.items) == "table" and #payload.items > 0 then
-        local ext_map = { gif_loop = "gif", webp_loop = "webp", png_sequence = "png", pixel_perfect_master_ffv1 = "mkv", audio_wav_only = "wav" }
+        local ext_map = {
+            gif_loop = "gif",
+            webp_loop = "webp",
+            webm_vp9_alpha = "webm",
+            prores_4444_alpha = "mov",
+            ffv1_alpha_mkv = "mkv",
+            png_sequence = "png",
+            pixel_perfect_master_ffv1 = "mkv",
+            audio_wav_only = "wav",
+        }
         local ext = ext_map[payload.profile] or "mp4"
         local is_png_seq = (payload.profile == "png_sequence")
         local hw_enc = payload.hardware_encoder
@@ -3705,6 +3852,7 @@ dispatch = function(action, payload)
                     fps = payload.fps or 0,
                     keep_audio = payload.keep_audio == true,
                     hardware_encoder = hw_enc,
+                    transparent_background = payload.transparent_background == true,
                 })
                 if jid and jid > 0 then
                     Deliver.selected_job_id = jid
@@ -3749,6 +3897,7 @@ dispatch = function(action, payload)
                         fps = payload.fps or 0,
                         keep_audio = payload.keep_audio == true,
                         hardware_encoder = hw_enc,
+                        transparent_background = payload.transparent_background == true,
                     })
                     if jid and jid > 0 then
                         queued_ids[#queued_ids + 1] = jid
@@ -3900,7 +4049,19 @@ function love.load(args)
     refresh_state(false)
     refresh_home_lists()
 
-    -- Optional CLI file open (`undithered file.dith` or `undithered photo.jpg`)
+    -- Silent background check for compiled updates on startup (honors Preferences -> General -> Software Updates)
+    if state.bridge and state.bridge.updater_command then
+        local auto_upd = not (state.prefs and state.prefs.general and state.prefs.general.auto_check_updates == false)
+        if auto_upd then
+            local r = state.bridge:updater_command({ op = "check", silent = true })
+            if r and r.status then state.updater = r.status end
+        else
+            local r = state.bridge:updater_command({ op = "status" })
+            if r and r.status then state.updater = r.status end
+        end
+    end
+
+    -- Optional CLI file open (`ditherall file.dith` or `ditherall photo.jpg`)
     local arg_path = nil
     for _, a in ipairs(args or {}) do
         if type(a) == "string" and a ~= "" and not a:match("^%-") and a ~= "." then
@@ -3932,6 +4093,38 @@ function love.update(dt)
     if state.toast_timer > 0 then
         state.toast_timer = math.max(0, state.toast_timer - dt)
         if state.toast_timer == 0 then state.toast_msg = nil end
+    end
+
+    -- Poll background Auto-Updater status cleanly while active (silent unless manual check / install finished)
+    if state.bridge and state.bridge.updater_command and state.updater then
+        local ph = state.updater.phase
+        if ph == "checking" or ph == "downloading" or ph == "verifying" or ph == "installing" then
+            state.updater_poll_accum = (state.updater_poll_accum or 0) + dt
+            if state.updater_poll_accum >= 0.45 then
+                state.updater_poll_accum = 0
+                local r = state.bridge:updater_command({ op = "status" })
+                if r and r.status then
+                    local prev_ph = state.updater_last_phase
+                    state.updater = r.status
+                    local cur_ph = r.status.phase
+                    state.updater_last_phase = cur_ph
+                    if cur_ph ~= prev_ph then
+                        if cur_ph == "installed_restart_required" then
+                            notify("Update v" .. tostring(r.status.latest_version or "") .. " installed! Restart Ditherall to use it.")
+                        elseif cur_ph == "error" and (state.updater_manual_check or prev_ph == "downloading" or prev_ph == "verifying" or prev_ph == "installing") then
+                            notify(tostring(r.status.message or "Update failed"), true)
+                            state.updater_manual_check = false
+                        elseif cur_ph == "up_to_date" and state.updater_manual_check then
+                            notify(tostring(r.status.message or "Up to date"))
+                            state.updater_manual_check = false
+                        elseif cur_ph == "available" and state.updater_manual_check then
+                            notify("Update available: v" .. tostring(r.status.latest_version or ""))
+                            state.updater_manual_check = false
+                        end
+                    end
+                end
+            end
+        end
     end
 
     -- Active RAM Preview Frame Cache: buffers ahead in Video mode when idle (configurable edit cooldown) or auto-buffering
@@ -4099,18 +4292,22 @@ function love.draw()
 
     -- Topmost Modal & Popover Input Stack Isolation (UX-38, UX-45, FU-08)
     -- Only the SINGLE topmost active layer receives live pointer events; lower layers draw passively!
-    local err_open   = UI.is_error_modal_open()
-    local pop_open   = Popovers.is_open()
-    local pal_open   = Actions.palette_open
-    local menu_open  = (Actions.open_menu ~= nil)
-    local mod_open   = Modals.is_blocking()
-    local prefs_open = PrefsDialog.open
-    local del_open   = Deliver.open
-    local labs_open  = Labs.open
+    local err_open     = UI.is_error_modal_open()
+    local mod_pop_open = ModulationPopover.is_open()
+    local pop_open     = Popovers.is_open()
+    local pal_open     = Actions.palette_open
+    local menu_open    = (Actions.open_menu ~= nil)
+    local mod_open     = Modals.is_blocking()
+    local upd_open     = (state.updater_modal_open == true)
+    local prefs_open   = PrefsDialog.open
+    local del_open     = Deliver.open
+    local labs_open    = Labs.open
     local top_layer = err_open and "error"
+        or (mod_pop_open and "mod_popover")
         or (pop_open and "popover")
         or (pal_open and "palette")
         or (menu_open and "menu")
+        or (upd_open and "updater")
         or (mod_open and "modals")
         or (prefs_open and "prefs")
         or (labs_open and "labs")
@@ -4183,11 +4380,111 @@ function love.draw()
     set_pointer_live(top_layer == "modals")
     Modals.draw(W, H, state, dispatch)
 
+    -- Software Updater Modal (dark monospace archival card, opened from top-bar Update CTA or Preferences)
+    if state.updater_modal_open then
+        set_pointer_live(top_layer == "updater")
+        UI.set_color(0, 0, 0, 0.65)
+        love.graphics.rectangle("fill", 0, 0, W, H)
+        local mw = math.min(540, W - 40)
+        local mh = math.min(420, H - 60)
+        local mx = math.floor((W - mw) * 0.5)
+        local my = math.floor((H - mh) * 0.5)
+        UI.set_color(UI.theme.panel)
+        love.graphics.rectangle("fill", mx, my, mw, mh)
+        UI.solid_rect_outline(mx, my, mw, mh, UI.theme.border_strong)
+
+        local upd = state.updater or {}
+        local ph = tostring(upd.phase or "idle")
+        local pad = 16
+        local cx, cy, cw = mx + pad, my + pad, mw - pad * 2
+        love.graphics.setFont(UI.fonts.sm)
+        UI.set_color(UI.theme.accent or UI.theme.text)
+        local title_txt = (ph == "installed_restart_required")
+            and ("UPDATE INSTALLED — v" .. tostring(upd.latest_version or ""))
+            or (upd.update_available and ("SOFTWARE UPDATE AVAILABLE — v" .. tostring(upd.latest_version or "")) or "SOFTWARE UPDATES")
+        love.graphics.print(UI.truncate(UI.fonts.sm, title_txt, cw - 30), cx, cy)
+        if UI.button("upd_modal_x", "×", mx + mw - 32, my + 10, 22, 22, { ghost = true, font = UI.fonts.sm, align = "center" }) then
+            dispatch("updater.close")
+        end
+        cy = cy + 24
+        UI.dotted_hline(cx, cy, cw)
+        cy = cy + 12
+
+        love.graphics.setFont(UI.fonts.xs)
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.print(string.format("Current: v%s   →   Latest: %s   ·   Method: %s",
+            tostring(upd.current_version or "3.2.0"),
+            (upd.latest_version and upd.latest_version ~= "") and ("v" .. tostring(upd.latest_version)) or "—",
+            tostring(upd.install_method or "auto")), cx, cy)
+        cy = cy + 18
+        if upd.asset_name and upd.asset_name ~= "" then
+            local mb = (tonumber(upd.asset_size) or 0) / (1024 * 1024)
+            UI.set_color(UI.theme.text_muted)
+            love.graphics.print(UI.truncate(UI.fonts.xs, string.format("Package: %s (%.1f MB) · SHA-256 verified", tostring(upd.asset_name), mb), cw), cx, cy)
+            cy = cy + 18
+        end
+
+        local status_col = (ph == "error") and UI.theme.danger or ((ph == "installed_restart_required") and UI.theme.accent or UI.theme.text)
+        UI.set_color(status_col)
+        love.graphics.printf(tostring(upd.message or "Ready."), cx, cy, cw)
+        cy = cy + 32
+
+        if ph == "downloading" or ph == "verifying" or ph == "installing" then
+            local prog = math.max(0, math.min(1, tonumber(upd.progress) or 0))
+            UI.set_color(UI.theme.surface)
+            love.graphics.rectangle("fill", cx, cy, cw, 10)
+            UI.set_color(UI.theme.accent)
+            love.graphics.rectangle("fill", cx, cy, math.floor(cw * prog), 10)
+            UI.solid_rect_outline(cx, cy, cw, 10, UI.theme.border_dotted)
+            cy = cy + 18
+        end
+
+        -- Release notes box
+        local notes_h = math.max(90, (my + mh - 56) - cy)
+        UI.set_color(UI.theme.surface)
+        love.graphics.rectangle("fill", cx, cy, cw, notes_h)
+        UI.solid_rect_outline(cx, cy, cw, notes_h, UI.theme.border_dotted)
+        local notes = (upd.release_notes and upd.release_notes ~= "") and tostring(upd.release_notes) or "Release notes will appear here when a GitHub Release is found."
+        love.graphics.setScissor(cx + 6, cy + 6, math.max(10, cw - 12), math.max(10, notes_h - 12))
+        UI.set_color(UI.theme.text_dim)
+        love.graphics.printf(notes, cx + 8, cy + 8, math.max(20, cw - 16))
+        love.graphics.setScissor()
+
+        -- Bottom action buttons
+        local by = my + mh - 40
+        local busy = (ph == "checking" or ph == "downloading" or ph == "verifying" or ph == "installing")
+        if upd.update_available and ph ~= "installed_restart_required" then
+            if UI.button("upd_modal_inst", busy and "Installing…" or "Download & Install", cx, by, 160, 26, { primary = true, font = UI.fonts.xs, align = "center", disabled = busy }) then
+                dispatch("updater.install")
+            end
+        else
+            if UI.button("upd_modal_chk", busy and "Checking…" or "Check Again", cx, by, 120, 26, { font = UI.fonts.xs, align = "center", disabled = busy }) then
+                dispatch("updater.check", { silent = false })
+            end
+        end
+        if upd.release_url and upd.release_url ~= "" then
+            if UI.button("upd_modal_web", "Release Notes ↗", cx + 170, by, 120, 26, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                dispatch("updater.open_release")
+            end
+        end
+        if upd.update_available and ph ~= "installed_restart_required" then
+            if UI.button("upd_modal_dis", "Hide from Topbar", mx + mw - 210, by, 118, 26, { ghost = true, font = UI.fonts.xs, align = "center" }) then
+                dispatch("updater.dismiss")
+            end
+        end
+        if UI.button("upd_modal_cl", "Close", mx + mw - 84, by, 68, 26, { font = UI.fonts.xs, align = "center" }) then
+            dispatch("updater.close")
+        end
+    end
+
     set_pointer_live(top_layer == "palette" or top_layer == "menu")
     Actions.draw_overlays(W, H, state, dispatch)
 
     set_pointer_live(top_layer == "popover")
     Popovers.draw(W, H, state, dispatch)
+
+    set_pointer_live(top_layer == "mod_popover")
+    ModulationPopover.draw(W, H, state, dispatch)
 
     -- 4. Optional Render Performance HUD (`playback.show_perf_hud` preference — ENG-T25)
     if state.prefs and state.prefs.playback and state.prefs.playback.show_perf_hud then
@@ -4257,6 +4554,59 @@ function love.draw()
 
     love.graphics.pop()
     UI.end_frame()
+
+    -- Optional env-gated live GUI QA screenshot & .dith verification driver (dormant in normal use)
+    local qa_dir = os.getenv("DITHERALL_EM_GUI_QA_DIR") or os.getenv("UNDITHERED_EM_GUI_QA_DIR")
+    if qa_dir and qa_dir ~= "" then
+        state._em_qa_step = (state._em_qa_step or 0) + 1
+        local stp = state._em_qa_step
+        local function cap(fname)
+            local target_path = qa_dir .. "/" .. fname
+            love.graphics.captureScreenshot(function(img_data)
+                local ok_e, fdata = pcall(function() return img_data:encode("png") end)
+                if ok_e and fdata then
+                    local f = io.open(target_path, "wb")
+                    if f then
+                        f:write(fdata:getString())
+                        f:close()
+                    end
+                end
+            end)
+        end
+        if stp == 2 then
+            switch_workspace("image", true)
+            if Library and Library.set_tab then pcall(Library.set_tab, "presets") end
+        elseif stp == 5 then
+            dispatch("em.create_composition", { preset_id = "electronic_material.spectral_orb.v1", open_in_video = false, add_to_video = true })
+        elseif stp == 9 then
+            cap("gui_01_image_em_inspector_f165.png")
+        elseif stp == 12 then
+            switch_workspace("video", true)
+            state.bridge:seek_video_frame(15)
+            state.current_frame = 15
+            refresh_state(false)
+        elseif stp == 16 then
+            cap("gui_02_video_overload_f015.png")
+        elseif stp == 19 then
+            state.bridge:seek_video_frame(165)
+            state.current_frame = 165
+            refresh_state(false)
+        elseif stp == 23 then
+            cap("gui_03_video_sustained_f165.png")
+        elseif stp == 26 then
+            state.bridge:seek_video_frame(573)
+            state.current_frame = 573
+            refresh_state(false)
+        elseif stp == 30 then
+            cap("gui_04_video_collapse_f573.png")
+        elseif stp == 33 then
+            local dith_out = os.getenv("DITHERALL_EM_GUI_QA_DITH") or os.getenv("UNDITHERED_EM_GUI_QA_DITH")
+            if dith_out and dith_out ~= "" then
+                state.bridge:save_project_dith(dith_out, "video")
+            end
+            love.event.quit(0)
+        end
+    end
 end
 
 function love.mousepressed(x, y, button)
@@ -4283,7 +4633,7 @@ end
 function love.wheelmoved(dx, dy)
     -- UX-38 / UX-45: Route strictly via z-ordered visible scroll registry (modal/popover regions win automatically!)
     if UI.dispatch_wheel(dx, dy) then return end
-    if UI.is_error_modal_open() or Popovers.is_open() or Actions.palette_open
+    if UI.is_error_modal_open() or ModulationPopover.is_open() or Popovers.is_open() or Actions.palette_open
         or Deliver.open or Labs.open or PrefsDialog.open or Modals.is_blocking()
     then
         return
@@ -4298,7 +4648,9 @@ end
 function love.textinput(t)
     if UI.is_error_modal_open() then return end
     if UI.handle_numeric_text(t) then return end
+    if ModulationPopover.handle_text(t) then return end
     if Popovers.handle_text(t) then return end
+    if SchemaInsp.handle_text and SchemaInsp.handle_text(t) then return end
     if Actions.handle_palette_text(t) then return end
     if PrefsDialog.handle_text(t) then return end
     if Labs.handle_text(t) then return end
@@ -4355,7 +4707,9 @@ function love.keypressed(key)
     -- Strict Topmost Modal / Popover / Numeric / Text Focus Gate (UX-38, UX-41, UX-42, UX-44, FU-08)
     if UI.handle_error_dialog_key(key) then return end
     if UI.handle_numeric_key(key) then return end
+    if ModulationPopover.handle_key(key) then return end
     if Popovers.handle_key(key) then return end
+    if SchemaInsp.handle_key and SchemaInsp.handle_key(key) then return end
     if Actions.handle_palette_key(key, dispatch) then return end
     if Modals.is_blocking() then
         if Modals.handle_key(key, dispatch) then return end

@@ -880,7 +880,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         local w_new = narrow_hdr and 64 or 104
         local w_stk = narrow_hdr and 96 or 144
         if UI.button("pl_imp", narrow_hdr and "Import" or "Import .json", bx - w_imp, gy + 9, w_imp, 28, { ghost = true, align = "center", font = UI.fonts.xs }) then
-            local path, dlg_err = Dialogs.open_file("Import Preset JSON", "Undithered Preset", "*.json")
+            local path, dlg_err = Dialogs.open_file("Import Preset JSON", "Ditherall Preset", "*.json")
             if dlg_err then cb.notify(dlg_err, true)
             elseif path then
                 local f = io.open(path, "r")
@@ -1100,7 +1100,7 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
             tst_x, tst_lbl = cur_x + cur_w + 5, "Test Chart"
             exp_x = tst_x + tst_w + 8
             exp_w = (c2x + col2_w - 10) - exp_x
-            exp_lbl = exp_w >= 176 and "Export .undither-preset.json" or "Export .json"
+            exp_lbl = exp_w >= 176 and "Export .ditherall-preset.json" or "Export .json"
         end
         if UI.button("pl_src_cur", cur_lbl, cur_x, src_t_y, cur_w, 22, { active = st.use_current_image, ghost = not st.use_current_image, font = UI.fonts.xs, align = "center" }) then
             st.use_current_image = true; st.draft_needs_render = true
@@ -1110,8 +1110,8 @@ function PresetLab.draw(gx, gy, gw, gh, engine, catalog, cb)
         end
         if exp_w >= 36 then
             local fit_exp = UI.fit_label(UI.fonts.xs, exp_w - 6, exp_lbl, "Export .json", "Export")
-            if UI.button("pl_exp_json", fit_exp, exp_x, src_t_y, exp_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Export preset as .undither-preset.json" }) then
-                local p, dlg_err = Dialogs.save_file("Export Preset v2", "look.undither-preset.json", "Undithered Preset", "*.json")
+            if UI.button("pl_exp_json", fit_exp, exp_x, src_t_y, exp_w, 22, { ghost = true, font = UI.fonts.xs, align = "center", tooltip = "Export preset as .ditherall-preset.json" }) then
+                local p, dlg_err = Dialogs.save_file("Export Preset v2", "look.ditherall-preset.json", "Ditherall Preset", "*.json")
                 if dlg_err then cb.notify(dlg_err, true)
                 elseif p then
                     local f = io.open(p, "w")

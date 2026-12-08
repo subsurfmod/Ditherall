@@ -993,6 +993,252 @@ pub fn builtin_palettes() -> Vec<PalettePresetInfo> {
                 v
             },
         },
+        // --- Color Systems Standard Atlases (NCS, Munsell, Ostwald, PCCS, DIN 6164, OSA-UCS, RAL, Spot, RYB, Perceptual) ---
+        PalettePresetInfo {
+            id: "ncs_natural_atlas",
+            name: "NCS Natural Color System (20)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::ncs_to_srgb;
+                let mut v = Vec::with_capacity(20);
+                // 4 NCS neutrals (0500-N, 3500-N, 6500-N, 9000-N) + 16 core opponent hues (Y/R/B/G circle)
+                for &s in &[5.0f32, 35.0, 65.0, 90.0] {
+                    let c = ncs_to_srgb([0.0, s, 0.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                for i in 0..16 {
+                    let h = i as f32 * 25.0; // Y, Y25R, Y50R, Y75R, R, R25B...
+                    let c = ncs_to_srgb([h, 15.0, 75.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "munsell_10hue_atlas",
+            name: "Munsell 10-Hue Book of Color (24)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::munsell_to_srgb;
+                let mut v = Vec::with_capacity(24);
+                // Neutrals N1, N4, N7, N9.5
+                for &val in &[1.0f32, 4.0, 7.0, 9.5] {
+                    let c = munsell_to_srgb([0.0, val, 0.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                // 10 Principal Hues (5R..5RP) at mid-value vivid + light-pastel rows
+                for i in 0..10 {
+                    let h = 5.0 + i as f32 * 10.0;
+                    for &(val, chr) in &[(5.5f32, 12.0f32), (8.0, 6.0)] {
+                        let c = munsell_to_srgb([h, val, chr]);
+                        v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                    }
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "ostwald_24_circle",
+            name: "Ostwald 24-Hue Circle (28)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::ostwald_to_srgb;
+                let mut v = Vec::with_capacity(28);
+                for &(w, b) in &[(90.0f32, 10.0f32), (56.0, 44.0), (22.0, 78.0), (4.0, 96.0)] {
+                    let c = ostwald_to_srgb([0.0, w, b]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                for i in 0..24 {
+                    let c = ostwald_to_srgb([i as f32, 12.0, 12.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "pccs_12_tones",
+            name: "PCCS 24-Hue Vivid & Soft (20)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::pccs_to_srgb;
+                let mut v = Vec::with_capacity(20);
+                for &l in &[1.5f32, 5.0, 8.0, 9.5] {
+                    let c = pccs_to_srgb([0.0, l, 0.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                for i in 0..8 {
+                    let h = i as f32 * 3.0;
+                    for &(l, s) in &[(5.5f32, 8.5f32), (7.5, 3.8)] {
+                        let c = pccs_to_srgb([h, l, s]);
+                        v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                    }
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "din_6164_atlas",
+            name: "DIN 6164 T:S:D Atlas (20)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::din6164_to_srgb;
+                let mut v = Vec::with_capacity(20);
+                for &d in &[1.0f32, 4.0, 7.0, 9.5] {
+                    let c = din6164_to_srgb([0.0, 0.0, d]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                for i in 0..16 {
+                    let t = i as f32 * 1.5;
+                    let c = din6164_to_srgb([t, 7.5, 3.5]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "osa_ucs_lattice",
+            name: "OSA-UCS Rhombohedral Lattice (20)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::osa_ucs_to_srgb;
+                let pts: [[f32; 3]; 20] = [
+                    [-6.0, 0.0, 0.0], [-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0],
+                    [0.0, 6.0, 0.0], [0.0, 4.0, 4.0], [0.0, 0.0, 6.0], [0.0, -4.0, 4.0],
+                    [0.0, -6.0, 0.0], [0.0, -4.0, -4.0], [0.0, 0.0, -6.0], [0.0, 4.0, -4.0],
+                    [2.0, 4.0, 0.0], [2.0, 0.0, 4.0], [2.0, -4.0, 0.0], [2.0, 0.0, -4.0],
+                    [-2.0, 4.0, 0.0], [-2.0, 0.0, 4.0], [-2.0, -4.0, 0.0], [-2.0, 0.0, -4.0],
+                ];
+                pts.iter()
+                    .map(|&p| {
+                        let c = osa_ucs_to_srgb(p);
+                        [(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]
+                    })
+                    .collect()
+            },
+        },
+        PalettePresetInfo {
+            id: "ral_classic_industrial",
+            name: "RAL Classic Industrial (32)",
+            category: "Color Systems",
+            colors: crate::color_systems::RAL_CLASSIC_SWATCHES
+                .iter()
+                .step_by(2)
+                .take(32)
+                .map(|s| s.rgb)
+                .collect(),
+        },
+        PalettePresetInfo {
+            id: "pantone_spot_coated",
+            name: "Spot Process Coated Atlas (32)",
+            category: "Color Systems",
+            colors: crate::color_systems::SPOT_COATED_SWATCHES
+                .iter()
+                .map(|s| s.rgb)
+                .collect(),
+        },
+        PalettePresetInfo {
+            id: "ryb_itten_wheel",
+            name: "RYB Itten Painter's Wheel (16)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::ryb_hsl_to_srgb;
+                let mut v = Vec::with_capacity(16);
+                v.push([18, 16, 15]);
+                v.push([128, 124, 118]);
+                v.push([246, 242, 234]);
+                v.push([84, 52, 34]); // Umber
+                for i in 0..12 {
+                    let h = i as f32 * 30.0; // Red, Red-Orange, Orange, Yellow-Orange, Yellow...
+                    let c = ryb_hsl_to_srgb([h, 0.82, 0.50]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "oklch_perceptual_16",
+            name: "OKLCH Perceptual Equal-Chroma (16)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::oklch_to_srgb;
+                let mut v = Vec::with_capacity(16);
+                for &l in &[0.12f32, 0.45, 0.78, 0.96] {
+                    let c = oklch_to_srgb([l, 0.0, 0.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                for i in 0..12 {
+                    let c = oklch_to_srgb([0.66, 0.16, i as f32 * 30.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "hsluv_uniform_16",
+            name: "HSLuv Gamut-Uniform Wheel (16)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::hsluv_to_srgb;
+                let mut v = Vec::with_capacity(16);
+                for &l in &[8.0f32, 42.0, 74.0, 97.0] {
+                    let c = hsluv_to_srgb([0.0, 0.0, l]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                for i in 0..12 {
+                    let c = hsluv_to_srgb([i as f32 * 30.0, 88.0, 58.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "cam16_ucs_16",
+            name: "CAM16-UCS Appearance Palette (16)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::cam16_ucs_to_srgb;
+                let mut v = Vec::with_capacity(16);
+                for &j in &[10.0f32, 40.0, 72.0, 96.0] {
+                    let c = cam16_ucs_to_srgb([j, 0.0, 0.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                for i in 0..12 {
+                    let rad = (i as f32 * 30.0).to_radians();
+                    let c = cam16_ucs_to_srgb([58.0, 26.0 * rad.cos(), 26.0 * rad.sin()]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "jzazbz_hdr_16",
+            name: "JzAzBz Perceptual Spectrum (16)",
+            category: "Color Systems",
+            colors: {
+                use crate::color_systems::jzazbz_to_srgb;
+                let mut v = Vec::with_capacity(16);
+                for &j in &[0.02f32, 0.08, 0.15, 0.21] {
+                    let c = jzazbz_to_srgb([j, 0.0, 0.0]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                for i in 0..12 {
+                    let rad = (i as f32 * 30.0).to_radians();
+                    let c = jzazbz_to_srgb([0.13, 0.08 * rad.cos(), 0.08 * rad.sin()]);
+                    v.push([(c[0] * 255.0 + 0.5) as u8, (c[1] * 255.0 + 0.5) as u8, (c[2] * 255.0 + 0.5) as u8]);
+                }
+                v
+            },
+        },
+        PalettePresetInfo {
+            id: "cmyk_process_press",
+            name: "CMYK Offset Press Overprints (12)",
+            category: "Color Systems",
+            colors: hex_list(&[
+                "161414", "4A4645", "9A9590", "F7F4EC",
+                "009FE3", "E6007E", "FFED00", "2E3192",
+                "E30613", "009640", "F39200", "662483",
+            ]),
+        },
     ]
 }
 

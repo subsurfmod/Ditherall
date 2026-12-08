@@ -239,6 +239,8 @@ pub struct DitherEngine {
     pub custom_diffusion_asset: Option<crate::authoring::CausalDiffusionAsset>,
     pub live_controllers: crate::live_io::LiveControllerHub,
     pub shared_monitor: Option<crate::live_io::SharedFramePublisher>,
+    /// Automatic GitHub Releases updater (silent check + verified download/install)
+    pub updater: crate::updater::AutoUpdater,
 }
 
 fn blank_canvas_rgba(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> {
@@ -324,6 +326,7 @@ impl DitherEngine {
             saved_state_rev: 1,
             has_user_media: false,
             config_dir,
+            updater: crate::updater::AutoUpdater::new(state_dir.clone()),
             state_dir,
             prefs,
             recovery,
@@ -1426,6 +1429,7 @@ fn ds_load_image_inner(engine: *mut DitherEngine, path: *const c_char) -> c_int 
                 if let Some(ref mut doc) = e.nle.image_doc {
                     doc.canvas_width = w;
                     doc.canvas_height = h;
+                    doc.background_rgba = [0, 0, 0, 0];
                     doc.name = stem.clone();
                     if let Some(first) = doc.layers.first_mut() {
                         first.content = ImageLayerContent::Media { path: p.to_string() };
@@ -2619,20 +2623,24 @@ pub extern "C" fn ds_get_catalog_json() -> *mut c_char {
     #[derive(Serialize)]
     struct Catalog {
         schema_version: u32,
+        creative_control_version: u32,
         algorithms: Vec<crate::config::AlgorithmInfo>,
         palettes: Vec<crate::palette::PalettePresetInfo>,
         presets: Vec<crate::config::StylePreset>,
         effect_schemas: Vec<EffectSchema>,
+        generator_schemas: Vec<crate::creative_control::GeneratorSchema>,
         transitions: Vec<TransitionInfo>,
         export_profiles: Vec<ExportProfileSpec>,
         fonts: Vec<crate::compositor::FontInfo>,
     }
     let cat = Catalog {
         schema_version: CATALOG_SCHEMA_VERSION,
+        creative_control_version: crate::creative_control::CREATIVE_CONTROL_VERSION,
         algorithms: Algorithm::ALL.iter().map(|a| a.info()).collect(),
         palettes: builtin_palettes(),
         presets: builtin_style_presets(),
         effect_schemas: build_effect_schemas(),
+        generator_schemas: crate::creative_control::build_generator_schemas(),
         transitions: TransitionKind::ALL
             .iter()
             .map(|&id| TransitionInfo { id, label: id.label() })
@@ -3542,6 +3550,9 @@ struct EnqueueExportReq {
     /// Optional per-job hardware encoder override ("auto" | "cpu")
     #[serde(default)]
     hardware_encoder: Option<String>,
+    /// Explicit transparent background toggle (preserves alpha on alpha-capable profiles)
+    #[serde(default)]
+    transparent_background: Option<bool>,
 }
 fn default_true_ffi() -> bool { true }
 fn default_crf_ffi() -> u32 { 18 }
@@ -3672,6 +3683,11 @@ pub extern "C" fn ds_enqueue_export_json(engine: *mut DitherEngine, req_ptr: *co
     if use_precomp_snapshot {
         e.export_queue.set_job_precomp_clip_id(jid, req.precomp_clip_id);
     }
+    let want_alpha = req.transparent_background.unwrap_or_else(|| {
+        req.profile.is_alpha_dedicated()
+            || (req.profile.supports_alpha() && snapshot_nle.transparent_stage)
+    });
+    e.export_queue.set_job_transparent_background(jid, want_alpha);
     jid
 }
 
@@ -3730,7 +3746,7 @@ impl Default for NewProjectTemplateReq {
             fps_rational: None,
             duration_frames: None,
             workspace: "image".into(),
-            transparent_bg: false,
+            transparent_bg: true,
             load_sample: false,
         }
     }
@@ -3839,6 +3855,7 @@ pub extern "C" fn ds_new_project_from_template(
     nle.fps_rational = format!("{fps_num}/{fps_den}");
     nle.lock_canvas = true;
     nle.image_stack_mode = ImageStackMode::ExplicitStack;
+    nle.transparent_stage = req.transparent_bg;
 
     // Prepare starter buffer (sample only if requested or generative template, otherwise clean canvas)
     e.clear_high_bitdepth_source();
@@ -3913,7 +3930,7 @@ pub extern "C" fn ds_new_project_from_template(
                 id: doc.alloc_id(),
                 name: "Title".into(),
                 content: ImageLayerContent::Text {
-                    text: "UNDITHERED".into(),
+                    text: "DITHERALL".into(),
                     font_family: String::new(),
                     color: [220, 48, 72, 255],
                     size_px: 88.0,
@@ -3940,6 +3957,8 @@ pub extern "C" fn ds_new_project_from_template(
                     scale: 16.0,
                     phase_turns: 0.0,
                     speed_hz: 0.0,
+                    params: HashMap::new(),
+                    string_params: HashMap::new(),
                 },
                 ..ImageLayer::default()
             };
@@ -5233,6 +5252,8 @@ pub extern "C" fn ds_composition_command_json(
                             scale: gscale,
                             phase_turns: gphase,
                             speed_hz: gspeed,
+                            params: HashMap::new(),
+                            string_params: HashMap::new(),
                         })
                     }
                     "adjustment" => ("Adjustment Layer".into(), ImageLayerContent::Adjustment),
@@ -5373,7 +5394,13 @@ fn validate_loop_internal(
                     .as_ref()
                     .map(|g| g.modules.iter().any(|m| m.enabled && m.kind.is_stateful()))
                     .unwrap_or(false);
+            let is_em_stateful = l.kind == EffectKind::ElectronicMaterial
+                && l.electronic_material
+                    .as_ref()
+                    .map(|em| em.feedback.enabled)
+                    .unwrap_or(false);
             if is_glitch_stateful
+                || is_em_stateful
                 || matches!(
                     l.kind,
                     EffectKind::Datamosh
@@ -6121,6 +6148,50 @@ fn list_animatable_properties_for_effect(
                 }
             }
         }
+        EffectKind::ElectronicMaterial => {
+            push_prop("material_amount", "Material Amount", "Electronic Material", "");
+            push_prop("fg_phase_offset", "FG Phase Offset", "Electronic Material", "turns");
+            push_prop("bg_phase_offset", "BG Phase Offset", "Electronic Material", "turns");
+            push_prop("fg_speed_multiplier", "FG Speed", "Electronic Material", "x");
+            push_prop("bg_speed_multiplier", "BG Speed", "Electronic Material", "x");
+            push_prop("texture_amount", "Texture Character", "Electronic Material", "");
+            push_prop("texture_directional", "Directional Gabor", "Electronic Material", "");
+            push_prop("silhouette_distance", "Rim Displacement", "Electronic Material", "x");
+            push_prop("silhouette_visibility", "Silhouette Visibility", "Electronic Material", "");
+            push_prop("raster_amount", "Raster Interference", "Electronic Material", "");
+            push_prop("breakdown_amount", "Breakdown Amount", "Electronic Material", "");
+            push_prop("glare_amount", "Optical Glare", "Electronic Material", "");
+            push_prop("rescan_amount", "Virtual Rescan", "Electronic Material", "");
+            push_prop("fg_angle_deg", "FG Carrier Angle", "Foreground", "°");
+            push_prop("fg_frequency", "FG Frequency", "Foreground", "cyc");
+            push_prop("fg_pit_depth", "FG Pit Depth", "Foreground", "");
+            push_prop("fg_spark_intensity", "FG Spark Intensity", "Foreground", "");
+            push_prop("bg_angle_deg", "BG Carrier Angle", "Background", "°");
+            push_prop("bg_frequency", "BG Frequency", "Background", "cyc");
+            push_prop("bg_pit_depth", "BG Pit Depth", "Background", "");
+            push_prop("bg_palette_mix_b", "BG Palette B Mix", "Background", "");
+            push_prop("bg_palette_mix_c", "BG Palette C Mix", "Background", "");
+            push_prop("radius_width", "Shape Radius", "Geometry", "w");
+            push_prop("center_u", "Shape Center X", "Geometry", "u");
+            push_prop("center_v", "Shape Center Y", "Geometry", "v");
+            push_prop("beam_pitch_px", "Beam Pitch", "Deflection", "px");
+            push_prop("beam_gain", "Beam Gain", "Deflection", "");
+            push_prop("beam_mix", "Beam Mix", "Deflection", "");
+            push_prop("collapse_scale_y", "Collapse Scale Y", "Collapse", "");
+        }
+        EffectKind::ModulationStudio => {
+            push_prop("coarse_density", "Coarse Density", "Modulation Studio", "x");
+            push_prop("fine_density", "Fine Density", "Modulation Studio", "x");
+            push_prop("carrier_angle_offset", "Carrier Angle Offset", "Modulation Studio", "°");
+            push_prop("fm_depth", "FM Depth", "Modulation Studio", "x");
+            push_prop("phase_motion_speed", "Phase Motion Speed", "Modulation Studio", "x");
+            push_prop("tonal_band_spread", "Tonal Band Spread", "Modulation Studio", "x");
+            push_prop("grain_amount", "Grain Amount", "Modulation Studio", "x");
+            push_prop("emission_boost", "Emission Boost", "Modulation Studio", "x");
+            push_prop("glare_intensity", "Glare Intensity", "Modulation Studio", "x");
+            push_prop("palette_shift", "Palette Shift", "Modulation Studio", "turns");
+            push_prop("exposure", "Exposure", "Modulation Studio", "EV");
+        }
         _ => {
             let kind_str = format!("{:?}", fx.kind);
             if let Some(sc) = crate::registry::cached_effect_schemas().iter().find(|s| s.kind == kind_str) {
@@ -6840,6 +6911,50 @@ pub extern "C" fn ds_export_image_spec_json(
             None,
             0,
         )
+    } else if e.workspace_mode != 0 && !spec.flatten_alpha && spec.format.to_lowercase() != "jpeg" && spec.format.to_lowercase() != "jpg" {
+        // Re-render current NLE frame respecting transparent stage so Video still exports keep full alpha!
+        let opaque_bg = !e.nle.transparent_stage;
+        let (raw, cw, ch) = crate::nle::composite_nle_frame_ex(
+            &e.nle,
+            e.current_frame,
+            0,
+            &e.config,
+            e.custom_pattern.as_ref(),
+            &mut e.nle_video_cache,
+            &mut e.nle_image_cache,
+            &mut e.nle_streams,
+            None,
+            None,
+            opaque_bg,
+        );
+        if e.nle.effect_layers.is_empty() {
+            (raw, cw, ch)
+        } else {
+            let proj_fps = e.nle.project_rate().to_f64();
+            let ctx = RenderContext::for_frame(e.current_frame, proj_fps, cw, ch);
+            let marker_times: Vec<f64> = e
+                .nle
+                .markers
+                .iter()
+                .map(|m| crate::timecode::RationalTime::from_frames(m.frame as i64, e.nle.project_rate()).to_seconds())
+                .collect();
+            let fx_out = crate::nle::apply_effect_layers_v2_driven(
+                &raw,
+                cw,
+                ch,
+                &ctx,
+                true,
+                &e.config,
+                &e.nle.effect_layers,
+                e.custom_pattern.as_ref(),
+                None,
+                &e.nle.procedural_drivers,
+                e.nle.project_seed,
+                None,
+                &marker_times,
+            );
+            (fx_out, cw, ch)
+        }
     } else {
         if e.last_render_proxy {
             e.interactive_drag = false;
@@ -6891,6 +7006,10 @@ pub extern "C" fn ds_export_image_spec_json(
         image::DynamicImage::ImageRgba8(img)
             .save_with_format(&spec.output_path, image::ImageFormat::WebP)
             .map_err(|err| format!("WebP save failed: {err}"))
+    } else if fmt == "tiff" || fmt == "tif" {
+        image::DynamicImage::ImageRgba8(img)
+            .save_with_format(&spec.output_path, image::ImageFormat::Tiff)
+            .map_err(|err| format!("TIFF save failed: {err}"))
     } else {
         img.save_with_format(&spec.output_path, image::ImageFormat::Png)
             .map_err(|err| format!("PNG save failed: {err}"))
@@ -8372,6 +8491,621 @@ pub extern "C" fn ds_glitch_command_json(
             )
         }
         _ => string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown glitch command '{op}'")}).to_string()),
+    }
+}
+
+/// Procedural Electronic Material Synthesis FFI command dispatcher (EM-01..EM-24).
+///
+/// Operations:
+/// - `list_presets`: list all 10 built-in Electronic Material presets & composition templates
+/// - `create_composition`: create an independent assetless procedural composition (and optional Video clip), paused at `initial_preview_frame`
+/// - `get_settings`: retrieve typed `ElectronicMaterialSettings` JSON for an effect
+/// - `set_settings`: update typed `ElectronicMaterialSettings` (sanitized) & sync master params
+/// - `apply_preset` / `reset_to_preset`: load a built-in preset into an existing effect
+/// - `make_variation`: deterministically step seeds across all branches
+/// - `freeze_frame`: lock or unfreeze `masters.freeze_frame`
+/// - `get_telemetry`: return last render backend, per-pass ms timings & peak HDR radiance
+/// - `benchmark`: time GPU vs CPU synthesis at `(width, height, frame)`
+#[no_mangle]
+pub extern "C" fn ds_em_command_json(
+    engine: *mut DitherEngine,
+    cmd_json: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() || cmd_json.is_null() {
+        return string_to_c("{\"ok\":false,\"error\":\"null pointer\"}".into());
+    }
+    let e = unsafe { &mut *engine };
+    let cmd_str = unsafe { CStr::from_ptr(cmd_json) }.to_string_lossy();
+    let val: serde_json::Value = match serde_json::from_str(&cmd_str) {
+        Ok(v) => v,
+        Err(err) => {
+            return string_to_c(
+                serde_json::json!({"ok": false, "error": format!("JSON parse error: {err}")}).to_string(),
+            );
+        }
+    };
+    let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let scope = val.get("scope").and_then(|v| v.as_str()).unwrap_or("image");
+    let owner_id = val.get("owner_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let track_idx = val.get("track_idx").and_then(|v| v.as_u64()).unwrap_or(0);
+    let effect_id = val.get("effect_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let comp_id = val.get("comp_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let eff_owner = if scope == "track" { track_idx } else { owner_id };
+
+    match op {
+        "list_presets" => {
+            let presets: Vec<serde_json::Value> = crate::electronic_material::builtin_electronic_material_presets()
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "display_name": p.display_name,
+                        "category": p.category,
+                        "is_composition": p.is_composition,
+                        "canvas_width": p.canvas_width,
+                        "canvas_height": p.canvas_height,
+                        "fps_num": p.fps_num,
+                        "fps_den": p.fps_den,
+                        "duration_frames": p.duration_frames,
+                        "initial_preview_frame": p.initial_preview_frame,
+                        "requires_assets": p.requires_assets,
+                        "seamless_loop": p.seamless_loop,
+                        "description": p.description,
+                    })
+                })
+                .collect();
+            string_to_c(serde_json::json!({"ok": true, "presets": presets}).to_string())
+        }
+        "create_composition" => {
+            let preset_id = val
+                .get("preset_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::electronic_material::PRESET_SPECTRAL_ORB_ID);
+            let open_in_video = val.get("open_in_video").and_then(|v| v.as_bool()).unwrap_or(true);
+            let add_to_video = val.get("add_to_video").and_then(|v| v.as_bool()).unwrap_or(open_in_video);
+
+            e.undo_history.push_before_edit(
+                &format!("Create Electronic Material Composition ({preset_id})"),
+                &e.config,
+                &e.nle,
+            );
+            match crate::electronic_material::create_electronic_material_composition(
+                &mut e.nle,
+                preset_id,
+                add_to_video,
+            ) {
+                Ok(mut info) => {
+                    let w = info["width"].as_u64().unwrap_or(1080) as u32;
+                    let h = info["height"].as_u64().unwrap_or(1920) as u32;
+                    let init_f = info["initial_preview_frame"].as_u64().unwrap_or(165) as u32;
+                    if e.src_rgba.is_empty() || e.src_w == 0 || e.src_h == 0 {
+                        e.src_w = w;
+                        e.src_h = h;
+                        e.src_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                        for px in e.src_rgba.chunks_exact_mut(4) {
+                            px[3] = 255;
+                        }
+                    }
+                    e.has_user_media = true;
+                    e.workspace_mode = if open_in_video { 1 } else { 0 };
+                    e.is_video = open_in_video;
+                    e.current_frame = init_f;
+                    e.cached_nle_raw = None;
+                    e.cached_track_prefix = None;
+                    e.preview_cache.clear(0);
+                    e.temporal_history.clear();
+                    e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+                    e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+                    e.render_now();
+                    info["revision"] = serde_json::json!(e.nle_state_rev);
+                    info["workspace_mode"] = serde_json::json!(e.workspace_mode);
+                    string_to_c(info.to_string())
+                }
+                Err(err) => string_to_c(serde_json::json!({"ok": false, "error": err}).to_string()),
+            }
+        }
+        "get_settings" => {
+            if let Ok(fx) = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id) {
+                let s = fx
+                    .electronic_material
+                    .clone()
+                    .unwrap_or_else(crate::electronic_material::presets::build_spectral_orb_settings);
+                string_to_c(serde_json::json!({"ok": true, "settings": s}).to_string())
+            } else {
+                string_to_c("{\"ok\":false,\"error\":\"effect not found\"}".into())
+            }
+        }
+        "set_settings" => {
+            let Some(settings_val) = val.get("settings") else {
+                return string_to_c("{\"ok\":false,\"error\":\"missing settings\"}".into());
+            };
+            let mut parsed: crate::electronic_material::ElectronicMaterialSettings =
+                match serde_json::from_value(settings_val.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return string_to_c(
+                            serde_json::json!({"ok": false, "error": format!("Invalid settings JSON: {err}")}).to_string(),
+                        );
+                    }
+                };
+            parsed.sanitize();
+            let push_undo = val.get("undo").and_then(|v| v.as_bool()).unwrap_or(false);
+            if resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).is_err() {
+                return string_to_c("{\"ok\":false,\"error\":\"effect not found\"}".into());
+            }
+            if push_undo {
+                e.undo_history.push_before_edit("Edit Electronic Material", &e.config, &e.nle);
+            }
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).unwrap();
+            fx.kind = EffectKind::ElectronicMaterial;
+            parsed.sync_to_params_map(&mut fx.params);
+            fx.string_params.insert("preset_id".into(), parsed.preset_id.clone());
+            fx.electronic_material = Some(parsed);
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.preview_cache.clear(0);
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "revision": e.nle_state_rev}).to_string())
+        }
+        "apply_preset" | "reset_to_preset" => {
+            let preset_id = val
+                .get("preset_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::electronic_material::PRESET_SPECTRAL_ORB_ID);
+            let Some(spec) = crate::electronic_material::electronic_material_preset_by_id(preset_id) else {
+                return string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown preset '{preset_id}'")}).to_string());
+            };
+            if resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).is_err() {
+                return string_to_c("{\"ok\":false,\"error\":\"effect not found\"}".into());
+            }
+            e.undo_history.push_before_edit(&format!("Apply EM Preset {}", spec.display_name), &e.config, &e.nle);
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).unwrap();
+            fx.kind = EffectKind::ElectronicMaterial;
+            fx.name = spec.display_name.clone();
+            spec.settings.sync_to_params_map(&mut fx.params);
+            fx.string_params.insert("preset_id".into(), spec.id.clone());
+            fx.electronic_material = Some(spec.settings.clone());
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.preview_cache.clear(0);
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "preset_id": spec.id, "settings": spec.settings, "revision": e.nle_state_rev}).to_string())
+        }
+        "make_variation" => {
+            if resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).is_err() {
+                return string_to_c("{\"ok\":false,\"error\":\"effect not found\"}".into());
+            }
+            e.undo_history.push_before_edit("Electronic Material Variation", &e.config, &e.nle);
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).unwrap();
+            let mut s = fx
+                .electronic_material
+                .clone()
+                .unwrap_or_else(crate::electronic_material::presets::build_spectral_orb_settings);
+            s.seed = s.seed.wrapping_add(7919);
+            s.fg.seed = s.fg.seed.wrapping_add(104729);
+            s.fg.warp_seed = s.fg.warp_seed.wrapping_add(65537);
+            s.bg.seed = s.bg.seed.wrapping_add(1299709);
+            s.bg.warp_seed = s.bg.warp_seed.wrapping_add(98317);
+            s.weave.seed = s.weave.seed.wrapping_add(49157);
+            s.deflection.seed = s.deflection.seed.wrapping_add(24593);
+            s.rescan.seed = s.rescan.seed.wrapping_add(12289);
+            s.sanitize();
+            fx.electronic_material = Some(s.clone());
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.preview_cache.clear(0);
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "seed": s.seed, "settings": s, "revision": e.nle_state_rev}).to_string())
+        }
+        "freeze_frame" => {
+            let freeze_to = val.get("frame").and_then(|v| v.as_i64()).unwrap_or(e.current_frame as i64) as i32;
+            if resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).is_err() {
+                return string_to_c("{\"ok\":false,\"error\":\"effect not found\"}".into());
+            }
+            e.undo_history.push_before_edit("Freeze Electronic Material Frame", &e.config, &e.nle);
+            let fx = resolve_effect_mut_in_comp(&mut e.nle, comp_id, scope, eff_owner, effect_id).unwrap();
+            let mut s = fx
+                .electronic_material
+                .clone()
+                .unwrap_or_else(crate::electronic_material::presets::build_spectral_orb_settings);
+            s.masters.freeze_frame = freeze_to;
+            fx.electronic_material = Some(s.clone());
+            e.sync_comp_bidirectional(comp_id);
+            e.cached_nle_raw = None;
+            e.preview_cache.clear(0);
+            e.nle_tracks_rev = e.nle_tracks_rev.wrapping_add(1);
+            e.nle_state_rev = e.nle_state_rev.wrapping_add(1);
+            e.render_now();
+            string_to_c(serde_json::json!({"ok": true, "freeze_frame": freeze_to, "settings": s}).to_string())
+        }
+        "get_telemetry" => {
+            let tel = crate::electronic_material::render::get_last_telemetry();
+            string_to_c(serde_json::json!({"ok": true, "telemetry": tel}).to_string())
+        }
+        "render_frame_png" => {
+            let preset_id = val
+                .get("preset_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::electronic_material::PRESET_SPECTRAL_ORB_ID);
+            let w = val.get("width").and_then(|v| v.as_u64()).unwrap_or(480) as u32;
+            let h = val.get("height").and_then(|v| v.as_u64()).unwrap_or(854) as u32;
+            let frame = val.get("frame").and_then(|v| v.as_f64()).unwrap_or(165.0);
+            let fps = val.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0);
+            let force_cpu = val.get("force_cpu").and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_export = val.get("is_export").and_then(|v| v.as_bool()).unwrap_or(true);
+            let out_path = val.get("out_path").and_then(|v| v.as_str()).unwrap_or("");
+            if out_path.is_empty() {
+                return string_to_c("{\"ok\":false,\"error\":\"missing out_path\"}".into());
+            }
+            let mut s = if let Some(sv) = val.get("settings") {
+                serde_json::from_value(sv.clone()).unwrap_or_else(|_| crate::electronic_material::presets::build_spectral_orb_settings())
+            } else {
+                crate::electronic_material::electronic_material_preset_by_id(preset_id)
+                    .map(|p| p.settings)
+                    .unwrap_or_else(crate::electronic_material::presets::build_spectral_orb_settings)
+            };
+            if let Some(probe_str) = val.get("probe").and_then(|v| v.as_str()) {
+                if let Ok(p) = serde_json::from_value(serde_json::Value::String(probe_str.to_string())) {
+                    s.probe = p;
+                }
+            }
+            s.sanitize();
+            crate::electronic_material::render::set_force_cpu_backend(force_cpu);
+            let (rgba, tel) = crate::electronic_material::render_electronic_material_rgba8(
+                None,
+                w,
+                h,
+                frame,
+                fps,
+                &s,
+                is_export,
+                None,
+            );
+            crate::electronic_material::render::set_force_cpu_backend(false);
+            match image::RgbaImage::from_raw(w, h, rgba) {
+                Some(img) => match img.save(out_path) {
+                    Ok(_) => string_to_c(serde_json::json!({"ok": true, "out_path": out_path, "telemetry": tel}).to_string()),
+                    Err(err) => string_to_c(serde_json::json!({"ok": false, "error": format!("PNG save failed: {err}")}).to_string()),
+                },
+                None => string_to_c("{\"ok\":false,\"error\":\"image buffer size mismatch\"}".into()),
+            }
+        }
+        "benchmark" => {
+            let preset_id = val
+                .get("preset_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(crate::electronic_material::PRESET_SPECTRAL_ORB_ID);
+            let w = val.get("width").and_then(|v| v.as_u64()).unwrap_or(1080) as u32;
+            let h = val.get("height").and_then(|v| v.as_u64()).unwrap_or(1920) as u32;
+            let frame = val.get("frame").and_then(|v| v.as_f64()).unwrap_or(165.0);
+            let s = crate::electronic_material::electronic_material_preset_by_id(preset_id)
+                .map(|p| p.settings)
+                .unwrap_or_else(crate::electronic_material::presets::build_spectral_orb_settings);
+            // Warmup + measure GPU
+            crate::electronic_material::render::set_force_cpu_backend(false);
+            let _ = crate::electronic_material::render_electronic_material_rgba8(None, w, h, frame, 30.0, &s, true, None);
+            let (_, tel_gpu) = crate::electronic_material::render_electronic_material_rgba8(None, w, h, frame, 30.0, &s, true, None);
+            // Measure CPU
+            crate::electronic_material::render::set_force_cpu_backend(true);
+            let (_, tel_cpu) = crate::electronic_material::render_electronic_material_rgba8(None, w, h, frame, 30.0, &s, true, None);
+            crate::electronic_material::render::set_force_cpu_backend(false);
+            string_to_c(serde_json::json!({
+                "ok": true,
+                "gpu": tel_gpu,
+                "cpu": tel_cpu,
+            }).to_string())
+        }
+        _ => string_to_c(serde_json::json!({"ok": false, "error": format!("Unknown electronic_material command '{op}'")}).to_string()),
+    }
+}
+
+/// Inspect an sRGB `(r, g, b)` color across all 33 color systems (NCS, Munsell, Ostwald, PCCS,
+/// DIN 6164, OSA-UCS, RAL Classic, Spot Coated, RYB, OKLCH, CIELAB, CIELUV, JzAzBz, CAM16-UCS,
+/// HSLuv, HPLuv, ICtCp, HWB, HSV, HSL, CMYK, YCbCr, YIQ, YUV, Display P3, Rec.2020, ACEScg).
+#[no_mangle]
+pub extern "C" fn ds_inspect_color_systems_json(r: u8, g: u8, b: u8) -> *mut c_char {
+    let readings = crate::color_systems::inspect_all_color_systems(r, g, b);
+    string_to_c(
+        serde_json::json!({
+            "ok": true,
+            "rgb": [r, g, b],
+            "hex": format!("#{:02X}{:02X}{:02X}", r, g, b),
+            "systems": readings,
+        })
+        .to_string(),
+    )
+}
+
+/// Control the automatic compiled-release updater (`check`, `status`, `install`, `dismiss`).
+#[no_mangle]
+pub unsafe extern "C" fn ds_updater_command_json(
+    ptr: *mut DitherEngine,
+    cmd_json: *const c_char,
+) -> *mut c_char {
+    if ptr.is_null() {
+        return string_to_c(serde_json::json!({"ok": false, "error": "Null engine"}).to_string());
+    }
+    let eng = &mut *ptr;
+    let raw = if cmd_json.is_null() {
+        "{}".to_string()
+    } else {
+        CStr::from_ptr(cmd_json).to_string_lossy().into_owned()
+    };
+    let req: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+    let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("status");
+    match op {
+        "status" => {
+            let st = eng.updater.status();
+            string_to_c(serde_json::json!({"ok": true, "status": st}).to_string())
+        }
+        "check" => {
+            let silent = req.get("silent").and_then(|v| v.as_bool()).unwrap_or(false);
+            let repo = req
+                .get("repo")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&eng.prefs.general.update_repo)
+                .to_string();
+            let include_pre = req
+                .get("include_prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| eng.prefs.general.update_channel == "prerelease");
+            eng.updater.spawn_check(&repo, include_pre, silent);
+            let st = eng.updater.status();
+            string_to_c(serde_json::json!({"ok": true, "status": st}).to_string())
+        }
+        "install" => match eng.updater.spawn_install() {
+            Ok(()) => {
+                let st = eng.updater.status();
+                string_to_c(serde_json::json!({"ok": true, "status": st}).to_string())
+            }
+            Err(e) => {
+                let st = eng.updater.status();
+                string_to_c(serde_json::json!({"ok": false, "error": e, "status": st}).to_string())
+            }
+        },
+        "dismiss" => {
+            eng.updater.dismiss();
+            let st = eng.updater.status();
+            string_to_c(serde_json::json!({"ok": true, "status": st}).to_string())
+        }
+        _ => string_to_c(
+            serde_json::json!({"ok": false, "error": format!("Unknown updater op '{op}'")}).to_string(),
+        ),
+    }
+}
+
+/// Control & inspect the programmable Modulation Studio engine (presets, carriers, diagnostics,
+/// GroupPackage export/import, and GPU/CPU telemetry benchmarks).
+#[no_mangle]
+pub unsafe extern "C" fn ds_modulation_studio_command_json(
+    ptr: *mut DitherEngine,
+    cmd_json: *const c_char,
+) -> *mut c_char {
+    if ptr.is_null() {
+        return string_to_c(serde_json::json!({"ok": false, "error": "Null engine"}).to_string());
+    }
+    let eng = &mut *ptr;
+    let raw = if cmd_json.is_null() {
+        "{}".to_string()
+    } else {
+        CStr::from_ptr(cmd_json).to_string_lossy().into_owned()
+    };
+    let req: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+    let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("list_presets");
+    match op {
+        "list_presets" => {
+            let list = crate::modulation_studio::modulation_studio_presets();
+            string_to_c(serde_json::json!({"ok": true, "presets": list}).to_string())
+        }
+        "get_preset" => {
+            let id = req
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ms_emissive_lattice");
+            let s = crate::modulation_studio::modulation_studio_preset_by_id(id);
+            string_to_c(serde_json::json!({"ok": true, "settings": s}).to_string())
+        }
+        "apply_preset" => {
+            let id = req
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ms_emissive_lattice");
+            let layer_id = req.get("layer_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let s = crate::modulation_studio::modulation_studio_preset_by_id(id);
+            let mut applied = false;
+            if let Some(ref mut doc) = eng.nle.image_doc {
+                for il in &mut doc.layers {
+                    for fx in &mut il.effects {
+                        if (layer_id == 0 && fx.kind == EffectKind::ModulationStudio)
+                            || fx.id == layer_id
+                        {
+                            fx.kind = EffectKind::ModulationStudio;
+                            fx.modulation_studio = Some(s.clone());
+                            fx.params.insert("coarse_density".into(), 1.0);
+                            fx.params.insert("fine_density".into(), 1.0);
+                            fx.params.insert("carrier_angle_offset".into(), 0.0);
+                            fx.params.insert("fm_depth".into(), 1.0);
+                            fx.params.insert("phase_motion_speed".into(), 1.0);
+                            fx.params.insert("tonal_band_spread".into(), 1.0);
+                            fx.params.insert("grain_amount".into(), 1.0);
+                            fx.params.insert("emission_boost".into(), 1.0);
+                            fx.params.insert("glare_intensity".into(), 1.0);
+                            fx.params.insert("palette_shift".into(), 0.0);
+                            fx.params.insert("exposure".into(), 0.0);
+                            fx.string_params.insert("preset".into(), id.to_string());
+                            applied = true;
+                            break;
+                        }
+                    }
+                    if applied {
+                        break;
+                    }
+                }
+            }
+            if !applied {
+                for tr in &mut eng.nle.tracks {
+                    for cl in &mut tr.clips {
+                        for fx in &mut cl.effects {
+                            if (layer_id == 0 && fx.kind == EffectKind::ModulationStudio)
+                                || fx.id == layer_id
+                            {
+                                fx.kind = EffectKind::ModulationStudio;
+                                fx.modulation_studio = Some(s.clone());
+                                fx.string_params.insert("preset".into(), id.to_string());
+                                applied = true;
+                                break;
+                            }
+                        }
+                        if applied { break; }
+                    }
+                    if applied { break; }
+                }
+            }
+            if applied {
+                eng.nle_state_rev = eng.nle_state_rev.wrapping_add(1);
+                eng.render_now();
+            }
+            string_to_c(serde_json::json!({"ok": true, "applied": applied, "settings": s}).to_string())
+        }
+        "set_settings" => {
+            let layer_id = req.get("layer_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let mut s: crate::modulation_studio::ModulationStudioSettings = match req
+                .get("settings")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+            {
+                Some(v) => v,
+                None => {
+                    return string_to_c(
+                        serde_json::json!({"ok": false, "error": "Invalid ModulationStudioSettings JSON"}).to_string(),
+                    );
+                }
+            };
+            s.sanitize();
+            let mut applied = false;
+            if let Some(ref mut doc) = eng.nle.image_doc {
+                for il in &mut doc.layers {
+                    for fx in &mut il.effects {
+                        if (layer_id == 0 && fx.kind == EffectKind::ModulationStudio)
+                            || fx.id == layer_id
+                        {
+                            fx.modulation_studio = Some(s.clone());
+                            applied = true;
+                            break;
+                        }
+                    }
+                    if applied {
+                        break;
+                    }
+                }
+            }
+            if !applied {
+                for tr in &mut eng.nle.tracks {
+                    for cl in &mut tr.clips {
+                        for fx in &mut cl.effects {
+                            if (layer_id == 0 && fx.kind == EffectKind::ModulationStudio)
+                                || fx.id == layer_id
+                            {
+                                fx.modulation_studio = Some(s.clone());
+                                applied = true;
+                                break;
+                            }
+                        }
+                        if applied { break; }
+                    }
+                    if applied { break; }
+                }
+            }
+            if applied {
+                eng.nle_state_rev = eng.nle_state_rev.wrapping_add(1);
+                eng.render_now();
+            }
+            string_to_c(serde_json::json!({"ok": true, "applied": applied, "settings": s}).to_string())
+        }
+        "benchmark" => {
+            let id = req.get("preset").and_then(|v| v.as_str()).unwrap_or("ms_emissive_lattice");
+            let w = req.get("w").and_then(|v| v.as_u64()).unwrap_or(1080).clamp(32, 3840) as u32;
+            let h = req.get("h").and_then(|v| v.as_u64()).unwrap_or(1440).clamp(32, 2160) as u32;
+            let frame = req.get("frame").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let demo_mode = req.get("demo_silhouette").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut s = crate::modulation_studio::modulation_studio_preset_by_id(id);
+            if demo_mode {
+                s.guide_source = crate::modulation_studio::GuideSourceKind::DemoSilhouette;
+            }
+            let src = crate::modulation_studio::generate_demo_silhouette_rgba(w, h);
+            let mut ctx = crate::render_core::RenderContext::for_frame(frame, 30.0, w, h);
+            ctx.loop_period_frames = Some(120);
+            s.force_cpu = false;
+            let (_, tel_gpu) = crate::modulation_studio::render_modulation_studio_rgba(&src, w, h, &s, &ctx);
+            s.force_cpu = true;
+            let (_, tel_cpu) = crate::modulation_studio::render_modulation_studio_rgba(&src, w, h, &s, &ctx);
+            string_to_c(
+                serde_json::json!({
+                    "ok": true,
+                    "w": w,
+                    "h": h,
+                    "preset": id,
+                    "gpu": tel_gpu,
+                    "cpu": tel_cpu,
+                })
+                .to_string(),
+            )
+        }
+        "render_png" => {
+            let id = req.get("preset").and_then(|v| v.as_str()).unwrap_or("ms_emissive_lattice");
+            let out_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if out_path.is_empty() {
+                return string_to_c(serde_json::json!({"ok": false, "error": "Missing path"}).to_string());
+            }
+            let w = req.get("w").and_then(|v| v.as_u64()).unwrap_or(1080).clamp(32, 3840) as u32;
+            let h = req.get("h").and_then(|v| v.as_u64()).unwrap_or(1440).clamp(32, 2160) as u32;
+            let frame = req.get("frame").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let total_frames = req.get("total_frames").and_then(|v| v.as_u64()).unwrap_or(120).max(1) as u32;
+            let demo_mode = req.get("demo_silhouette").and_then(|v| v.as_bool()).unwrap_or(true);
+            let force_cpu = req.get("force_cpu").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut s = if let Some(custom) = req.get("settings") {
+                serde_json::from_value(custom.clone())
+                    .unwrap_or_else(|_| crate::modulation_studio::modulation_studio_preset_by_id(id))
+            } else {
+                crate::modulation_studio::modulation_studio_preset_by_id(id)
+            };
+            if demo_mode {
+                s.guide_source = crate::modulation_studio::GuideSourceKind::DemoSilhouette;
+            }
+            if let Some(diag) = req.get("diagnostic").and_then(|v| v.as_str()) {
+                s.diagnostic = crate::modulation_studio::StudioDiagnosticPort::from_name(diag);
+            }
+            s.force_cpu = force_cpu;
+            let src = if let Some(in_path) = req.get("input_path").and_then(|v| v.as_str()) {
+                match image::open(in_path) {
+                    Ok(im) => im.resize_exact(w, h, image::imageops::FilterType::Lanczos3).to_rgba8().into_raw(),
+                    Err(_) => crate::modulation_studio::generate_demo_silhouette_rgba(w, h),
+                }
+            } else {
+                crate::modulation_studio::generate_demo_silhouette_rgba(w, h)
+            };
+            let mut ctx = crate::render_core::RenderContext::for_frame(frame, 30.0, w, h);
+            ctx.loop_period_frames = Some(total_frames);
+            let (rgba, tel) = crate::modulation_studio::render_modulation_studio_rgba(&src, w, h, &s, &ctx);
+            if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
+                match img.save(out_path) {
+                    Ok(()) => string_to_c(serde_json::json!({"ok": true, "path": out_path, "telemetry": tel}).to_string()),
+                    Err(e) => string_to_c(serde_json::json!({"ok": false, "error": format!("Save failed: {e}")}).to_string()),
+                }
+            } else {
+                string_to_c(serde_json::json!({"ok": false, "error": "Invalid RGBA dimensions"}).to_string())
+            }
+        }
+        _ => string_to_c(
+            serde_json::json!({"ok": false, "error": format!("Unknown modulation_studio op '{op}'")}).to_string(),
+        ),
     }
 }
 

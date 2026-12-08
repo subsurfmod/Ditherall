@@ -145,6 +145,10 @@ pub enum EffectKind {
     AdvancedGlitch,
     /// Dedicated Cyberpunk-inspired Blackwall Gateway VFX engine
     Blackwall,
+    /// Procedural Electronic Material Synthesis engine (EM-01..EM-24)
+    ElectronicMaterial,
+    /// Programmable Multi-Carrier Modulation Studio & Emissive Lattice engine (CC-13..CC-17)
+    ModulationStudio,
     /// Forward-compatible placeholder preserving unknown future effects as disabled (SAVE-05)
     #[serde(other)]
     Unknown,
@@ -220,6 +224,8 @@ impl EffectKind {
             RecursiveSilhouettes => "Recursive Silhouettes",
             AdvancedGlitch => "Advanced Glitch & Signal Corruption",
             Blackwall => "Blackwall Gateway",
+            ElectronicMaterial => "Electronic Material Synthesis",
+            ModulationStudio => "Modulation Studio",
             Unknown => "Unsupported Effect (Disabled)",
         }
     }
@@ -307,6 +313,12 @@ pub struct EffectLayer {
     /// Typed Advanced Glitch & Signal Corruption group (G-002)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glitch_group: Option<crate::glitch::GlitchGroup>,
+    /// Typed Procedural Electronic Material Synthesis configuration (EM-01..EM-24)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electronic_material: Option<crate::electronic_material::ElectronicMaterialSettings>,
+    /// Typed Programmable Modulation Studio configuration (CC-13..CC-17)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modulation_studio: Option<crate::modulation_studio::ModulationStudioSettings>,
     /// Original unknown effect kind string preserved across load/save cycles when `kind == EffectKind::Unknown`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown_kind: Option<String>,
@@ -359,6 +371,18 @@ impl EffectLayer {
         } else if matches!(kind, EffectKind::DuotoneMap | EffectKind::RuttEtra | EffectKind::FmAmWave | EffectKind::ReactionDiffusion) {
             gradient = floral_spectral_stops();
         }
+        let electronic_material = if kind == EffectKind::ElectronicMaterial {
+            let s = crate::electronic_material::presets::build_object_material_default();
+            s.sync_to_params_map(&mut params);
+            Some(s)
+        } else {
+            None
+        };
+        let modulation_studio = if kind == EffectKind::ModulationStudio {
+            Some(crate::modulation_studio::preset_emissive_lattice())
+        } else {
+            None
+        };
 
         Self {
             id,
@@ -391,6 +415,8 @@ impl EffectLayer {
             } else {
                 None
             },
+            electronic_material,
+            modulation_studio,
             unknown_kind: None,
         }
     }
@@ -1205,6 +1231,9 @@ pub struct NleProject {
     /// Shared project Color Resource libraries (discrete palettes & emission gradients — ST-12!)
     pub shared_palettes: Vec<SharedPaletteAsset>,
     pub shared_gradients: Vec<SharedGradientAsset>,
+    /// When true, empty timeline stage renders as transparent `[0, 0, 0, 0]` (checkerboard in UI & alpha on export)
+    #[serde(default)]
+    pub transparent_stage: bool,
 }
 
 impl Default for NleProject {
@@ -1249,6 +1278,7 @@ impl Default for NleProject {
             active_comp_id: None,
             shared_palettes: Vec::new(),
             shared_gradients: Vec::new(),
+            transparent_stage: false,
         }
     }
 }
@@ -1520,7 +1550,10 @@ impl NleProject {
             || lower.ends_with(".jpg")
             || lower.ends_with(".jpeg")
             || lower.ends_with(".webp")
-            || lower.ends_with(".bmp");
+            || lower.ends_with(".bmp")
+            || lower.ends_with(".tif")
+            || lower.ends_with(".tiff")
+            || lower.ends_with(".tga");
 
         let id = self.alloc_id();
         let was_empty = !self.has_clips();
@@ -1536,7 +1569,10 @@ impl NleProject {
                 image_cache.insert(path.to_string(), tup.clone());
                 tup
             };
-            let _ = rgba;
+            let has_alpha = rgba.chunks_exact(4).any(|px| px[3] < 250);
+            if was_empty && has_alpha {
+                self.transparent_stage = true;
+            }
             if was_empty && !self.lock_canvas {
                 self.width = (w / 2).max(1) * 2;
                 self.height = (h / 2).max(1) * 2;
@@ -2871,29 +2907,46 @@ fn apply_single_effect_layer_cpu(
                 out
             }
         }
-        // Legacy ModulationWave preserved bit-identically, with manual & animatable `phase_turns` (A05!)
+        // Legacy ModulationWave v1 preserved bit-identically; v2 unlocks decoupled angle/waveform/mod_mode (CC-18).
         EffectKind::ModulationWave => {
-            let pt = eval_nums.get("phase_turns").copied();
-            let has_phase_anim = layer
-                .animated_channels
-                .iter()
-                .any(|c| c.enabled && (c.path == "phase_turns" || c.path == "params.phase_turns"));
-            let phase_opt = match pt {
-                Some(v) if has_phase_anim || v.abs() > 1e-7 => Some(v),
-                _ => None,
-            };
-            crate::signal_fx::fx_modulation_wave_ex(
-                buf,
-                w,
-                h,
-                eval_nums.get("frequency").copied().unwrap_or(0.45),
-                eval_nums.get("amplitude").copied().unwrap_or(9.0),
-                eval_nums.get("threshold").copied().unwrap_or(0.50),
-                eval_nums.get("warp").copied().unwrap_or(0.0),
-                frame_idx,
-                phase_opt,
-                None,
-            )
+            let use_v2 = layer.renderer_version >= 2
+                || eval_nums.contains_key("angle_deg")
+                || strs.contains_key("waveform")
+                || strs.contains_key("mod_mode");
+            if use_v2 {
+                crate::signal_fx_v2::fx_modulation_wave_v2(
+                    buf,
+                    w,
+                    h,
+                    ctx,
+                    eval_nums,
+                    strs,
+                    &layer.field_bindings,
+                    field_sources,
+                )
+            } else {
+                let pt = eval_nums.get("phase_turns").copied();
+                let has_phase_anim = layer
+                    .animated_channels
+                    .iter()
+                    .any(|c| c.enabled && (c.path == "phase_turns" || c.path == "params.phase_turns"));
+                let phase_opt = match pt {
+                    Some(v) if has_phase_anim || v.abs() > 1e-7 => Some(v),
+                    _ => None,
+                };
+                crate::signal_fx::fx_modulation_wave_ex(
+                    buf,
+                    w,
+                    h,
+                    eval_nums.get("frequency").copied().unwrap_or(0.45),
+                    eval_nums.get("amplitude").copied().unwrap_or(9.0),
+                    eval_nums.get("threshold").copied().unwrap_or(0.50),
+                    eval_nums.get("warp").copied().unwrap_or(0.0),
+                    frame_idx,
+                    phase_opt,
+                    None,
+                )
+            }
         }
         EffectKind::RuttEtra => fx_rutt_etra_v2(buf, w, h, eval_nums, strs, &layer.gradient, ctx),
         EffectKind::ChromaDelay => fx_chroma_delay_v2(buf, w, h, eval_nums, strs),
@@ -3176,6 +3229,76 @@ fn apply_single_effect_layer_cpu(
                 ..crate::glitch::GlitchExecContext::default()
             };
             let (out, _diag) = crate::glitch::execute_glitch_group_u8(buf, w, h, &group, &mut gctx);
+            out
+        }
+        EffectKind::ElectronicMaterial => {
+            use std::sync::Mutex;
+            static EM_FB_MAP: Mutex<Option<HashMap<u64, crate::electronic_material::ElectronicMaterialFeedbackState>>> = Mutex::new(None);
+            let base_settings = layer
+                .electronic_material
+                .clone()
+                .unwrap_or_else(crate::electronic_material::presets::build_object_material_default);
+            let mut settings = base_settings.with_evaluated_params(eval_nums);
+            // Allow string_params overrides for probe/quality/mode if driven via generic inspector
+            if let Some(p_str) = strs.get("probe") {
+                if let Ok(p) = serde_json::from_value(serde_json::Value::String(p_str.clone())) {
+                    settings.probe = p;
+                }
+            }
+            if let Some(q_str) = strs.get("quality") {
+                if let Ok(q) = serde_json::from_value(serde_json::Value::String(q_str.clone())) {
+                    settings.quality = q;
+                }
+            }
+            if let Some(m_str) = strs.get("mode") {
+                if let Ok(m) = serde_json::from_value(serde_json::Value::String(m_str.clone())) {
+                    settings.mode = m;
+                }
+            }
+            let eval_frame = ctx
+                .comp_local_frame
+                .or(ctx.source_frame)
+                .unwrap_or(ctx.frame_idx as f64);
+            let fps = if ctx.fps.is_finite() && ctx.fps > 0.1 { ctx.fps } else { 30.0 };
+            if settings.feedback.enabled {
+                let mut map_guard = EM_FB_MAP.lock().unwrap();
+                let map = map_guard.get_or_insert_with(HashMap::new);
+                let fb = map.entry(layer.id).or_default();
+                let (out, _tel) = crate::electronic_material::render_electronic_material_rgba8(
+                    Some(buf),
+                    w,
+                    h,
+                    eval_frame,
+                    fps,
+                    &settings,
+                    false,
+                    Some(fb),
+                );
+                out
+            } else {
+                let (out, _tel) = crate::electronic_material::render_electronic_material_rgba8(
+                    Some(buf),
+                    w,
+                    h,
+                    eval_frame,
+                    fps,
+                    &settings,
+                    false,
+                    None,
+                );
+                out
+            }
+        }
+        EffectKind::ModulationStudio => {
+            let mut settings = if let Some(ref custom) = layer.modulation_studio {
+                let mut s = custom.clone();
+                s.apply_macro_params(eval_nums, strs);
+                s
+            } else {
+                crate::modulation_studio::ModulationStudioSettings::from_params(eval_nums, strs)
+            };
+            settings.sanitize();
+            let (out, _tel) = crate::modulation_studio::render_modulation_studio_rgba(buf, w, h, &settings, ctx);
             out
         }
         EffectKind::Unknown => buf.clone(),
@@ -3645,6 +3768,42 @@ pub fn composite_nle_frame_full(
     (rgba, cw, ch)
 }
 
+/// Same as `composite_nle_frame_full`, with explicit control over `opaque_bg` (false = transparent `[0,0,0,0]` stage for alpha exports).
+#[allow(clippy::too_many_arguments)]
+pub fn composite_nle_frame_ex(
+    project: &NleProject,
+    timeline_frame: u32,
+    max_preview_w: u32,
+    base_cfg: &RenderConfig,
+    custom_pattern: Option<&CustomThresholdPattern>,
+    video_cache: &mut HashMap<String, VideoInfo>,
+    image_cache: &mut HashMap<String, (Vec<u8>, u32, u32)>,
+    streams: &mut HashMap<u64, PreviewStream>,
+    history: Option<&mut LayerHistoryStore>,
+    audio_frame: Option<AudioAnalysisFrame>,
+    opaque_bg: bool,
+) -> (Vec<u8>, u32, u32) {
+    let (rgba, cw, ch, _) = composite_tracks_slice_inner(
+        &project.tracks,
+        project,
+        timeline_frame,
+        max_preview_w,
+        base_cfg,
+        custom_pattern,
+        video_cache,
+        image_cache,
+        streams,
+        history,
+        audio_frame,
+        0,
+        None,
+        None,
+        opaque_bg,
+        0,
+    );
+    (rgba, cw, ch)
+}
+
 /// Same as `composite_nle_frame_full`, with optional lower-track prefix caching:
 /// - `start_track` + `initial_canvas`: skip compositing tracks `0..start_track` by reusing a cached canvas.
 /// - `capture_prefix_at`: if `Some(k)` (`k > start_track`), clones the canvas right before track `k`
@@ -3680,7 +3839,7 @@ pub fn composite_nle_frame_with_prefix(
         start_track,
         initial_canvas,
         capture_prefix_at,
-        true,
+        !project.transparent_stage,
         0,
     )
 }

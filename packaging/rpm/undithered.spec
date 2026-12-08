@@ -1,7 +1,7 @@
 Name:           undithered
-Version:        3.1.0
+Version:        3.2.0
 Release:        1%{?dist}
-Summary:        Non-destructive dithering, spectral phosphor, video NLE & loop studio
+Summary:        Ditherall — Non-destructive dithering, Modulation Studio, 33 Color Systems & video NLE
 License:        GPL-3.0-or-later
 URL:            https://github.com/subsurfmod/Undithered
 Source0:        https://github.com/subsurfmod/Undithered/archive/refs/tags/v%{version}.tar.gz
@@ -17,12 +17,14 @@ Recommends:     mesa-vulkan-drivers
 %global debug_package %{nil}
 
 %description
-Undithered Studio combines a parallel Rust dithering, spectral phosphor, and
-signal-processing engine (53 dithering/signal algorithms, 65 stackable effects,
-101 presets, 15 procedural generators, Advanced Glitch & Signal Corruption with
-26+1 modules, optical HDR Glare & Bloom v3, multi-track NLE with active RAM
-preview caching, vector SVG / Risograph plate / 16-bit PNG / Radiance HDR export,
-and exact seamless loop certification) with a LÖVE 11.5 UI.
+Ditherall combines a parallel Rust dithering, programmable Modulation Studio,
+33 Color Systems, procedural electronic material, and signal-processing engine
+(53 dithering/signal algorithms, 68 stackable effects, 120 built-in presets,
+15 procedural generators, transparent checkerboard stage & true-alpha export,
+Advanced Glitch & Signal Corruption, optical HDR Glare & Bloom v3, multi-track
+NLE with active RAM preview caching, vector SVG / Risograph plate / 16-bit PNG /
+Radiance HDR export, exact seamless loop certification, and automatic compiled-
+release updates) with a LÖVE 11.5 UI.
 
 %prep
 %autosetup -n Undithered-%{version}
@@ -50,6 +52,9 @@ cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 %{_datadir}/icons/hicolor/512x512/apps/undithered.png
 
 %changelog
+* Tue Dec 08 2026 Ditherall Maintainers <maintainers@ditherall.local> - 3.2.0-1
+- Rebranded to Ditherall v3.2.0: Creative Control & Programmable Effects (Modulation Studio with flagship Emissive Lattice — Spectral Silhouette + 8 companion presets, 3-depth inspector, multi-route modulation popover & interactive Response Curve editor), 33 Color Systems engine, Transparent Checkerboard Stage & True Alpha Exporting, 68 composable FX layers, 120 built-in presets, and Automatic Compiled-Release Updater
+
 * Tue Dec 08 2026 Undithered Maintainers <maintainers@undithered.local> - 3.1.0-1
 - Minor v3.1.0 release: Live real-time SDL2 audio playback with hot-swappable PipeWire/PulseAudio/ALSA/JACK output devices & test chime, automatic linked audio track creation on import/add, full 15-category Application Preferences suite with interactive key rebinding & cache controls, full isolated Pre-Comp sub-timeline editing + single/batch Pre-Comp rendering with full export controls, After Effects everyday NLE editing parity (Null Objects, Parenting, Motion Blur, Track Mattes, Clip Masks, On-Canvas Transform Gizmo, Marquee Multi-Select, Markers, Copy/Paste FX, Easy Ease), CRT TV Turn-Off effect, continuous default glitch timing, and selected-track targeting fixes
 

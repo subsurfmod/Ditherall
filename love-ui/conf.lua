@@ -1,9 +1,9 @@
 function love.conf(t)
-    t.identity = "undithered"
+    t.identity = "ditherall"
     t.version = "11.5"
     t.console = false
 
-    t.window.title = "Undithered Studio v3.1.0"
+    t.window.title = "Ditherall v3.2.0"
     t.window.icon = "assets/icon.png"
     t.window.width = 1440
     t.window.height = 900

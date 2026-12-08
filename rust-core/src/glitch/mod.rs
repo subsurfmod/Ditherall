@@ -856,8 +856,8 @@ fn build_field_mask_from_binding(
     let n = (w as usize).saturating_mul(h as usize);
     let mut data = vec![0.0f32; n];
     let base = match fb.combine {
-        FieldCombine::Multiply | FieldCombine::Min | FieldCombine::Replace => 1.0,
-        FieldCombine::Add | FieldCombine::Max => 0.0,
+        FieldCombine::Multiply | FieldCombine::Min | FieldCombine::Replace | FieldCombine::DivideSafe => 1.0,
+        FieldCombine::Add | FieldCombine::Max | FieldCombine::Subtract | FieldCombine::Difference => 0.0,
     };
     let wu = w as usize;
     data.par_chunks_exact_mut(wu)

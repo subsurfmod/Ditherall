@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::render_core::RenderContext;
 use crate::signal::{
-    evaluate_field_binding, finite_guard, fold_signal, hsv_to_rgb, mod_e, resolve_param_field,
+    finite_guard, fold_signal, hsv_to_rgb, mod_e, resolve_param_field_stack,
     FieldBinding, FieldSourceMap,
 };
 
@@ -239,14 +239,20 @@ pub fn fx_frequency_processor(
     let notch_v = nums.get("notch_v").copied().unwrap_or(0.15).clamp(-0.5, 0.5) as f64;
     let wiener_k = nums.get("wiener_k").copied().unwrap_or(0.02).clamp(1e-4, 1.0) as f64;
     let keep_dc = nums.get("keep_dc").copied().unwrap_or(1.0) >= 0.5;
-    let seed = nums.get("seed").copied().unwrap_or(42.0) as u64;
+    let seed = crate::creative_control::read_seed_param(nums, strs, "seed", 42);
+    let symmetry_mode = strs.get("symmetry_mode").map(|s| s.as_str()).unwrap_or("conjugate");
 
     if mode == "identity" && output_view == "reconstructed" {
         return src_rgba.to_vec();
     }
 
-    // Cap working FFT resolution for ultra-large 5K preview interactivity while keeping small/normal images exact!
-    let max_dim = 512usize;
+    // Cap working FFT resolution (default 512 for preview, configurable up to 2048 for high-res exports)
+    let max_dim = nums
+        .get("max_fft_dim")
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| v.round().clamp(32.0, 2048.0) as usize)
+        .unwrap_or(512usize);
     let scale_down = if wi > max_dim || hi > max_dim {
         (wi.max(hi) as f32 / max_dim as f32).ceil() as usize
     } else {
@@ -388,9 +394,15 @@ pub fn fx_frequency_processor(
                 }
             }
         }
-        enforce_hermitian_symmetry(&mut spec, fw, fh);
+        if symmetry_mode != "none" {
+            enforce_hermitian_symmetry(&mut spec, fw, fh);
+        }
         let (rec, _) = crate::gpu_fft::fft_2d_gpu_or_cpu(&spec, fw, fh, true);
-        let vals: Vec<f64> = rec.iter().map(|c| c.re).collect();
+        let vals: Vec<f64> = if symmetry_mode == "magnitude_only" {
+            rec.iter().map(|c| c.mag()).collect()
+        } else {
+            rec.iter().map(|c| c.re).collect()
+        };
         (vals, spec)
     };
 
@@ -553,15 +565,16 @@ pub fn fx_bit_plane_processor(
     let plane_shift_x = nums.get("plane_shift_x").copied().unwrap_or(0.0).round() as i32;
     let plane_shift_y = nums.get("plane_shift_y").copied().unwrap_or(0.0).round() as i32;
 
-    let field_b = resolve_param_field(bindings, "source_b", src_rgba, w, h, sources);
+    let field_b = resolve_param_field_stack(bindings, "source_b", src_rgba, w, h, sources);
+    let has_field_b = !field_b.is_empty();
 
     let mut out = vec![0u8; n * 4];
     out.par_chunks_exact_mut(wi * 4).enumerate().for_each(|(y, row)| {
         for x in 0..wi {
             let si = (y * wi + x) * 4;
             let o = x * 4;
-            let b_val = if let Some((ref bf, bb)) = field_b {
-                (evaluate_field_binding(0.5, bf.sample_aligned(x as u32, y as u32, w, h, bb.address), bb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            let b_val = if has_field_b {
+                (field_b.evaluate_at(0.5, x as u32, y as u32, w, h).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
             } else {
                 src_rgba[si].wrapping_mul(3) ^ 0x5A
             };
@@ -1489,6 +1502,52 @@ fn morph_minmax_pass(field: &[f32], w: usize, h: usize, radius: i32, dilate: boo
     out
 }
 
+/// Structuring-element-aware morphology min/max pass (`"square"` default | `"cross"` | `"disk"`).
+fn morph_minmax_shaped(field: &[f32], w: usize, h: usize, radius: i32, dilate: bool, se_shape: &str) -> Vec<f32> {
+    if se_shape != "cross" && se_shape != "disk" {
+        return morph_minmax_pass(field, w, h, radius, dilate);
+    }
+    let r = radius.max(0);
+    if r == 0 || w == 0 || h == 0 {
+        return field.to_vec();
+    }
+    let mut offsets: Vec<(i32, i32)> = Vec::new();
+    let r2 = r * r;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let inside = if se_shape == "cross" {
+                dx == 0 || dy == 0
+            } else {
+                dx * dx + dy * dy <= r2
+            };
+            if inside {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    let wi_m1 = w as i32 - 1;
+    let hi_m1 = h as i32 - 1;
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let yi = y as i32;
+        for x in 0..w {
+            let xi = x as i32;
+            let mut acc = if dilate { f32::NEG_INFINITY } else { f32::INFINITY };
+            for &(dx, dy) in &offsets {
+                let sx = (xi + dx).clamp(0, wi_m1) as usize;
+                let sy = (yi + dy).clamp(0, hi_m1) as usize;
+                let v = field[sy * w + sx];
+                if dilate {
+                    if v > acc { acc = v; }
+                } else if v < acc {
+                    acc = v;
+                }
+            }
+            row[x] = acc;
+        }
+    });
+    out
+}
 /// Real Canny Edge Detector with Gaussian smooth, non-maximum suppression & hysteresis connectivity (§9).
 fn run_canny(luma: &[f32], w: usize, h: usize, low_t: f32, high_t: f32) -> Vec<f32> {
     let n = w * h;
@@ -1653,6 +1712,7 @@ pub fn fx_morphology_lab(
         return src_rgba.to_vec();
     }
     let mode = strs.get("mode").map(|s| s.as_str()).unwrap_or("morph_gradient");
+    let se_shape = strs.get("se_shape").map(|s| s.as_str()).unwrap_or("square");
     let radius = nums.get("radius").copied().unwrap_or(2.0).round().clamp(1.0, 16.0) as i32;
     let thresh_lo = nums.get("thresh_lo").copied().unwrap_or(0.15).clamp(0.01, 1.0);
     let thresh_hi = nums.get("thresh_hi").copied().unwrap_or(0.38).clamp(0.02, 1.5);
@@ -1685,33 +1745,34 @@ pub fn fx_morphology_lab(
     }
 
     let scalar: Vec<f32> = match mode {
-        "erode" => morph_minmax_pass(&luma, wi, hi, radius, false),
-        "dilate" => morph_minmax_pass(&luma, wi, hi, radius, true),
+        "erode" => morph_minmax_shaped(&luma, wi, hi, radius, false, se_shape),
+        "dilate" => morph_minmax_shaped(&luma, wi, hi, radius, true, se_shape),
         "open" => {
-            let e = morph_minmax_pass(&luma, wi, hi, radius, false);
-            morph_minmax_pass(&e, wi, hi, radius, true)
+            let e = morph_minmax_shaped(&luma, wi, hi, radius, false, se_shape);
+            morph_minmax_shaped(&e, wi, hi, radius, true, se_shape)
         }
         "close" => {
-            let d = morph_minmax_pass(&luma, wi, hi, radius, true);
-            morph_minmax_pass(&d, wi, hi, radius, false)
+            let d = morph_minmax_shaped(&luma, wi, hi, radius, true, se_shape);
+            morph_minmax_shaped(&d, wi, hi, radius, false, se_shape)
         }
         "morph_gradient" => {
-            let d = morph_minmax_pass(&luma, wi, hi, radius, true);
-            let e = morph_minmax_pass(&luma, wi, hi, radius, false);
+            let d = morph_minmax_shaped(&luma, wi, hi, radius, true, se_shape);
+            let e = morph_minmax_shaped(&luma, wi, hi, radius, false, se_shape);
             d.par_iter().zip(e.par_iter()).map(|(&a, &b)| (a - b).clamp(0.0, 1.0)).collect()
         }
         "white_tophat" => {
-            let e = morph_minmax_pass(&luma, wi, hi, radius, false);
-            let o = morph_minmax_pass(&e, wi, hi, radius, true);
+            let e = morph_minmax_shaped(&luma, wi, hi, radius, false, se_shape);
+            let o = morph_minmax_shaped(&e, wi, hi, radius, true, se_shape);
             luma.par_iter().zip(o.par_iter()).map(|(&a, &b)| (a - b).clamp(0.0, 1.0)).collect()
         }
         "black_tophat" => {
-            let d = morph_minmax_pass(&luma, wi, hi, radius, true);
-            let c = morph_minmax_pass(&d, wi, hi, radius, false);
+            let d = morph_minmax_shaped(&luma, wi, hi, radius, true, se_shape);
+            let c = morph_minmax_shaped(&d, wi, hi, radius, false, se_shape);
             c.par_iter().zip(luma.par_iter()).map(|(&a, &b)| (a - b).clamp(0.0, 1.0)).collect()
         }
         "median_rank" => {
             let r = radius.min(4);
+            let r2 = r * r;
             let mut out_f = vec![0.0f32; n];
             out_f.par_chunks_exact_mut(wi).enumerate().for_each(|(y, row)| {
                 let mut win = Vec::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
@@ -1721,6 +1782,12 @@ pub fn fx_morphology_lab(
                         let sy = (y as i32 + dy).clamp(0, hi as i32 - 1) as usize;
                         let srow = &luma[sy * wi..(sy + 1) * wi];
                         for dx in -r..=r {
+                            if se_shape == "cross" && dx != 0 && dy != 0 {
+                                continue;
+                            }
+                            if se_shape == "disk" && dx * dx + dy * dy > r2 {
+                                continue;
+                            }
                             let sx = (x as i32 + dx).clamp(0, wi as i32 - 1) as usize;
                             win.push(srow[sx]);
                         }
@@ -2179,7 +2246,7 @@ pub fn fx_dct_dpcm_lab(
     let ac_gain = nums.get("ac_gain").copied().unwrap_or(1.0);
     let quant_step = nums.get("quant_step").copied().unwrap_or(0.0).clamp(0.0, 2.0);
     let scramble = nums.get("scramble_ac").copied().unwrap_or(0.0) >= 0.5;
-    let seed = nums.get("seed").copied().unwrap_or(42.0) as u64;
+    let seed = crate::creative_control::read_seed_param(nums, strs, "seed", 42);
 
     if mode == "dpcm_left" || mode == "dpcm_paeth" || mode == "dpcm_residual" {
         // Closed-loop causal DPCM (§11): exact identity when quant_step == 0!
@@ -2709,7 +2776,8 @@ pub fn fx_math_expression(
     let p2 = nums.get("p2").copied().unwrap_or(0.0);
     let p3 = nums.get("p3").copied().unwrap_or(1.5);
     let colorize = nums.get("colorize").copied().unwrap_or(0.0) >= 0.5;
-    let guide_field = resolve_param_field(bindings, "guide", src_rgba, w, h, sources);
+    let guide_field = resolve_param_field_stack(bindings, "guide", src_rgba, w, h, sources);
+    let has_guide = !guide_field.is_empty();
     let inv_w = 1.0 / w.max(1) as f32;
     let inv_h = 1.0 / h.max(1) as f32;
 
@@ -2723,8 +2791,8 @@ pub fn fx_math_expression(
             let g = src_rgba[si + 1] as f32 / 255.0;
             let b = src_rgba[si + 2] as f32 / 255.0;
             let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            let m = if let Some((ref gf, gb)) = guide_field {
-                evaluate_field_binding(l, gf.sample_aligned(x as u32, y as u32, w, h, gb.address), gb)
+            let m = if has_guide {
+                guide_field.evaluate_at(l, x as u32, y as u32, w, h)
             } else {
                 l
             };

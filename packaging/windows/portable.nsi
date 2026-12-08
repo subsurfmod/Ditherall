@@ -1,11 +1,11 @@
-; Undithered Studio Windows 10+ (x64) Single-File Portable Launcher (.exe)
+; Ditherall Windows 10+ (x64) Single-File Portable Launcher (.exe)
 ; Zero-admin user-mode self-extracting portable executable (caches runtime per version for instant relaunch)
 !include "WinVer.nsh"
 !include "x64.nsh"
 !include "FileFunc.nsh"
 
-!define APP_NAME "Undithered Studio"
-!define APP_VERSION "3.1.0"
+!define APP_NAME "Ditherall"
+!define APP_VERSION "3.2.0"
 !define APP_EXE "Undithered.exe"
 
 Name "${APP_NAME} ${APP_VERSION} Portable"
@@ -17,9 +17,9 @@ AutoCloseWindow true
 Icon "${ICON_FILE}"
 SetCompressor /SOLID lzma
 
-VIProductVersion "3.1.0.0"
+VIProductVersion "3.2.0.0"
 VIAddVersionKey "ProductName" "${APP_NAME} Portable"
-VIAddVersionKey "CompanyName" "Undithered"
+VIAddVersionKey "CompanyName" "Ditherall"
 VIAddVersionKey "FileDescription" "${APP_NAME} Portable (Windows 10+ x64)"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"

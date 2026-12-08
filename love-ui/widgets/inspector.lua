@@ -8,7 +8,10 @@
 local UI = require("lib.ui")
 local SchemaInsp = require("lib.inspector")
 local Popovers = require("widgets.popovers")
+local ModulationPopover = require("widgets.modulation_popover")
+local ModulationStudioInspector = require("widgets.modulation_studio_inspector")
 local GlitchInspector = require("widgets.glitch_inspector")
+local EmInspector     = require("widgets.em_inspector")
 local Dialogs = require("lib.dialogs")
 local json = require("lib.json")
 local KTimeline = require("editor.timeline")
@@ -82,6 +85,102 @@ local function find_schema(catalog, kind)
     return nil
 end
 
+local function find_generator_schema(catalog, kind)
+    if not catalog or not catalog.generator_schemas then return nil end
+    for _, sc in ipairs(catalog.generator_schemas) do
+        if sc.kind == kind then return sc end
+    end
+    return nil
+end
+
+-- Dynamic Per-Generator Typed Schema Inspector (CC-21 / CC-T42)
+-- Reads `state.catalog.generator_schemas` and writes directly into `target.params` / `target.string_params`
+-- while keeping legacy top-level `scale` / `seed` / `phase_turns` synchronized cleanly.
+local function draw_generator_schema_params(id_prefix, gen_kind, target, ix, dy, iw, catalog)
+    local changed = false
+    local gsc = find_generator_schema(catalog, gen_kind)
+    target.params = json.object(target.params or {})
+    target.string_params = json.object(target.string_params or {})
+
+    if not gsc or type(gsc.params) ~= "table" or #gsc.params == 0 then
+        return dy, false, false
+    end
+
+    for _, p in ipairs(gsc.params) do
+        local pid = p.id
+        local uid = id_prefix .. "_" .. tostring(pid)
+        if p.kind == "choice" then
+            local opts = {}
+            for _, ch in ipairs(p.choices or {}) do
+                if type(ch) == "table" then
+                    if ch.value ~= nil then
+                        opts[#opts + 1] = { value = ch.value, label = ch.label or tostring(ch.value) }
+                    elseif ch[1] ~= nil then
+                        opts[#opts + 1] = { value = ch[1], label = ch[2] or tostring(ch[1]) }
+                    end
+                end
+            end
+            local cur = target.string_params[pid] or p.default_str or (opts[1] and opts[1].value) or ""
+            local nv, chg, hh
+            if #opts > 5 and UI.select_list then
+                nv, chg, hh = UI.select_list(uid, p.label or pid, opts, cur, ix, dy, iw)
+            else
+                nv, chg, hh = UI.switcher(uid, p.label or pid, opts, cur, ix, dy, iw)
+            end
+            if chg then
+                target.string_params[pid] = nv
+                changed = true
+            end
+            dy = dy + (hh or 24)
+        elseif p.kind == "bool" then
+            local raw = target.params[pid]
+            if raw == nil then raw = p.default_num or 0.0 end
+            local cur = (raw == true) or (type(raw) == "number" and raw >= 0.5)
+            local nv, chg, hh = UI.toggle(uid, p.label or pid, cur, ix, dy, iw)
+            if chg then
+                target.params[pid] = nv and 1.0 or 0.0
+                changed = true
+            end
+            dy = dy + (hh or 20)
+        elseif p.kind == "seed" then
+            local cur_s = target.string_params[pid] or tostring(target.seed or p.default_str or "42")
+            local sv, chg, hh = UI.slider(uid, p.label or "Seed", tonumber(cur_s) or 42, 0, 9999, ix, dy, iw, { int = true, default = 42 })
+            if chg then
+                local iv = math.floor(sv + 0.5)
+                target.string_params[pid] = tostring(iv)
+                target.seed = iv
+                changed = true
+            end
+            dy = dy + (hh or 34)
+        else
+            local def = p.default_num or 0.0
+            local cur = target.params[pid]
+            if cur == nil then
+                if pid == "scale" and target.scale ~= nil then cur = target.scale
+                elseif pid == "phase_turns" and target.phase_turns ~= nil then cur = target.phase_turns
+                else cur = def end
+            end
+            local suf = ""
+            if p.unit == "deg" then suf = "°"
+            elseif p.unit and p.unit ~= "" then suf = " " .. tostring(p.unit) end
+            local nv, chg, hh = UI.slider(uid, p.label or pid, cur, p.min or 0.0, p.max or 1.0, ix, dy, iw, {
+                int = (p.kind == "int"),
+                default = def,
+                suffix = suf,
+            })
+            if chg then
+                if p.kind == "int" then nv = math.floor(nv + 0.5) end
+                target.params[pid] = nv
+                if pid == "scale" then target.scale = nv end
+                if pid == "phase_turns" then target.phase_turns = nv end
+                changed = true
+            end
+            dy = dy + (hh or 36)
+        end
+    end
+    return dy, changed, true
+end
+
 local function find_algo_info(catalog, algo_id)
     if not catalog or not catalog.algorithms then return nil end
     for _, al in ipairs(catalog.algorithms) do
@@ -100,11 +199,24 @@ local function algo_cap(algo_info, key, fallback)
 end
 
 local COLOR_SPACES = {
-    { value = "OkLab",     label = "OkLab" },
-    { value = "CieLab",    label = "CieLab" },
-    { value = "LinearRgb", label = "LinRGB" },
+    { value = "OkLab",     label = "OKLab (Perceptual)" },
+    { value = "Ncs",       label = "NCS (Natural / Novel)" },
+    { value = "Munsell",   label = "Munsell (H V/C)" },
+    { value = "Ostwald",   label = "Ostwald (24-Hue W/B/C)" },
+    { value = "Pccs",      label = "PCCS (Practical 12-Tone)" },
+    { value = "Din6164",   label = "DIN 6164 (T:S:D)" },
+    { value = "OsaUcs",    label = "OSA-UCS (Rhombohedral)" },
+    { value = "CieLab",    label = "CIELAB (CIE 1976 L*a*b*)" },
+    { value = "CieLuv",    label = "CIELUV (CIE 1976 L*u*v*)" },
+    { value = "JzAzBz",    label = "JzAzBz (HDR Uniform)" },
+    { value = "Cam16Ucs",  label = "CAM16-UCS (Appearance)" },
+    { value = "Hsluv",     label = "HSLuv (Gamut-Uniform)" },
+    { value = "IctCp",     label = "ICtCp (Dolby HDR)" },
+    { value = "Ryb",       label = "RYB (Painter's Wheel)" },
+    { value = "YCbCr",     label = "YCbCr (Rec.709)" },
+    { value = "LinearRgb", label = "Linear RGB" },
     { value = "Srgb",      label = "sRGB" },
-    { value = "Redmean",   label = "Redmean" },
+    { value = "Redmean",   label = "Redmean (Fast Weighted)" },
 }
 local KRITA_MODES = {
     { value = "PerChannelOffset", label = "Per-Ch" },
@@ -223,7 +335,7 @@ local function draw_dither_advanced(fx, dc, algo_info, consumer, x, cy, w, anim_
     if consumer == "discrete_palette" or (algo_info and (algo_info.supports_krita_mode or algo_info.supports_exact_quant)) then
         hdr("QUANTIZATION")
         if consumer == "discrete_palette" then
-            local cs, ch, hh = UI.switcher(uid .. "cs", "Color Space", COLOR_SPACES, d.color_space or "OkLab", x, cy, w)
+            local cs, ch, hh = UI.select_list(uid .. "cs", "Color System / Space", COLOR_SPACES, d.color_space or "OkLab", x, cy, w)
             if ch then d.color_space = cs; dirty = true end; cy = cy + hh
         end
         if algo_info and algo_info.supports_krita_mode then
@@ -1085,10 +1197,40 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
         local ny, g_ch = GlitchInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider, open_prop_driver)
         cy = ny
         if g_ch then dirty_fx = true end
+    elseif fx.kind == "ElectronicMaterial" then
+        local ny, em_ch = EmInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider, open_prop_driver)
+        cy = ny
+        if em_ch then dirty_fx = true end
+    elseif fx.kind == "ModulationStudio" then
+        local open_ms_mod = function(pid, plbl, pmin, pmax, pdef, punit, anchor_rect, caps)
+            local base_v = (fx.params and fx.params[pid] ~= nil) and fx.params[pid] or pdef
+            local _, ev_num = eval_info_for(fx, pid, false, eval_cache)
+            ModulationPopover.open(anchor_rect, {
+                comp_id = comp_id,
+                clip_id = clip_id,
+                scope = owner_scope,
+                owner_id = owner_id,
+                effect_id = fx.id,
+                effect_name = fx.name or fx.kind,
+                param_id = pid,
+                param_label = plbl or pid,
+                unit = punit or "",
+                min = pmin,
+                max = pmax,
+                default = pdef,
+                base_value = base_v,
+                eval_value = ev_num,
+                capabilities = caps,
+                fx = fx,
+            }, state)
+        end
+        local ny, ms_ch = ModulationStudioInspector.draw(fx, fx_ctx, x, cy, w, state, dispatch, anim_slider, open_prop_driver, open_ms_mod)
+        cy = ny
+        if ms_ch then dirty_fx = true end
     end
 
-    -- Authoritative Schema-Driven Parameters for ALL Effects (reuses `lib/inspector.lua` — Basic|Advanced, show_when, ◇, f & live eval!)
-    if sc and sc.params and #sc.params > 0 and not is_spectral_dither and fx.kind ~= "AdvancedGlitch" then
+    -- Authoritative Schema-Driven Parameters for ALL Effects (reuses `lib/inspector.lua` — Basic|Adv|Expert, show_when, ◇, f, ~ & live eval!)
+    if sc and sc.params and #sc.params > 0 and not is_spectral_dither and fx.kind ~= "AdvancedGlitch" and fx.kind ~= "ElectronicMaterial" and fx.kind ~= "ModulationStudio" then
         local schema_path = function(pid)
             if fx.kind == "Dither" and (pid == "spread_mul" or pid == "bias_add") then
                 return "dither." .. pid
@@ -1125,6 +1267,33 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
             open_driver = function(_, pid, lbl, mn, mx, def, anchor, unit)
                 open_prop_driver(schema_path(pid), lbl, mn, mx, def, anchor, unit)
             end,
+            route_count_fn = function(layer, pid)
+                local ac, brk = ModulationPopover.route_stats(layer, pid, state, comp_id, owner_id)
+                return ac, brk
+            end,
+            open_modulation = function(layer, p, anchor_rect)
+                local pid = p.id
+                local base_v = (layer.params and layer.params[pid] ~= nil) and layer.params[pid] or (p.default_num or 0.0)
+                local _, ev_num = eval_info_for(fx, schema_path(pid), p.kind == "int", eval_cache, pid)
+                ModulationPopover.open(anchor_rect, {
+                    comp_id = comp_id,
+                    clip_id = clip_id,
+                    scope = owner_scope,
+                    owner_id = owner_id,
+                    effect_id = fx.id,
+                    effect_name = fx.name or fx.kind,
+                    param_id = pid,
+                    param_label = p.label or pid,
+                    unit = p.unit or "",
+                    min = p.min,
+                    max = p.max,
+                    default = p.default_num or 0.0,
+                    base_value = base_v,
+                    eval_value = ev_num,
+                    capabilities = p.capabilities,
+                    fx = layer,
+                }, state)
+            end,
             on_param_edit = function(layer, pid, nv)
                 local _, _, ch = kf_state_for(fx, schema_path(pid), cur_f, eval_cache, pid)
                 if ch and ch.keys and #ch.keys > 0 then
@@ -1137,6 +1306,35 @@ local function draw_effect_detail(fx, fx_ctx, x, y, w, state, dispatch)
         })
         if p_ch then dirty_fx = true end
         cy = cy + p_h
+    end
+
+    -- Non-destructive Legacy v1 -> Programmable v2 Upgrade Banner for ModulationWave / FmAmWave / SpectralPhosphor (CC-12 / CC-T37)
+    if (tonumber(fx.renderer_version) == 1) and (fx.kind == "ModulationWave" or fx.kind == "FmAmWave" or fx.kind == "SpectralPhosphor") then
+        UI.dotted_hline(x, cy + 2, w)
+        cy = cy + 8
+        local up_msg = "Legacy v1 " .. tostring(fx.kind) .. " preserves exact saved output. Upgrade to Programmable v2 for independent orientation, carrier controls & spatial routes (undoable)."
+        love.graphics.setFont(UI.fonts.xs)
+        local _, up_lines = UI.fonts.xs:getWrap(up_msg, math.max(40, w - 12))
+        local bh = #up_lines * (UI.fonts.xs:getHeight() + 2) + 38
+        UI.set_color(UI.theme.accent_bg)
+        love.graphics.rectangle("fill", x, cy, w, bh)
+        UI.solid_rect_outline(x, cy, w, bh, UI.theme.accent or UI.theme.border_solid)
+        UI.set_color(UI.theme.text)
+        love.graphics.printf(up_msg, x + 6, cy + 6, math.max(40, w - 12), "left")
+        if UI.button("fx_upg_prog_" .. tostring(fx.id), "Upgrade to Programmable Version", x + 6, cy + bh - 28, w - 12, 22, {
+            primary = true, font = UI.fonts.xs, align = "center",
+            tooltip = "Non-destructively upgrade renderer_version 1 -> 2 preserving existing parameters (undoable with Ctrl+Z)",
+        }) then
+            fx.renderer_version = 2
+            if fx.kind == "SpectralPhosphor" and type(fx.spectral_config) == "table" then
+                fx.spectral_config.renderer_version = 2
+            end
+            dispatch("nle.commit_live")
+            if dispatch then
+                dispatch("ui.notify_ok", "Upgraded " .. tostring(fx.name or fx.kind) .. " to Programmable v2 (Ctrl+Z to revert)")
+            end
+        end
+        cy = cy + bh + 6
     end
 
     -- Explicit non-destructive Legacy GlitchSlice -> AdvancedGlitch upgrade banner (`GLT-062`)
@@ -1692,6 +1890,16 @@ local function reset_effect_to_defaults(fx, catalog)
         fx.glitch_group = GlitchInspector.make_default_group()
         fx.params.master_mix = fx.glitch_group.master_mix
         fx.params.seed = fx.glitch_group.seed
+    elseif fx.kind == "ElectronicMaterial" then
+        fx.electronic_material = nil
+        fx.params.material_amount = 1.0
+        fx.params.texture_amount = 1.0
+        fx.params.breakdown_amount = 1.0
+    elseif fx.kind == "ModulationStudio" then
+        fx.modulation_studio = nil
+        fx.string_params.preset_id = "emissive_lattice"
+        fx.string_params.guide_source = "input_luma"
+        fx.string_params.diagnostic = "final"
     end
 end
 
@@ -2518,25 +2726,32 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
                 dy = dy + gkh + 2
 
                 local gkind = l.content.kind or "radial_edge"
-                local uses_scale = not (gkind == "optical_test_card" or gkind == "color_bars" or gkind == "luma_ramp" or gkind == "radial_edge" or gkind == "noise")
+                local g_dy, g_chg, has_schema = draw_generator_schema_params("lp_gs_" .. tostring(l.id) .. "_" .. gkind, gkind, l.content, ix, dy, iw, state.catalog)
+                dy = g_dy
+                if g_chg then changed = true end
+
                 local uses_seed = (gkind == "signal_ramp" or gkind == "smooth_noise" or gkind == "fractal_noise" or gkind == "voronoi" or gkind == "truchet" or gkind == "noise")
                 local uses_phase = (gkind == "wave" or gkind == "signal_ramp" or gkind == "smooth_noise" or gkind == "fractal_noise" or gkind == "voronoi" or gkind == "plasma" or gkind == "spiral" or gkind == "interference")
 
-                if uses_scale then
-                    local gsc, gscch, gsch = UI.slider("lp_gsc_" .. tostring(l.id), "Scale / Density", l.content.scale or 16.0, 2.0, 128.0, ix, dy, iw, { default = 16.0 })
-                    if gscch then l.content.scale = gsc; changed = true end
-                    dy = dy + gsch
+                if not has_schema then
+                    local uses_scale = not (gkind == "optical_test_card" or gkind == "color_bars" or gkind == "luma_ramp" or gkind == "radial_edge" or gkind == "noise")
+                    if uses_scale then
+                        local gsc, gscch, gsch = UI.slider("lp_gsc_" .. tostring(l.id), "Scale / Density", l.content.scale or 16.0, 2.0, 128.0, ix, dy, iw, { default = 16.0 })
+                        if gscch then l.content.scale = gsc; changed = true end
+                        dy = dy + gsch
+                    end
+                    if uses_phase then
+                        local gph, gphch, gphh = UI.slider("lp_gph_" .. tostring(l.id), "Phase (turns)", l.content.phase_turns or 0.0, -4.0, 4.0, ix, dy, iw, { default = 0.0 })
+                        if gphch then l.content.phase_turns = gph; changed = true end
+                        dy = dy + gphh
+                    end
                 end
                 if uses_seed then
                     local gsd, gsdch, gsdh = UI.slider("lp_gsd_" .. tostring(l.id), "Seed", l.content.seed or 42, 0, 9999, ix, dy, iw, { int = true, default = 42 })
                     if gsdch then l.content.seed = math.floor(gsd + 0.5); changed = true end
                     dy = dy + gsdh
                 end
-                if uses_phase then
-                    local gph, gphch, gphh = UI.slider("lp_gph_" .. tostring(l.id), "Phase (turns)", l.content.phase_turns or 0.0, -4.0, 4.0, ix, dy, iw, { default = 0.0 })
-                    if gphch then l.content.phase_turns = gph; changed = true end
-                    dy = dy + gphh
-
+                if uses_phase or has_schema then
                     local gsp, gspch, gsph = UI.slider("lp_gsp_" .. tostring(l.id), "Auto-Speed (Hz)", l.content.speed_hz or 0.0, -4.0, 4.0, ix, dy, iw, { default = 0.0 })
                     if gspch then l.content.speed_hz = gsp; changed = true end
                     dy = dy + gsph
@@ -2775,7 +2990,19 @@ function Inspector.draw(x, y, w, h, target, state, dispatch)
                 }
                 local gk, gkch, gkh = UI.select_list("cp_gk_" .. tostring(c.id), "Generator Pattern", gen_opts, c.generator_kind or "plasma", ix, dy, iw)
                 if gkch then c.generator_kind = gk; changed = true end
-                dy = dy + gkh + 6
+                dy = dy + gkh + 4
+
+                local cgkind = c.generator_kind or "plasma"
+                c.content = c.content or {}
+                c.content.params = json.object(c.content.params or c.generator_params or {})
+                c.content.string_params = json.object(c.content.string_params or c.generator_string_params or {})
+                local cg_dy, cg_chg = draw_generator_schema_params("cp_gs_" .. tostring(c.id) .. "_" .. cgkind, cgkind, c.content, ix, dy, iw, state.catalog)
+                dy = cg_dy + 4
+                if cg_chg then
+                    c.generator_params = c.content.params
+                    c.generator_string_params = c.content.string_params
+                    changed = true
+                end
                 UI.dotted_hline(ix, dy, iw); dy = dy + 8
             elseif c.clip_kind == "composition" and target.source_comp and target.source_comp.layers and target.source_comp.layers[1] then
                 local sl = target.source_comp.layers[1]

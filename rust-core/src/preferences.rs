@@ -159,6 +159,12 @@ pub struct GeneralPrefs {
     pub undo_max_mb: u32,
     pub slider_coalesce_ms: u32,
     pub native_dialogs: bool,
+    /// Silently check GitHub Releases for newer compiled builds on startup.
+    pub auto_check_updates: bool,
+    /// "stable" | "prerelease"
+    pub update_channel: String,
+    /// GitHub `owner/repo` slug for release checks (default "subsurfmod/Undithered")
+    pub update_repo: String,
 }
 
 impl Default for GeneralPrefs {
@@ -176,6 +182,9 @@ impl Default for GeneralPrefs {
             undo_max_mb: 512,
             slider_coalesce_ms: 350,
             native_dialogs: true,
+            auto_check_updates: true,
+            update_channel: "stable".into(),
+            update_repo: crate::updater::DEFAULT_UPDATE_REPO.into(),
         }
     }
 }
@@ -989,6 +998,15 @@ impl AppPreferences {
         self.audio.cache_max_mb = self.audio.cache_max_mb.clamp(32, 2048);
 
         // 2. General
+        if !matches!(
+            self.general.update_channel.as_str(),
+            "stable" | "prerelease"
+        ) {
+            self.general.update_channel = "stable".into();
+        }
+        if self.general.update_repo.trim().is_empty() || !self.general.update_repo.contains('/') {
+            self.general.update_repo = crate::updater::DEFAULT_UPDATE_REPO.into();
+        }
         if !matches!(
             self.general.startup.as_str(),
             "welcome" | "last_project" | "blank_image" | "blank_video"
