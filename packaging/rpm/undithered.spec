@@ -1,5 +1,5 @@
 Name:           undithered
-Version:        3.2.0
+Version:        3.2.1
 Release:        1%{?dist}
 Summary:        Ditherall — Non-destructive dithering, Modulation Studio, 33 Color Systems & video NLE
 License:        GPL-3.0-or-later
@@ -52,6 +52,9 @@ cp -a love-ui/. %{buildroot}%{_datadir}/undithered/love-ui/
 %{_datadir}/icons/hicolor/512x512/apps/undithered.png
 
 %changelog
+* Wed Dec 09 2026 Ditherall Maintainers <maintainers@ditherall.local> - 3.2.1-1
+- Patch release: harden image import memory use, require updater checksums, improve source launcher rebuild detection, and optimize material/modulation/video rendering paths
+
 * Tue Dec 08 2026 Ditherall Maintainers <maintainers@ditherall.local> - 3.2.0-1
 - Rebranded to Ditherall v3.2.0: Creative Control & Programmable Effects (Modulation Studio with flagship Emissive Lattice — Spectral Silhouette + 8 companion presets, 3-depth inspector, multi-route modulation popover & interactive Response Curve editor), 33 Color Systems engine, Transparent Checkerboard Stage & True Alpha Exporting, 68 composable FX layers, 120 built-in presets, and Automatic Compiled-Release Updater
 

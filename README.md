@@ -2,7 +2,7 @@
   <img src="love-ui/assets/icon.png" alt="Ditherall" width="180" />
 </p>
 
-<h1 align="center">Ditherall v3.2.0</h1>
+<h1 align="center">Ditherall v3.2.1</h1>
 
 <p align="center">
   <strong>GPU-accelerated Rust + LÖVE2D dithering, programmable Modulation Studio, 33 Color Systems, procedural electronic material synthesis, true-alpha compositing, VHS/CRT signal synthesis, and multi-track video FX studio.</strong>
@@ -15,8 +15,9 @@
 
 ---
 
-## Highlights (v3.2.0)
+## Highlights (v3.2.1)
 
+- **Patch fixes:** Reduced image-import memory spikes, blocked updater installs without a matching SHA-256 checksum, corrected stale native-library selection in the source launcher, and improved rendering performance across material, modulation, and video paths.
 - **Creative Control &amp; Programmable Effects (`Modulation Studio`):** 3-depth progressive Inspector (`Basic` / `Advanced` / `Expert`), per-parameter Contextual Modulation Popover with ordered multi-route spatial modulation stacks, draggable interactive Response Curve editor, 13 diagnostic inspection ports, lossless `GroupPackage` JSON export/import, and the flagship **`Emissive Lattice — Spectral Silhouette`** preset plus 8 companion presets.
 - **33 Color Systems Engine:** Perceptual, industrial, and historical color systems including NCS, Munsell, Ostwald, PCCS, DIN 6164, OSA-UCS, RAL Classic, OKLCH, CIELAB, and CAM16-UCS.
 - **Transparent Checkerboard Stage &amp; True Alpha Exporting:** Non-destructive alpha preservation across the full viewport and pipeline with true RGBA export for PNG, WebP, TIFF, WebM VP9 (`yuva420p`), ProRes 4444, FFV1, Animated WebP, and GIF.
@@ -27,12 +28,6 @@
 ---
 
 ## Showcase
-
-<p align="center">
-  <img src="docs/showcase/spectral_orb_thumb_f165.png" alt="Procedural Electronic Material Synthesis — Spectral Orb" width="320" />
-  <br />
-  <em>Procedural Electronic Material Synthesis (<code>electronic_material.spectral_orb.v1</code>): zero-intermediate-readback Vulkan WGSL Gabor noise, multi-carrier OKLab palettes, chromatic silhouettes, raster weave &amp; HDR deflection.</em>
-</p>
 
 <p align="center">
   <img src="docs/showcase/spectral_phosphor_knight.gif" alt="Spectral Phosphor Synthesis" width="720" />
@@ -119,7 +114,7 @@
   ```bash
   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Ditherall/main/install.sh | sh
   ```
-- **Windows 10/11 (x64):** Download the **Ditherall** portable archive (`Ditherall-3.2.0-win64-Portable.zip`) from [GitHub Releases](https://github.com/subsurfmod/Ditherall/releases/latest), extract, and run `Ditherall.exe` (no admin rights or installer required).
+- **Windows 10/11 (x64):** Download the **Ditherall** portable archive (`Ditherall-3.2.1-win64-Portable.zip`) from [GitHub Releases](https://github.com/subsurfmod/Ditherall/releases/latest), extract, and run `Ditherall.exe` (no admin rights or installer required).
 - **From source:** `./run.sh` (requires Rust, LÖVE 11.5, and FFmpeg).
 
 ## User Manual

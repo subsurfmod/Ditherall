@@ -229,6 +229,8 @@ pub enum CarrierWaveform {
     Saw,
     Pulse,
     Cosine,
+    /// Smooth single-crest carrier used by the Modulation Studio inspector.
+    Crest,
 }
 
 impl CarrierWaveform {
@@ -239,6 +241,7 @@ impl CarrierWaveform {
             Self::Saw => 2,
             Self::Pulse => 3,
             Self::Cosine => 4,
+            Self::Crest => 5,
         }
     }
 
@@ -248,6 +251,7 @@ impl CarrierWaveform {
             "saw" | "sawtooth" => Self::Saw,
             "pulse" | "square" => Self::Pulse,
             "cosine" | "cos" => Self::Cosine,
+            "crest" => Self::Crest,
             _ => Self::Sine,
         }
     }
@@ -1024,6 +1028,7 @@ fn eval_signed_waveform(phi: f32, wf: CarrierWaveform, duty: f32) -> f32 {
     match wf {
         CarrierWaveform::Sine => (TAU * f).sin(),
         CarrierWaveform::Cosine => (TAU * f).cos(),
+        CarrierWaveform::Crest => (TAU * f).cos(),
         CarrierWaveform::Triangle => 1.0 - 4.0 * (f - 0.5).abs(),
         CarrierWaveform::Saw => 2.0 * f - 1.0,
         CarrierWaveform::Pulse => {
@@ -1076,7 +1081,7 @@ fn eval_physical_line_coverage(
     let base_cov = 1.0 - smoothstep(edge_lo, edge_hi, d_px);
     match wf {
         CarrierWaveform::Pulse => base_cov,
-        CarrierWaveform::Sine | CarrierWaveform::Cosine => {
+        CarrierWaveform::Sine | CarrierWaveform::Cosine | CarrierWaveform::Crest => {
             let u = (d_px / edge_hi.max(1e-4)).clamp(0.0, 1.0);
             let bell = 0.5 + 0.5 * (PI * u).cos();
             (base_cov * 0.55 + bell * 0.45 * if d_px < edge_hi { 1.0 } else { 0.0 }).clamp(0.0, 1.0)
@@ -1735,44 +1740,28 @@ pub fn apply_studio_glare_hdr(
         .collect();
 
     let scale = psf_scale.clamp(0.05, 8.0);
-    let g_near = if wn > 1e-4 {
-        Some(separable_gaussian_rgb(&highlights, w, h, (glare.near_radius_px * scale).max(0.25)))
-    } else {
-        None
-    };
-    let g_med = if wm > 1e-4 {
-        Some(separable_gaussian_rgb(&highlights, w, h, (glare.medium_radius_px * scale).max(0.25)))
-    } else {
-        None
-    };
-    let g_wide = if ww > 1e-4 {
-        Some(separable_gaussian_rgb(&highlights, w, h, (glare.wide_radius_px * scale).max(0.25)))
-    } else {
-        None
-    };
-
-    let strength = glare.strength;
     let mut out = vec![[0.0f32; 3]; n];
-    out.par_iter_mut().enumerate().for_each(|(i, dst)| {
-        let mut acc = [0.0f32; 3];
-        if let Some(ref b) = g_near {
-            acc[0] += b[i][0] * wn;
-            acc[1] += b[i][1] * wn;
-            acc[2] += b[i][2] * wn;
+    // Accumulate each band immediately so three full-resolution blur results are never kept alive together.
+    for (weight, radius) in [
+        (wn, glare.near_radius_px),
+        (wm, glare.medium_radius_px),
+        (ww, glare.wide_radius_px),
+    ] {
+        if weight <= 1e-4 {
+            continue;
         }
-        if let Some(ref b) = g_med {
-            acc[0] += b[i][0] * wm;
-            acc[1] += b[i][1] * wm;
-            acc[2] += b[i][2] * wm;
-        }
-        if let Some(ref b) = g_wide {
-            acc[0] += b[i][0] * ww;
-            acc[1] += b[i][1] * ww;
-            acc[2] += b[i][2] * ww;
-        }
-        dst[0] = finite_guard(acc[0] * strength, 0.0).max(0.0);
-        dst[1] = finite_guard(acc[1] * strength, 0.0).max(0.0);
-        dst[2] = finite_guard(acc[2] * strength, 0.0).max(0.0);
+        let band = separable_gaussian_rgb(&highlights, w, h, (radius * scale).max(0.25));
+        out.par_iter_mut().zip(band.par_iter()).for_each(|(dst, blur)| {
+            dst[0] += blur[0] * weight;
+            dst[1] += blur[1] * weight;
+            dst[2] += blur[2] * weight;
+        });
+    }
+    let strength = glare.strength;
+    out.par_iter_mut().for_each(|dst| {
+        dst[0] = finite_guard(dst[0] * strength, 0.0).max(0.0);
+        dst[1] = finite_guard(dst[1] * strength, 0.0).max(0.0);
+        dst[2] = finite_guard(dst[2] * strength, 0.0).max(0.0);
     });
     out
 }
@@ -1955,7 +1944,7 @@ fn line_cov(phi: f32, period: f32, width: f32, aa: f32, wf: u32, exp_mode: bool)
     let edge_hi = half_w + max(aa, 1e-4);
     let base_c = 1.0 - sstep(edge_lo, edge_hi, d_px);
     if (wf == 3u) { return base_c; }
-    if (wf == 0u || wf == 4u) {
+    if (wf == 0u || wf == 4u || wf == 5u) {
         let u = clamp(d_px / max(edge_hi, 1e-4), 0.0, 1.0);
         let bell = 0.5 + 0.5 * cos(PI * u);
         return clamp(base_c * 0.55 + bell * 0.45 * select(0.0, 1.0, d_px < edge_hi), 0.0, 1.0);
@@ -2285,6 +2274,16 @@ struct ModStudioGpuCache {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     blue_noise_buf: wgpu::Buffer,
+    frame_buffers: Option<ModStudioFrameBuffers>,
+}
+
+struct ModStudioFrameBuffers {
+    uniform: wgpu::Buffer,
+    carriers: wgpu::Buffer,
+    guide_alpha: wgpu::Buffer,
+    luts: wgpu::Buffer,
+    output: wgpu::Buffer,
+    staging: wgpu::Buffer,
 }
 
 static STUDIO_GPU_CACHE: OnceLock<Mutex<Option<ModStudioGpuCache>>> = OnceLock::new();
@@ -2433,9 +2432,10 @@ pub fn try_render_modulation_studio_gpu(
                 bgl,
                 pipeline,
                 blue_noise_buf,
+                frame_buffers: None,
             });
         }
-        let cache = cache_guard.as_ref()?;
+        let cache = cache_guard.as_mut()?;
 
         let pw = proj_w.max(1) as f32;
         let ph = proj_h.max(1) as f32;
@@ -2524,64 +2524,76 @@ pub fn try_render_modulation_studio_gpu(
             return None;
         }
 
-        let uni_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mod_studio_uni"),
-            size: std::mem::size_of::<StudioGpuUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        shared.queue.write_buffer(&uni_buf, 0, bytemuck::bytes_of(&uni));
-
         let car_bytes = bytemuck::cast_slice(&pods);
-        let car_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mod_studio_car"),
-            size: car_bytes.len() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        shared.queue.write_buffer(&car_buf, 0, car_bytes);
-
         let ga_bytes = bytemuck::cast_slice(&ga_packed);
-        let ga_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mod_studio_ga"),
-            size: ga_bytes.len() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        shared.queue.write_buffer(&ga_buf, 0, ga_bytes);
-
         let lut_bytes = bytemuck::cast_slice(&luts);
-        let lut_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mod_studio_luts"),
-            size: lut_bytes.len() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let frame = cache.frame_buffers.get_or_insert_with(|| ModStudioFrameBuffers {
+            uniform: shared.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mod_studio_uni"),
+                size: std::mem::size_of::<StudioGpuUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            carriers: shared.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mod_studio_car"),
+                size: (std::mem::size_of::<GpuCarrierPod>() * MAX_INTERACTIVE_CARRIERS) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            guide_alpha: shared.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mod_studio_ga"),
+                size: ga_bytes.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            luts: shared.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mod_studio_luts"),
+                size: lut_bytes.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            output: shared.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mod_studio_out"),
+                size: out_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            staging: shared.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mod_studio_stage"),
+                size: out_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
         });
-        shared.queue.write_buffer(&lut_buf, 0, lut_bytes);
-
-        let out_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mod_studio_out"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging_buf = shared.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mod_studio_stage"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // Frame-sized GPU buffers are retained and grow only when a larger render arrives.
+        let ensure_size = |buffer: &mut wgpu::Buffer, label: &'static str, size: u64, usage| {
+            if buffer.size() < size {
+                *buffer = shared.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                });
+            }
+        };
+        ensure_size(&mut frame.guide_alpha, "mod_studio_ga", ga_bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        ensure_size(&mut frame.output, "mod_studio_out", out_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        ensure_size(&mut frame.staging, "mod_studio_stage", out_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        shared.queue.write_buffer(&frame.uniform, 0, bytemuck::bytes_of(&uni));
+        shared.queue.write_buffer(&frame.carriers, 0, car_bytes);
+        shared.queue.write_buffer(&frame.guide_alpha, 0, ga_bytes);
+        shared.queue.write_buffer(&frame.luts, 0, lut_bytes);
 
         let bg = shared.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mod_studio_bg"),
             layout: &cache.bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uni_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: car_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: ga_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: frame.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: frame.carriers.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: frame.guide_alpha.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: cache.blue_noise_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: lut_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: out_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: frame.luts.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: frame.output.as_entire_binding() },
             ],
         });
 
@@ -2594,10 +2606,10 @@ pub fn try_render_modulation_studio_gpu(
             cpass.set_bind_group(0, &bg, &[]);
             cpass.dispatch_workgroups((out_w + 15) / 16, (out_h + 15) / 16, 1);
         }
-        enc.copy_buffer_to_buffer(&out_buf, 0, &staging_buf, 0, out_bytes);
+        enc.copy_buffer_to_buffer(&frame.output, 0, &frame.staging, 0, out_bytes);
         shared.queue.submit(Some(enc.finish()));
 
-        let slice = staging_buf.slice(..);
+        let slice = frame.staging.slice(..out_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -2618,7 +2630,7 @@ pub fn try_render_modulation_studio_gpu(
             cov.push(finite_guard(ch[3], 0.0).clamp(0.0, 1.0));
         }
         drop(raw);
-        staging_buf.unmap();
+        frame.staging.unmap();
         Some((emission, cov))
     }));
     res.ok().flatten()
@@ -4674,6 +4686,16 @@ pub fn modulation_studio_preset_by_id(id: &str) -> ModulationStudioSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modulation_studio_crest_waveform_deserializes_and_renders() {
+        let raw = r#"{"preset_id":"crest-check","carriers":[{"id":"c_a","waveform":"crest"}]}"#;
+        let settings: ModulationStudioSettings = serde_json::from_str(raw).expect("UI crest waveform must deserialize");
+        assert_eq!(settings.carriers[0].waveform, CarrierWaveform::Crest);
+        let src = generate_demo_silhouette_rgba(48, 64);
+        let (out, _) = render_modulation_studio_rgba(&src, 48, 64, &settings, &RenderContext::for_frame(0, 30.0, 48, 64));
+        assert_eq!(out.len(), 48 * 64 * 4);
+    }
 
     fn ramp_rgba(w: u32, h: u32) -> Vec<u8> {
         let mut out = vec![0u8; (w * h * 4) as usize];

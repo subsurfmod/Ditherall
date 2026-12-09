@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/subsurfmod/Ditherall/main/install.sh | sh
 # Optional overrides (legacy UNDITHERED_* variables also supported):
-#   DITHERALL_VERSION=v3.2.0  DITHERALL_METHOD=apt|dnf|pacman|flatpak  DITHERALL_DRY_RUN=1
+#   DITHERALL_VERSION=v3.2.1  DITHERALL_METHOD=apt|dnf|pacman|flatpak  DITHERALL_DRY_RUN=1
 
 set -eu
 
@@ -30,7 +30,7 @@ else
     TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         | head -n 1)"
-    TAG="${TAG:-v3.2.0}"
+    TAG="${TAG:-v3.2.1}"
 fi
 VER="${TAG#v}"
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"

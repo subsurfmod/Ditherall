@@ -6,7 +6,7 @@ This document governs all contributors and coding agents working on **Ditherall*
 
 ## 1. Repository Architecture & Build Commands
 
-- **Core Engine (`rust-core/`):** Rust `cdylib` (`dither_core`, currently `v3.2.0`) providing deterministic RGBA8/HDR-F32 rendering, `wgpu` Vulkan/DX12/Metal GPU compute, 68 effects (including `ModulationStudio`, `ElectronicMaterial`, `AdvancedGlitch`, 33 Color Systems), NLE timeline, SignalGraph, and silent compiled-release Auto-Updater.
+- **Core Engine (`rust-core/`):** Rust `cdylib` (`dither_core`, currently `v3.2.1`) providing deterministic RGBA8/HDR-F32 rendering, `wgpu` Vulkan/DX12/Metal GPU compute, 68 effects (including `ModulationStudio`, `ElectronicMaterial`, `AdvancedGlitch`, 33 Color Systems), NLE timeline, SignalGraph, and silent compiled-release Auto-Updater.
 - **UI Frontend (`love-ui/`):** LÖVE 11.5 / LuaJIT immediate-mode studio calling `libdither_core.so` (`dither_core.dll` on Windows) via LuaJIT FFI (`love-ui/lib/ffi_bridge.lua`).
 
 ### Standard Build & Verification Commands

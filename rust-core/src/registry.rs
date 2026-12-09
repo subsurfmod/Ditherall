@@ -19,6 +19,12 @@ pub struct ChoiceOption {
 pub struct ParamCondition {
     pub key: String,
     pub values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<ParamCondition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any: Vec<ParamCondition>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,8 +297,64 @@ fn with_cond(mut p: ParamSpec, key: &str, vals: &[&str]) -> ParamSpec {
     p.show_when = Some(ParamCondition {
         key: key.into(),
         values: vals.iter().map(|s| (*s).into()).collect(),
+        not_values: Vec::new(),
+        all: Vec::new(),
+        any: Vec::new(),
     });
     p
+}
+
+fn with_not_cond(mut p: ParamSpec, key: &str, vals: &[&str]) -> ParamSpec {
+    p.show_when = Some(ParamCondition {
+        key: key.into(),
+        values: Vec::new(),
+        not_values: vals.iter().map(|s| (*s).into()).collect(),
+        all: Vec::new(),
+        any: Vec::new(),
+    });
+    p
+}
+
+fn with_all_cond(mut p: ParamSpec, conditions: Vec<ParamCondition>) -> ParamSpec {
+    p.show_when = Some(ParamCondition {
+        key: String::new(),
+        values: Vec::new(),
+        not_values: Vec::new(),
+        all: conditions,
+        any: Vec::new(),
+    });
+    p
+}
+
+fn with_any_cond(mut p: ParamSpec, conditions: Vec<ParamCondition>) -> ParamSpec {
+    p.show_when = Some(ParamCondition {
+        key: String::new(),
+        values: Vec::new(),
+        not_values: Vec::new(),
+        all: Vec::new(),
+        any: conditions,
+    });
+    p
+}
+
+fn condition(key: &str, values: &[&str]) -> ParamCondition {
+    ParamCondition {
+        key: key.into(),
+        values: values.iter().map(|s| (*s).into()).collect(),
+        not_values: Vec::new(),
+        all: Vec::new(),
+        any: Vec::new(),
+    }
+}
+
+fn condition_not(key: &str, values: &[&str]) -> ParamCondition {
+    ParamCondition {
+        key: key.into(),
+        values: Vec::new(),
+        not_values: values.iter().map(|s| (*s).into()).collect(),
+        all: Vec::new(),
+        any: Vec::new(),
+    }
 }
 
 fn populate_schema_capabilities(schemas: &mut [EffectSchema]) {
@@ -566,11 +628,11 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("gated_full", "Gated Full Energy"),
                     ("unthresholded", "All Radiance"),
                 ], true, "How energy above threshold is extracted"),
-                p_float("source_gain_ev", "Source Gain", "Extraction", 0.0, -8.0, 8.0, "ev", true, "Pre-extraction linear gain to author HDR highlights on SDR sources"),
-                p_float("highlight_limit", "Anti-Firefly Cap", "Extraction", 0.0, 0.0, 128.0, "", true, "Hue-preserving maximum highlight clamp (0 = disabled)"),
+                with_cond(p_float("source_gain_ev", "Source Gain", "Extraction", 0.0, -8.0, 8.0, "ev", true, "Pre-extraction linear gain to author HDR highlights on SDR sources"), "glare_mode", &["multiscale", "fog_glow", "streaks", "starburst", "simple_star", "sun_beams", "ghosts", "halation", "phosphor", "custom_aperture"]),
+                with_cond(p_float("highlight_limit", "Anti-Firefly Cap", "Extraction", 0.0, 0.0, 128.0, "", true, "Hue-preserving maximum highlight clamp (0 = disabled)"), "glare_mode", &["multiscale", "fog_glow", "streaks", "starburst", "simple_star", "sun_beams", "ghosts", "halation", "phosphor", "custom_aperture"]),
                 with_cond(p_float("near_weight", "Near Core Weight", "Bands", 0.55, 0.0, 2.0, "", true, "Tight inner optical core band"), "glare_mode", &["multiscale", "phosphor"]),
                 with_cond(p_float("medium_weight", "Medium Weight", "Bands", 0.27, 0.0, 2.0, "", true, "Mid-scale glass diffusion band"), "glare_mode", &["multiscale", "phosphor"]),
-                p_float("wide_weight", "Wide Haze", "Bands", 0.20, 0.0, 2.0, "", true, "Wide atmospheric halo weight"),
+                with_cond(p_float("wide_weight", "Wide Haze", "Bands", 0.20, 0.0, 2.0, "", true, "Wide atmospheric halo weight"), "glare_mode", &["multiscale", "phosphor"]),
                 with_cond(p_float("air_weight", "Air Scatter", "Bands", 0.05, 0.0, 2.0, "", true, "Broad room/atmospheric veil"), "glare_mode", &["multiscale", "phosphor"]),
                 with_cond(p_float("fog_tail", "Long-Tail Mix", "Fog", 0.65, 0.0, 1.0, "", false, "Balance between narrow core and extended Moffat/fog tail"), "glare_mode", &["fog_glow"]),
                 with_cond(p_float("chroma_spread", "Chromatic Spread", "Color", 0.0, 0.0, 1.0, "", false, "Per-channel R/G/B wavelength dispersion"), "glare_mode", &["fog_glow", "streaks", "starburst", "ghosts"]),
@@ -996,7 +1058,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("black", "Black"),
                 ], false, "How revealed frame borders are handled (Auto-Zoom hides edges cleanly like a real lens)"),
                 p_float("motion_blur", "Motion Blur", "Framing", 0.0, 0.0, 1.0, "", true, "Optional shutter-angle directional motion blur for fast whip shakes"),
-                p_int("blur_samples", "Blur Samples", "Framing", 4, 2, 12, "", true, "Number of sub-frame shutter samples when Motion Blur > 0"),
+                with_not_cond(p_int("blur_samples", "Blur Samples", "Framing", 4, 2, 12, "", true, "Number of sub-frame shutter samples when Motion Blur > 0"), "motion_blur", &["0", "0.0"]),
                 p_float("chroma_split", "Impact Chroma Split", "Framing", 0.0, 0.0, 16.0, "px", true, "Optional RGB chromatic separation aligned to shake velocity"),
                 p_seed("seed", "Camera Seed", "Framing", "707", true, "Deterministic random motion seed"),
             ],
@@ -1169,18 +1231,32 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("pan_y", "Pan Y", "Transform", 0.0, -1.0, 1.0, "", false, "Vertical offset"),
                 p_bool("flip_h", "Flip H", "Transform", false, true, "Mirror horizontally"),
                 p_bool("flip_v", "Flip V", "Transform", false, true, "Mirror vertically"),
-                p_choice("filter", "Sampling", "Quality", "bilinear", &[
+                with_any_cond(p_choice("filter", "Sampling", "Quality", "bilinear", &[
                     ("nearest", "Nearest (Pixel Art)"),
                     ("bilinear", "Bilinear"),
                     ("bicubic", "Bicubic Sharp"),
-                ], true, "Resampling filter"),
-                p_choice("border", "Border", "Quality", "transparent", &[
+                ], true, "Resampling filter"), vec![
+                    condition_not("scale", &["1", "1.0"]), condition_not("scale_x", &["1", "1.0"]),
+                    condition_not("scale_y", &["1", "1.0"]), condition_not("rotation_deg", &["0", "0.0"]),
+                    condition_not("pan_x", &["0", "0.0"]), condition_not("pan_y", &["0", "0.0"]),
+                    condition_not("crop_l", &["0", "0.0"]), condition_not("crop_r", &["0", "0.0"]),
+                    condition_not("crop_t", &["0", "0.0"]), condition_not("crop_b", &["0", "0.0"]),
+                    condition("flip_h", &["true", "1", "1.0"]), condition("flip_v", &["true", "1", "1.0"]),
+                ]),
+                with_any_cond(p_choice("border", "Border", "Quality", "transparent", &[
                     ("transparent", "Transparent"),
                     ("black", "Black"),
                     ("clamp", "Clamp Edge"),
                     ("mirror", "Mirror"),
                     ("wrap", "Tile Wrap"),
-                ], true, "Outside-canvas fill policy"),
+                ], true, "Outside-canvas fill policy"), vec![
+                    condition_not("scale", &["1", "1.0"]), condition_not("scale_x", &["1", "1.0"]),
+                    condition_not("scale_y", &["1", "1.0"]), condition_not("rotation_deg", &["0", "0.0"]),
+                    condition_not("pan_x", &["0", "0.0"]), condition_not("pan_y", &["0", "0.0"]),
+                    condition_not("crop_l", &["0", "0.0"]), condition_not("crop_r", &["0", "0.0"]),
+                    condition_not("crop_t", &["0", "0.0"]), condition_not("crop_b", &["0", "0.0"]),
+                    condition("flip_h", &["true", "1", "1.0"]), condition("flip_v", &["true", "1", "1.0"]),
+                ]),
                 p_float("crop_l", "Crop Left", "Crop", 0.0, 0.0, 0.45, "", true, "Left crop margin"),
                 p_float("crop_r", "Crop Right", "Crop", 0.0, 0.0, 0.45, "", true, "Right crop margin"),
                 p_float("crop_t", "Crop Top", "Crop", 0.0, 0.0, 0.45, "", true, "Top crop margin"),
@@ -1501,13 +1577,13 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("kill", "Kill Rate k", "Chemistry", 0.062, 0.035, 0.075, "", false, "Chemical B decay rate"),
                 p_float("edge_guide", "Image Guide", "Guide", 1.0, 0.0, 2.0, "", false, "Strength of source image injection into patterns"),
                 p_int("grid_size", "Grid Cap", "Simulation", 320, 64, 768, "px", true, "Exact longest-edge simulation resolution"),
-                p_float("diff_a", "Diffusion Da", "Chemistry", 1.0, 0.1, 1.4, "", true, "Chemical A Laplacian diffusion rate"),
-                p_float("diff_b", "Diffusion Db", "Chemistry", 0.5, 0.05, 0.9, "", true, "Chemical B Laplacian diffusion rate"),
-                p_float("dt", "Time Step dt", "Simulation", 0.9, 0.05, 1.0, "", true, "CFL-guarded Euler substep"),
-                p_choice("boundary", "Boundary", "Simulation", "clamp", &[
+                with_cond(p_float("diff_a", "Diffusion Da", "Chemistry", 1.0, 0.1, 1.4, "", true, "Chemical A Laplacian diffusion rate"), "sim_mode", &["gray_scott_live"]),
+                with_cond(p_float("diff_b", "Diffusion Db", "Chemistry", 0.5, 0.05, 0.9, "", true, "Chemical B Laplacian diffusion rate"), "sim_mode", &["gray_scott_live"]),
+                with_cond(p_float("dt", "Time Step dt", "Simulation", 0.9, 0.05, 1.0, "", true, "CFL-guarded Euler substep"), "sim_mode", &["gray_scott_live"]),
+                with_cond(p_choice("boundary", "Boundary", "Simulation", "clamp", &[
                     ("clamp", "No-Flux Clamp"),
                     ("periodic", "Periodic Wrap"),
-                ], true, "Edge boundary condition"),
+                ], true, "Edge boundary condition"), "sim_mode", &["gray_scott_live"]),
                 p_choice("render_style", "Display", "Colour", "ink_threshold", &[
                     ("ink_threshold", "Crisp Ink"),
                     ("smooth_chem", "Smooth Chemical"),
@@ -1690,13 +1766,13 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("spectral_gradient", "Spectral Portrait"),
                     ("source_blend", "Source Modulate"),
                 ], false, "Output encoding mode"),
-                p_float("duty", "Pulse Duty", "Oscillator", 0.5, 0.05, 0.95, "", true, "Duty cycle for Pulse / PWM waveform"),
+                with_cond(p_float("duty", "Pulse Duty", "Oscillator", 0.5, 0.05, 0.95, "", true, "Duty cycle for Pulse / PWM waveform"), "waveform", &["pulse"]),
                 p_float("amplitude", "Amplitude", "Output", 1.0, 0.0, 3.0, "", true, "Carrier output gain before bias"),
                 p_float("bias", "DC Bias", "Output", 0.0, -1.0, 1.0, "", true, "Signed signal offset"),
                 p_bool("fine_enable", "Fine Carrier", "Fine Carrier", false, false, "Add harmonic fine-carrier detail overlay"),
-                p_float("fine_ratio", "Fine Ratio", "Fine Carrier", 3.0, 0.25, 16.0, "x", true, "Frequency multiplier for secondary fine carrier"),
-                p_float("fine_phase_turns", "Fine Phase", "Fine Carrier", 0.0, -4.0, 4.0, "turns", true, "Independent phase offset for fine carrier"),
-                p_float("fine_gain", "Fine Gain", "Fine Carrier", 0.35, 0.0, 2.0, "", true, "Amplitude of secondary fine carrier"),
+                with_cond(p_float("fine_ratio", "Fine Ratio", "Fine Carrier", 3.0, 0.25, 16.0, "x", true, "Frequency multiplier for secondary fine carrier"), "fine_enable", &["true", "1", "1.0"]),
+                with_cond(p_float("fine_phase_turns", "Fine Phase", "Fine Carrier", 0.0, -4.0, 4.0, "turns", true, "Independent phase offset for fine carrier"), "fine_enable", &["true", "1", "1.0"]),
+                with_cond(p_float("fine_gain", "Fine Gain", "Fine Carrier", 0.35, 0.0, 2.0, "", true, "Amplitude of secondary fine carrier"), "fine_enable", &["true", "1", "1.0"]),
             ],
         },
         // 33. Wavefolder / Signal Shaper (SYN-009)
@@ -1730,11 +1806,11 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 ], false, "Channel domain fed into waveshaper"),
                 p_float("gain", "Drive / Gain", "Shaper", 2.0, 0.1, 12.0, "x", false, "Pre-fold drive gain (higher creates more folds)"),
                 p_float("bias", "Symmetry Bias", "Shaper", 0.0, -2.0, 2.0, "", false, "Pre-fold DC offset for asymmetric harmonics"),
-                p_float("rails", "Clip Rails", "Advanced", 1.0, 0.1, 2.0, "", true, "Clamp rail threshold for Hard/Soft Clip"),
-                p_float("levels", "Quant Levels", "Advanced", 6.0, 2.0, 32.0, "", true, "Discrete levels for Staircase Quantize"),
-                p_float("threshold_lo", "Thresh Low", "Advanced", 0.0, -1.0, 1.0, "", true, "Lower threshold for Comparator modes"),
-                p_float("threshold_hi", "Thresh High", "Advanced", 0.5, -1.0, 1.0, "", true, "Upper threshold for Window Comparator"),
-                p_float("softness", "Edge Softness", "Advanced", 0.05, 0.0, 0.5, "", true, "Antialiased transition width on comparators"),
+                with_cond(p_float("rails", "Clip Rails", "Advanced", 1.0, 0.1, 2.0, "", true, "Clamp rail threshold for Hard/Soft Clip"), "mode", &["hard_clip", "soft_clip"]),
+                with_cond(p_float("levels", "Quant Levels", "Advanced", 6.0, 2.0, 32.0, "", true, "Discrete levels for Staircase Quantize"), "mode", &["staircase"]),
+                with_cond(p_float("threshold_lo", "Thresh Low", "Advanced", 0.0, -1.0, 1.0, "", true, "Lower threshold for Comparator modes"), "mode", &["comparator", "dual_comparator"]),
+                with_cond(p_float("threshold_hi", "Thresh High", "Advanced", 0.5, -1.0, 1.0, "", true, "Upper threshold for Window Comparator"), "mode", &["dual_comparator"]),
+                with_cond(p_float("softness", "Edge Softness", "Advanced", 0.05, 0.0, 0.5, "", true, "Antialiased transition width on comparators"), "mode", &["comparator", "dual_comparator"]),
             ],
         },
         // 34. Signal Color Encoder (SYN-011)
@@ -1755,10 +1831,10 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("rgb_identity", "RGB Luma Gain"),
                 ], false, "Maps monochrome/folded signals to rich analog colour"),
                 p_float("hue_offset", "Hue / Ramp Shift", "Color", 0.0, -1.0, 1.0, "turns", false, "Shifts encoded hue or spectral lookup"),
-                p_float("hue_cycles", "Hue Cycles", "Color", 1.0, 0.25, 6.0, "cyc", false, "Number of hue revolutions in HSV Bands mode"),
-                p_float("saturation", "Saturation", "Color", 0.88, 0.0, 1.5, "", false, "Chroma saturation in HSV mode"),
+                with_cond(p_float("hue_cycles", "Hue Cycles", "Color", 1.0, 0.25, 6.0, "cyc", false, "Number of hue revolutions in HSV Bands mode"), "mode", &["hsv_bands"]),
+                with_cond(p_float("saturation", "Saturation", "Color", 0.88, 0.0, 1.5, "", false, "Chroma saturation in HSV mode"), "mode", &["hsv_bands"]),
                 p_float("luma_gain", "Luma Gain", "Color", 1.0, 0.1, 2.5, "x", false, "Luminance scaling before encoding"),
-                p_float("chroma_gain", "Chroma Gain", "Color", 1.0, 0.0, 3.0, "x", true, "Cb/Cr chroma gain in Y'CbCr mode"),
+                with_cond(p_float("chroma_gain", "Chroma Gain", "Color", 1.0, 0.0, 3.0, "x", true, "Cb/Cr chroma gain in Y'CbCr mode"), "mode", &["ycbcr"]),
                 p_float("bg_mix", "Burnt-Orange Matte", "Substrate", 0.0, 0.0, 1.0, "", false, "Blends dark negative space toward warm burnt-orange substrate"),
             ],
         },
@@ -1786,7 +1862,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("bias", "Output Bias", "Levels", 0.0, -1.0, 1.0, "", false, "Post-mix signed DC offset"),
                 p_float("carrier_cycles", "Fallback Cycles", "Fallback B", 8.0, 0.5, 128.0, "cyc", false, "Built-in orthogonal carrier cycles when Input B is unbound"),
                 p_float("carrier_phase", "Fallback Phase", "Fallback B", 0.0, -4.0, 4.0, "turns", true, "Phase offset of built-in fallback carrier B"),
-                p_bool("normalize", "Normalize Sum", "Levels", false, true, "Divide Add/Sub output by |level_a| + |level_b|"),
+                with_cond(p_bool("normalize", "Normalize Sum", "Levels", false, true, "Divide Add/Sub output by |level_a| + |level_b|"), "op", &["signed_add", "signed_sub"]),
             ],
         },
         // 36. Analog Bandwidth, Slew & Ringing Filter (SYN-014)
@@ -1889,13 +1965,13 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("raster_displace", "Raster Displace"),
                     ("xy_oscilloscope", "XY Vector Oscilloscope"),
                 ], false, "Geometric transform or vector phosphor display"),
-                p_float("segments", "Mirror Sectors", "Geometry", 6.0, 1.0, 32.0, "", false, "Kaleidoscope symmetry fold count"),
+                with_cond(p_float("segments", "Mirror Sectors", "Geometry", 6.0, 1.0, 32.0, "", false, "Kaleidoscope symmetry fold count"), "mode", &["kaleidoscope"]),
                 p_float("angle_deg", "Rotation", "Geometry", 0.0, -180.0, 180.0, "deg", false, "Angular rotation offset"),
-                p_float("swirl", "Radial Swirl", "Geometry", 0.0, -8.0, 8.0, "", false, "Spiral twist vs radius"),
-                p_float("zoom", "Zoom", "Geometry", 1.0, 0.1, 8.0, "x", false, "Coordinate scale factor"),
-                p_float("disp_x", "Displace X", "Displace", 24.0, -256.0, 256.0, "px", true, "Horizontal raster displacement amplitude"),
-                p_float("disp_y", "Displace Y", "Displace", 24.0, -256.0, 256.0, "px", true, "Vertical raster displacement amplitude"),
-                p_float("beam_gain", "XY Beam Gain", "Scope", 1.4, 0.2, 5.0, "x", true, "Phosphor beam brightness in XY Oscilloscope mode"),
+                with_cond(p_float("swirl", "Radial Swirl", "Geometry", 0.0, -8.0, 8.0, "", false, "Spiral twist vs radius"), "mode", &["polar_to_cart", "cart_to_polar"]),
+                with_cond(p_float("zoom", "Zoom", "Geometry", 1.0, 0.1, 8.0, "x", false, "Coordinate scale factor"), "mode", &["kaleidoscope", "polar_to_cart", "cart_to_polar"]),
+                with_cond(p_float("disp_x", "Displace X", "Displace", 24.0, -256.0, 256.0, "px", true, "Horizontal raster displacement amplitude"), "mode", &["raster_displace"]),
+                with_cond(p_float("disp_y", "Displace Y", "Displace", 24.0, -256.0, 256.0, "px", true, "Vertical raster displacement amplitude"), "mode", &["raster_displace"]),
+                with_cond(p_float("beam_gain", "XY Beam Gain", "Scope", 1.4, 0.2, 5.0, "x", true, "Phosphor beam brightness in XY Oscilloscope mode"), "mode", &["xy_oscilloscope"]),
             ],
         },
         // 40. Signal Keyer & Synthetic Backdrop (SYN-018)
@@ -1923,7 +1999,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("clip_low", "Clip Black", "Matte", 0.18, 0.0, 1.0, "", false, "Lower matte cutoff threshold"),
                 p_float("clip_high", "Clip White", "Matte", 0.55, 0.0, 1.0, "", false, "Upper matte full-foreground threshold"),
                 p_bool("invert", "Invert Key", "Matte", false, false, "Swap keyed foreground and background"),
-                p_float("spill_suppress", "Spill Suppress", "Matte", 0.25, 0.0, 1.0, "", true, "Neutralize green/blue edge spill"),
+                with_cond(p_float("spill_suppress", "Spill Suppress", "Matte", 0.25, 0.0, 1.0, "", true, "Neutralize green/blue edge spill"), "key_mode", &["chroma_green", "chroma_blue"]),
                 p_float("bg_hue", "Synth BG Hue", "Backdrop", 0.58, 0.0, 1.0, "turns", false, "Base hue of synthetic replacement backdrop"),
                 p_float("bg_cycles", "Synth BG Freq", "Backdrop", 10.0, 1.0, 48.0, "cyc", true, "Spatial wave frequency of synthetic backdrop"),
             ],
@@ -2069,12 +2145,15 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("hue_shift", "Hue / Axis-1", "Color System", 0.0, -180.0, 180.0, "deg", false, "Hue rotation inside the active Color System wheel"),
                 p_float("chroma_mul", "Chroma / Sat", "Color System", 1.0, 0.0, 2.5, "x", false, "Chroma / Chromaticness / Saturation scaling"),
                 p_float("lightness_add", "Value / Light", "Color System", 0.0, -0.5, 0.5, "", false, "Value / Lightness / Whiteness-vs-Blackness shift"),
-                p_float("atlas_snap", "Atlas Chip Snap", "Atlas & Harmony", 0.0, 0.0, 1.0, "", false, "Snap colors to discrete chips (NCS / Munsell / Ostwald / PCCS / DIN / OSA-UCS / RAL)"),
-                p_choice("atlas_density", "Atlas Grid", "Atlas & Harmony", "standard", &[
+                with_cond(p_float("atlas_snap", "Atlas Chip Snap", "Atlas & Harmony", 0.0, 0.0, 1.0, "", false, "Snap colors to discrete chips (NCS / Munsell / Ostwald / PCCS / DIN / OSA-UCS / RAL)"), "color_system", &["ncs", "munsell", "ostwald", "pccs", "din6164", "osa_ucs", "ral_classic", "pantone_spot"]),
+                with_all_cond(p_choice("atlas_density", "Atlas Grid", "Atlas & Harmony", "standard", &[
                     ("coarse", "Coarse (10-12 Hue)"),
                     ("standard", "Standard Atlas (24-40 Hue)"),
                     ("fine", "Fine Atlas (40-80 Hue)"),
-                ], false, "Quantization chip grid resolution for Atlas Snap"),
+                ], false, "Quantization chip grid resolution for Atlas Snap"), vec![
+                    condition("color_system", &["ncs", "munsell", "ostwald", "pccs", "din6164", "osa_ucs", "ral_classic", "pantone_spot"]),
+                    condition_not("atlas_snap", &["0", "0.0"]),
+                ]),
                 p_choice("harmony_mode", "Color Harmony", "Atlas & Harmony", "none", &[
                     ("none", "None (Preserve Hues)"),
                     ("complementary", "Complementary (2-Spoke)"),
@@ -2084,12 +2163,12 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("analogous", "Analogous (±30°)"),
                     ("monochromatic", "Monochromatic (Single Hue)"),
                 ], false, "Pull hues into a harmony scheme inside the chosen Color System wheel"),
-                p_float("harmony_anchor", "Harmony Key Hue", "Atlas & Harmony", 0.0, 0.0, 360.0, "deg", false, "Anchor hue angle for Color Harmony"),
-                p_float("harmony_mix", "Harmony Strength", "Atlas & Harmony", 0.0, 0.0, 1.0, "", false, "Blend strength of in-system Color Harmony remapping"),
+                with_cond(p_float("harmony_anchor", "Harmony Key Hue", "Atlas & Harmony", 0.0, 0.0, 360.0, "deg", false, "Anchor hue angle for Color Harmony"), "harmony_mode", &["complementary", "split_complementary", "triadic", "tetradic", "analogous", "monochromatic"]),
+                with_cond(p_float("harmony_mix", "Harmony Strength", "Atlas & Harmony", 0.5, 0.0, 1.0, "", false, "Blend strength of in-system Color Harmony remapping"), "harmony_mode", &["complementary", "split_complementary", "triadic", "tetradic", "analogous", "monochromatic"]),
                 p_float("cycle_turns", "Color Cycle", "Animation", 0.0, -4.0, 4.0, "turns", false, "Seamless periodic hue cycling in exact turns"),
                 p_float("hist_stretch", "Auto Histogram", "Tone", 0.0, 0.0, 1.0, "", false, "Dynamic range histogram stretch mix"),
                 p_text("lut_path", "3D LUT (.cube) Path", "LUT", "", true, "Optional .cube 3D LUT file path"),
-                p_float("lut_strength", "3D LUT Mix", "LUT", 1.0, 0.0, 1.0, "", false, "Blend strength when a .cube 3D LUT path is set"),
+                with_not_cond(p_float("lut_strength", "3D LUT Mix", "LUT", 1.0, 0.0, 1.0, "", false, "Blend strength when a .cube 3D LUT path is set"), "lut_path", &[""]),
             ],
         },
         // 46. Temporal Echo, Median, Pixel Age & Recursive Feedback (SYN-028..029)
@@ -2199,23 +2278,23 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("ideal", "Hard Ideal Cutoff"),
                 ], false, "Radial transfer roll-off shape"),
                 p_float("cutoff", "Cutoff Freq", "Frequency", 0.18, 0.005, 0.72, "cyc/px", false, "Radial frequency cutoff in cycles/pixel"),
-                p_float("bandwidth", "Band / Notch Width", "Frequency", 0.08, 0.005, 0.50, "cyc/px", false, "Band width or notch radius"),
-                p_float("gain", "Spectral Gain", "Frequency", 1.5, 0.0, 6.0, "x", false, "Amplification factor in Spectral Gain mode"),
+                with_cond(p_float("bandwidth", "Band / Notch Width", "Frequency", 0.08, 0.005, 0.50, "cyc/px", false, "Band width or notch radius"), "mode", &["band_pass", "band_stop", "notch"]),
+                with_cond(p_float("gain", "Spectral Gain", "Frequency", 1.5, 0.0, 6.0, "x", false, "Amplification factor in Spectral Gain mode"), "mode", &["spectral_gain"]),
                 p_choice("channel_mode", "Channels", "Display", "luma", &[
                     ("luma", "Luma (Fast)"),
                     ("rgb", "Full RGB (3x FFT)"),
                 ], true, "Run FFT on luma plane or all 3 RGB planes"),
-                p_float("order", "Butterworth Order", "Advanced", 2.0, 1.0, 8.0, "", true, "Steepness order n for Butterworth filter"),
-                p_float("angle_deg", "Directional Angle", "Directional", 0.0, -180.0, 180.0, "deg", true, "Orientation angle for Directional Pass"),
-                p_float("angle_width_deg", "Angular Width", "Directional", 28.0, 2.0, 90.0, "deg", true, "Angular wedge width"),
-                p_float("shift_x", "Phase Shift X", "Phase", 0.0, -256.0, 256.0, "px", true, "Circular X translation via linear phase ramp"),
-                p_float("shift_y", "Phase Shift Y", "Phase", 0.0, -256.0, 256.0, "px", true, "Circular Y translation via linear phase ramp"),
-                p_float("phase_noise", "Phase Noise Mix", "Phase", 0.35, 0.0, 1.0, "", true, "Antisymmetric phase perturbation or scramble mix"),
-                p_float("notch_u", "Notch U Freq", "Notch", 0.15, 0.0, 0.5, "cyc/px", true, "Horizontal conjugate notch frequency"),
-                p_float("notch_v", "Notch V Freq", "Notch", 0.15, -0.5, 0.5, "cyc/px", true, "Vertical conjugate notch frequency"),
-                p_float("wiener_k", "Wiener Reg K", "Restoration", 0.02, 0.0001, 1.0, "", true, "Noise regularization constant K in H*/(|H|^2+K)"),
-                p_bool("keep_dc", "Preserve DC", "Frequency", true, true, "Keep zero-frequency mean brightness intact"),
-                p_int("seed", "Phase Seed", "Phase", 42, 0, 9999, "", true, "Deterministic seed for phase noise"),
+                with_cond(p_float("order", "Butterworth Order", "Advanced", 2.0, 1.0, 8.0, "", true, "Steepness order n for Butterworth filter"), "response", &["butterworth"]),
+                with_cond(p_float("angle_deg", "Directional Angle", "Directional", 0.0, -180.0, 180.0, "deg", true, "Orientation angle for Directional Pass"), "mode", &["directional_pass"]),
+                with_cond(p_float("angle_width_deg", "Angular Width", "Directional", 28.0, 2.0, 90.0, "deg", true, "Angular wedge width"), "mode", &["directional_pass"]),
+                with_cond(p_float("shift_x", "Phase Shift X", "Phase", 0.0, -256.0, 256.0, "px", true, "Circular X translation via linear phase ramp"), "mode", &["phase_shift"]),
+                with_cond(p_float("shift_y", "Phase Shift Y", "Phase", 0.0, -256.0, 256.0, "px", true, "Circular Y translation via linear phase ramp"), "mode", &["phase_shift"]),
+                with_cond(p_float("phase_noise", "Phase Noise Mix", "Phase", 0.35, 0.0, 1.0, "", true, "Antisymmetric phase perturbation or scramble mix"), "mode", &["phase_perturb", "phase_scramble"]),
+                with_cond(p_float("notch_u", "Notch U Freq", "Notch", 0.15, 0.0, 0.5, "cyc/px", true, "Horizontal conjugate notch frequency"), "mode", &["notch"]),
+                with_cond(p_float("notch_v", "Notch V Freq", "Notch", 0.15, -0.5, 0.5, "cyc/px", true, "Vertical conjugate notch frequency"), "mode", &["notch"]),
+                with_cond(p_float("wiener_k", "Wiener Reg K", "Restoration", 0.02, 0.0001, 1.0, "", true, "Noise regularization constant K in H*/(|H|^2+K)"), "mode", &["wiener_deconv"]),
+                with_cond(p_bool("keep_dc", "Preserve DC", "Frequency", true, true, "Keep zero-frequency mean brightness intact"), "mode", &["high_pass", "band_pass"]),
+                with_cond(p_int("seed", "Phase Seed", "Phase", 42, 0, 9999, "", true, "Deterministic seed for phase noise"), "mode", &["phase_perturb", "phase_scramble"]),
             ],
         },
         // 50. Bit-Plane Processor (§4, DSP-11)
@@ -2249,10 +2328,10 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("blue", "Blue Only"),
                 ], false, "Which 8-bit channels to process"),
                 p_int("bit_mask", "8-Bit Mask (0..255)", "Bits", 240, 0, 255, "", false, "Bitmask applied to B7..B0 (255 = all 8 bits kept)"),
-                p_int("plane", "Extract Plane (0..7)", "Bits", 7, 0, 7, "", false, "Bit plane index (7 = MSB, 0 = LSB)"),
-                p_int("bit_shift", "Shift / Rotate", "Bits", 0, -8, 8, "bits", false, "Bit shift/rotation count"),
-                p_int("plane_shift_x", "Plane Shift X", "Spatial", 4, -32, 32, "px", false, "Per-plane horizontal pixel offset in Spatial Shift mode"),
-                p_int("plane_shift_y", "Plane Shift Y", "Spatial", 0, -32, 32, "px", false, "Per-plane vertical pixel offset in Spatial Shift mode"),
+                with_cond(p_int("plane", "Extract Plane (0..7)", "Bits", 7, 0, 7, "", false, "Bit plane index (7 = MSB, 0 = LSB)"), "mode", &["extract_binary", "extract_weighted"]),
+                with_cond(p_int("bit_shift", "Shift / Rotate", "Bits", 0, -8, 8, "bits", false, "Bit shift/rotation count"), "mode", &["rotate_bits", "shift_zero"]),
+                with_cond(p_int("plane_shift_x", "Plane Shift X", "Spatial", 4, -32, 32, "px", false, "Per-plane horizontal pixel offset in Spatial Shift mode"), "mode", &["spatial_plane_shift"]),
+                with_cond(p_int("plane_shift_y", "Plane Shift Y", "Spatial", 0, -32, 32, "px", false, "Per-plane vertical pixel offset in Spatial Shift mode"), "mode", &["spatial_plane_shift"]),
             ],
         },
         // 51. Custom Convolution Kernel Processor (§5, DSP-10)
@@ -2324,17 +2403,17 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("comparator", "Window Comparator"),
                     ("hysteresis", "Scanline Hysteresis"),
                 ], false, "Point or scanline nonlinear transfer operator"),
-                p_choice("domain", "Signal Domain", "Curve", "unipolar", &[
+                with_cond(p_choice("domain", "Signal Domain", "Curve", "unipolar", &[
                     ("unipolar", "Unipolar [0..1]"),
                     ("signed", "Signed Bipolar [-1..1]"),
-                ], false, "Domain convention before transfer evaluation"),
-                p_float("gain", "Gain / Drive", "Curve", 1.5, 0.05, 10.0, "x", false, "Slope or pre-fold drive"),
-                p_text("curve_points", "Custom Curve Points", "Curve", "", true, "Comma-separated x:y knots for custom_curve mode (e.g. 0:0,0.5:0.8,1:1)"),
-                p_float("gamma", "Power Exponent", "Curve", 1.0, 0.05, 8.0, "", false, "Exponent p for Power Gamma"),
-                p_float("pivot", "Contrast Pivot", "Curve", 0.5, 0.0, 1.0, "", false, "Fulcrum point for Pivot Contrast"),
-                p_float("thresh_lo", "Threshold Low", "Thresholds", 0.35, 0.0, 1.0, "", false, "Lower cutoff / solarize fold / hysteresis OFF"),
-                p_float("thresh_hi", "Threshold High", "Thresholds", 0.65, 0.0, 1.0, "", false, "Upper cutoff / slice band / hysteresis ON"),
-                p_float("levels", "Quant Levels", "Thresholds", 6.0, 2.0, 64.0, "", false, "Discrete steps for Staircase Quantize"),
+                ], false, "Domain convention before transfer evaluation"), "mode", &["invert", "power_gamma", "contrast_pivot", "hard_clip", "soft_clip"]),
+                with_cond(p_float("gain", "Gain / Drive", "Curve", 1.5, 0.05, 10.0, "x", false, "Slope or pre-fold drive"), "mode", &["contrast_pivot", "wavefold", "wrap", "soft_clip"]),
+                with_cond(p_text("curve_points", "Custom Curve Points", "Curve", "", true, "Comma-separated x:y knots for custom_curve mode (e.g. 0:0,0.5:0.8,1:1)"), "mode", &["custom_curve"]),
+                with_cond(p_float("gamma", "Power Exponent", "Curve", 1.0, 0.05, 8.0, "", false, "Exponent p for Power Gamma"), "mode", &["power_gamma"]),
+                with_cond(p_float("pivot", "Contrast Pivot", "Curve", 0.5, 0.0, 1.0, "", false, "Fulcrum point for Pivot Contrast"), "mode", &["contrast_pivot"]),
+                with_cond(p_float("thresh_lo", "Threshold Low", "Thresholds", 0.35, 0.0, 1.0, "", false, "Lower cutoff / solarize fold / hysteresis OFF"), "mode", &["solarize", "hard_clip", "comparator", "hysteresis", "intensity_slice"]),
+                with_cond(p_float("thresh_hi", "Threshold High", "Thresholds", 0.65, 0.0, 1.0, "", false, "Upper cutoff / slice band / hysteresis ON"), "mode", &["hard_clip", "comparator", "hysteresis", "intensity_slice"]),
+                with_cond(p_float("levels", "Quant Levels", "Thresholds", 6.0, 2.0, 64.0, "", false, "Discrete steps for Staircase Quantize"), "mode", &["staircase"]),
             ],
         },
         // 53. Haar Wavelet Multiscale Processor (§8, DSP-14)
@@ -2387,10 +2466,10 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("local_variance", "Local Variance Guide"),
                 ], false, "Morphological, edge-thinning, or guide-field operator"),
                 p_int("radius", "Structuring Radius", "Morphology", 2, 1, 16, "px", false, "Half-width of structuring element / rank window"),
-                p_float("thresh_lo", "Canny Low Thresh", "Thresholds", 0.15, 0.01, 1.0, "", false, "Weak edge connectivity floor for Canny hysteresis"),
-                p_float("thresh_hi", "Canny / SDF Thresh", "Thresholds", 0.38, 0.02, 1.5, "", false, "Strong edge seed or SDF binary level"),
-                p_float("percentile", "Rank Percentile", "Rank", 0.5, 0.0, 1.0, "", false, "0=min, 0.5=median, 1.0=max in Median Rank mode"),
-                p_float("sdf_scale", "SDF Distance Scale", "SDF", 24.0, 2.0, 128.0, "px", false, "Pixel radius mapped to full signed distance range"),
+                with_cond(p_float("thresh_lo", "Canny Low Thresh", "Thresholds", 0.15, 0.01, 1.0, "", false, "Weak edge connectivity floor for Canny hysteresis"), "mode", &["canny"]),
+                with_cond(p_float("thresh_hi", "Canny / SDF Thresh", "Thresholds", 0.38, 0.02, 1.5, "", false, "Strong edge seed or SDF binary level"), "mode", &["canny", "distance_sdf"]),
+                with_cond(p_float("percentile", "Rank Percentile", "Rank", 0.5, 0.0, 1.0, "", false, "0=min, 0.5=median, 1.0=max in Median Rank mode"), "mode", &["median_rank"]),
+                with_cond(p_float("sdf_scale", "SDF Distance Scale", "SDF", 24.0, 2.0, 128.0, "px", false, "Pixel radius mapped to full signed distance range"), "mode", &["distance_sdf"]),
             ],
         },
         // 55. Adaptive Histogram & CLAHE Lab (§10, DSP-15)
@@ -2412,8 +2491,8 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("strength", "Mix Strength", "Histogram", 1.0, 0.0, 1.0, "", false, "Blend between original and equalized luma (0 = identity)"),
                 p_float("clip_limit", "CLAHE Clip Limit", "CLAHE", 2.5, 1.0, 12.0, "x", false, "Histogram bin clipping multiplier before redistribution"),
                 p_int("tiles", "CLAHE Grid Tiles", "CLAHE", 6, 2, 12, "", false, "Number of interpolated local histogram tiles per axis"),
-                p_float("low_pct", "Stretch Black Pct", "Stretch", 0.02, 0.0, 0.45, "", false, "Lower percentile clip for Contrast Stretch"),
-                p_float("high_pct", "Stretch White Pct", "Stretch", 0.98, 0.55, 1.0, "", false, "Upper percentile clip for Contrast Stretch"),
+                with_cond(p_float("low_pct", "Stretch Black Pct", "Stretch", 0.02, 0.0, 0.45, "", false, "Lower percentile clip for Contrast Stretch"), "mode", &["contrast_stretch"]),
+                with_cond(p_float("high_pct", "Stretch White Pct", "Stretch", 0.98, 0.55, 1.0, "", false, "Upper percentile clip for Contrast Stretch"), "mode", &["contrast_stretch"]),
             ],
         },
         // 56. DCT-II Block & Closed-Loop DPCM Codec Lab (§11, DSP-16..17)
@@ -2439,7 +2518,7 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("ac_gain", "AC / Residual Gain", "DCT", 1.0, 0.0, 4.0, "x", false, "Multiplier on AC detail or DPCM residual"),
                 p_float("quant_step", "Quantization Step", "Quantize", 0.0, 0.0, 1.5, "", false, "Uniform coefficient / residual quantizer step (0 = exact)"),
                 p_bool("scramble_ac", "Scramble AC Coeffs", "DCT", false, false, "Seeded permutation of AC coefficients while keeping DC"),
-                p_int("seed", "Scramble Seed", "DCT", 42, 0, 9999, "", false, "Deterministic seed for AC coefficient permutation"),
+                with_cond(p_int("seed", "Scramble Seed", "DCT", 42, 0, 9999, "", false, "Deterministic seed for AC coefficient permutation"), "scramble_ac", &["true", "1", "1.0"]),
             ],
         },
         // 57. Safe Bounded Mathematical Expression Filter (§12, DSP-13)
@@ -2538,8 +2617,8 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                     ("manual", "Manual Slot (0..2)"),
                     ("clock", "Timed Clock Stepper"),
                 ], false, "Choose between Source A, Field B, and Synth C"),
-                p_float("index", "Manual Slot", "Switch", 0.0, 0.0, 2.0, "", false, "0=Source A, 1=Field B, 2=Synth C"),
-                p_int("step_frames", "Clock Step", "Switch", 15, 1, 120, "f", false, "Frames per slot in Timed Clock mode"),
+                with_cond(p_float("index", "Manual Slot", "Switch", 0.0, 0.0, 2.0, "", false, "0=Source A, 1=Field B, 2=Synth C"), "select_mode", &["manual"]),
+                with_cond(p_int("step_frames", "Clock Step", "Switch", 15, 1, 120, "f", false, "Frames per slot in Timed Clock mode"), "select_mode", &["clock"]),
                 p_bool("smooth_blend", "Continuous Blend", "Switch", false, false, "Crossfade smoothly between adjacent slots"),
             ],
         },
@@ -2564,8 +2643,8 @@ fn build_effect_schemas_inner() -> Vec<EffectSchema> {
                 p_float("mask_depth", "Triad Mask Depth", "Display", 0.55, 0.0, 1.0, "", false, "Strength of phosphor triad & scanline grid (0 = neutral)"),
                 p_float("cam_angle_deg", "Camera Tilt", "Camera", 1.8, -15.0, 15.0, "deg", false, "Relative camera rotation creating crawling moiré beats"),
                 p_float("cam_zoom", "Camera Scale", "Camera", 1.02, 0.5, 2.0, "x", false, "Camera sampling grid scale relative to display"),
-                p_float("deflect_amp", "Deflection Amp", "Deflect", 18.0, 0.0, 128.0, "px", false, "Vertical scanline deflection in Raster Deflect mode"),
-                p_float("line_pitch", "Scanline Pitch", "Deflect", 6.0, 2.0, 32.0, "px", false, "Spacing between deflected scanlines"),
+                with_cond(p_float("deflect_amp", "Deflection Amp", "Deflect", 18.0, 0.0, 128.0, "px", false, "Vertical scanline deflection in Raster Deflect mode"), "mode", &["raster_deflect"]),
+                with_cond(p_float("line_pitch", "Scanline Pitch", "Deflect", 6.0, 2.0, 32.0, "px", false, "Spacing between deflected scanlines"), "mode", &["raster_deflect"]),
             ],
         },
         // 62. Recursive Chromatic Silhouettes (§15.4, SG-14)

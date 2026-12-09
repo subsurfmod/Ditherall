@@ -1515,7 +1515,7 @@ pub fn render_video_sync(
             _ => {
                 append_h264_encoder_args(&mut enc_args, hw_enc, out_w, out_h, enc_w, enc_h, opts.crf);
                 if attach_audio {
-                    enc_args.extend(["-c:a".to_string(), "aac".to_string(), "-b:a".to_string(), "192k".to_string(), "-shortest".to_string()]);
+                    enc_args.extend(["-c:a".to_string(), "aac".to_string(), "-b:a".to_string(), "192k".to_string()]);
                 }
                 enc_args.extend(["-movflags".to_string(), "+faststart".to_string()]);
             }
@@ -2858,6 +2858,56 @@ mod tests {
         assert_eq!((dw, dh), (160, 120));
         assert_ne!(dec_mid, first, "decode_video_frame at frame 6 must differ from frame 0");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_export_keeps_tail_frames_when_audio_ends_early() {
+        let dir = std::env::temp_dir().join(format!("undithered_short_audio_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let input = dir.join("input.mp4");
+        let output = dir.join("output.mp4");
+        let input_s = input.to_string_lossy().to_string();
+        let output_s = output.to_string_lossy().to_string();
+
+        let status = host_command("ffmpeg")
+            .args([
+                "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=160x120:d=1:r=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-t", "1", &input_s,
+            ])
+            .status();
+        let Ok(status) = status else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let info = probe_video(&input_s).expect("probe short-audio input");
+        assert!(info.has_audio);
+        assert_eq!(info.total_frames, 10);
+        let opts = VideoExportOptions {
+            output_path: output_s.clone(),
+            format: "mp4_x264".into(),
+            ..VideoExportOptions::default()
+        };
+        render_video_sync(
+            &info,
+            &RenderConfig::default(),
+            &opts,
+            None,
+            &AtomicBool::new(false),
+            &AtomicU32::new(0),
+            &AtomicU32::new(0),
+        )
+        .expect("render with short audio must preserve video tail");
+        let out_info = probe_video(&output_s).expect("probe rendered output");
+        assert_eq!(out_info.total_frames, 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

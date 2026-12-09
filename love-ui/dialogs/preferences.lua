@@ -588,7 +588,7 @@ function PrefsDialog.draw(W, H, state, dispatch)
 
             py = section_header("Software Updates", px, py + 4, pw)
             local upd = state and state.updater or {}
-            local cur_ver = tostring(upd.current_version or "3.2.0")
+            local cur_ver = tostring(upd.current_version or "3.2.1")
             local inst_method = tostring(upd.install_method or "auto")
             love.graphics.setFont(UI.fonts.xs)
             UI.set_color(UI.theme.text_dim)

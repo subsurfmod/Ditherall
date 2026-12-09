@@ -415,8 +415,9 @@ fn em_presets_manifest_seamless_closure_and_visual_stages() {
         / f0.len() as f32;
     assert!(neighbor_diff > 1e-4 && neighbor_diff < 0.25, "Seamless Orb f119->f0 continuity: {neighbor_diff}");
 
-    // Spectral Orb visual stage checks (V01..V08)
-    let spectral = build_spectral_orb_settings();
+    // Spectral Sequence visual stage checks (V01..V08)
+    let mut spectral = build_spectral_orb_settings();
+    spectral.shape.enable_background = true;
     let (s_f0, _) = render_electronic_material_f32(None, 60, 106, 0.0, 30.0, &spectral, true, None);
     let (s_f18, tel18) = render_electronic_material_f32(None, 60, 106, 18.0, 30.0, &spectral, true, None);
     let (s_f75, _) = render_electronic_material_f32(None, 60, 106, 75.0, 30.0, &spectral, true, None);
@@ -516,7 +517,10 @@ fn em_m10_gpu_hash_and_render_parity() {
     let hash_ok = verify_gpu_hash_parity().expect("GPU hash parity dispatch");
     assert!(hash_ok, "M10: GPU WGSL lattice_hash must match CPU bit-for-bit!");
 
-    let s = build_spectral_orb_settings();
+    let mut s = build_spectral_orb_settings();
+    s.mode = MaterialMode::Generate;
+    s.shape.kind = ShapeKind::CircleSdf;
+    s.shape.enable_background = true;
     set_force_cpu_backend(false);
     let (gpu_buf, tel_gpu) = render_electronic_material_f32(None, 90, 160, 165.0, 30.0, &s, true, None);
     set_force_cpu_backend(true);
@@ -576,13 +580,16 @@ fn em_m19_adaptive_local_levels_and_v09_v10_v11_v12_v13_v15() {
 
     // V10: Disable rescan -> geometry/texture remain, border/homography disabled
     let mut s_v10 = build_spectral_orb_settings();
+    s_v10.shape.enable_background = true;
+    s_v10.rescan.border_enabled = true;
+    let (with_rescan, _) = render_electronic_material_f32(None, 64, 112, 165.0, 30.0, &s_v10, true, None);
     s_v10.rescan.enabled = false;
     let (no_rescan, _) = render_electronic_material_f32(None, 64, 112, 165.0, 30.0, &s_v10, true, None);
-    assert_ne!(full_165, no_rescan, "V10 disabling rescan must alter output");
+    assert_ne!(with_rescan, no_rescan, "V10 disabling rescan must alter output");
     // Top-left corner (0,0) with rescan is dark border #111114; without rescan it's full background!
-    let corner_with = linear_luma([full_165[0], full_165[1], full_165[2]]);
+    let corner_with = linear_luma([with_rescan[0], with_rescan[1], with_rescan[2]]);
     let corner_without = linear_luma([no_rescan[0], no_rescan[1], no_rescan[2]]);
-    assert!(corner_without > corner_with, "V10 border removed when rescan disabled");
+    assert!(corner_without > corner_with, "V10 border removed when rescan disabled: with={corner_with}, without={corner_without}");
 
     // V11: Disable silhouette -> crescents disappear while base orb remains
     let mut s_v11 = build_spectral_orb_settings();
@@ -622,8 +629,9 @@ fn em_m19_adaptive_local_levels_and_v09_v10_v11_v12_v13_v15() {
     s_v15.shape.enable_background = false;
     s_v15.rescan.enabled = false;
     s_v15.silhouette.enabled = false;
+    s_v15.optical.enabled = false;
     let (recol, _) = render_electronic_material_f32(Some(&logo), tw, th, 10.0, 30.0, &s_v15, true, None);
-    assert!(recol[3] < 1e-5, "V15 outside logo must remain transparent");
+    assert!(recol[3] < 1e-5, "V15 outside logo must remain transparent: {}", recol[3]);
     assert!(recol[((24 * tw + 24) * 4 + 3) as usize] > 0.99, "V15 inside logo must stay opaque");
     set_force_cpu_backend(false);
 }
@@ -712,29 +720,31 @@ fn em_object_presets_target_user_object_not_orb() {
     assert_eq!(def_s.mode, MaterialMode::Recolor, "Default effect must Recolor object, not Generate orb");
     assert!(!def_s.shape.enable_background, "Default effect must preserve transparency");
 
-    // 2. Every non-composition §18 preset must target SourceAlpha/SourceLuma (NOT CircleSdf / Generate)!
+    // 2. EVERY SINGLE ONE of the 10 built-in Electronic Material presets must target the user's object (NOT CircleSdf / Generate)!
     let presets = builtin_electronic_material_presets();
-    let mut non_comp_count = 0usize;
+    assert_eq!(presets.len(), 10);
     for p in &presets {
-        if !p.is_composition {
-            non_comp_count += 1;
-            assert_ne!(
-                p.settings.shape.kind,
-                ShapeKind::CircleSdf,
-                "Standalone preset {} must target object, not CircleSdf orb!",
-                p.id
-            );
-            assert_ne!(
-                p.settings.mode,
-                MaterialMode::Generate,
-                "Standalone preset {} must not use Generate mode (would replace user object)!",
-                p.id
-            );
-        }
+        assert!(!p.is_composition, "Preset {} must be an object-targeted effect preset, not an orb composition", p.id);
+        assert_ne!(
+            p.settings.shape.kind,
+            ShapeKind::CircleSdf,
+            "Preset {} must target object, not CircleSdf orb!",
+            p.id
+        );
+        assert_ne!(
+            p.settings.mode,
+            MaterialMode::Generate,
+            "Preset {} must not use Generate mode (would stamp an orb over user object)!",
+            p.id
+        );
+        assert!(
+            !p.settings.shape.enable_background,
+            "Preset {} must keep transparent background disabled by default so text/cutouts stay clean!",
+            p.id
+        );
     }
-    assert_eq!(non_comp_count, 7, "All 7 standalone §18 material presets must target user objects");
 
-    // 3. Apply Spectral Silhouette & Granular Spectral Surface to a non-circular transparent diamond/square object
+    // 3. Apply Seamless Spectral (120f) AND Spectral Silhouette to a non-circular transparent square object
     let (w, h) = (64u32, 64u32);
     let mut obj = vec![0.0f32; (w * h * 4) as usize];
     for y in 20..44 {
@@ -743,6 +753,14 @@ fn em_object_presets_target_user_object_not_orb() {
             obj[o] = 0.85; obj[o + 1] = 0.85; obj[o + 2] = 0.90; obj[o + 3] = 1.0;
         }
     }
+    let seamless_spec = presets
+        .iter()
+        .find(|p| p.id == PRESET_SEAMLESS_ORB_ID)
+        .unwrap();
+    let (out_seamless, _) = render_electronic_material_f32(Some(&obj), w, h, 10.0, 30.0, &seamless_spec.settings, true, None);
+    assert!(out_seamless[3] < 1e-4, "Seamless Spectral leaked alpha/orb at corner (0,0): {}", out_seamless[3]);
+    assert!(out_seamless[((32 * w + 32) * 4 + 3) as usize] > 0.99, "Seamless Spectral must fill object interior");
+
     let sil_spec = presets
         .iter()
         .find(|p| p.id == "electronic_material.spectral_silhouette.v1")

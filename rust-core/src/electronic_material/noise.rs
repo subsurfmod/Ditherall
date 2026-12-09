@@ -5,6 +5,7 @@
 //! and domain-warp vector fields.
 
 use std::f32::consts::TAU;
+use rayon::prelude::*;
 
 use super::settings::{NoiseTimeMode, QualityTier};
 
@@ -333,4 +334,184 @@ pub fn gabor_noise_2d(
     let area_ratio = (std::f32::consts::PI * sx * sy) / (cell_l * cell_l).max(1.0);
     let expected_rms = (0.36 * (imp_n as f32) * area_ratio).sqrt().max(0.08);
     (sum / expected_rms) * aa_atten
+}
+
+#[derive(Clone, Copy, Default)]
+struct GaborImpulse {
+    x: f32,
+    y: f32,
+    cos_theta: f32,
+    sin_theta: f32,
+    phase: f32,
+    weight: f32,
+}
+
+/// Frame-local sparse impulse table. A pixel neighborhood reuses the same hashed impulses,
+/// avoiding repeated integer hashes and angle trig for every output pixel.
+pub struct GaborNoiseField {
+    min_cx: i32,
+    min_cy: i32,
+    width: usize,
+    height: usize,
+    impulses_per_cell: usize,
+    cells: Vec<[GaborImpulse; 4]>,
+    sigma_x: f32,
+    sigma_y: f32,
+    cutoff_r: f32,
+    cutoff_r2: f32,
+    cell_l: f32,
+    wavelength: f32,
+    expected_rms: f32,
+    aa_atten: f32,
+}
+
+impl GaborNoiseField {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        wavelength_px: f32,
+        sigma_x: f32,
+        sigma_y: f32,
+        angle_deg: f32,
+        angle_spread_deg: f32,
+        impulses_per_cell: u32,
+        t_sec: f32,
+        rate_tps: f32,
+        sample_footprint_px: f32,
+        quality: QualityTier,
+        seed: u32,
+        salt: u32,
+    ) -> Option<Self> {
+        if quality == QualityTier::Draft {
+            return None;
+        }
+        let wavelength = wavelength_px.max(1.0);
+        let sigma_x = sigma_x.max(0.5);
+        let sigma_y = sigma_y.max(0.5);
+        let sigma_max = sigma_x.max(sigma_y);
+        let cutoff_r = 3.0 * sigma_max;
+        let cell_l = (1.65 * sigma_max).max(1.0);
+        let impulses_per_cell = impulses_per_cell.clamp(1, 4) as usize;
+        let min_cx = (min_x / cell_l).floor() as i32 - 1;
+        let min_cy = (min_y / cell_l).floor() as i32 - 1;
+        let max_cx = (max_x / cell_l).floor() as i32 + 1;
+        let max_cy = (max_y / cell_l).floor() as i32 + 1;
+        let width = (max_cx - min_cx + 1) as usize;
+        let height = (max_cy - min_cy + 1) as usize;
+        let count = width.checked_mul(height)?;
+        // Keep the accelerator bounded for unusually large project canvases.
+        if count > 300_000 {
+            return None;
+        }
+
+        let base_theta = angle_deg.to_radians();
+        let spread_rad = angle_spread_deg.to_radians();
+        let mut cells = vec![[GaborImpulse::default(); 4]; count];
+        cells.par_iter_mut().enumerate().for_each(|(idx, cell)| {
+            let cx = min_cx + (idx % width) as i32;
+            let cy = min_cy + (idx / width) as i32;
+            for (k, impulse) in cell.iter_mut().take(impulses_per_cell).enumerate() {
+                let h0 = lattice_hash3(cx, cy, k as i32, seed, salt);
+                let h1 = hash32(h0 ^ 0x27d4_eb2d);
+                let h2 = hash32(h1 ^ 0x1656_67b1);
+                let h3 = hash32(h2 ^ 0x85eb_ca6b);
+                let theta = base_theta + (random01(h2) - 0.5) * spread_rad;
+                *impulse = GaborImpulse {
+                    x: (cx as f32 + random01(h0)) * cell_l,
+                    y: (cy as f32 + random01(h1)) * cell_l,
+                    cos_theta: theta.cos(),
+                    sin_theta: theta.sin(),
+                    phase: TAU * (random01(h3) + rate_tps * t_sec),
+                    weight: 0.2 + 0.8 * random01(hash32(h3 ^ 0x9e37_79b9)),
+                };
+            }
+        });
+
+        let nyq_ratio = sample_footprint_px / wavelength;
+        let aa_atten = (-0.5 * (std::f32::consts::PI * nyq_ratio * 0.85).powi(2)).exp();
+        let area_ratio = (std::f32::consts::PI * sigma_x * sigma_y) / (cell_l * cell_l).max(1.0);
+        let expected_rms = (0.36 * (impulses_per_cell as f32) * area_ratio).sqrt().max(0.08);
+        Some(Self {
+            min_cx,
+            min_cy,
+            width,
+            height,
+            impulses_per_cell,
+            cells,
+            sigma_x,
+            sigma_y,
+            cutoff_r,
+            cutoff_r2: cutoff_r * cutoff_r,
+            cell_l,
+            wavelength,
+            expected_rms,
+            aa_atten,
+        })
+    }
+
+    #[inline]
+    pub fn sample(&self, px: f32, py: f32) -> f32 {
+        if self.aa_atten < 1e-4 {
+            return 0.0;
+        }
+        let cx0 = (px / self.cell_l).floor() as i32;
+        let cy0 = (py / self.cell_l).floor() as i32;
+        let mut sum = 0.0f32;
+        for dy_c in -1..=1 {
+            for dx_c in -1..=1 {
+                let cx = cx0 + dx_c;
+                let cy = cy0 + dy_c;
+                let gx = cx - self.min_cx;
+                let gy = cy - self.min_cy;
+                if gx < 0 || gy < 0 || gx as usize >= self.width || gy as usize >= self.height {
+                    continue;
+                }
+                let cell = &self.cells[gy as usize * self.width + gx as usize];
+                for impulse in cell.iter().take(self.impulses_per_cell) {
+                    let dx = px - impulse.x;
+                    let dy = py - impulse.y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= self.cutoff_r2 {
+                        continue;
+                    }
+                    let dist = d2.sqrt();
+                    let taper = 1.0 - smoothstep(0.85 * self.cutoff_r, self.cutoff_r, dist);
+                    let xi = dx * impulse.cos_theta + dy * impulse.sin_theta;
+                    let yi = -dx * impulse.sin_theta + dy * impulse.cos_theta;
+                    let env = (-0.5
+                        * ((xi / self.sigma_x) * (xi / self.sigma_x)
+                            + (yi / self.sigma_y) * (yi / self.sigma_y)))
+                        .exp();
+                    let wave = (TAU * (1.0 / self.wavelength) * xi + impulse.phase).cos();
+                    sum += impulse.weight * taper * (env * wave);
+                }
+            }
+        }
+        (sum / self.expected_rms) * self.aa_atten
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gabor_noise_2d, GaborNoiseField, SALT_GABOR};
+    use crate::electronic_material::settings::QualityTier;
+
+    #[test]
+    fn cached_gabor_field_matches_direct_sparse_convolution() {
+        let args = (4.0, 2.8, 5.0, 12.0, 60.0, 2, 0.73, 0.17, 1.0, QualityTier::Normal, 31080, SALT_GABOR);
+        let field = GaborNoiseField::new(-8.0, -8.0, 120.0, 76.0, args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9, args.10, args.11)
+            .expect("small test field should fit the cache bound");
+        for y in -7..=74 {
+            for x in -7..=118 {
+                let px = x as f32 * 0.91 + 0.13;
+                let py = y as f32 * 0.87 + 0.29;
+                let expected = gabor_noise_2d(px, py, args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9, args.10, args.11);
+                let actual = field.sample(px, py);
+                assert!((actual - expected).abs() <= 1e-6, "at ({px}, {py}): cached {actual}, direct {expected}");
+            }
+        }
+    }
 }

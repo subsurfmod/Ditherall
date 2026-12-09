@@ -16,8 +16,8 @@ use rayon::prelude::*;
 
 use super::gpu;
 use super::noise::{
-    blue_noise_01, domain_warp_vec, evolving_value_noise, fbm_2d, gabor_noise_2d, smoothstep,
-    SALT_COARSE, SALT_FINE, SALT_GABOR, SALT_MID,
+    blue_noise_01, domain_warp_vec, evolving_value_noise, fbm_2d, gabor_noise_2d,
+    GaborNoiseField, smoothstep, SALT_COARSE, SALT_FINE, SALT_GABOR, SALT_MID,
 };
 use super::operators::{
     apply_analog_network, apply_phase_shaper, apply_repeat_mode, apply_terminal_collapse,
@@ -374,6 +374,7 @@ fn eval_material_branch(
     directional_master: f32,
     pit_depth_eff: f32,
     gabor_angle_eff: f32,
+    gabor_field: Option<&GaborNoiseField>,
     weave_val: f32,
     weave_mix_eff: f32,
     scale_ref_per_out: f32,
@@ -508,22 +509,27 @@ fn eval_material_branch(
     let aniso_mod = 1.0 + br.anisotropy_mod * (TAU * t_sec * br.anisotropy_rate_tps).sin();
     let sigma_y = (br.gabor_sigma_y_px * aniso_mod.max(0.35)).max(1.0);
     let n_gabor = if br.w_gabor > 1e-4 && directional_master > 1e-4 {
-        gabor_noise_2d(
-            nx_ref,
-            ny_ref,
-            br.gabor_wavelength_px,
-            br.gabor_sigma_x_px,
-            sigma_y,
-            gabor_angle_eff,
-            br.gabor_angle_spread_deg,
-            br.gabor_impulses,
-            t_sec,
-            br.gabor_rate_tps,
-            scale_ref_per_out,
-            quality,
-            br.seed.wrapping_add(53),
-            SALT_GABOR,
-        ) * directional_master.clamp(0.0, 2.0)
+        let noise = if let Some(field) = gabor_field {
+            field.sample(nx_ref, ny_ref)
+        } else {
+            gabor_noise_2d(
+                nx_ref,
+                ny_ref,
+                br.gabor_wavelength_px,
+                br.gabor_sigma_x_px,
+                sigma_y,
+                gabor_angle_eff,
+                br.gabor_angle_spread_deg,
+                br.gabor_impulses,
+                t_sec,
+                br.gabor_rate_tps,
+                scale_ref_per_out,
+                quality,
+                br.seed.wrapping_add(53),
+                SALT_GABOR,
+            )
+        };
+        noise * directional_master.clamp(0.0, 2.0)
     } else {
         0.0
     };
@@ -956,19 +962,46 @@ pub fn render_electronic_material_f32(
         let inv_h = 1.0 / hi as f32;
         let need_probe_early = !probe_rgb.is_empty();
 
+        let make_gabor_field = |br: &MaterialBranchSettings, angle: f32, time: f32| {
+            if ep.texture <= 1e-4 || br.w_gabor <= 1e-4 || settings.masters.texture_directional <= 1e-4 {
+                return None;
+            }
+            let warp = br.domain_warp_px.max(0.0);
+            let anisotropy = 1.0 + br.anisotropy_mod * (TAU * time * br.anisotropy_rate_tps).sin();
+            let sigma_y = (br.gabor_sigma_y_px * anisotropy.max(0.35)).max(1.0);
+            GaborNoiseField::new(
+                -warp,
+                -warp,
+                ref_w + warp,
+                ref_h + warp,
+                br.gabor_wavelength_px,
+                br.gabor_sigma_x_px,
+                sigma_y,
+                angle,
+                br.gabor_angle_spread_deg,
+                br.gabor_impulses,
+                time,
+                br.gabor_rate_tps,
+                scale_ref_per_out,
+                settings.quality,
+                br.seed.wrapping_add(53),
+                SALT_GABOR,
+            )
+        };
+        let fg_gabor_field = make_gabor_field(&settings.fg, settings.fg.gabor_angle_deg, ep.fg_t_sec);
+        let bg_gabor_field = if settings.shape.enable_background {
+            make_gabor_field(&settings.bg, ep.bg_gabor_angle_deg, ep.bg_t_sec)
+        } else {
+            None
+        };
+
         // Parallel row evaluation
-        let row_data: Vec<(Vec<[f32; 3]>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<[f32; 3]>)> = (0..hi)
-            .into_par_iter()
-            .map(|y| {
-                let mut row_rgb = vec![[0.0f32; 3]; wi];
-                let mut row_alpha = vec![1.0f32; wi];
-                let mut row_guide = vec![0.0f32; wi];
-                let mut row_sdf_px = vec![0.0f32; wi];
-                let mut row_probe = if need_probe_early {
-                    vec![[0.0f32; 3]; wi]
-                } else {
-                    Vec::new()
-                };
+        let render_row = |y: usize,
+                          row_rgb: &mut [[f32; 3]],
+                          row_alpha: &mut [f32],
+                          row_guide: &mut [f32],
+                          row_sdf_px: &mut [f32],
+                          mut row_probe: Option<&mut [[f32; 3]]>| {
 
                 let v = (y as f32 + 0.5) * inv_h;
                 let y_ref = v * ref_h;
@@ -1041,6 +1074,7 @@ pub fn render_electronic_material_f32(
                         settings.masters.texture_directional,
                         settings.fg.pit_depth,
                         settings.fg.gabor_angle_deg,
+                        fg_gabor_field.as_ref(),
                         weave_val,
                         ep.weave_mix,
                         scale_ref_per_out,
@@ -1076,6 +1110,7 @@ pub fn render_electronic_material_f32(
                             settings.masters.texture_directional,
                             ep.bg_pit,
                             ep.bg_gabor_angle_deg,
+                            bg_gabor_field.as_ref(),
                             weave_val,
                             ep.weave_mix,
                             scale_ref_per_out,
@@ -1295,8 +1330,8 @@ pub fn render_electronic_material_f32(
                     row_alpha[x] = final_a;
 
                     // Early probes
-                    if need_probe_early {
-                        row_probe[x] = match active_probe {
+                    if let Some(probe_row) = row_probe.as_deref_mut() {
+                        probe_row[x] = match active_probe {
                             OutputProbe::Foreground => fg_rgb,
                             OutputProbe::Background => bg_rgb,
                             OutputProbe::Mask => [fg_mask, fg_mask, fg_mask],
@@ -1327,19 +1362,24 @@ pub fn render_electronic_material_f32(
                         };
                     }
                 }
-                (row_rgb, row_alpha, row_guide, row_sdf_px, row_probe)
-            })
-            .collect();
+        };
 
-        for (y, (r_rgb, r_a, r_g, r_s, r_p)) in row_data.into_iter().enumerate() {
-            let off = y * wi;
-            base_rgb[off..off + wi].copy_from_slice(&r_rgb);
-            out_alpha[off..off + wi].copy_from_slice(&r_a);
-            guide_luma_buf[off..off + wi].copy_from_slice(&r_g);
-            sdf_px_buf[off..off + wi].copy_from_slice(&r_s);
-            if need_probe_early {
-                probe_rgb[off..off + wi].copy_from_slice(&r_p);
-            }
+        let rows = base_rgb
+            .par_chunks_exact_mut(wi)
+            .zip(out_alpha.par_chunks_exact_mut(wi))
+            .zip(guide_luma_buf.par_chunks_exact_mut(wi))
+            .zip(sdf_px_buf.par_chunks_exact_mut(wi));
+        if need_probe_early {
+            rows.zip(probe_rgb.par_chunks_exact_mut(wi))
+                .enumerate()
+                .for_each(|(y, ((((rgb, alpha), guide), sdf), probe))| {
+                    render_row(y, rgb, alpha, guide, sdf, Some(probe));
+                });
+        } else {
+            rows.enumerate()
+                .for_each(|(y, (((rgb, alpha), guide), sdf))| {
+                    render_row(y, rgb, alpha, guide, sdf, None);
+                });
         }
 
         if need_probe_early {
@@ -1425,14 +1465,30 @@ pub fn render_electronic_material_f32(
             }
 
             let bm = def_eff.beam_mix.clamp(0.0, 1.0);
+            let transparent_obj = has_source && !settings.shape.enable_background;
             base_rgb.par_iter_mut().enumerate().for_each(|(i, px)| {
-                let e = beam_buf[i] * bm;
+                let obj_gate = if transparent_obj {
+                    let near_obj = (1.0 - (sdf_px_buf[i].max(0.0) / 36.0)).clamp(0.0, 1.0);
+                    out_alpha[i].max(near_obj * 0.65)
+                } else {
+                    1.0
+                };
+                let e = beam_buf[i] * bm * obj_gate;
                 if e > 1e-5 {
                     px[0] += beam_col_lin[0] * e;
                     px[1] += beam_col_lin[1] * e;
                     px[2] += beam_col_lin[2] * e;
                 }
             });
+            if transparent_obj {
+                for i in 0..n {
+                    let near_obj = (1.0 - (sdf_px_buf[i].max(0.0) / 36.0)).clamp(0.0, 1.0);
+                    let e = beam_buf[i] * bm * out_alpha[i].max(near_obj * 0.65);
+                    if e > 1e-5 {
+                        out_alpha[i] = out_alpha[i].max((e * 0.85).clamp(0.0, 1.0));
+                    }
+                }
+            }
         } else if matches!(active_probe, OutputProbe::BeamEmission) {
             let mut rgba = vec![0.0f32; n * 4];
             for i in 0..n {
@@ -1482,11 +1538,13 @@ pub fn render_electronic_material_f32(
     let opt_exp = (2.0f32).powf(settings.optical.exposure_ev);
 
     if settings.optical.enabled && (fine_str > 1e-4 || wide_str > 1e-4) {
+        let transparent_obj = has_source && !settings.shape.enable_background;
         let mut rgba_in = vec![0.0f32; n * 4];
         for i in 0..n {
-            rgba_in[i * 4] = hdr_rgb[i][0] * opt_exp;
-            rgba_in[i * 4 + 1] = hdr_rgb[i][1] * opt_exp;
-            rgba_in[i * 4 + 2] = hdr_rgb[i][2] * opt_exp;
+            let a_mul = if transparent_obj { out_alpha[i] } else { 1.0 };
+            rgba_in[i * 4] = hdr_rgb[i][0] * opt_exp * a_mul;
+            rgba_in[i * 4 + 1] = hdr_rgb[i][1] * opt_exp * a_mul;
+            rgba_in[i * 4 + 2] = hdr_rgb[i][2] * opt_exp * a_mul;
             rgba_in[i * 4 + 3] = out_alpha[i];
         }
 
@@ -1515,7 +1573,7 @@ pub fn render_electronic_material_f32(
             nums.insert("radius".into(), (settings.optical.fine_radius_px * scale_out_per_ref).clamp(1.0, 120.0));
             crate::glare::fx_glare_v3_f32(&rgba_in, w, h, &nums, &strs)
         } else {
-            rgba_in
+            rgba_in.clone()
         };
 
         // Pass 3b: Wide HDR bloom during overload frames (wide_str > 0.05)
@@ -1530,7 +1588,27 @@ pub fn render_electronic_material_f32(
         }
 
         for i in 0..n {
-            hdr_rgb[i] = [glare_out[i * 4], glare_out[i * 4 + 1], glare_out[i * 4 + 2]];
+            if transparent_obj {
+                let dr = (glare_out[i * 4] - rgba_in[i * 4]).max(0.0);
+                let dg = (glare_out[i * 4 + 1] - rgba_in[i * 4 + 1]).max(0.0);
+                let db = (glare_out[i * 4 + 2] - rgba_in[i * 4 + 2]).max(0.0);
+                let glow_a = dr.max(dg).max(db).clamp(0.0, 1.0);
+                let new_a = (out_alpha[i] + glow_a * (1.0 - out_alpha[i])).clamp(0.0, 1.0);
+                if new_a < 1e-4 {
+                    out_alpha[i] = 0.0;
+                    hdr_rgb[i] = [0.0, 0.0, 0.0];
+                } else {
+                    out_alpha[i] = new_a;
+                    let inv_a = 1.0 / new_a;
+                    hdr_rgb[i] = [
+                        (glare_out[i * 4] * inv_a).max(0.0),
+                        (glare_out[i * 4 + 1] * inv_a).max(0.0),
+                        (glare_out[i * 4 + 2] * inv_a).max(0.0),
+                    ];
+                }
+            } else {
+                hdr_rgb[i] = [glare_out[i * 4], glare_out[i * 4 + 1], glare_out[i * 4 + 2]];
+            }
         }
     } else if (opt_exp - 1.0).abs() > 1e-4 {
         for px in &mut hdr_rgb {

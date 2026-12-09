@@ -254,30 +254,29 @@ impl AutoUpdater {
                 let asset_path = stage_root.join(sanitize_filename(&snap.asset_name));
                 download_url_to_file(&snap.asset_url, &asset_path)?;
 
-                // Verify SHA-256 against SHA256SUMS.txt if published with the release
-                let mut verified = false;
-                if !snap.checksums_url.is_empty() {
-                    if let Ok(mut st) = arc.lock() {
-                        st.phase = UpdatePhase::Verifying;
-                        st.progress = 0.65;
-                        st.message = "Verifying SHA-256 checksum…".into();
-                    }
-                    let sums_path = stage_root.join("SHA256SUMS.txt");
-                    download_url_to_file(&snap.checksums_url, &sums_path)?;
-                    let sums_text = std::fs::read_to_string(&sums_path)
-                        .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?;
-                    if let Some(expected) = find_expected_sha256(&sums_text, &snap.asset_name) {
-                        let actual = compute_file_sha256(&asset_path)?;
-                        if !actual.eq_ignore_ascii_case(&expected) {
-                            let _ = std::fs::remove_file(&asset_path);
-                            return Err(format!(
-                                "SHA-256 checksum mismatch for {} (expected {}, got {})",
-                                snap.asset_name, expected, actual
-                            ));
-                        }
-                        verified = true;
-                    }
+                if snap.checksums_url.trim().is_empty() {
+                    return Err("Release does not provide SHA256SUMS.txt; refusing to install an unverified update.".into());
                 }
+                if let Ok(mut st) = arc.lock() {
+                    st.phase = UpdatePhase::Verifying;
+                    st.progress = 0.65;
+                    st.message = "Verifying SHA-256 checksum…".into();
+                }
+                let sums_path = stage_root.join("SHA256SUMS.txt");
+                download_url_to_file(&snap.checksums_url, &sums_path)?;
+                let sums_text = std::fs::read_to_string(&sums_path)
+                    .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?;
+                let expected = find_expected_sha256(&sums_text, &snap.asset_name)
+                    .ok_or_else(|| format!("SHA256SUMS.txt has no valid entry for {}; refusing to install.", snap.asset_name))?;
+                let actual = compute_file_sha256(&asset_path)?;
+                if !actual.eq_ignore_ascii_case(&expected) {
+                    let _ = std::fs::remove_file(&asset_path);
+                    return Err(format!(
+                        "SHA-256 checksum mismatch for {} (expected {}, got {})",
+                        snap.asset_name, expected, actual
+                    ));
+                }
+                let verified = true;
 
                 if let Ok(mut st) = arc.lock() {
                     st.phase = UpdatePhase::Installing;
@@ -480,23 +479,13 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn command_exists(bin: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("where")
-            .arg(bin)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("sh")
-            .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
+    Command::new("sh")
+        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn fetch_url_text(url: &str) -> Result<String, String> {
@@ -635,7 +624,7 @@ fn fetch_latest_release(repo: &str, include_prerelease: bool) -> Result<GhReleas
     }
 }
 
-fn install_downloaded_asset(path: &Path, method: &str) -> Result<String, String> {
+fn install_downloaded_asset(path: &Path, _method: &str) -> Result<String, String> {
     let p_str = path.to_str().ok_or("Invalid package path")?;
     let lower = p_str.to_ascii_lowercase();
 
@@ -699,7 +688,7 @@ fn install_downloaded_asset(path: &Path, method: &str) -> Result<String, String>
                 return Ok(format!(
                     "Installed {} via {}. Restart Ditherall to run the new version.",
                     path.file_name().and_then(|s| s.to_str()).unwrap_or("update"),
-                    method
+                    _method
                 ));
             }
             return Err(format!(

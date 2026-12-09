@@ -5,7 +5,7 @@
 !include "FileFunc.nsh"
 
 !define APP_NAME "Ditherall"
-!define APP_VERSION "3.2.0"
+!define APP_VERSION "3.2.1"
 !define APP_EXE "Undithered.exe"
 
 Name "${APP_NAME} ${APP_VERSION} Portable"
@@ -17,7 +17,7 @@ AutoCloseWindow true
 Icon "${ICON_FILE}"
 SetCompressor /SOLID lzma
 
-VIProductVersion "3.2.0.0"
+VIProductVersion "3.2.1.0"
 VIAddVersionKey "ProductName" "${APP_NAME} Portable"
 VIAddVersionKey "CompanyName" "Ditherall"
 VIAddVersionKey "FileDescription" "${APP_NAME} Portable (Windows 10+ x64)"

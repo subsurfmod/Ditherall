@@ -4,7 +4,7 @@
 !include "x64.nsh"
 
 !define APP_NAME "Ditherall"
-!define APP_VERSION "3.2.0"
+!define APP_VERSION "3.2.1"
 !define APP_PUBLISHER "Ditherall"
 !define APP_URL "https://github.com/subsurfmod/Undithered"
 !define APP_EXE "Undithered.exe"
@@ -18,7 +18,7 @@ InstallDirRegKey HKLM "Software\UnditheredStudio" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
-VIProductVersion "3.2.0.0"
+VIProductVersion "3.2.1.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Installer (Windows 10+ x64)"

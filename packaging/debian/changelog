@@ -1,3 +1,11 @@
+undithered (3.2.1-1) trixie; urgency=medium
+
+  * Reduce image-import peak memory and fail safely when available RAM is insufficient.
+  * Require a matching SHA-256 checksum before the automatic updater installs a package.
+  * Rebuild stale native libraries from the source launcher and optimize material, modulation, and video rendering paths.
+
+ -- Ditherall Maintainers <maintainers@ditherall.local>  Wed, 09 Dec 2026 00:00:00 +0530
+
 undithered (3.1.0-1) trixie; urgency=medium
 
   * Live real-time SDL2 audio playback with hot-swappable PipeWire/PulseAudio/ALSA/JACK output device switching, stereo test tone, timeline audio scrubbing, A/V sync offset, and automatic linked audio track creation on all import/add paths.

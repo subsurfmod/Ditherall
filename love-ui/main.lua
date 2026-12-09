@@ -1,4 +1,4 @@
--- Ditherall v3.2.0 — Modular Desktop Creative Suite
+-- Ditherall v3.2.1 — Modular Desktop Creative Suite
 -- Workspaces: HOME (Welcome) | IMAGE (3-Pane Layers) | VIDEO (Kdenlive NLE) | MOTION (AE Comps & Curves) | PRESETS
 -- Authoritative Rust Core via LuaJIT FFI (`libdither_core.so`) + `.dith` v3 atomic persistence & recovery.
 
@@ -4413,7 +4413,7 @@ function love.draw()
         love.graphics.setFont(UI.fonts.xs)
         UI.set_color(UI.theme.text_dim)
         love.graphics.print(string.format("Current: v%s   →   Latest: %s   ·   Method: %s",
-            tostring(upd.current_version or "3.2.0"),
+            tostring(upd.current_version or "3.2.1"),
             (upd.latest_version and upd.latest_version ~= "") and ("v" .. tostring(upd.latest_version)) or "—",
             tostring(upd.install_method or "auto")), cx, cy)
         cy = cy + 18

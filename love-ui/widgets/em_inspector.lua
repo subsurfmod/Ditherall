@@ -11,14 +11,14 @@ local EmInspector = {}
 EmInspector._foldouts = {} -- [fx_id .. ":" .. sec] = bool
 
 local PRESET_OPTS = {
-    { value = "electronic_material.spectral_orb.v1",              label = "Spectral Orb (576f)" },
-    { value = "electronic_material.seamless_orb.v1",              label = "Seamless Orb (120f)" },
+    { value = "electronic_material.spectral_orb.v1",              label = "Spectral Sequence (576f)" },
+    { value = "electronic_material.seamless_orb.v1",              label = "Seamless Spectral (120f)" },
     { value = "electronic_material.granular_spectral_surface.v1", label = "Granular Spectral" },
     { value = "electronic_material.raster_weave_chromatic.v1",    label = "Raster Weave Chromatic" },
     { value = "electronic_material.spectral_silhouette.v1",       label = "Spectral Silhouette" },
     { value = "electronic_material.analog_raster_breakdown.v1",   label = "Analog Breakdown" },
     { value = "electronic_material.optical_rescan_material.v1",   label = "Optical Rescan" },
-    { value = "electronic_material.optical_feedback_orb.v1",      label = "Optical Feedback Orb" },
+    { value = "electronic_material.optical_feedback_orb.v1",      label = "Optical Feedback" },
     { value = "electronic_material.red_green_electronic.v1",      label = "Red-Green Material" },
     { value = "electronic_material.clean_spectral_display.v1",    label = "Clean Display" },
 }

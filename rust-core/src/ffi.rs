@@ -70,6 +70,22 @@ use std::time::Instant;
 /// make user-configurable in Preferences when targeting >16 GiB workstations.
 const PREVIEW_CACHE_MAX_BYTES: usize = 320 * 1024 * 1024;
 
+fn available_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = meminfo.lines().find_map(|line| {
+            let rest = line.strip_prefix("MemAvailable:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })?;
+        return kb.checked_mul(1024);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 pub struct PreviewFrameCache {
     pub sig: u64,
     pub entries: HashMap<u32, (Vec<u8>, u32, u32)>,
@@ -1310,6 +1326,11 @@ fn ds_load_image_inner(engine: *mut DitherEngine, path: *const c_char) -> c_int 
         if meta.len() > 256 * 1024 * 1024 {
             return Err(format!("Image file exceeds 256 MB safety cap ({} bytes)", meta.len()));
         }
+        if let Some(available) = available_memory_bytes() {
+            if meta.len() as u64 > available / 3 {
+                return Err("Not enough available memory to safely read this image. Close other applications or try a smaller image.".into());
+            }
+        }
         let raw_head = std::fs::read(p).map_err(|err| format!("{err}"))?;
         if lower.ends_with(".exr") || raw_head.starts_with(&crate::exr_io::EXR_MAGIC) {
             let (lin_f32, w, h) = crate::exr_io::decode_exr_rgba_f32(&raw_head)?;
@@ -1345,9 +1366,19 @@ fn ds_load_image_inner(engine: *mut DitherEngine, path: *const c_char) -> c_int 
             }
             return Ok((disp, Some(lin_f32), true, 32, w, h));
         }
-        let img = image::load_from_memory(&raw_head)
-            .or_else(|_| image::open(p))
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(&raw_head))
+            .with_guessed_format()
             .map_err(|err| format!("{err}"))?;
+        let decode_budget = available_memory_bytes()
+            .map(|available| (available / 3).min(2 * 1024 * 1024 * 1024))
+            .unwrap_or(512 * 1024 * 1024);
+        if decode_budget < 32 * 1024 * 1024 {
+            return Err("Not enough available memory to safely decode this image. Close other applications or try a smaller image.".into());
+        }
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(decode_budget);
+        reader.limits(limits);
+        let img = reader.decode().map_err(|err| format!("{err}"))?;
         let is_16 = matches!(
             img,
             image::DynamicImage::ImageLuma16(_)
@@ -1359,21 +1390,38 @@ fn ds_load_image_inner(engine: *mut DitherEngine, path: *const c_char) -> c_int 
             img,
             image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_)
         );
-        let (f32_opt, is_hdr, bits) = if is_f32 {
+        let w = img.width();
+        let h = img.height();
+        if let Some(available) = available_memory_bytes() {
+            let pixels = u64::from(w).saturating_mul(u64::from(h));
+            // This is additional conversion memory; decoder allocations are separately capped above.
+            let bytes_per_pixel = if is_16 { 28 } else if is_f32 { 20 } else { 4 };
+            let needed = pixels.saturating_mul(bytes_per_pixel);
+            if needed > available / 2 {
+                return Err(format!(
+                    "This image needs about {} MiB of additional working memory, but only {} MiB is safely available. Close other applications or try a downscaled copy.",
+                    needed / (1024 * 1024), available / (2 * 1024 * 1024)
+                ));
+            }
+        }
+        let (f32_opt, is_hdr, bits, rgba) = if is_16 {
+            // Consume the decoded image and convert the 16-bit channel buffer once; keeping
+            // both the source image and a separate `to_rgba16()` copy needlessly spikes RAM.
+            let rgba16 = img.into_rgba16().into_raw();
+            let mut f32_buf = Vec::with_capacity(rgba16.len());
+            let mut rgba8 = Vec::with_capacity(rgba16.len());
+            for value in rgba16 {
+                f32_buf.push(value as f32 / 65535.0);
+                rgba8.push(((value as u32 + 128) / 257) as u8);
+            }
+            (Some(f32_buf), false, 16u8, rgba8)
+        } else if is_f32 {
             let f = img.to_rgba32f();
-            (Some(f.into_raw()), true, 32u8)
-        } else if is_16 {
-            // BUG-001: Preserve full 16-bit precision without 8-bit truncation
-            let u16_img = img.to_rgba16();
-            let f32_buf: Vec<f32> = u16_img.as_raw().iter().map(|&v| v as f32 / 65535.0).collect();
-            (Some(f32_buf), false, 16u8)
+            (Some(f.into_raw()), true, 32u8, img.to_rgba8().into_raw())
         } else {
-            (None, false, 8u8)
+            (None, false, 8u8, img.into_rgba8().into_raw())
         };
-        let rgba = img.to_rgba8();
-        let w = rgba.width();
-        let h = rgba.height();
-        Ok((rgba.into_raw(), f32_opt, is_hdr, bits, w, h))
+        Ok((rgba, f32_opt, is_hdr, bits, w, h))
     })();
 
     match decoded {

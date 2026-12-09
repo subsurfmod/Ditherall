@@ -200,11 +200,16 @@ pub fn build_spectral_orb_envelopes() -> EnvelopeSchedule {
     }
 }
 
-/// Flagship preset settings: **Electronic Material — Spectral Orb** (§16).
+/// Flagship 19.2 s sequenced preset settings: **Electronic Material — Spectral Sequence (576f)**.
+/// Applies directly onto the selected object/text/layer (`SourceAlpha` + `ReplaceFill`, no generated orb!).
 pub fn build_spectral_orb_settings() -> ElectronicMaterialSettings {
     let mut s = ElectronicMaterialSettings::default();
     s.preset_id = PRESET_SPECTRAL_ORB_ID.into();
     s.seed = 871263;
+    s.mode = MaterialMode::ReplaceFill;
+    s.shape.kind = ShapeKind::SourceAlpha;
+    s.shape.enable_background = false;
+    s.rescan.border_enabled = false;
     s.envelopes = build_spectral_orb_envelopes();
     // §16.3: avoid double CRT post-mask when virtual display rescan is enabled
     s.weave.post_mask_amount = 0.0;
@@ -212,11 +217,17 @@ pub fn build_spectral_orb_settings() -> ElectronicMaterialSettings {
     s
 }
 
-/// Secondary flagship preset settings: **Electronic Material — Seamless Orb** (§17, 4.0s / 120f).
+/// Looping 4.0 s (120 f @ 30 fps) preset settings: **Electronic Material — Seamless Spectral (120f)**.
+/// Applies directly onto the selected object/text/layer (`SourceAlpha` + `ReplaceFill`, no generated orb!).
 pub fn build_seamless_orb_settings() -> ElectronicMaterialSettings {
     let mut s = ElectronicMaterialSettings::default();
     s.preset_id = PRESET_SEAMLESS_ORB_ID.into();
     s.seed = 871263;
+    s.mode = MaterialMode::ReplaceFill;
+    s.shape.kind = ShapeKind::SourceAlpha;
+    s.shape.enable_background = false;
+    s.rescan.enabled = false;
+    s.rescan.border_enabled = false;
 
     // Exact integer cycles per 4.0 s period (§17)
     s.fg.rate_tps = 0.50; // 2 cycles / 4s
@@ -303,16 +314,16 @@ pub fn build_object_material_default() -> ElectronicMaterialSettings {
     s
 }
 
-/// Return all 10 built-in Electronic Material presets (3 Orb compositions + 7 object-targeted §18 presets).
+/// Return all 10 built-in Electronic Material presets (all 10 target the selected object/text/layer!).
 pub fn builtin_electronic_material_presets() -> Vec<ElectronicMaterialPresetSpec> {
     let mut list = Vec::with_capacity(10);
 
-    // 1. Flagship Composition: Spectral Orb (§16)
+    // 1. Flagship 576f Sequence: Spectral Sequence (applies directly to object/text/layer!)
     list.push(ElectronicMaterialPresetSpec {
         id: PRESET_SPECTRAL_ORB_ID.into(),
-        display_name: "Electronic Material — Spectral Orb".into(),
-        category: "Composition Presets".into(),
-        is_composition: true,
+        display_name: "Electronic Material — Spectral Sequence (576f)".into(),
+        category: "Electronic Material".into(),
+        is_composition: false,
         canvas_width: 1080,
         canvas_height: 1920,
         fps_num: 30,
@@ -321,16 +332,16 @@ pub fn builtin_electronic_material_presets() -> Vec<ElectronicMaterialPresetSpec
         initial_preview_frame: 165,
         requires_assets: false,
         seamless_loop: false,
-        description: "Flagship assetless 19.2 s procedural composition: clean display opening -> abrupt raster breakdown & HDR overdrive -> sustained granular spectral orb with independent backdrop morph & orbiting crescents -> terminal vertical scan collapse.".into(),
+        description: "Full 19.2 s evolving electronic material applied directly to your text, logo, object, or footage: clean spectral opening -> raster breakdown & HDR overdrive -> granular iridescent surface with orbiting chromatic rims -> vertical scan collapse.".into(),
         settings: build_spectral_orb_settings(),
     });
 
-    // 2. Secondary Composition: Seamless Orb (§17)
+    // 2. Seamless 120f Loop: Seamless Spectral (applies directly to object/text/layer!)
     list.push(ElectronicMaterialPresetSpec {
         id: PRESET_SEAMLESS_ORB_ID.into(),
-        display_name: "Electronic Material — Seamless Orb".into(),
-        category: "Composition Presets".into(),
-        is_composition: true,
+        display_name: "Electronic Material — Seamless Spectral (120f)".into(),
+        category: "Electronic Material".into(),
+        is_composition: false,
         canvas_width: 1080,
         canvas_height: 1920,
         fps_num: 30,
@@ -339,7 +350,7 @@ pub fn builtin_electronic_material_presets() -> Vec<ElectronicMaterialPresetSpec
         initial_preview_frame: 30,
         requires_assets: false,
         seamless_loop: true,
-        description: "Exact 4.0 s (120 f @ 30 fps) seamless mathematical loop using integer-cycle oscillators and periodic quadrature Gabor/value noise with zero intro/outro.".into(),
+        description: "Exact 4.0 s (120 f @ 30 fps) seamless looping iridescent granular spectral material with orbiting chromatic rims applied directly to your text, logo, or object.".into(),
         settings: build_seamless_orb_settings(),
     });
 
@@ -538,11 +549,14 @@ pub fn builtin_electronic_material_presets() -> Vec<ElectronicMaterialPresetSpec
         });
     }
 
-    // 8. §18.6 Optical Feedback Orb (Composition Preset — explicitly generates the feedback orb!)
+    // 8. §18.6 Optical Feedback (Object-targeted: Delay(1) optical feedback trails radiating from your object/text)
     {
         let mut s = build_seamless_orb_settings();
         s.preset_id = "electronic_material.optical_feedback_orb.v1".into();
-        s.envelopes.seamless_loop = false; // Do not certify seamless until convergence verified (§18)
+        s.mode = MaterialMode::ReplaceFill;
+        s.shape.kind = ShapeKind::SourceAlpha;
+        s.shape.enable_background = false;
+        s.envelopes.seamless_loop = false;
         s.feedback.enabled = true;
         s.feedback.retention = 0.28;
         s.feedback.scale = 1.006;
@@ -554,9 +568,9 @@ pub fn builtin_electronic_material_presets() -> Vec<ElectronicMaterialPresetSpec
         s.sanitize();
         list.push(ElectronicMaterialPresetSpec {
             id: s.preset_id.clone(),
-            display_name: "Optical Feedback Orb".into(),
-            category: "Composition Presets".into(),
-            is_composition: true,
+            display_name: "Optical Feedback Material".into(),
+            category: "Electronic Material".into(),
+            is_composition: false,
             canvas_width: 1080,
             canvas_height: 1920,
             fps_num: 30,
@@ -565,19 +579,22 @@ pub fn builtin_electronic_material_presets() -> Vec<ElectronicMaterialPresetSpec
             initial_preview_frame: 45,
             requires_assets: false,
             seamless_loop: false,
-            description: "Delay(1) deterministic optical feedback loop composition with gentle zoom/rotation/color-fold trails and soft HDR limiting.".into(),
+            description: "Delay(1) deterministic optical feedback trails with gentle zoom/rotation/color-fold radiating directly off your text, logo, or object.".into(),
             settings: s,
         });
     }
 
-    // 9. §18.7 Red-Green Electronic Material (Object-targeted: FG spectral on object, warm red-green woven Gabor on transparent backdrop)
+    // 9. §18.7 Red-Green Electronic Material (Object-targeted: warm crimson/green woven Gabor material on object)
     {
         let mut s = build_object_material_default();
         s.preset_id = "electronic_material.red_green_electronic.v1".into();
-        s.mode = MaterialMode::Recolor;
+        s.mode = MaterialMode::ReplaceFill;
         s.shape.kind = ShapeKind::SourceAlpha;
-        s.shape.enable_background = true;
+        s.shape.enable_background = false;
         s.shape.recolor_mix = 0.78;
+        s.fg.palette = s.bg.palette_c.clone();
+        s.fg.pit_depth = 0.54;
+        s.fg.w_gabor = 0.82;
         s.bg.palette_mix_b = 0.20;
         s.bg.palette_mix_c = 0.90;
         s.bg.pit_depth = 0.74;
@@ -599,7 +616,7 @@ pub fn builtin_electronic_material_presets() -> Vec<ElectronicMaterialPresetSpec
             initial_preview_frame: 30,
             requires_assets: false,
             seamless_loop: false,
-            description: "Violet/cyan/pink granular electronic material on your object with warm crimson/green woven Gabor backdrop behind transparent cutouts.".into(),
+            description: "Warm crimson and electric green woven Gabor electronic material applied directly to your text, logo, or object with clean alpha.".into(),
             settings: s,
         });
     }
